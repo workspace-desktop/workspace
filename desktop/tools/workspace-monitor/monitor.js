@@ -1,17 +1,17 @@
-// Workspace Monitor — a debugging window for the shell itself.
+// Workspace Monitor: live debugging and inspection window for the shell.
 //
-//   Processes: every process that IS the shell, named by component (not "gjs"),
-//              tagged Rust / JS / X11, with CPU and memory graphs and a table.
-//   Logs:      the session log, live, filtered.
-//   State:     what the compositor reports over the shell bus — windows,
-//              workspaces, outputs — refreshed on its own change signals.
+//   Processes: shell processes named by component, CPU (of 1 core) with expected
+//              usage warnings, real physical RAM (Private per process + Shared
+//              row summing to total PSS, with PSS and RSS columns for reference),
+//              and 2-minute peak/exit attribution.
+//   State:     live component inventory, compositor frame timing and flags,
+//              loaded bars and extensions (Bar1.Inspect), app grid (Grid1.Inspect),
+//              desktop widgets, agent workspaces, workspaces, windows, and outputs.
+//   Config:    read-only live viewer for Workspace JSON configs, state files,
+//              and theme.css with search, copy, and external editor launch.
+//   Logs:      live session.log tailer with filtering, level toggles, and copy.
 //
-// Two shapes: a normal resizable window that tiles like any app, and a compact
-// floating square to leave over whatever you are watching. The compact shape is a
-// fresh fixed-size toplevel (min == max), which the Mixed layout's auto-float rule
-// floats; no privileged bus call is involved (Windows1.SetState is a stub on main).
-//
-//   run-monitor.sh [--page processes|logs|state] [--compact] [--screenshot PATH]
+//   run-monitor.sh [--page processes|state|config|logs] [--compact] [--screenshot PATH]
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
@@ -20,33 +20,26 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import system from 'system';
 
-import { Sampler, fmtMb, fmtUptime } from './lib/procs.js';
+import { Sampler, fmtMb, fmtUptime, formatRecentExit } from './lib/procs.js';
 import { TimeSeriesChart, LegendItem, PALETTE } from './lib/chart.js';
 import { LogsView } from './lib/logs.js';
 import { StateView } from './lib/state.js';
+import { ConfigView } from './lib/config-view.js';
 
 const SELF_DIR = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
-// The user's theme.css, when installed alongside the shell (workspace-theme lives two
-// directories up in both the payload and the source tree). Loaded before the
-// window, because an import started under a running app could finish late or
-// never, and the window then kept the built-in look.
-// A real file URI: `#` or `?` in a checkout path would otherwise be read as
-// fragment/query and the theme silently not load.
 const THEME_JS = GLib.build_filenamev([SELF_DIR, '..', '..', 'workspace-theme', 'theme.js']);
 const theme = await import(GLib.filename_to_uri(THEME_JS, null)).catch(() => null);
 
-const KIND_LABEL = { rust: 'Rust', js: 'JS', x11: 'X11', other: 'Helper' };
-// Every kind the totals carry: the graphs must agree with the tiles and the table,
-// helpers included.
-const KINDS = ['rust', 'js', 'x11', 'other'];
-const COMPACT = 340; // the floating square's side, logical px
+const KIND_LABEL = { rust: 'Rust', js: 'JS', x11: 'X11', other: 'Helper', shared: 'Shared' };
+const CPU_KINDS = ['rust', 'js', 'x11', 'other'];
+const MEM_BUCKETS = ['rust', 'js', 'x11', 'other', 'shared'];
+const EXPECTED_LABEL = { low: 'Low', medium: 'Medium', burst: 'Burst', shared: 'Shared' };
+const EXPECTED_RANK = { low: 1, medium: 2, burst: 3, shared: 0 };
+const COMPACT = 340;
 
-// ---- the process row (a GObject so ColumnView/sorters can hold it) --------------
 const ProcRow = GObject.registerClass({ Signals: { changed: {} } },
     class ProcRow extends GObject.Object {
         _init(p) { super._init(); Object.assign(this, p); }
-        /** New sample for a live pid: the bound cells listen for `changed` and
-         *  re-render — mutating fields alone never reaches a ColumnView. */
         update(p) { Object.assign(this, p); this.emit('changed'); }
     });
 
@@ -56,13 +49,36 @@ function badge(kind) {
     return l;
 }
 
+function expectedBadge(p) {
+    const level = p.expected ?? 'low';
+    const text = p.aboveExpected ? `${EXPECTED_LABEL[level] ?? level} !` : (EXPECTED_LABEL[level] ?? level);
+    const l = new Gtk.Label({ label: text, valign: Gtk.Align.CENTER });
+    l.add_css_class(p.aboveExpected ? 'monitor-expected-hot' : `monitor-expected-${level}`);
+    if (p.aboveExpected) {
+        l.set_tooltip_text(`CPU ${p.cpu.toFixed(1)}% exceeds expected ${level} budget (${p.warnCpu}% threshold)`);
+    } else if (p.isShared) {
+        l.set_tooltip_text('Combined share of shared memory split across readable shell processes');
+    } else {
+        l.set_tooltip_text(`Expected CPU usage: ${EXPECTED_LABEL[level] ?? level} (alerts above ${p.warnCpu}% of one core)`);
+    }
+    return l;
+}
+
 function tile(label) {
     const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true });
     box.add_css_class('monitor-tile');
-    const value = new Gtk.Label({ label: '—', xalign: 0, css_classes: ['monitor-tile-value'] });
+    const value = new Gtk.Label({ label: '-', xalign: 0, css_classes: ['monitor-tile-value'] });
+    const sub = new Gtk.Label({ label, xalign: 0, ellipsize: 3, css_classes: ['monitor-tile-label'] });
+    const detail = new Gtk.Label({ label: '', xalign: 0, ellipsize: 3, css_classes: ['monitor-tile-detail'], visible: false });
+    const warn = new Gtk.Label({ label: '', xalign: 0, wrap: true, css_classes: ['monitor-tile-warn'], visible: false });
     box.append(value);
-    box.append(new Gtk.Label({ label, xalign: 0, css_classes: ['monitor-tile-label'] }));
+    box.append(sub);
+    box.append(detail);
+    box.append(warn);
     box.value = value;
+    box.sub = sub;
+    box.detail = detail;
+    box.warn = warn;
     return box;
 }
 
@@ -70,34 +86,64 @@ function tile(label) {
 class ProcessesPage {
     constructor(sampler) {
         this.sampler = sampler;
-        this.widget = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 10, margin_top: 10, margin_bottom: 10, margin_start: 12, margin_end: 12 });
+        this.hist = {
+            cpu: Object.fromEntries(CPU_KINDS.map((k) => [k, []])),
+            mem: Object.fromEntries(MEM_BUCKETS.map((k) => [k, []])),
+        };
+        this.widget = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 10,
+            margin_top: 10,
+            margin_bottom: 10,
+            margin_start: 12,
+            margin_end: 12,
+        });
 
-        const tiles = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 10 });
-        this.tCpu = tile('shell CPU (of one core)');
-        this.tMem = tile('shell RSS');
+        const tiles = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 10, homogeneous: true });
+        this.tCpu = tile('Shell CPU (of 1 core)');
+        this.tMem = tile('Shell RAM (PSS)');
         this.tCore = tile('workspace-core');
         this.tJs = tile('JS components');
         for (const t of [this.tCpu, this.tMem, this.tCore, this.tJs]) tiles.append(t);
         this.widget.append(tiles);
-        this.stale = new Gtk.Label({ label: 'installed binary changed since start — a relog runs the new one', halign: Gtk.Align.START, visible: false });
+
+        this.stale = new Gtk.Label({
+            label: 'Installed binary changed since start. Relog to run the new build.',
+            halign: Gtk.Align.START,
+            visible: false,
+        });
         this.stale.add_css_class('monitor-badge-stale');
         this.widget.append(this.stale);
 
+        this.activity = new Gtk.Label({ label: '', xalign: 0, ellipsize: 3, visible: false });
+        this.activity.add_css_class('monitor-activity');
+        this.widget.append(this.activity);
+
         const charts = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 10, homogeneous: true });
-        this.cpuChart = new TimeSeriesChart({ ceiling: 100, unit: '%', height: 130 });
-        this.memChart = new TimeSeriesChart({ ceiling: null, unit: 'MB', format: (v) => `${(v / 1024).toFixed(0)} MB`, height: 130 });
-        charts.append(this.chartBox('CPU by language', this.cpuChart, KINDS));
-        charts.append(this.chartBox('Memory (RSS) by language', this.memChart, KINDS));
+        this.cpuChart = new TimeSeriesChart({ ceiling: 100, unit: '%', height: 120, stacked: false });
+        this.memChart = new TimeSeriesChart({ ceiling: null, unit: 'MB', format: (v) => `${(v / 1024).toFixed(0)} MB`, height: 120, stacked: true });
+        charts.append(this.chartBox('CPU by language (of 1 core)', this.cpuChart, CPU_KINDS));
+        charts.append(this.chartBox('Memory by bucket (PSS total)', this.memChart, MEM_BUCKETS));
         this.widget.append(charts);
 
-        // Table
+        const note = new Gtk.Label({
+            label: 'RAM shows each process\'s Private memory plus one Shared row for shared runtimes and libraries. Together they sum to Shell RAM (PSS).',
+            xalign: 0,
+            ellipsize: 3,
+            css_classes: ['dim-label', 'monitor-note'],
+        });
+        this.widget.append(note);
+
+        // Process table
         this.store = new Gio.ListStore({ item_type: ProcRow });
         const selection = new Gtk.SingleSelection({ model: this.store, autoselect: false });
         this.selection = selection;
         const view = new Gtk.ColumnView({ model: selection, hexpand: true, vexpand: true, show_row_separators: false });
+        this.view = view;
+
         const col = (title, width, render, sortKey) => {
             const factory = new Gtk.SignalListItemFactory();
-            factory.connect('setup', (_f, item) => item.set_child(render.setup ? render.setup() : new Gtk.Label({ xalign: 0 })));
+            factory.connect('setup', (_f, item) => item.set_child(render.setup ? render.setup() : new Gtk.Label({ xalign: 0, ellipsize: 3 })));
             factory.connect('bind', (_f, item) => {
                 const row = item.get_item();
                 const w = item.get_child();
@@ -114,104 +160,244 @@ class ProcessesPage {
             return c;
         };
         const text = (fn) => ({ bind: (w, p) => w.set_label(fn(p)) });
-        // A comparator's result is coerced to an integer Gtk.Ordering: a fractional
-        // difference (0.1% vs 0.9%) would become 0 — return the sign only.
-        const num = (get) => (a, b) => Math.sign(get(b) - get(a)) || 0;
-        col('Component', 170, text((p) => p.name), (a, b) => a.name.localeCompare(b.name));
-        col('Kind', 70, { setup: () => new Gtk.Box({}), bind: (w, p) => { for (let c = w.get_first_child(); c; c = w.get_first_child()) w.remove(c); w.append(badge(p.kind)); } }, (a, b) => a.kind.localeCompare(b.kind));
-        col('PID', 70, text((p) => String(p.pid)), num((p) => p.pid));
-        const cpuCol = col('CPU %', 80, text((p) => p.cpu.toFixed(1)), num((p) => p.cpu));
-        col('RSS', 90, text((p) => fmtMb(p.rssKb)), num((p) => p.rssKb));
-        col('PSS', 90, text((p) => (p.pssKb === null ? '…' : fmtMb(p.pssKb))), num((p) => p.pssKb ?? 0));
-        col('Threads', 70, text((p) => String(p.threads)), num((p) => p.threads));
-        col('Up', 80, text((p) => fmtUptime(p.uptimeSecs)), num((p) => p.uptimeSecs ?? 0));
-        col('Role', 110, text((p) => p.role));
-        col('Unit', 220, text((p) => p.unit)).set_expand(true); // the last column takes the rest: no bare strip beside the rows
-        // Default sort: CPU descending — click any header to change. Selected
-        // explicitly: an unset column sorter keeps insertion order.
+        const ramSortVal = (p) => (p.privateKb ?? -1);
+        // Ascending comparators paired with Gtk.SortType.DESCENDING so the header
+        // arrow points down for largest-first and flips naturally when clicked.
+        const numAsc = (get) => (a, b) => Math.sign(get(a) - get(b)) || Math.sign(ramSortVal(a) - ramSortVal(b)) || 0;
+
+        col('Component', 185, text((p) => p.name), (a, b) => a.name.localeCompare(b.name));
+        col('Kind', 72, {
+            setup: () => new Gtk.Box({}),
+            bind: (w, p) => { for (let c = w.get_first_child(); c; c = w.get_first_child()) w.remove(c); w.append(badge(p.kind)); },
+        }, (a, b) => a.kind.localeCompare(b.kind));
+        col('PID', 88, text((p) => (p.isShared ? '-' : String(p.pid))), numAsc((p) => (p.isShared ? -1 : p.pid)));
+        const cpuCol = col('CPU %', 72, text((p) => (p.isShared ? '-' : p.cpu.toFixed(1))), numAsc((p) => (p.isShared ? 0 : p.cpu)));
+        col('Expected', 84, {
+            setup: () => new Gtk.Box({}),
+            bind: (w, p) => { for (let c = w.get_first_child(); c; c = w.get_first_child()) w.remove(c); w.append(expectedBadge(p)); },
+        }, (a, b) => Math.sign((a.aboveExpected ? 1 : 0) - (b.aboveExpected ? 1 : 0)) || Math.sign((EXPECTED_RANK[a.expected] ?? 0) - (EXPECTED_RANK[b.expected] ?? 0)));
+        col('RAM', 88, {
+            bind: (w, p) => {
+                if (p.privateKb === null || p.privateKb === undefined) {
+                    w.set_label('-');
+                    w.set_tooltip_text('smaps_rollup unreadable for this process (different UID); see RSS column');
+                } else {
+                    w.set_label(fmtMb(p.privateKb));
+                    w.set_tooltip_text(p.isShared ? 'Combined shared memory split across readable shell processes' : 'Private memory owned only by this process');
+                }
+            },
+        }, numAsc(ramSortVal));
+        col('PSS', 84, text((p) => (p.isShared ? '-' : (p.pssKb === null ? '-' : fmtMb(p.pssKb)))), numAsc((p) => (p.isShared ? -1 : (p.pssKb ?? -1))));
+        col('RSS', 84, text((p) => (p.isShared ? '-' : fmtMb(p.rssKb))), numAsc((p) => (p.isShared ? -1 : (p.rssKb ?? -1))));
+        col('Threads', 68, text((p) => (p.isShared ? '-' : String(p.threads))), numAsc((p) => (p.isShared ? -1 : p.threads)));
+        col('Up', 88, text((p) => (p.isShared ? '-' : fmtUptime(p.uptimeSecs))), numAsc((p) => (p.isShared ? -1 : (p.uptimeSecs ?? -1))));
+        col('Role', 150, text((p) => p.role));
+        col('Unit', 170, text((p) => p.unit)).set_expand(true);
+
         this.sorted = new Gtk.SortListModel({ model: this.store, sorter: view.get_sorter() });
         selection.set_model(this.sorted);
-        view.sort_by_column(cpuCol, Gtk.SortType.ASCENDING); // the comparator is descending by value
-        const wrap = new Gtk.ScrolledWindow({ vexpand: true, child: view, min_content_height: 180 });
+        view.sort_by_column(cpuCol, Gtk.SortType.DESCENDING);
+
+        const wrap = new Gtk.ScrolledWindow({ vexpand: true, child: view, min_content_height: 185 });
         wrap.add_css_class('monitor-procs');
+        this.scroller = wrap;
         this.widget.append(wrap);
 
-        // Selected process: its own graphs
-        this.selTitle = new Gtk.Label({ label: 'Select a row for its own graphs', xalign: 0, css_classes: ['monitor-section'] });
-        this.widget.append(this.selTitle);
+        // Selected process / Shared row detail graphs
+        const selHead = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 12 });
+        this.selTitle = new Gtk.Label({ label: 'Select a row for its own graphs', xalign: 0, hexpand: true, css_classes: ['monitor-section'] });
+        selHead.append(this.selTitle);
+        this.selPrivLeg = new LegendItem(PALETTE.single, 'Private');
+        this.selPssLeg = new LegendItem(PALETTE.pss, 'PSS');
+        this.selRssLeg = new LegendItem(PALETTE.rss, 'RSS');
+        this.selSharedLeg = new LegendItem(PALETTE.shared, 'Shared');
+        for (const li of [this.selPrivLeg, this.selPssLeg, this.selRssLeg, this.selSharedLeg]) {
+            li.set_visible(false);
+            selHead.append(li);
+        }
+        this.widget.append(selHead);
+
         const selCharts = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 10, homogeneous: true });
-        this.selCpu = new TimeSeriesChart({ ceiling: 100, unit: '%', height: 100 });
-        this.selMem = new TimeSeriesChart({ ceiling: null, format: (v) => `${(v / 1024).toFixed(0)} MB`, height: 100 });
+        this.selCpu = new TimeSeriesChart({ ceiling: 100, unit: '%', height: 96 });
+        this.selMem = new TimeSeriesChart({ ceiling: null, format: (v) => `${(v / 1024).toFixed(0)} MB`, height: 96 });
         selCharts.append(this.selCpu);
         selCharts.append(this.selMem);
         this.widget.append(selCharts);
         selection.connect('notify::selected-item', () => this.renderSelected());
-        this.selectedPid = null;
     }
 
     chartBox(title, chart, kinds) {
-        const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 4 });
-        const head = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 14 });
-        head.append(new Gtk.Label({ label: title, xalign: 0, css_classes: ['monitor-section'], hexpand: true }));
+        const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 3 });
+        box.append(new Gtk.Label({ label: title, xalign: 0, css_classes: ['monitor-section'] }));
+        const leg = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 10 });
         chart.legend = {};
-        for (const k of kinds) { const li = new LegendItem(PALETTE[k], KIND_LABEL[k]); chart.legend[k] = li; head.append(li); }
-        box.append(head);
+        for (const k of kinds) {
+            const li = new LegendItem(PALETTE[k], KIND_LABEL[k]);
+            chart.legend[k] = li;
+            leg.append(li);
+        }
+        box.append(leg);
         box.append(chart);
         return box;
     }
 
-    update(sample) {
-        const { procs, totals } = sample;
-        const allCpu = procs.reduce((s, p) => s + p.cpu, 0);
-        const allRss = procs.reduce((s, p) => s + p.rssKb, 0);
-        this.tCpu.value.set_label(`${allCpu.toFixed(1)} %`);
-        this.tMem.value.set_label(fmtMb(allRss));
+    /** Append aggregate history points cheaply on every tick, even while hidden or compact. */
+    recordHistory(sample) {
+        const { totals, summary } = sample;
+        for (const k of CPU_KINDS) {
+            this.hist.cpu[k].push(totals[k].cpu);
+            if (this.hist.cpu[k].length > 120) this.hist.cpu[k].shift();
+        }
+        for (const k of MEM_BUCKETS) {
+            const kb = k === 'shared' ? summary.totalSharedKb : totals[k].privateKb;
+            this.hist.mem[k].push(kb);
+            if (this.hist.mem[k].length > 120) this.hist.mem[k].shift();
+        }
+    }
+
+    /** Render tiles, charts, and process table when the Processes page is visible. */
+    render(sample) {
+        const { procs, totals, summary, sharedRow, recentPeak, recentExits } = sample;
+        this.tCpu.value.set_label(`${summary.totalCpu.toFixed(1)} %`);
+        if (recentPeak && recentPeak.cpu >= 5) {
+            let status;
+            if (recentPeak.alive) {
+                status = `${recentPeak.ageSecs}s ago`;
+            } else if (recentPeak.exitAgeSecs !== null && recentPeak.exitAgeSecs !== undefined) {
+                status = `${recentPeak.ageSecs}s ago, exited ${recentPeak.exitAgeSecs}s ago`;
+            } else {
+                status = `${recentPeak.ageSecs}s ago, exited`;
+            }
+            this.tCpu.detail.set_label(`2m peak: ${recentPeak.name} ${recentPeak.cpu.toFixed(0)}% (${status})`);
+            this.tCpu.detail.set_visible(true);
+        } else {
+            this.tCpu.detail.set_visible(false);
+        }
+
+        this.tMem.value.set_label(fmtMb(summary.totalPssKb));
+        this.tMem.detail.set_label(`${fmtMb(summary.totalPrivateKb)} private · ${fmtMb(summary.totalSharedKb)} shared · RSS ${fmtMb(summary.totalRssKb)}`);
+        this.tMem.detail.set_visible(true);
+        if (summary.unreadableCount > 0) {
+            this.tMem.warn.set_label(`+${summary.unreadableCount} unreadable (${fmtMb(summary.unreadableRssKb)} RSS excluded from PSS)`);
+            this.tMem.warn.set_visible(true);
+        } else {
+            this.tMem.warn.set_visible(false);
+        }
+
         const core = procs.find((p) => p.name === 'workspace-core');
-        this.tCore.value.set_label(core ? `${core.cpu.toFixed(1)} % · ${fmtMb(core.rssKb)}` : 'not running');
-        this.tJs.value.set_label(`${totals.js.n} procs · ${totals.js.cpu.toFixed(1)} % · ${fmtMb(totals.js.rssKb)}`);
+        if (core) {
+            const coreMem = core.pssKb !== null ? fmtMb(core.pssKb) : `${fmtMb(core.rssKb)} RSS`;
+            this.tCore.value.set_label(`${core.cpu.toFixed(1)} % · ${coreMem}`);
+            const corePriv = core.privateKb !== null ? `${fmtMb(core.privateKb)} private · ` : '';
+            this.tCore.detail.set_label(`${corePriv}RSS ${fmtMb(core.rssKb)}`);
+            this.tCore.detail.set_visible(true);
+        } else {
+            this.tCore.value.set_label('not running');
+            this.tCore.detail.set_visible(false);
+        }
+
+        this.tJs.value.set_label(`${totals.js.n} procs · ${totals.js.cpu.toFixed(1)} % · ${fmtMb(totals.js.pssKb)}`);
+        this.tJs.detail.set_label(`${fmtMb(totals.js.privateKb)} private · RSS ${fmtMb(totals.js.rssKb)}`);
+        this.tJs.detail.set_visible(true);
+
         this.stale.set_visible(procs.some((p) => p.stale));
 
-        // aggregate histories per kind
-        this.hist ??= { cpu: Object.fromEntries(KINDS.map((k) => [k, []])), mem: Object.fromEntries(KINDS.map((k) => [k, []])) };
-        for (const k of KINDS) {
-            this.hist.cpu[k].push(totals[k].cpu); this.hist.mem[k].push(totals[k].rssKb);
-            if (this.hist.cpu[k].length > 120) { this.hist.cpu[k].shift(); this.hist.mem[k].shift(); }
-            this.cpuChart.legend[k].setValue(`${totals[k].cpu.toFixed(1)}%`);
-            this.memChart.legend[k].setValue(fmtMb(totals[k].rssKb));
+        const notes = [];
+        const hot = procs.filter((p) => p.aboveExpected);
+        if (hot.length) {
+            notes.push(`Above expected CPU: ${hot.map((p) => `${p.name} (${p.cpu.toFixed(0)}%, expected ${p.expected})`).join(', ')}`);
         }
-        const series = (h) => KINDS.map((k) => ({ color: PALETTE[k], values: h[k] }));
-        this.cpuChart.setSeries(series(this.hist.cpu));
-        this.memChart.setSeries(series(this.hist.mem));
+        if (recentExits.length) {
+            notes.push(`Exited (last 2m): ${recentExits.slice(0, 3).map((e) => formatRecentExit(e)).join(' · ')}`);
+        }
+        if (notes.length) {
+            this.activity.set_label(notes.join('   |   '));
+            this.activity.set_visible(true);
+        } else {
+            this.activity.set_visible(false);
+        }
 
-        // table: update rows in place, add/remove by pid
+        for (const k of CPU_KINDS) this.cpuChart.legend[k].setValue(`${totals[k].cpu.toFixed(1)}%`);
+        for (const k of MEM_BUCKETS) {
+            const kb = k === 'shared' ? summary.totalSharedKb : totals[k].privateKb;
+            this.memChart.legend[k].setValue(fmtMb(kb));
+        }
+
+        this.cpuChart.setSeries(CPU_KINDS.map((k) => ({ color: PALETTE[k], values: this.hist.cpu[k] })));
+        this.memChart.setSeries(MEM_BUCKETS.map((k) => ({ color: PALETTE[k], values: this.hist.mem[k] })));
+
+        const allRows = summary.totalSharedKb > 0 ? [...procs, sharedRow] : procs;
         const byPid = new Map();
-        for (let i = 0; i < this.store.get_n_items(); i++) { const r = this.store.get_item(i); byPid.set(r.pid, { r, i }); }
+        for (let i = 0; i < this.store.get_n_items(); i++) {
+            const r = this.store.get_item(i);
+            byPid.set(r.pid, r);
+        }
         const seen = new Set();
-        for (const p of procs) {
+        for (const p of allRows) {
             seen.add(p.pid);
             const hit = byPid.get(p.pid);
-            if (hit) hit.r.update(p);
+            if (hit) hit.update(p);
             else this.store.append(new ProcRow(p));
         }
-        for (let i = this.store.get_n_items() - 1; i >= 0; i--) if (!seen.has(this.store.get_item(i).pid)) this.store.remove(i);
-        this.sorted.get_sorter()?.changed(Gtk.SorterChange.DIFFERENT);
+        for (let i = this.store.get_n_items() - 1; i >= 0; i--) {
+            if (!seen.has(this.store.get_item(i).pid)) this.store.remove(i);
+        }
+        const vadj = this.scroller.get_vadjustment();
+        const wasAtTop = !vadj || vadj.get_value() <= 1;
+        const colSorter = this.view.get_sorter()?.get_primary_sort_column?.()?.get_sorter?.();
+        if (colSorter) colSorter.changed(Gtk.SorterChange.DIFFERENT);
+        else this.sorted.get_sorter()?.changed(Gtk.SorterChange.DIFFERENT);
+        if (wasAtTop && vadj && !this._pinTopIdle) {
+            this._pinTopIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                this._pinTopIdle = 0;
+                if (!this._torn) this.scroller.get_vadjustment()?.set_value(0);
+                return GLib.SOURCE_REMOVE;
+            });
+        }
         this.renderSelected();
+    }
+
+    teardown() {
+        this._torn = true;
+        if (this._pinTopIdle) { GLib.source_remove(this._pinTopIdle); this._pinTopIdle = 0; }
     }
 
     renderSelected() {
         const item = this.selection.get_selected_item();
         if (!item) {
-            // The selected process exited (autoselect is off): its pid, title and
-            // last graphs must not stay up as if it were alive.
             this.selTitle.set_label('Select a row for its own graphs');
+            for (const li of [this.selPrivLeg, this.selPssLeg, this.selRssLeg, this.selSharedLeg]) li.set_visible(false);
             this.selCpu.setSeries([]);
             this.selMem.setSeries([]);
             return;
         }
+        if (item.isShared) {
+            const s = this.sampler.seriesFor(-1);
+            this.selTitle.set_label(`Shared runtimes & libraries (${item.role})`);
+            this.selPrivLeg.set_visible(false);
+            this.selPssLeg.set_visible(false);
+            this.selRssLeg.set_visible(false);
+            this.selSharedLeg.set_visible(true);
+            this.selSharedLeg.setValue(fmtMb(item.privateKb));
+            this.selCpu.setSeries([]);
+            this.selMem.setSeries([{ color: PALETTE.shared, values: s.pss }]);
+            return;
+        }
         const s = this.sampler.seriesFor(item.pid);
-        this.selTitle.set_label(`${item.name} (pid ${item.pid}) — CPU and RSS`);
+        this.selTitle.set_label(`${item.name} (pid ${item.pid}) · CPU and memory`);
+        this.selSharedLeg.set_visible(false);
+        this.selPrivLeg.set_visible(true);
+        this.selPssLeg.set_visible(true);
+        this.selRssLeg.set_visible(true);
+        this.selPrivLeg.setValue(fmtMb(item.privateKb));
+        this.selPssLeg.setValue(fmtMb(item.pssKb));
+        this.selRssLeg.setValue(fmtMb(item.rssKb));
         this.selCpu.setSeries([{ color: PALETTE.single, values: s.cpu }]);
-        this.selMem.setSeries([{ color: PALETTE.single, values: s.rss }]);
+        this.selMem.setSeries([
+            { color: PALETTE.rss, values: s.rss, dashed: true, fill: false },
+            { color: PALETTE.pss, values: s.pss, fill: true },
+            { color: PALETTE.single, values: s.priv, fill: true },
+        ]);
     }
 }
 
@@ -223,30 +409,32 @@ class CompactView {
         const hb = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 6 });
         hb.add_css_class('monitor-overlay-handle');
         hb.append(new Gtk.Label({ label: 'Workspace', hexpand: true, xalign: 0 }));
-        const expand = new Gtk.Button({ icon_name: 'view-fullscreen-symbolic', tooltip_text: 'Back to the full window' });
+        const expand = new Gtk.Button({ icon_name: 'view-fullscreen-symbolic', tooltip_text: 'Back to full window' });
+        expand.add_css_class('monitor-header-round');
         expand.connect('clicked', onExpand);
         hb.append(expand);
         handle.set_child(hb);
         this.widget.append(handle);
-        this.cpu = new TimeSeriesChart({ ceiling: 100, unit: '%', height: 110 });
-        this.mem = new TimeSeriesChart({ ceiling: null, format: (v) => `${(v / 1024).toFixed(0)}M`, height: 110 });
+
+        this.cpu = new TimeSeriesChart({ ceiling: 100, unit: '%', height: 108, stacked: false });
+        this.mem = new TimeSeriesChart({ ceiling: null, format: (v) => `${(v / 1024).toFixed(0)}M`, height: 108, stacked: true });
         this.widget.append(this.cpu);
         this.widget.append(this.mem);
         this.line1 = new Gtk.Label({ xalign: 0, css_classes: ['monitor-legend-value'] });
-        this.line2 = new Gtk.Label({ xalign: 0, css_classes: ['dim-label'] });
+        this.line2 = new Gtk.Label({ xalign: 0, ellipsize: 3, css_classes: ['dim-label'] });
         this.widget.append(this.line1);
         this.widget.append(this.line2);
     }
+
     update(sample, hist) {
-        const { totals, procs } = sample;
+        const { totals, procs, summary } = sample;
         const core = procs.find((p) => p.name === 'workspace-core');
-        this.line1.set_label(`core ${core ? core.cpu.toFixed(0) : '–'}%  ·  JS ${totals.js.cpu.toFixed(0)}%  ·  ${fmtMb(procs.reduce((s, p) => s + p.rssKb, 0))}`);
+        this.line1.set_label(`core ${core ? core.cpu.toFixed(0) : '-'}% · JS ${totals.js.cpu.toFixed(0)}% · ${fmtMb(summary.totalPssKb)} PSS`);
         const top = procs.slice(0, 3).map((p) => `${p.name} ${p.cpu.toFixed(0)}%`).join('  ');
         this.line2.set_label(top);
         if (hist) {
-            const series = (h) => KINDS.map((k) => ({ color: PALETTE[k], values: h[k] }));
-            this.cpu.setSeries(series(hist.cpu));
-            this.mem.setSeries(series(hist.mem));
+            this.cpu.setSeries(CPU_KINDS.map((k) => ({ color: PALETTE[k], values: hist.cpu[k] })));
+            this.mem.setSeries(MEM_BUCKETS.map((k) => ({ color: PALETTE[k], values: hist.mem[k] })));
         }
     }
 }
@@ -259,10 +447,11 @@ app.connect('activate', () => {
     if (win) { win.present(); return; }
     const argv = ARGV;
     const argOf = (flag) => { const i = argv.indexOf(flag); return i >= 0 ? argv[i + 1] : null; };
-    const startPage = argOf('--page') ?? 'processes';
+    const requestedPage = argOf('--page') ?? 'processes';
+    const startPage = ['processes', 'state', 'config', 'logs'].includes(requestedPage) ? requestedPage : 'processes';
     const screenshotPath = argOf('--screenshot');
 
-    win = new Gtk.ApplicationWindow({ application: app, title: 'Workspace Monitor', default_width: 1100, default_height: 760 });
+    win = new Gtk.ApplicationWindow({ application: app, title: 'Workspace Monitor', default_width: 1180, default_height: 780 });
     win.add_css_class('workspace-monitor');
     try { const gs = Gtk.Settings.get_default(); if (gs) gs.gtk_decoration_layout = ':close'; } catch (e) { /* env decides */ }
     try {
@@ -274,51 +463,63 @@ app.connect('activate', () => {
 
     const sampler = new Sampler({ history: 120 });
     const procs = new ProcessesPage(sampler);
-    const logs = new LogsView();
     const state = new StateView();
+    const configView = new ConfigView();
+    const logs = new LogsView();
 
     const stack = new Gtk.Stack({ transition_type: Gtk.StackTransitionType.CROSSFADE, vexpand: true });
     stack.add_titled(procs.widget, 'processes', 'Processes');
-    stack.add_titled(logs, 'logs', 'Logs');
     stack.add_titled(state, 'state', 'State');
+    stack.add_titled(configView, 'config', 'Config');
+    stack.add_titled(logs, 'logs', 'Logs');
 
-    // Header: pill switcher + compact toggle
+    let activePage = startPage;
+    let isCompact = argv.includes('--compact');
+    let latestSample = null;
+
+    const syncPageActivity = () => {
+        state.setActive(!isCompact && activePage === 'state');
+        configView.setActive(!isCompact && activePage === 'config');
+        if (!isCompact && activePage === 'processes' && latestSample) procs.render(latestSample);
+        if (!isCompact && activePage === 'logs') logs.recolour();
+        if (isCompact && latestSample) compact.update(latestSample, procs.hist);
+    };
+
+    // Header: pill switcher + matching round compact toggle button
     const header = new Gtk.HeaderBar({ show_title_buttons: true });
     const switcher = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 4 });
     switcher.add_css_class('monitor-switcher');
     let first = null;
-    for (const [id, label] of [['processes', 'Processes'], ['logs', 'Logs'], ['state', 'State']]) {
+    for (const [id, label] of [['processes', 'Processes'], ['state', 'State'], ['config', 'Config'], ['logs', 'Logs']]) {
         const b = new Gtk.ToggleButton({ label });
         if (first) b.set_group(first); else first = b;
-        b.connect('toggled', () => { if (b.get_active()) stack.set_visible_child_name(id); });
+        b.connect('toggled', () => {
+            if (b.get_active()) {
+                activePage = id;
+                stack.set_visible_child_name(id);
+                syncPageActivity();
+            }
+        });
         if (id === startPage) b.set_active(true);
         switcher.append(b);
     }
     header.set_title_widget(switcher);
+
     const compactBtn = new Gtk.Button({ icon_name: 'view-restore-symbolic', tooltip_text: 'Compact floating square' });
+    compactBtn.add_css_class('monitor-header-round');
     header.pack_end(compactBtn);
     win.set_titlebar(header);
 
     const full = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
     full.append(stack);
     const compact = new CompactView(() => setCompact(false));
-    // The two shapes swap the window's child outright: a Gtk.Stack is homogeneous
-    // by default and would measure BOTH pages, so the fixed-size square inherited
-    // the full page's natural size and never shrank.
     win.set_child(full);
 
-    // Two shapes by RE-MAPPING the window. A mapped GTK4 window keeps the size the
-    // compositor configured (a tile), so shrinking in place does nothing; hiding and
-    // presenting again creates a fresh toplevel: with `resizable=false` at a fixed
-    // size the layout's auto-float rule floats it (min == max), and a resizable
-    // one tiles like any app. No privileged bus call, no compositor changes.
-    let isCompact = false;
-    const setCompact = (on) => {
-        isCompact = on;
-        win.set_visible(false);
-        if (on) {
+    const setCompact = (on, presentNow = true) => {
+        isCompact = Boolean(on);
+        if (presentNow) win.set_visible(false);
+        if (isCompact) {
             header.set_visible(false);
-            win.set_titlebar(null);
             win.set_decorated(false);
             win.add_css_class('monitor-overlay');
             win.set_child(compact.widget);
@@ -331,38 +532,47 @@ app.connect('activate', () => {
             win.set_size_request(-1, -1);
             win.set_resizable(true);
             win.set_decorated(true);
-            win.set_titlebar(header);
             header.set_visible(true);
-            win.set_default_size(1100, 760);
+            win.set_default_size(1180, 780);
         }
-        win.present();
+        syncPageActivity();
+        if (presentNow) win.present();
     };
     compactBtn.connect('clicked', () => setCompact(true));
 
-    // Sampling
     const tick = () => {
-        const sample = sampler.tick();
-        logs.recolour();
-        procs.update(sample);
-        compact.update(sample, procs.hist);
+        latestSample = sampler.tick();
+        procs.recordHistory(latestSample);
+        state.setProcessSample(latestSample);
+        if (isCompact) {
+            compact.update(latestSample, procs.hist);
+        } else if (activePage === 'processes') {
+            procs.render(latestSample);
+        } else if (activePage === 'logs') {
+            logs.recolour();
+        } else if (activePage === 'config') {
+            configView.recolour();
+        }
         return GLib.SOURCE_CONTINUE;
     };
     tick();
+    syncPageActivity();
     const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, tick);
 
     let shotTimer = 0;
     win.connect('close-request', () => {
         GLib.source_remove(timer);
-        if (shotTimer) { GLib.source_remove(shotTimer); shotTimer = 0; } // closed before the snapshot: no quit from a dead window
+        if (shotTimer) { GLib.source_remove(shotTimer); shotTimer = 0; }
+        procs.teardown();
         logs.teardown();
         state.teardown();
+        configView.teardown();
         return false;
     });
+    if (isCompact) setCompact(true, false);
     win.present();
-    if (argv.includes('--compact')) setCompact(true);
 
     if (screenshotPath) {
-        // Render the window to a PNG (dev aid for PR screenshots), then quit.
         shotTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 3500, () => {
             shotTimer = 0;
             try {
@@ -381,5 +591,4 @@ app.connect('activate', () => {
     }
 });
 
-// Not run(): after a top-level await it would block every later promise.
-await app.runAsync([system.programInvocationName]); // our flags come from the ARGV global; GApplication must not parse them
+await app.runAsync([system.programInvocationName]);

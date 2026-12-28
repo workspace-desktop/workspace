@@ -385,6 +385,18 @@ export class FaultLedger {
         return r ? r.lastReason : '';
     }
 
+    // Read-only strike counts for inspection; does not allocate or save a record.
+    strikes(uuid) {
+        const r = this._data.ext[uuid];
+        if (!r) return { hard: 0, soft: 0, quarantined: false, reason: '' };
+        return {
+            hard: Number.isFinite(r.hard) ? r.hard : 0,
+            soft: Number.isFinite(r.soft) ? r.soft : 0,
+            quarantined: !!r.quarantined,
+            reason: r.lastReason || '',
+        };
+    }
+
     // Re-flag a quarantine WITHOUT adding strikes — used when a user-initiated
     // re-enable fails to reload the extension: the ⚠/Re-enable affordance must
     // survive an editor rebuild, and the next re-enable should retry cleanly

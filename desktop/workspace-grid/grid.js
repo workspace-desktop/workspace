@@ -67,6 +67,7 @@ import { sameEntries } from './app-cache.js';
 import { appOf, currentFingerprint, entryOf, readCache, writeCache } from './cache-io.js';
 import * as IconCache from './icon-cache.js';
 import { cellSize, gridShape, SPACING } from './shape.js';
+import { buildGridInspection, exportGridInspector } from './inspect.js';
 
 mark('modules-loaded');
 const LayerShell = await import('gi://Gtk4LayerShell')
@@ -280,6 +281,7 @@ let overviewState = null; // last observed Overview1 stage
 let rebuild = () => {};
 let resetView = () => {}; // the per-open reset when the grid is already built (see show)
 let resetSearch = () => {}; // empties the search field and its results (set in ensureWindow)
+let inspectWindow = () => ({ pageCount: 0, currentPage: null, folderOpen: false, searchActive: false });
 let gridBuilt = false; // pages exist from a previous open; show() resets instead of rebuilding
 let weSetOverview = false;
 let pendingLaunches = 0;
@@ -1366,6 +1368,17 @@ function ensureWindow() {
     }
 
     // --- rebuild everything (sort bar, pages) ------------------------------------------
+    inspectWindow = () => {
+        const curName = stack.get_visible_child_name();
+        const searchActive = curName === 'search';
+        const curIdx = pageNames.indexOf(curName);
+        return {
+            pageCount: pageNames.length,
+            currentPage: searchActive || curIdx < 0 ? null : curIdx,
+            folderOpen: folderView !== null,
+            searchActive,
+        };
+    };
     resetView = () => {
         closeFolderView();
         if (pageNames.length) stack.set_visible_child_name(pageNames[0]);
@@ -1553,7 +1566,33 @@ for (const [name, opts] of [['toggle', {}], ['prewarm', { prewarmFlag: true }]])
     app.add_action(action);
 }
 
-app.connect('startup', () => mark('gtk-startup'));
+let unexportInspect = () => {};
+app.connect('startup', () => {
+    mark('gtk-startup');
+    unexportInspect = exportGridInspector(app, () => {
+        const w = inspectWindow();
+        return buildGridInspection({
+            windowCreated: Boolean(win),
+            visible,
+            shownOnce,
+            warmPainted,
+            gridBuilt,
+            overviewState,
+            sort: layout?.sort ?? 'alpha',
+            appCount: apps.length,
+            folders: layout?.folders ?? {},
+            pageCount: w.pageCount,
+            currentPage: w.currentPage,
+            folderOpen: w.folderOpen,
+            searchActive: w.searchActive,
+            shape: { cols: COLS, rows: ROWS, perPage: PER_PAGE, iconPx: ICON },
+            keepLoaded,
+            lowMemory,
+            idleExitScheduled: idleExitTimer !== 0,
+        });
+    });
+});
+app.connect('shutdown', () => unexportInspect());
 app.connect('activate', () => handleInvocation());
 app.connect('command-line', (_app, cmdline) => {
     const opts = cmdline.get_options_dict();

@@ -1,29 +1,31 @@
-// workspace-monitor/lib/chart — a Mission-Center-style time-series area chart on a
-// Gtk.DrawingArea. Series are plain arrays of samples (oldest first); the chart
-// draws the last `window` of them, auto-scales (or holds a fixed ceiling, as CPU
-// does at 100%), and paints a faint grid. Text is cairo's toy API: three tick
-// labels, no Pango needed.
+// workspace-monitor/lib/chart: time-series area charts on Gtk.DrawingArea.
+// Supports both overlaid series (CPU per language) and stacked series (Memory
+// broken into Private by language plus Shared, so the top edge equals total PSS).
 
 import GObject from 'gi://GObject';
 import Gtk from 'gi://Gtk?version=4.0';
 
 export const PALETTE = {
-    rust: [0.96, 0.44, 0.22], // workspace-core: warm orange
-    js: [0.45, 0.72, 1.0],    // components: sky blue
-    x11: [0.60, 0.85, 0.45],  // bridge: green
-    other: [0.75, 0.70, 0.85],
-    single: [0.93, 0.36, 0.0], // the accent, for a selected process
+    rust: [0.96, 0.44, 0.22],   // warm orange
+    js: [0.45, 0.72, 1.0],      // sky blue
+    x11: [0.60, 0.85, 0.45],    // green
+    other: [0.75, 0.70, 0.85],  // soft lavender
+    shared: [0.30, 0.82, 0.76], // teal for shared runtimes & libraries
+    single: [0.93, 0.36, 0.0],  // primary accent for selected process
+    pss: [0.45, 0.72, 1.0],     // selected process PSS line
+    rss: [0.68, 0.68, 0.74],    // muted reference line for RSS
 };
 
 export const TimeSeriesChart = GObject.registerClass(
     class TimeSeriesChart extends Gtk.DrawingArea {
-        _init({ window = 120, ceiling = null, unit = '%', format = null, height = 120 } = {}) {
+        _init({ window = 120, ceiling = null, unit = '%', format = null, height = 120, stacked = false } = {}) {
             super._init({ hexpand: true, vexpand: false, height_request: height });
             this.window = window;
             this.ceiling = ceiling; // null = auto-scale to the data
             this.unit = unit;
             this.format = format ?? ((v) => `${v.toFixed(0)}${unit}`);
-            this.series = []; // [{color: [r,g,b], values: number[]}]
+            this.stacked = stacked;
+            this.series = []; // [{color: [r,g,b], values: number[], dashed?: boolean, fill?: boolean}]
             this.add_css_class('monitor-chart');
             this.set_draw_func((_area, cr, w, h) => this._draw(cr, w, h));
         }
@@ -34,24 +36,45 @@ export const TimeSeriesChart = GObject.registerClass(
         }
 
         _draw(cr, w, h) {
-            const padL = 44, padR = 8, padT = 8, padB = 18;
+            const padL = 50, padR = 8, padT = 8, padB = 18;
             const pw = Math.max(1, w - padL - padR);
             const ph = Math.max(1, h - padT - padB);
             const { red, green, blue } = this.get_color();
             cr.setSourceRGBA(red, green, blue, 0.035);
             cr.rectangle(0, 0, w, h);
             cr.fill();
-            // scale
+
+            const slices = this.series.map((s) => ({
+                ...s,
+                vals: (s.values ?? []).slice(-this.window),
+            }));
+
+            // Compute scale ceiling.
             let max = this.ceiling ?? 0;
-            if (this.ceiling === null) {
-                for (const s of this.series) for (const v of s.values.slice(-this.window)) if (v > max) max = v;
-                max = niceCeiling(max);
+            if (this.stacked) {
+                const maxLen = slices.reduce((m, s) => Math.max(m, s.vals.length), 0);
+                let dataMax = 0;
+                for (let i = 0; i < maxLen; i++) {
+                    let sum = 0;
+                    for (const s of slices) {
+                        const offset = maxLen - s.vals.length;
+                        if (i >= offset) sum += Math.max(0, s.vals[i - offset] ?? 0);
+                    }
+                    if (sum > dataMax) dataMax = sum;
+                }
+                if (this.ceiling === null) max = niceCeiling(dataMax);
+                else if (dataMax > this.ceiling) max = niceCeiling(dataMax);
             } else {
-                for (const s of this.series) for (const v of s.values.slice(-this.window)) if (v > max) max = v;
-                if (max > this.ceiling) max = niceCeiling(max);
+                let dataMax = 0;
+                for (const s of slices) {
+                    for (const v of s.vals) if (Number.isFinite(v) && v > dataMax) dataMax = v;
+                }
+                if (this.ceiling === null) max = niceCeiling(dataMax);
+                else if (dataMax > this.ceiling) max = niceCeiling(dataMax);
             }
             if (max <= 0) max = 1;
-            // grid + tick labels
+
+            // Horizontal grid and value ticks.
             cr.setLineWidth(1);
             cr.selectFontFace('monospace', 0, 0);
             cr.setFontSize(10);
@@ -69,7 +92,8 @@ export const TimeSeriesChart = GObject.registerClass(
                     cr.showText(label);
                 }
             }
-            // time ticks (every 30 samples = 30 s at 1 Hz)
+
+            // Vertical time ticks (every 30 samples = 30s at 1 Hz).
             for (let i = 0; i <= this.window; i += 30) {
                 const x = padL + (pw * (this.window - i)) / this.window + 0.5;
                 cr.setSourceRGBA(red, green, blue, 0.07);
@@ -84,33 +108,92 @@ export const TimeSeriesChart = GObject.registerClass(
                     cr.showText(label);
                 }
             }
-            // series: filled area + line, oldest on the left, newest at the right edge
-            for (const s of this.series) {
-                const vals = s.values.slice(-this.window);
-                if (vals.length < 2) continue;
+
+            const n = this.window;
+            const xFor = (len, i) => padL + (pw * (n - len + i)) / Math.max(1, n - 1);
+            const yAt = (v) => padT + ph - (ph * Math.min(Math.max(0, v), max)) / max;
+
+            if (this.stacked) {
+                const maxLen = slices.reduce((m, s) => Math.max(m, s.vals.length), 0);
+                if (maxLen < 2) return;
+                let prevCum = new Array(maxLen).fill(0);
+                for (const s of slices) {
+                    const offset = maxLen - s.vals.length;
+                    const nextCum = new Array(maxLen);
+                    let anyPositive = false;
+                    for (let i = 0; i < maxLen; i++) {
+                        const v = i >= offset ? Math.max(0, s.vals[i - offset] ?? 0) : 0;
+                        if (v > 0) anyPositive = true;
+                        nextCum[i] = prevCum[i] + v;
+                    }
+                    if (anyPositive) {
+                        const [r, g, b] = s.color;
+                        cr.newPath();
+                        for (let i = 0; i < maxLen; i++) {
+                            const x = xFor(maxLen, i);
+                            const y = yAt(nextCum[i]);
+                            if (i === 0) cr.moveTo(x, y); else cr.lineTo(x, y);
+                        }
+                        for (let i = maxLen - 1; i >= 0; i--) {
+                            cr.lineTo(xFor(maxLen, i), yAt(prevCum[i]));
+                        }
+                        cr.closePath();
+                        cr.setSourceRGBA(r, g, b, 0.30);
+                        cr.fill();
+
+                        cr.setLineWidth(1.5);
+                        cr.setSourceRGBA(r, g, b, 0.92);
+                        for (let i = 0; i < maxLen; i++) {
+                            const x = xFor(maxLen, i);
+                            const y = yAt(nextCum[i]);
+                            if (i === 0) cr.moveTo(x, y); else cr.lineTo(x, y);
+                        }
+                        cr.stroke();
+                    }
+                    prevCum = nextCum;
+                }
+                return;
+            }
+
+            // Overlaid series: translucent area fill + line (skips null/non-finite samples).
+            for (const s of slices) {
+                const vals = s.vals;
+                const defined = vals.filter((v) => Number.isFinite(v));
+                if (defined.length < 2) continue;
                 const [r, g, b] = s.color;
-                const n = this.window;
-                const x0 = padL + (pw * (n - vals.length)) / n;
-                const xAt = (i) => x0 + (pw * i) / (n - 1) * (n - 1) / Math.max(1, n - 1);
-                const yAt = (v) => padT + ph - (ph * Math.min(v, max)) / max;
-                cr.moveTo(xAt(0), padT + ph);
-                vals.forEach((v, i) => cr.lineTo(padL + (pw * (n - vals.length + i)) / (n - 1), yAt(v)));
-                cr.lineTo(padL + pw, padT + ph);
-                cr.closePath();
-                cr.setSourceRGBA(r, g, b, 0.22);
-                cr.fill();
-                cr.setLineWidth(1.8);
-                cr.setSourceRGBA(r, g, b, 0.95);
+                // Collect contiguous finite runs so gaps never drop falsely to 0.
+                const runs = [];
+                let cur = [];
                 vals.forEach((v, i) => {
-                    const x = padL + (pw * (n - vals.length + i)) / (n - 1);
-                    if (i === 0) cr.moveTo(x, yAt(v)); else cr.lineTo(x, yAt(v));
+                    if (Number.isFinite(v)) cur.push([xFor(vals.length, i), yAt(v)]);
+                    else if (cur.length) { runs.push(cur); cur = []; }
                 });
-                cr.stroke();
+                if (cur.length) runs.push(cur);
+
+                for (const pts of runs) {
+                    if (pts.length < 2) continue;
+                    if (s.fill !== false) {
+                        cr.newPath();
+                        cr.moveTo(pts[0][0], padT + ph);
+                        for (const [x, y] of pts) cr.lineTo(x, y);
+                        cr.lineTo(pts[pts.length - 1][0], padT + ph);
+                        cr.closePath();
+                        cr.setSourceRGBA(r, g, b, 0.20);
+                        cr.fill();
+                    }
+                    cr.setLineWidth(s.dashed ? 1.3 : 1.8);
+                    if (s.dashed) cr.setDash([4, 3], 0);
+                    else cr.setDash([], 0);
+                    cr.setSourceRGBA(r, g, b, s.dashed ? 0.72 : 0.95);
+                    pts.forEach(([x, y], i) => { if (i === 0) cr.moveTo(x, y); else cr.lineTo(x, y); });
+                    cr.stroke();
+                    if (s.dashed) cr.setDash([], 0);
+                }
             }
         }
     });
 
-/** A pleasant axis ceiling: 1-2-5 × 10^k just above `v`. */
+/** A pleasant axis ceiling: 1-2-5 x 10^k just above `v`. */
 export function niceCeiling(v) {
     if (v <= 0) return 1;
     const exp = Math.floor(Math.log10(v));
@@ -119,13 +202,13 @@ export function niceCeiling(v) {
     return 10 * base;
 }
 
-/** A legend row: coloured swatch + label + live value, updated with setValue(). */
+/** A legend item: coloured swatch + label + live value, updated with setValue(). */
 export const LegendItem = GObject.registerClass(
     class LegendItem extends Gtk.Box {
         _init(color, label) {
-            super._init({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 6 });
+            super._init({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 5 });
             const [r, g, b] = color;
-            const swatch = new Gtk.DrawingArea({ width_request: 10, height_request: 10, valign: Gtk.Align.CENTER });
+            const swatch = new Gtk.DrawingArea({ width_request: 9, height_request: 9, valign: Gtk.Align.CENTER });
             swatch.set_draw_func((_a, cr, w, h) => {
                 cr.setSourceRGBA(r, g, b, 1);
                 cr.rectangle(0, 0, w, h);

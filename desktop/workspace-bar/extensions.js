@@ -31,6 +31,7 @@ import { FaultLedger, LOAD_FAILED, crumbMark, crumbClear, crumbDrop, crumbReadSt
 import { openUriOnCore, spawnArgvOnCore, spawnOnCore } from '../workspace-launcher/apps.js';
 import { isDotName, pickInstallDirs } from './install-dirs.js';
 import { snapshotEntries } from './menuentry.js';
+import { classifyQuarantineCode, collectHostExtensionInspect } from './inspect.js';
 
 const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
@@ -111,6 +112,24 @@ function ledger() {
         }
     }
     return _ledger;
+}
+
+/** Initialize the fault ledger once during bar startup so inspect calls stay read-only. */
+export function initFaultLedger() {
+    ledger();
+}
+
+export function inspectQuarantined() {
+    if (!_ledger) return [];
+    return _ledger.quarantinedUuids().map((uuid) => {
+        const st = _ledger.strikes(uuid);
+        return {
+            uuid,
+            code: classifyQuarantineCode(st.reason),
+            hardStrikes: st.hard,
+            softStrikes: st.soft,
+        };
+    });
 }
 
 // Every live host, so a runtime quarantine (a soft strike tripping the threshold)
@@ -1223,6 +1242,30 @@ export class ExtensionHost {
     // The uuids this bar process has quarantined (crashed/hung too often).
     quarantinedUuids() {
         return ledger().quarantinedUuids();
+    }
+
+    // Read-only snapshot of extension state for Bar1.Inspect (no settings or raw exception strings).
+    inspectState() {
+        return {
+            autoMount: this._autoMount,
+            spacers: this._spacers.length,
+            extensions: collectHostExtensionInspect({
+                exts: this._exts,
+                knownDirs: this._knownDirs,
+                placement: this._placement,
+                names: this._names,
+                optIn: this._optIn,
+                loading: this._loading,
+                autoMount: this._autoMount,
+                ledger: _ledger,
+                roots: {
+                    builtinDir: BUILTIN_DIR,
+                    systemDirs: SYSTEM_DIRS,
+                    extraRoots: EXTRA_ROOTS,
+                    userDir: USER_DIR,
+                },
+            }),
+        };
     }
 
     // Clear a quarantine and try to load the extension again (user re-enable).
