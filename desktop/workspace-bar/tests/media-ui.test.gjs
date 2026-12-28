@@ -426,6 +426,159 @@ check(!ext.widget.get_visible(), 'stopped player with no metadata and CanPlay=fa
 pEmpty.release('org.mpris.MediaPlayer2.emptybrowser');
 spin(100);
 
+// Two instances sharing the same normalized bus id (chromium) must select and
+// highlight the exact same instance in both bar pill and popover cards.
+const makeChromeInstance = (status, title, trackId) => makeFakePlayer({
+    [ROOT_IFACE]: {
+        Identity: new GLib.Variant('s', 'Chromium'),
+        DesktopEntry: new GLib.Variant('s', 'chromium'),
+        CanRaise: new GLib.Variant('b', true),
+    },
+    [PLAYER_IFACE]: {
+        PlaybackStatus: new GLib.Variant('s', status),
+        Metadata: new GLib.Variant('a{sv}', {
+            'mpris:trackid': new GLib.Variant('o', trackId),
+            'xesam:title': new GLib.Variant('s', title),
+            'xesam:artist': new GLib.Variant('as', ['Browser']),
+            'mpris:length': new GLib.Variant('x', 120_000_000),
+        }),
+        Position: new GLib.Variant('x', 5_000_000),
+        Rate: new GLib.Variant('d', 1.0),
+        CanControl: new GLib.Variant('b', true),
+        CanPlay: new GLib.Variant('b', true),
+        CanPause: new GLib.Variant('b', true),
+        CanSeek: new GLib.Variant('b', false),
+        CanGoNext: new GLib.Variant('b', true),
+        CanGoPrevious: new GLib.Variant('b', true),
+    },
+});
+const pChrome1 = makeChromeInstance('Paused', 'Paused Tab', '/org/example/chrome/1');
+const pChrome2 = makeChromeInstance('Playing', 'Playing Tab', '/org/example/chrome/2');
+pChrome1.own('org.mpris.MediaPlayer2.chromium.instance101');
+spin(150);
+pChrome2.own('org.mpris.MediaPlayer2.chromium.instance202');
+check(until(() => ext.widget.get_visible() && titleLabel.get_label() === 'Playing Tab'),
+    'playing chromium instance leads before pinning');
+
+pillBtn.emit('clicked');
+spin(200);
+const cardInfo = () => findAll(popover, (w) => w.has_css_class?.('qs-media-card') && w.get_visible())
+    .map((card) => {
+        const t = findAll(card, (w) => w.has_css_class?.('qs-media-title'))[0];
+        return {
+            title: t?.get_text?.() ?? t?.get_label?.() ?? '',
+            pinBtn: findAll(card, (w) => w.has_css_class?.('qs-media-pin'))[0],
+        };
+    });
+
+check(until(() => cardInfo().length === 2), 'popover shows both chromium instances');
+let cards = cardInfo();
+check(cards[0].title === 'Playing Tab' && cards[1].title === 'Paused Tab',
+    'popover orders playing chromium instance ahead of paused instance');
+
+cards[1].pinBtn.emit('clicked');
+spin(100);
+cards = cardInfo();
+check(titleLabel.get_label() === 'Paused Tab' && cards[0].title === 'Paused Tab',
+    'pinning paused chromium instance aligns bar and popover card order');
+check(cards[0].pinBtn.has_css_class('pinned') && !cards[1].pinBtn.has_css_class('pinned'),
+    'only the pinned paused chromium card shows the pinned state');
+
+cards[1].pinBtn.emit('clicked');
+spin(100);
+cards = cardInfo();
+check(titleLabel.get_label() === 'Playing Tab' && cards[0].title === 'Playing Tab',
+    'pinning playing chromium instance switches both bar and popover to it');
+check(cards[0].pinBtn.has_css_class('pinned') && !cards[1].pinBtn.has_css_class('pinned'),
+    'only the pinned playing chromium card shows the pinned state');
+
+const chromeMenu = ext.contextMenu();
+check(chromeMenu.some((e) => e.label === 'Unpin Chromium · Playing Tab')
+    && chromeMenu.some((e) => e.label === 'Pin Chromium · Paused Tab'),
+    'context menu disambiguates same-app instances by track title');
+chromeMenu.find((e) => e.label === 'Pin Chromium · Paused Tab').activate();
+spin(100);
+cards = cardInfo();
+check(titleLabel.get_label() === 'Paused Tab' && cards[0].title === 'Paused Tab',
+    'context menu pin aligns bar and popover on paused chromium instance');
+
+pChrome1.release('org.mpris.MediaPlayer2.chromium.instance101');
+check(until(() => titleLabel.get_label() === 'Playing Tab' && cardInfo().length === 1 && cardInfo()[0].title === 'Playing Tab'),
+    'removing pinned chromium instance falls back to sibling chromium instance');
+
+const unpinChrome = ext.contextMenu().find((e) => e.label === 'Unpin Chromium');
+check(Boolean(unpinChrome), 'single remaining chromium instance uses unpin label without suffix');
+unpinChrome.activate();
+spin(100);
+const [okChromePin, chromePinBytes] = GLib.file_get_contents(`${tmpDir}/pinned-player`);
+check(okChromePin && new TextDecoder().decode(chromePinBytes).trim() === '',
+    'unpinning clears persisted pinned-player file');
+popover.popdown();
+spin(100);
+pChrome2.release('org.mpris.MediaPlayer2.chromium.instance202');
+check(until(() => !ext.widget.get_visible()), 'bar hides after chromium instances leave');
+
+// An initial empty GetAll dictionary must be retried so properties that appear
+// without a PropertiesChanged signal become visible on the bar.
+const propsXml = `<node>
+<interface name="org.freedesktop.DBus.Properties">
+  <method name="GetAll">
+    <arg type="s" direction="in" name="interface_name"/>
+    <arg type="a{sv}" direction="out" name="props"/>
+  </method>
+</interface></node>`;
+const propsIface = Gio.DBusNodeInfo.new_for_xml(propsXml).interfaces[0];
+const lateConn = Gio.DBusConnection.new_for_address_sync(
+    GLib.getenv('DBUS_SESSION_BUS_ADDRESS'),
+    Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+    null, null
+);
+let getAllCalls = 0;
+lateConn.register_object(
+    '/org/mpris/MediaPlayer2',
+    propsIface,
+    (_c, _s, _p, _i, method, params, inv) => {
+        if (method !== 'GetAll') {
+            inv.return_dbus_error('org.freedesktop.DBus.Error.UnknownMethod', method);
+            return;
+        }
+        const [ifaceName] = params.deepUnpack();
+        if (ifaceName === PLAYER_IFACE) {
+            getAllCalls += 1;
+            if (getAllCalls === 1) {
+                inv.return_value(new GLib.Variant('(a{sv})', [{}]));
+                return;
+            }
+            inv.return_value(new GLib.Variant('(a{sv})', [{
+                PlaybackStatus: new GLib.Variant('s', 'Playing'),
+                Metadata: new GLib.Variant('a{sv}', {
+                    'mpris:trackid': new GLib.Variant('o', '/org/example/late/1'),
+                    'xesam:title': new GLib.Variant('s', 'After Empty GetAll'),
+                    'xesam:artist': new GLib.Variant('as', ['Late']),
+                }),
+                CanControl: new GLib.Variant('b', true),
+                CanPlay: new GLib.Variant('b', true),
+                CanPause: new GLib.Variant('b', true),
+            }]));
+            return;
+        }
+        inv.return_value(new GLib.Variant('(a{sv})', [{}]));
+    },
+    null,
+    null
+);
+lateConn.call_sync(
+    'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+    'RequestName', new GLib.Variant('(su)', ['org.mpris.MediaPlayer2.lateempty', 4]), null, 0, -1, null
+);
+check(until(() => getAllCalls >= 2 && ext.widget.get_visible() && titleLabel.get_label() === 'After Empty GetAll', 2500),
+    `empty initial GetAll reply is retried (calls=${getAllCalls})`);
+lateConn.call_sync(
+    'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+    'ReleaseName', new GLib.Variant('(s)', ['org.mpris.MediaPlayer2.lateempty']), null, 0, -1, null
+);
+check(until(() => !ext.widget.get_visible()), 'bar hides after lateempty player leaves');
+
 // Teardown leaves zero timers and drops every D-Bus match rule.
 for (const { obj, id } of handlers) {
     try { obj.disconnect(id); } catch (e) { /* already disconnected */ }

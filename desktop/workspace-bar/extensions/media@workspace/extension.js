@@ -177,18 +177,19 @@ export function enable(ctx) {
 
     const pinPath = GLib.build_filenamev([ctx.dataDir, 'pinned-player']);
     let pinned = null;
+    let pinnedBus = null;
     try {
         const [ok, bytes] = GLib.file_get_contents(pinPath);
         if (ok) pinned = new TextDecoder().decode(bytes).trim() || null;
     } catch (e) { /* no pin */ }
 
-    const savePin = (short) => {
-        pinned = pinned === short ? null : short;
+    const savePin = (short, busName = null) => {
+        pinned = short || null;
+        pinnedBus = short ? (busName || null) : null;
         try {
             GLib.file_set_contents(pinPath, pinned || '');
         } catch (e) { /* non-fatal */ }
         render();
-        if (popoverOpen) syncPopover();
     };
 
     let disposed = false;
@@ -570,15 +571,40 @@ export function enable(ctx) {
         }
     };
 
-    const orderForPopover = (list) => {
+    // Match buildMediaCard eligibility once properties have been fetched (or all
+    // retries are exhausted) so an empty or dead player never leaves a permanent
+    // pill whose popover has no cards.
+    const barEligible = (p) => p.ready && (playerHasContent(p) || (!p.fetched && !p.fetchExhausted));
+
+    const resolvedPinnedBus = (list) => {
+        const eligible = list.filter(barEligible);
+        if (pinnedBus && eligible.some((p) => p.busName === pinnedBus)) return pinnedBus;
+        if (!pinned) return null;
+        const matching = eligible.filter((p) => playerBusId(p) === pinned);
+        if (!matching.length) return null;
+        const withContent = matching.filter(playerHasContent);
+        return orderPlayers(withContent.length ? withContent : matching)[0]?.busName ?? null;
+    };
+
+    const orderWithPin = (list) => {
         const base = orderPlayers(list);
-        if (!pinned) return base;
-        const idx = base.findIndex((p) => playerBusId(p) === pinned);
+        const target = resolvedPinnedBus(base);
+        if (!target) return base;
+        const idx = base.findIndex((p) => p.busName === target);
         if (idx <= 0) return base;
         const [hit] = base.splice(idx, 1);
         base.unshift(hit);
         return base;
     };
+
+    const togglePin = (p) => {
+        if (disposed) return;
+        const cur = resolvedPinnedBus([...players.values()]);
+        if (cur === p.busName) savePin(null, null);
+        else if (!p.gone && players.get(p.busName) === p) savePin(playerBusId(p), p.busName);
+    };
+
+    const orderForPopover = (list) => orderWithPin(list);
 
     const closePopoverState = () => {
         if (!popoverOpen) return;
@@ -591,21 +617,20 @@ export function enable(ctx) {
 
     const addPopoverCard = (p) => {
         if (!popoverStack || popoverCards.has(p.busName)) return;
-        const short = playerBusId(p);
         const card = buildMediaCard(ctx, life, p, {
             art,
             appInfoCache,
             dropUnusedArt,
             logTag: '[media]',
             pinAction: {
-                isPinned: () => pinned === short,
+                isPinned: () => resolvedPinnedBus([...players.values()]) === p.busName,
                 visible: () => {
-                    if (pinned === short) return true;
+                    if (resolvedPinnedBus([...players.values()]) === p.busName) return true;
                     let shown = 0;
                     for (const pl of players.values()) if (pl.ready && playerHasContent(pl)) shown++;
                     return shown > 1;
                 },
-                toggle: () => savePin(short),
+                toggle: () => togglePin(p),
             },
         });
         popoverCards.set(p.busName, card);
@@ -737,18 +762,10 @@ export function enable(ctx) {
         return p._desktopName || p.identity || playerBusId(p);
     };
 
-    // Match buildMediaCard eligibility once properties have been fetched (or all
-    // retries are exhausted) so an empty or dead player never leaves a permanent
-    // pill whose popover has no cards.
-    const barEligible = (p) => p.ready && (playerHasContent(p) || (!p.fetched && !p.fetchExhausted));
-
     const pickActive = () => {
         const eligible = [...players.values()].filter(barEligible);
         if (!eligible.length) return null;
-        const pinnedMatch = pinned ? eligible.find((p) => playerBusId(p) === pinned) : null;
-        if (pinnedMatch) return pinnedMatch.busName;
-        const ordered = orderPlayers(eligible);
-        return ordered[0]?.busName ?? null;
+        return orderWithPin(eligible)[0]?.busName ?? null;
     };
 
     const render = () => {
@@ -890,23 +907,30 @@ export function enable(ctx) {
                     props = null;
                 }
                 if (disposed || players.get(name) !== p || gen < p.applied) return;
-                p.applied = gen;
-                if (props) {
+                const usableProps = Boolean(props && (props.n_children() > 0 || p.fetched));
+                if (usableProps) {
+                    p.applied = gen;
+                    if (gen === p.gen) clearRetry(p);
                     p.fetched = true;
                     p.fetchExhausted = false;
                     copyVariantDict(props, p.rawProps, true);
                     applyProps(p);
                     if (!p.rootReady && p.owner) readRoot(p);
                     if (popoverOpen && p.length > 0 && !p.posKnown) p.refreshPosition();
-                } else if (attempt < FETCH_RETRY_MS.length) {
-                    p.fetchExhausted = false;
-                    p.retryId = ctx.timeoutAdd(FETCH_RETRY_MS[attempt], () => {
-                        p.retryId = 0;
-                        if (!disposed && players.get(name) === p && gen === p.gen) fetch(name, p, attempt + 1);
-                        return GLib.SOURCE_REMOVE;
-                    });
                 } else {
-                    p.fetchExhausted = true;
+                    if (gen !== p.gen) return;
+                    p.applied = gen;
+                    clearRetry(p);
+                    if (attempt < FETCH_RETRY_MS.length) {
+                        p.fetchExhausted = false;
+                        p.retryId = ctx.timeoutAdd(FETCH_RETRY_MS[attempt], () => {
+                            p.retryId = 0;
+                            if (!disposed && players.get(name) === p && gen === p.gen) fetch(name, p, attempt + 1);
+                            return GLib.SOURCE_REMOVE;
+                        });
+                    } else {
+                        p.fetchExhausted = true;
+                    }
                 }
                 if (!p.ready) {
                     p.ready = true;
@@ -929,6 +953,7 @@ export function enable(ctx) {
 
     const removePlayer = (name) => {
         waiting.delete(name);
+        if (pinnedBus === name) pinnedBus = null;
         const p = players.get(name);
         if (!p) return;
         p.gone = true;
@@ -1115,8 +1140,11 @@ export function enable(ctx) {
         stopAccent();
         disposed = true;
         popoverOpen = false;
+        pinnedBus = null;
         cancel.cancel();
         stopWaveAnim();
+        if (listRetryId) removeTimeout(listRetryId);
+        listRetryId = 0;
         if (renderTimer) removeTimeout(renderTimer);
         renderTimer = 0;
         if (tickId) removeTimeout(tickId);
@@ -1146,6 +1174,7 @@ export function enable(ctx) {
         appInfoCache.clear();
     });
 
+    let listRetryId = 0;
     const listPlayers = (attempt = 0) => Gio.DBus.session.call(
         'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'ListNames',
         null, new GLib.VariantType('(as)'), Gio.DBusCallFlags.NONE, -1, cancel,
@@ -1159,7 +1188,9 @@ export function enable(ctx) {
             if (disposed) return;
             if (!names) {
                 if (attempt < FETCH_RETRY_MS.length) {
-                    ctx.timeoutAdd(FETCH_RETRY_MS[attempt], () => {
+                    if (listRetryId) removeTimeout(listRetryId);
+                    listRetryId = ctx.timeoutAdd(FETCH_RETRY_MS[attempt], () => {
+                        listRetryId = 0;
                         if (!disposed) listPlayers(attempt + 1);
                         return GLib.SOURCE_REMOVE;
                     });
@@ -1199,17 +1230,30 @@ export function enable(ctx) {
                     });
                 }
             }
-            const seen = new Set();
-            for (const pl of players.values()) {
-                if (!barEligible(pl)) continue;
-                const short = playerBusId(pl);
-                if (seen.has(short)) continue;
-                seen.add(short);
-                const labelName = displayNameOf(pl) || short;
-                const isPinned = pinned === short;
+            const eligible = orderWithPin([...players.values()].filter(barEligible));
+            const pinnedTarget = resolvedPinnedBus(eligible);
+            const nameCounts = new Map();
+            const baseNames = eligible.map((pl) => {
+                const base = displayNameOf(pl) || playerBusId(pl);
+                nameCounts.set(base, (nameCounts.get(base) || 0) + 1);
+                return base;
+            });
+            const labelCounts = new Map();
+            for (let i = 0; i < eligible.length; i++) {
+                const pl = eligible[i];
+                const base = baseNames[i];
+                let labelName = base;
+                if (nameCounts.get(base) > 1) {
+                    const suffix = clampText(pl.title) || pl.busName.slice(MPRIS_PREFIX.length);
+                    labelName = `${base} · ${suffix}`;
+                }
+                const seen = (labelCounts.get(labelName) || 0) + 1;
+                labelCounts.set(labelName, seen);
+                if (seen > 1) labelName = `${labelName} (${seen})`;
+                const isPinned = pl.busName === pinnedTarget;
                 entries.push({
                     label: isPinned ? `Unpin ${labelName}` : `Pin ${labelName}`,
-                    activate: () => savePin(short),
+                    activate: () => togglePin(pl),
                 });
             }
             return entries.length ? entries : [{ label: 'No media players running', activate: () => {} }];
