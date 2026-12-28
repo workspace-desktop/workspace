@@ -20,7 +20,7 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import system from 'system';
 
-import { Sampler, fmtMb, fmtUptime } from './lib/procs.js';
+import { Sampler, fmtMb, fmtUptime, formatRecentExit } from './lib/procs.js';
 import { TimeSeriesChart, LegendItem, PALETTE } from './lib/chart.js';
 import { LogsView } from './lib/logs.js';
 import { StateView } from './lib/state.js';
@@ -308,7 +308,7 @@ class ProcessesPage {
             notes.push(`Above expected CPU: ${hot.map((p) => `${p.name} (${p.cpu.toFixed(0)}%, expected ${p.expected})`).join(', ')}`);
         }
         if (recentExits.length) {
-            notes.push(`Exited (last 2m): ${recentExits.slice(0, 3).map((e) => `${e.name} (peak ${e.peakCpu.toFixed(0)}% CPU, ${fmtMb(e.peakPssKb)}, ${e.ageSecs}s ago)`).join(' · ')}`);
+            notes.push(`Exited (last 2m): ${recentExits.slice(0, 3).map((e) => formatRecentExit(e)).join(' · ')}`);
         }
         if (notes.length) {
             this.activity.set_label(notes.join('   |   '));

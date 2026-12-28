@@ -3,17 +3,22 @@ import System from 'system';
 import {
     classify,
     expectedUsage,
+    isAgentCgroup,
     parseStat,
     parseRssKb,
     parsePssKb,
     parseSmapsRollup,
     parseUnit,
+    parseKernelUptimeSecs,
+    initialCpuSample,
+    formatRecentExit,
     cpuPercent,
     sameProcess,
     processKey,
     summarizeRecentPeak,
     summarizeMemory,
     buildSharedRow,
+    Sampler,
     CLK_TCK,
 } from '../lib/procs.js';
 
@@ -26,6 +31,8 @@ check('workspace-core agent worker is excluded from shell accounting',
     classify(['/home/test-user/.local/lib/workspace/workspace-core', '--agent-worker', 'run-123'], 'workspace-core') === null);
 check('workspace-core agent worker with equals form is excluded',
     classify(['/home/test-user/.local/lib/workspace/workspace-core', '--agent-worker=run-123'], 'workspace-core') === null);
+check('workspace-core magic-request subreaper is excluded from compositor accounting',
+    classify(['/home/test-user/.local/lib/workspace/workspace-core', '--magic-request'], 'workspace-core') === null);
 const bar = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/workspace-bar/bar.js'], 'gjs');
 check('the bar is JS, named by component dir', bar?.kind === 'js' && bar.name === 'workspace-bar' && bar.role === 'component');
 const grid = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/workspace-grid/grid.js', '--start-hidden'], 'gjs');
@@ -36,35 +43,85 @@ const mon = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/tools/w
 check('workspace-monitor classifies as JS monitor', mon?.name === 'workspace-monitor' && mon.kind === 'js' && mon.role === 'monitor');
 check('workspace-scratch is Rust scratch cleaner', classify(['/home/test-user/.local/lib/workspace/workspace-scratch', 'run', 'abc'], 'workspace-scrat')?.kind === 'rust');
 check('workspace-xsettings is Rust XSettings', classify(['/home/test-user/.local/lib/workspace/workspace-xsettings'], 'workspace-xsett')?.kind === 'rust');
-check('workspace-agent is Rust agent bridge', classify(['/usr/bin/workspace-agent', 'list'], 'workspace-agent')?.kind === 'rust');
-check('xwayland-satellite by truncated comm, in our unit', classify(['/usr/bin/xwayland-satellite', ':12'], 'xwayland-satell', { unit: 'workspace-xwayland.service' })?.kind === 'x11');
-check('xwayland-satellite as the Core child', classify(['/usr/bin/xwayland-satellite', ':12'], 'xwayland-satell', { parentComm: 'workspace-core', parentArgv: ['/usr/lib/workspace/workspace-core', '--tty'] })?.kind === 'x11');
-check('xwayland-satellite under an agent worker is excluded',
+check('workspace-agent CLI outside agent slice is Rust agent bridge',
+    classify(['/usr/bin/workspace-agent', 'list'], 'workspace-agent', {
+        cgroup: '0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n',
+    })?.kind === 'rust');
+
+// Agent slice cgroup exclusion
+const validAgentCgroup = '0::/user.slice/user-1000.slice/user@1000.service/workspaceagent0123456789abcdef0123456789abcdef.slice/run-r1234.scope\n';
+check('valid agent slice cgroup is detected', isAgentCgroup(validAgentCgroup) === true);
+check('malformed agent slice names are not misclassified as agent slices',
+    isAgentCgroup('0::/user.slice/workspaceagent123.slice/a.scope\n') === false
+    && isAgentCgroup('0::/user.slice/workspaceagent0123456789abcdef0123456789abcdef.scope\n') === false
+    && isAgentCgroup('0::/user.slice/workspaceagentFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF.slice/a.scope\n') === false);
+check('workspace-agent --agent-web proxy inside an agent slice is excluded',
+    classify(['/usr/bin/workspace-agent', '--agent-web'], 'workspace-agent', {
+        unit: 'run-r1234.scope',
+        cgroup: validAgentCgroup,
+    }) === null);
+check('workspace-agent --agent-web proxy is excluded even without cgroup context',
+    classify(['/usr/bin/workspace-agent', '--agent-web'], 'workspace-agent') === null);
+check('Workspace component opened inside a hidden agent screen slice is excluded',
+    classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/workspace-bar/bar.js'], 'gjs', {
+        unit: 'run-r1234.scope',
+        cgroup: validAgentCgroup,
+    }) === null);
+check('ordinary desktop helper outside agent slice stays classified',
+    classify(['/bin/sh', '/home/test-user/.local/lib/workspace/tools/workspace-monitor/run-monitor.sh'], 'sh', {
+        unit: 'workspace-bar.service',
+        cgroup: '0::/user.slice/user-1000.slice/user@1000.service/app.slice/workspace-bar.service\n',
+    })?.role === 'helper');
+
+// X11 bridges: desktop session uses workspace-xwayland.service on :12;
+// agent bridges are spawned directly by desktop workspace-core in workspace-compositor.service on :40..:103.
+check('desktop xwayland-satellite on :12 in workspace-xwayland.service is counted',
+    classify(['/usr/bin/xwayland-satellite', ':12', '-listenfd', '3', '-listenfd', '4'], 'xwayland-satell', {
+        unit: 'workspace-xwayland.service',
+        parentComm: 'systemd',
+    })?.kind === 'x11');
+check('agent xwayland-satellite sibling spawned by desktop workspace-core on :40 is excluded',
     classify(['/usr/bin/xwayland-satellite', ':40', '-listenfd', '3', '-listenfd', '4'], 'xwayland-satell', {
         parentComm: 'workspace-core',
-        parentArgv: ['/usr/lib/workspace/workspace-core', '--agent-worker', 'run-123'],
+        parentArgv: ['/usr/lib/workspace/workspace-core', '--tty'],
         unit: 'workspace-compositor.service',
     }) === null);
+check('xwayland-satellite on reserved agent display :103 is excluded even in desktop unit',
+    classify(['/usr/bin/xwayland-satellite', ':103', '-listenfd', '3', '-listenfd', '4'], 'xwayland-satell', {
+        unit: 'workspace-xwayland.service',
+    }) === null);
 check('a host desktop satellite is not ours', classify(['/usr/bin/xwayland-satellite', ':1'], 'xwayland-satell', { unit: 'app-foo.scope', parentComm: 'systemd' }) === null);
-check('Xwayland under our satellite', classify(['/usr/bin/Xwayland', ':12', '-rootless'], 'Xwayland', { parentComm: 'xwayland-satell' })?.kind === 'x11');
+check('Xwayland under our desktop satellite (minimal context, display :12)',
+    classify(['/usr/bin/Xwayland', ':12', '-rootless'], 'Xwayland', { parentComm: 'xwayland-satell' })?.kind === 'x11');
 check('Xwayland under desktop satellite with full ancestor context',
     classify(['/usr/bin/Xwayland', ':12', '-rootless'], 'Xwayland', {
         parentComm: 'xwayland-satell',
+        parentArgv: ['/usr/bin/xwayland-satellite', ':12', '-listenfd', '3', '-listenfd', '4'],
         parentUnit: 'workspace-xwayland.service',
+        unit: 'workspace-xwayland.service',
         grandparentComm: 'systemd',
         grandparentArgv: ['/usr/lib/systemd/systemd', '--user'],
     })?.kind === 'x11');
-check('Xwayland under an agent worker satellite is excluded',
+check('Xwayland under agent sibling satellite spawned by desktop workspace-core is excluded',
     classify(['/usr/bin/Xwayland', ':40', '-rootless'], 'Xwayland', {
         parentComm: 'xwayland-satell',
+        parentArgv: ['/usr/bin/xwayland-satellite', ':40', '-listenfd', '3', '-listenfd', '4'],
         parentUnit: 'workspace-compositor.service',
+        unit: 'workspace-compositor.service',
         grandparentComm: 'workspace-core',
-        grandparentArgv: ['/usr/lib/workspace/workspace-core', '--agent-worker', 'run-123'],
+        grandparentArgv: ['/usr/lib/workspace/workspace-core', '--tty'],
+    }) === null);
+check('Xwayland inheriting agent display from parent satellite argv is excluded',
+    classify(['/usr/bin/Xwayland', '-rootless', '-listenfd', '5'], 'Xwayland', {
+        parentComm: 'xwayland-satell',
+        parentArgv: ['/usr/bin/xwayland-satellite', ':55', '-listenfd', '3', '-listenfd', '4'],
     }) === null);
 check('Xwayland under an unrelated host satellite is excluded',
     classify(['/usr/bin/Xwayland', ':1', '-rootless'], 'Xwayland', {
         parentComm: 'xwayland-satell',
+        parentArgv: ['/usr/bin/xwayland-satellite', ':1'],
         parentUnit: 'app-foo.scope',
+        unit: 'app-foo.scope',
         grandparentComm: 'systemd',
         grandparentArgv: ['/usr/lib/systemd/systemd', '--user'],
     }) === null);
@@ -168,6 +225,64 @@ check('no previous sample is not same process', sameProcess(undefined, { startti
     const livePeak = summarizeRecentPeak(evs, seenAlive, exits, 100);
     check('recent peak with matching PID and starttime is reported alive',
         livePeak?.alive === true && livePeak.ageSecs === 90 && livePeak.exitAgeSecs === null);
+}
+
+// Single-observation exits and initial CPU accounting
+{
+    check('kernel uptime parses float seconds', Math.abs(parseKernelUptimeSecs('1234.56 5678.90\n') - 1234.56) < 1e-9);
+    check('bad kernel uptime yields null', parseKernelUptimeSecs('') === null && parseKernelUptimeSecs('abc') === null);
+
+    // Born 0.4s ago during 1s sampling with 32 ticks => 80% measured.
+    const born = initialCpuSample(32, 99960, 1000.0, 1.0);
+    check('process born during sampling gets measured initial CPU', born.measured === true && Math.abs(born.cpu - 80) < 1e-6);
+
+    // Long-lived process (alive 500s) first seen => unmeasured (never fabricates 0% peak).
+    const old = initialCpuSample(1200, 50000, 1000.0, 1.0);
+    check('long-lived first observation is marked unmeasured', old.measured === false && old.cpu === 0);
+
+    // End-to-end Sampler fixture for single-observation exits.
+    let nowSec = 100.0;
+    let uptimeSec = 1000.0;
+    let current = [];
+    const sampler = new Sampler({
+        scan: () => current,
+        readStatus: () => 'VmRSS:\t 24000 kB\n',
+        readRollup: () => 'Rss: 24000 kB\nPss: 18000 kB\nPrivate_Clean: 2000 kB\nPrivate_Dirty: 14000 kB\n',
+        readUptime: () => `${uptimeSec.toFixed(2)} 0.00\n`,
+        nowFn: () => nowSec,
+    });
+
+    // Tick 1 (startup): pre-existing helper alive 300s (starttime 70000 = 700s), observed once.
+    current = [{
+        pid: 700, comm: 'workspace-shot', argv: ['gjs', '-m', '/usr/lib/workspace/workspace-shot/shot.js'],
+        unit: 'app.slice', name: 'workspace-shot', kind: 'js', role: 'component',
+        stat: { state: 'S', ppid: 1, utime: 250, stime: 50, threads: 4, starttime: 70000 },
+    }];
+    sampler.tick();
+
+    // Tick 2: pre-existing helper exited before a 2nd sample; a new burst process starts 0.4s ago with 40 ticks.
+    nowSec = 101.0;
+    uptimeSec = 1001.0;
+    current = [{
+        pid: 701, comm: 'workspace-scrat', argv: ['/usr/lib/workspace/workspace-scratch', 'run'],
+        unit: 'workspace-scratch.service', name: 'workspace-scratch', kind: 'rust', role: 'scratch cleaner',
+        stat: { state: 'R', ppid: 1, utime: 35, stime: 5, threads: 1, starttime: 100060 },
+    }];
+    const r2 = sampler.tick();
+    const unmeasuredExit = r2.recentExits.find((e) => e.pid === 700);
+    check('single-observation pre-existing exit keeps null peakCpu instead of fake 0%',
+        unmeasuredExit?.peakCpu === null && formatRecentExit(unmeasuredExit).includes('CPU n/a'));
+    check('single-observation process born during sampling attributes initial CPU burst',
+        r2.recentPeak?.name === 'workspace-scratch' && Math.abs(r2.recentPeak.cpu - 100) < 1e-6);
+
+    // Tick 3: burst process exits before a second observation.
+    nowSec = 102.0;
+    uptimeSec = 1002.0;
+    current = [];
+    const r3 = sampler.tick();
+    const burstExit = r3.recentExits.find((e) => e.pid === 701);
+    check('short-lived burst observed once records real peakCpu on exit',
+        burstExit && Math.abs(burstExit.peakCpu - 100) < 1e-6 && formatRecentExit(burstExit).includes('peak 100% CPU'));
 }
 
 if (failures) { print(`${failures} failure(s)`); System.exit(1); }

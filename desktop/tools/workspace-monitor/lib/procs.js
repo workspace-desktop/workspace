@@ -71,6 +71,36 @@ export function expectedUsage(name) {
 const isAgentWorkerArgv = (args) => Array.isArray(args)
     && args.some((a) => a === '--agent-worker' || a.startsWith('--agent-worker='));
 
+const isExcludedCoreArgv = (args) => Array.isArray(args) && args.some((a) =>
+    a === '--agent-worker' || a.startsWith('--agent-worker=')
+    || a === '--magic-request' || a.startsWith('--magic-request='));
+
+const isAgentProxyArgv = (args) => Array.isArray(args) && args.some((a) =>
+    a === '--agent-web' || a.startsWith('--agent-web=')
+    || a === '--agent-app' || a.startsWith('--agent-app='));
+
+// Agent workspace X11 bridges bind displays :40..:103 (agent/x11.rs NUMBERS = 40..104);
+// the desktop session bridge always uses :12 under workspace-xwayland.service.
+const isAgentX11DisplayArgv = (args) => Array.isArray(args) && args.some((a) => {
+    const m = /^:(\d+)$/.exec(a);
+    if (!m) return false;
+    const n = Number(m[1]);
+    return n >= 40 && n <= 103;
+});
+
+const AGENT_SLICE_RE = /^workspaceagent[0-9a-f]{32}\.slice$/;
+
+/** Whether a /proc/<pid>/cgroup text places the process inside an agent workspace slice. */
+export function isAgentCgroup(cgroupText) {
+    if (typeof cgroupText !== 'string' || !cgroupText) return false;
+    for (const line of cgroupText.split('\n')) {
+        if (!line.startsWith('0::')) continue;
+        const segments = line.slice(3).trim().split('/');
+        if (segments.some((seg) => AGENT_SLICE_RE.test(seg))) return true;
+    }
+    return false;
+}
+
 /**
  * Classify a process from its argv and comm. Returns null when it is not part of
  * the shell.
@@ -79,6 +109,11 @@ const isAgentWorkerArgv = (args) => Array.isArray(args)
  * @returns {{name: string, kind: 'rust'|'js'|'x11'|'other', role: string}|null}
  */
 export function classify(argv, comm, ctx = {}) {
+    // Anything running inside a Workspace agent slice (including --agent-web
+    // proxies and shell components opened on a hidden agent screen) is excluded
+    // from desktop shell accounting.
+    if (ctx.inAgentSlice || isAgentCgroup(ctx.cgroup)) return null;
+
     const exe = argv[0] ?? '';
     const base = exe.split('/').pop() ?? '';
     let native = NATIVE.get(base) ?? null;
@@ -92,28 +127,33 @@ export function classify(argv, comm, ctx = {}) {
         }
     }
     if (native) {
-        // Hidden agent workspaces run separate `workspace-core --agent-worker`
-        // processes and are excluded from desktop shell RAM/CPU accounting.
-        if (native.name === 'workspace-core' && isAgentWorkerArgv(argv)) {
+        // Hidden agent workers and Magic Sheet subreaper wrappers reuse the
+        // workspace-core binary and are excluded from compositor accounting.
+        if (native.name === 'workspace-core' && isExcludedCoreArgv(argv)) {
             return null;
         }
-        // Count the X11 bridge only when it belongs to our desktop session
-        // (never host desktops or dedicated agent-worker bridges).
+        if (native.name === 'workspace-agent' && isAgentProxyArgv(argv)) {
+            return null;
+        }
+        // Count the X11 bridge only when it belongs to workspace-xwayland.service
+        // (desktop display :12). Agent bridges are spawned directly by workspace-core
+        // in workspace-compositor.service on displays :40..:103 and are excluded.
         if (native.kind === 'x11') {
             const parent = ctx.parentComm ?? '';
             const unit = ctx.unit ?? '';
             if (native.name === 'Xwayland') {
                 if (!parent.startsWith('xwayland-satell')) return null;
+                if (isAgentX11DisplayArgv(argv) || isAgentX11DisplayArgv(ctx.parentArgv)) return null;
                 if (isAgentWorkerArgv(ctx.grandparentArgv)) return null;
-                if (ctx.parentUnit !== undefined || ctx.grandparentComm !== undefined) {
-                    const parentOurs = ctx.parentUnit === 'workspace-xwayland.service'
-                        || ctx.grandparentComm === 'workspace-core';
-                    if (!parentOurs) return null;
+                if (ctx.parentUnit !== undefined || ctx.unit !== undefined || ctx.grandparentComm !== undefined) {
+                    const desktopUnit = ctx.parentUnit === 'workspace-xwayland.service'
+                        || unit === 'workspace-xwayland.service';
+                    if (!desktopUnit) return null;
                 }
             } else {
+                if (isAgentX11DisplayArgv(argv)) return null;
                 if (isAgentWorkerArgv(ctx.parentArgv)) return null;
-                const ours = unit === 'workspace-xwayland.service' || parent === 'workspace-core';
-                if (!ours) return null;
+                if (unit !== 'workspace-xwayland.service') return null;
             }
         }
         return native;
@@ -250,8 +290,9 @@ export function scanShellProcesses() {
             const stat = statText ? parseStat(statText) : null;
             if (!stat) continue;
             const parentComm = (readText(`/proc/${stat.ppid}/comm`) ?? '').trim();
-            const unit = parseUnit(readText(`/proc/${pid}/cgroup`) ?? '');
-            const ctx = { parentComm, unit };
+            const cgroupText = readText(`/proc/${pid}/cgroup`) ?? '';
+            const unit = parseUnit(cgroupText);
+            const ctx = { parentComm, unit, cgroup: cgroupText };
             const isX11Candidate = base === 'xwayland-satellite' || base === 'Xwayland'
                 || comm.startsWith('xwayland-satell') || comm === 'Xwayland';
             if (isX11Candidate) {
@@ -310,6 +351,44 @@ export function bootTimeSecs() {
     const t = readText('/proc/stat') ?? '';
     const m = t.match(/^btime\s+(\d+)/m);
     return m ? Number(m[1]) : null;
+}
+
+/** Kernel monotonic uptime in seconds from /proc/uptime text, or null. */
+export function parseKernelUptimeSecs(uptimeText) {
+    if (typeof uptimeText !== 'string' || !uptimeText) return null;
+    const first = uptimeText.trim().split(/\s+/)[0];
+    const n = Number(first);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/**
+ * Estimate initial CPU usage for a short-lived process first observed during
+ * active sampling (after tick 1). When kernel uptime confirms the process started
+ * recently, its accumulated ticks over its elapsed lifetime give a measured rate;
+ * otherwise returns `{ cpu: 0, measured: false }` so exits do not report a fake
+ * `peak 0% CPU`.
+ */
+export function initialCpuSample(ticks, starttime, kernelUptimeSecs, sampleIntervalSecs) {
+    if (kernelUptimeSecs === null || !Number.isFinite(starttime) || !Number.isFinite(ticks) || ticks < 0) {
+        return { cpu: 0, measured: false };
+    }
+    const ageSecs = kernelUptimeSecs - starttime / CLK_TCK;
+    const maxBornAge = Math.max(Number.isFinite(sampleIntervalSecs) && sampleIntervalSecs > 0 ? sampleIntervalSecs : 1, 1) * 2;
+    // Allow tiny jiffy-rounding jitter (-0.05s) on freshly spawned processes.
+    if (!Number.isFinite(ageSecs) || ageSecs < -0.05 || ageSecs > maxBornAge) {
+        return { cpu: 0, measured: false };
+    }
+    if (ticks === 0) return { cpu: 0, measured: true };
+    const elapsed = Math.max(0.1, ageSecs);
+    return { cpu: ((ticks / CLK_TCK) / elapsed) * 100, measured: true };
+}
+
+/** Format one recent-exit summary without fabricating a 0% peak when CPU was unmeasured. */
+export function formatRecentExit(entry) {
+    const cpuPart = entry.peakCpu !== null && entry.peakCpu !== undefined
+        ? `peak ${entry.peakCpu.toFixed(0)}% CPU`
+        : 'CPU n/a';
+    return `${entry.name} (${cpuPart}, ${fmtMb(entry.peakPssKb)}, ${entry.ageSecs}s ago)`;
 }
 
 /**
@@ -454,8 +533,20 @@ export function summarizeRecentPeak(cpuEvents, seenStarttimes, exitTimes, now) {
  * per-pid history, and recent CPU spikes (including short-lived exited processes).
  */
 export class Sampler {
-    constructor({ history = 120 } = {}) {
+    constructor({
+        history = 120,
+        scan = null,
+        readStatus = null,
+        readRollup = null,
+        readUptime = null,
+        nowFn = null,
+    } = {}) {
         this.history = history;
+        this._scan = scan ?? scanShellProcesses;
+        this._readStatus = readStatus ?? ((pid) => readText(`/proc/${pid}/status`) ?? '');
+        this._readRollup = readRollup ?? ((pid) => readText(`/proc/${pid}/smaps_rollup`) ?? '');
+        this._readUptime = readUptime ?? (() => readText('/proc/uptime') ?? '');
+        this._nowFn = nowFn ?? (() => GLib.get_monotonic_time() / 1e6);
         this.prev = new Map(); // pid -> {ticks, at, starttime, name, kind, peakCpu, peakPssKb}
         this.series = new Map(); // pid -> {cpu: number[], pss: number[], priv: number[], rss: number[]}
         this.lastRollup = new Map(); // pid -> {rollup, rssKb, tick}
@@ -466,12 +557,14 @@ export class Sampler {
         this.cpuEvents = []; // [{at, pid, starttime, name, kind, cpu}] for 2-minute peak attribution
         this.bootSecs = bootTimeSecs();
         this.tickCount = 0;
+        this.lastTickAt = null;
         this.rrCursor = 0;
     }
 
     _recordExit(pid, info, now) {
         this.exitTimes.set(processKey(pid, info.starttime), now);
-        if (info.peakCpu >= 5.0 || info.peakPssKb >= 2048) {
+        const notableCpu = info.peakCpu !== null && info.peakCpu !== undefined && info.peakCpu >= 5.0;
+        if (notableCpu || info.peakPssKb >= 2048) {
             this.recentExits.unshift({
                 pid,
                 starttime: info.starttime,
@@ -487,10 +580,13 @@ export class Sampler {
     /** @returns {{procs: object[], totals: object, summary: object, sharedRow: object, recentPeak: object|null, recentExits: object[]}} */
     tick() {
         this.tickCount += 1;
-        const now = GLib.get_monotonic_time() / 1e6;
+        const now = this._nowFn();
+        const sampleIntervalSecs = this.lastTickAt !== null ? Math.max(0, now - this.lastTickAt) : 0;
         const procs = [];
         const seenStarttimes = new Map();
-        const scanned = scanShellProcesses();
+        const scanned = this._scan();
+        // Read /proc/uptime after scanning /proc so starttime never leads kernelUptimeSecs.
+        const kernelUptimeSecs = this.lastTickAt !== null ? parseKernelUptimeSecs(this._readUptime()) : null;
         // Refresh at most 2 steady processes per tick in round-robin order so
         // smaps_rollup never stalls the GTK main loop for 25+ ms at once.
         const rrPids = new Set();
@@ -512,8 +608,17 @@ export class Sampler {
                 this.forget(p.pid);
                 prev = undefined;
             }
-            const cpu = cpuPercent(prev, ticks, now);
-            const rssKb = parseRssKb(readText(`/proc/${p.pid}/status`) ?? '');
+            let cpu = 0;
+            let measured = false;
+            if (prev) {
+                measured = now > prev.at;
+                cpu = cpuPercent(prev, ticks, now);
+            } else if (this.lastTickAt !== null) {
+                const init = initialCpuSample(ticks, stat.starttime, kernelUptimeSecs, sampleIntervalSecs);
+                cpu = init.cpu;
+                measured = init.measured;
+            }
+            const rssKb = parseRssKb(this._readStatus(p.pid));
 
             // Read smaps_rollup for new processes, when VmRSS moved by >1% (>= 16 kB),
             // or when this pid's round-robin slot comes up.
@@ -522,14 +627,17 @@ export class Sampler {
             const rssMoved = cached && rssDelta >= 16 && rssDelta > cached.rssKb * 0.01;
             let rollup = cached ? cached.rollup : undefined;
             if (cached === undefined || rssMoved || rrPids.has(p.pid)) {
-                rollup = parseSmapsRollup(readText(`/proc/${p.pid}/smaps_rollup`) ?? '');
+                rollup = parseSmapsRollup(this._readRollup(p.pid));
                 this.lastRollup.set(p.pid, { rollup, rssKb, tick: this.tickCount });
             }
             const pssKb = rollup ? rollup.pssKb : null;
             const privateKb = rollup ? rollup.privateKb : null;
             const sharedSliceKb = rollup ? rollup.sharedSliceKb : null;
 
-            const peakCpu = Math.max(prev?.peakCpu ?? 0, cpu);
+            let peakCpu = prev?.peakCpu ?? null;
+            if (measured) {
+                peakCpu = peakCpu === null ? cpu : Math.max(peakCpu, cpu);
+            }
             const peakPssKb = Math.max(prev?.peakPssKb ?? 0, pssKb ?? rssKb);
             this.prev.set(p.pid, {
                 ticks,
@@ -541,7 +649,7 @@ export class Sampler {
                 peakPssKb,
             });
 
-            if (cpu >= 1.0) {
+            if (measured && cpu >= 1.0) {
                 this.cpuEvents.push({ at: now, pid: p.pid, starttime: stat.starttime, name: p.name, kind: p.kind, cpu });
             }
 
@@ -618,6 +726,7 @@ export class Sampler {
             ageSecs: Math.max(0, Math.round(now - e.exitedAt)),
         }));
 
+        this.lastTickAt = now;
         return {
             procs,
             totals: summary.totals,

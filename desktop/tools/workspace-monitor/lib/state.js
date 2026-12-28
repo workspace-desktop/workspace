@@ -723,7 +723,7 @@ export const StateView = GObject.registerClass(
                 ? `${gridData.folderCount ?? 0} (${gridData.folderAppTotal} apps)`
                 : `${gridData.folderCount ?? 0}`;
             flow.append(kvChip('Apps / Folders', `${gridData.appCount ?? '-'} / ${folderSummary}`));
-            if (gridData.pageCount !== null && gridData.pageCount !== undefined) {
+            if (gridData.pageCount > 0) {
                 flow.append(kvChip('Pages', `${(gridData.currentPage ?? 0) + 1} of ${gridData.pageCount}`));
             }
             if (gridData.shape && gridData.shape.cols > 0) {

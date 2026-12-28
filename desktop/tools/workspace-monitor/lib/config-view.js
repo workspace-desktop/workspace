@@ -64,6 +64,7 @@ export const ConfigView = GObject.registerClass(
             this.entries = configEntries();
             this.activeEntry = this.entries[0];
             this.currentText = '';
+            this.baseStatus = '';
             this.toCharOffset = (i) => i;
             this.searchQuery = '';
             this.lightText = null;
@@ -263,7 +264,8 @@ export const ConfigView = GObject.registerClass(
                 this.buffer.set_text(`File does not exist yet:\n${entry.path}\n`, -1);
                 this.badge.set_label('Missing');
                 this.badge.add_css_class('monitor-pill-warn');
-                this.status.set_label(entry.path);
+                this.baseStatus = entry.path;
+                this.status.set_label(this.baseStatus);
                 return;
             }
             if (info.get_file_type() !== Gio.FileType.REGULAR) {
@@ -271,7 +273,8 @@ export const ConfigView = GObject.registerClass(
                 this.buffer.set_text(`Not a regular file: ${entry.path}\n`, -1);
                 this.badge.set_label('Unreadable');
                 this.badge.add_css_class('monitor-pill-warn');
-                this.status.set_label(entry.path);
+                this.baseStatus = entry.path;
+                this.status.set_label(this.baseStatus);
                 return;
             }
             if (info.get_size() > MAX_VIEW_BYTES) {
@@ -279,7 +282,8 @@ export const ConfigView = GObject.registerClass(
                 this.buffer.set_text(`File is larger than ${fmtSize(MAX_VIEW_BYTES)} (${fmtSize(info.get_size())}). Open it in an editor.\n`, -1);
                 this.badge.set_label('Too large');
                 this.badge.add_css_class('monitor-pill-warn');
-                this.status.set_label(entry.path);
+                this.baseStatus = entry.path;
+                this.status.set_label(this.baseStatus);
                 return;
             }
 
@@ -292,6 +296,8 @@ export const ConfigView = GObject.registerClass(
                 this.buffer.set_text(`Could not read ${entry.path}: ${e.message}\n`, -1);
                 this.badge.set_label('Error');
                 this.badge.add_css_class('monitor-pill-bad');
+                this.baseStatus = entry.path;
+                this.status.set_label(this.baseStatus);
                 return;
             }
 
@@ -312,14 +318,16 @@ export const ConfigView = GObject.registerClass(
                     this.badge.add_css_class('monitor-pill-bad');
                 }
                 const errNote = res.ok ? '' : ` · Parse error: ${res.error}`;
-                this.status.set_label(`${entry.path} · ${fmtSize(info.get_size())}${when ? ` · updated ${when}` : ''}${errNote}`);
+                this.baseStatus = `${entry.path} · ${fmtSize(info.get_size())}${when ? ` · updated ${when}` : ''}${errNote}`;
+                this.status.set_label(this.baseStatus);
             } else {
                 this.currentText = raw;
                 this.toCharOffset = utf16ToCharMapper(raw);
                 this.buffer.set_text(raw, -1);
                 this.badge.set_label(entry.kind.toUpperCase());
                 this.badge.add_css_class('monitor-pill-ok');
-                this.status.set_label(`${entry.path} · ${fmtSize(info.get_size())}${when ? ` · updated ${when}` : ''}`);
+                this.baseStatus = `${entry.path} · ${fmtSize(info.get_size())}${when ? ` · updated ${when}` : ''}`;
+                this.status.set_label(this.baseStatus);
             }
             this.applySearchHighlight();
         }
@@ -359,7 +367,11 @@ export const ConfigView = GObject.registerClass(
         applySearchHighlight() {
             this.buffer.remove_tag(this.tags.match, this.buffer.get_start_iter(), this.buffer.get_end_iter());
             const q = this.searchQuery.trim();
-            if (!q || !this.currentText) return;
+            if (!q) {
+                if (this.baseStatus) this.status.set_label(this.baseStatus);
+                return;
+            }
+            if (!this.currentText) return;
             const toChar = this.toCharOffset;
             // Match directly against currentText with /gi so case-folding characters like U+0130
             // never shift UTF-16 offsets relative to the original buffer.
