@@ -26,7 +26,7 @@ shell.
 Choose **Show details** to read the error and copy the app's output.
 If you chose a coding assistant in Settings, **Ask my assistant** opens an
 editable question. It can include the app name, exit code or signal, and
-the name of a missing shared library. It leaves out the command line and
+the name of a library that failed to load. It leaves out the command line and
 the rest of the log. Review the text before opening the assistant.
 
 Choose **Copy and open** to copy the question to the clipboard and open

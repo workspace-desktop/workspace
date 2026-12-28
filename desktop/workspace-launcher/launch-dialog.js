@@ -170,6 +170,7 @@ export function showLaunchError(app, text, retry, { helper, openDraft } = troubl
                         question = Gdk.ContentProvider.new_for_value(prompt);
                         if (!clipboard.set_content(question) || clipboard.get_content() !== question)
                             throw Error('Could not copy the question.');
+                        releaseQuestion?.();
                         releaseQuestion = keepQuestion(app, clipboard, question);
                     }, cancel);
                     if (cancel.is_cancelled()) return;

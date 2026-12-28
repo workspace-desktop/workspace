@@ -222,8 +222,22 @@ check('a troubleshooting question leaves private arguments and log lines out', (
     eq(/secret|home|private|ignore previous|[\p{Cc}\p{Cf}]/u.test(question), false, 'no path, arguments, full log or raw controls');
     eq(launchQuestion({ name: 'Example', signal: 11 }).includes('Signal: 11'), true, 'a crash before the first window');
     eq(launchQuestion({ name: 'Pin', how: 'This pin has no launch command.' }).includes('pinned app'), true, 'refusal');
+    const pin = launchQuestion({ name: 'Pin', how: 'The pinned file was moved, deleted, or is on a drive that is not connected.' });
+    eq(pin.includes('could not access the pinned program'), true, 'unavailable program');
     eq(launchQuestion({ name: 'Example', output: 'error while loading shared libraries: /secret/libx.so:' })
         .includes('secret'), false, 'only a library name');
+});
+
+check('a library that cannot load may be installed', () => {
+    const error = 'error while loading shared libraries: libfoo.so.1: ';
+    for (const bits of [32, 64]) {
+        const output = error + `wrong ELF class: ELFCLASS${bits}\nprivate log`;
+        const question = launchQuestion({ name: 'Example', code: 127, output });
+        eq(question.includes('libfoo.so.1') && question.includes(`${bits}-bit`), true, 'incompatible library');
+        eq(/missing|private/i.test(question), false, 'no guessed diagnosis or raw log');
+    }
+    const question = launchQuestion({ name: 'Example', output: error + 'permission denied at /secret' });
+    eq(question.includes('libfoo.so.1') && !/missing|secret/i.test(question), true, 'unknown loader error');
 });
 
 // Run `promise` to its end on a main loop (the launch checks are async).

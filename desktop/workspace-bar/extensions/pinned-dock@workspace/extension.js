@@ -117,8 +117,8 @@ export function enable(ctx) {
     // cached per path, so a pin on a slow or hung network mount never blocks a
     // render. Until the answer comes, a generic icon shows.
     const fileIcons = new Map(); // path -> Gio.Icon
-    // path -> what a click would do (fileAction), learned with the icon. Only
-    // the menu's label reads it ("Run" or "Open"); a click checks the file again.
+    // The last action labels the menu and identifies a missing program.
+    // A click always checks the file again before running it.
     const fileActions = new Map();
     // path -> { apply }, the query that runs and the latest render's callback. One
     // per path: a render replaces the widget, so an older callback would only paint
@@ -264,8 +264,9 @@ export function enable(ctx) {
                 try {
                     info = f.query_info_finish(res);
                 } catch (e) {
-                    notify(`${nameOf(p)} is not available`,
-                        'The pinned file was moved, deleted, or is on a drive that is not connected.');
+                    const reason = 'The pinned file was moved, deleted, or is on a drive that is not connected.';
+                    if (fileActions.get(p.path) === 'run') refuseLaunch(nameOf(p), reason);
+                    else notify(`${nameOf(p)} is not available`, reason);
                     return;
                 }
                 const facts = fileFacts(info, p.path);
