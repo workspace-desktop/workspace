@@ -31,6 +31,7 @@ import { FaultLedger, LOAD_FAILED, crumbMark, crumbClear, crumbDrop, crumbReadSt
 import { openUriOnCore, spawnArgvOnCore, spawnOnCore } from '../workspace-launcher/apps.js';
 import { isDotName, pickInstallDirs } from './install-dirs.js';
 import { snapshotEntries } from './menuentry.js';
+import { classifyQuarantineCode } from './inspect.js';
 
 const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
@@ -111,6 +112,24 @@ function ledger() {
         }
     }
     return _ledger;
+}
+
+/** Initialize the fault ledger once during bar startup so inspect calls stay read-only. */
+export function initFaultLedger() {
+    ledger();
+}
+
+export function inspectQuarantined() {
+    if (!_ledger) return [];
+    return _ledger.quarantinedUuids().map((uuid) => {
+        const st = _ledger.strikes(uuid);
+        return {
+            uuid,
+            code: classifyQuarantineCode(st.reason),
+            hardStrikes: st.hard,
+            softStrikes: st.soft,
+        };
+    });
 }
 
 // Every live host, so a runtime quarantine (a soft strike tripping the threshold)
@@ -1223,6 +1242,35 @@ export class ExtensionHost {
     // The uuids this bar process has quarantined (crashed/hung too often).
     quarantinedUuids() {
         return ledger().quarantinedUuids();
+    }
+
+    // Read-only snapshot of extension state for Bar1.Inspect (no settings or raw exception strings).
+    inspectState() {
+        const l = _ledger;
+        const extensions = this.listExtensions().map((item) => {
+            const e = this._exts.get(item.uuid);
+            const dir = e?.dir ?? this._knownDirs.get(item.uuid) ?? '';
+            const st = l ? l.strikes(item.uuid) : { hard: 0, soft: 0, quarantined: false, reason: '' };
+            return {
+                uuid: item.uuid,
+                name: item.name,
+                slot: item.currentSlot,
+                order: item.currentOrder,
+                mounted: item.mounted,
+                enabled: item.enabled,
+                loading: this._loading.has(item.uuid),
+                source: dir && rootOf(dir) === BUILTIN_DIR ? 'builtin' : (dir ? 'user' : 'builtin'),
+                quarantined: st.quarantined,
+                quarantineCode: st.quarantined ? classifyQuarantineCode(st.reason) : '',
+                hardStrikes: st.hard,
+                softStrikes: st.soft,
+            };
+        });
+        return {
+            autoMount: this._autoMount,
+            spacers: this._spacers.length,
+            extensions,
+        };
     }
 
     // Clear a quarantine and try to load the extension again (user re-enable).

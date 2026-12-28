@@ -340,6 +340,9 @@ jobs:
           $AS_RUNNER dbus-run-session -- bash desktop/workspace-settings/tests/extensions-install.test.sh
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/security-model.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/tools/workspace-monitor/tests/procs.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/tools/workspace-monitor/tests/state-data.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/inspect.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-grid/tests/inspect.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/about.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/screens.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/control.test.js

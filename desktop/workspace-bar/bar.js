@@ -33,7 +33,8 @@ let _onTranslucency = null;
 import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
-import { ExtensionHost } from './extensions.js';
+import { ExtensionHost, initFaultLedger, inspectQuarantined } from './extensions.js';
+import { buildBarInspection, exportBarInspector } from './inspect.js';
 import { startWatchdog } from './faults.js';
 import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit, deleteBar, resolveBar } from './config.js';
 import { applyLayerShell, updateLayerShell, namespaceFor } from './surface.js';
@@ -118,6 +119,7 @@ app.connect('activate', () => {
     // loop, the ping stops → the supervisor kills+restarts us → the crash
     // breadcrumb attributes the hang to that extension on the next start.
     startWatchdog();
+    initFaultLedger();
 
     installHandleCss();
 
@@ -1073,6 +1075,23 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             /// The screen this instance is on and, for an orphan, the screen it is FOR.
             connector: home.connector,
             orphanOf: home.orphanOf,
+            /// Read-only live snapshot for Bar1.Inspect.
+            inspect() {
+                return {
+                    key,
+                    id: barCfg.id,
+                    connector: home.connector,
+                    orphanOf: home.orphanOf,
+                    edge: liveEdge,
+                    mode: barCfg.mode,
+                    length: barCfg.length,
+                    reveal: barCfg.reveal,
+                    size: _lastSize || barCfg.size || 0,
+                    margin: liveMargin,
+                    visible: win.get_visible(),
+                    ...host.inspectState(),
+                };
+            },
         };
         return instance;
     }
@@ -1118,6 +1137,14 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
         Gio.DBusSignalFlags.NONE, () => rebuildForOutputs('outputs changed'));
     Gdk.Display.get_default()?.get_monitors?.()?.connect(
         'items-changed', () => rebuildForOutputs('monitor set changed'));
+
+    const unexportInspect = exportBarInspector(app, () =>
+        buildBarInspection(
+            [...bars.values()].map((inst) => inst.inspect()),
+            { quarantined: inspectQuarantined(), orphanChoices }
+        )
+    );
+    app.connect('shutdown', () => unexportInspect());
 
     // Mark started only after a SUCCESSFUL startup: if anything above throws, the
     // next 'activate' must be allowed to retry rather than stay permanently stuck.
