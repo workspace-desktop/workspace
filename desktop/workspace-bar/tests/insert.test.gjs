@@ -1,7 +1,7 @@
 // Run with workspace-settings/tests/private-buses.py --broadway.
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
-import { attachInsert } from '../insert.js';
+import { attachInsert, gapAfterEdit } from '../insert.js';
 import { Gap, Room } from '../stage.js';
 
 if (!GLib.getenv('WORKSPACE_TEST_ROOT') || GLib.getenv('GDK_BACKEND') !== 'broadway')
@@ -10,6 +10,14 @@ Gtk.init();
 const dir = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'workspace']);
 GLib.mkdir_with_parents(dir, 0o700);
 GLib.file_set_contents(dir + '/edit-mode', '1');
+
+const start = { _slot: 'start' }, center = { _slot: 'center' }, end = { _slot: 'end' };
+const previous = [start, center, end];
+const remaining = [start, end];
+if (gapAfterEdit(center, previous, remaining, true) !== start) throw Error('Packed slots share a gap');
+if (gapAfterEdit(center, previous, remaining, false) !== null) throw Error('Separate slots keep separate gaps');
+if (gapAfterEdit(end, previous, remaining, true) !== end) throw Error('An existing gap stays selected');
+if (gapAfterEdit(center, previous, [end], true) !== null) throw Error('Both gaps were removed');
 
 const row = new Gtk.Box();
 const overlay = new Gtk.Overlay({ child: row });

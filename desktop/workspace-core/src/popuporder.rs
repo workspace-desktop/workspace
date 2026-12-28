@@ -16,44 +16,58 @@ use smithay::wayland::shell::wlr_layer::Layer;
 
 /// Only the layout editor yields to the desktop menu. Other overlays,
 /// including the launcher and screenshot tool, stay in front.
-fn layout_editor(surface: &LayerSurface) -> bool {
-    matches!(
-        surface.namespace(),
-        "workspace-bar-tray" | "workspace-edit-hud"
-    )
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum ChromePass {
     All(Layer),
-    AboveMenu,
-    BelowMenu,
+    OtherOverlays,
+    DesktopMenu,
+    LayoutEditor,
+    OtherBackground,
 }
 
 impl ChromePass {
     pub(crate) fn layer(self) -> Layer {
         match self {
             Self::All(layer) => layer,
-            Self::AboveMenu | Self::BelowMenu => Layer::Overlay,
+            Self::OtherOverlays | Self::LayoutEditor => Layer::Overlay,
+            Self::DesktopMenu | Self::OtherBackground => Layer::Background,
+        }
+    }
+
+    fn includes(self, namespace: &str) -> bool {
+        match self {
+            Self::All(_) => true,
+            Self::OtherOverlays | Self::LayoutEditor => {
+                let editor = matches!(namespace, "workspace-bar-tray" | "workspace-edit-hud");
+                editor == (self == Self::LayoutEditor)
+            }
+            Self::DesktopMenu | Self::OtherBackground => {
+                namespace.starts_with("workspace-wallpaper:") == (self == Self::DesktopMenu)
+            }
         }
     }
 }
 
 fn passes(desktop_menu: bool) -> impl Iterator<Item = ChromePass> {
     use ChromePass::*;
-    [
-        Some(if desktop_menu {
-            AboveMenu
-        } else {
-            All(Layer::Overlay)
-        }),
-        Some(All(Layer::Bottom)),
-        Some(All(Layer::Background)),
-        desktop_menu.then_some(BelowMenu),
-        Some(All(Layer::Top)),
-    ]
-    .into_iter()
-    .flatten()
+    let order: &[ChromePass] = if desktop_menu {
+        &[
+            OtherOverlays,
+            DesktopMenu,
+            LayoutEditor,
+            All(Layer::Bottom),
+            OtherBackground,
+            All(Layer::Top),
+        ]
+    } else {
+        &[
+            All(Layer::Overlay),
+            All(Layer::Bottom),
+            All(Layer::Background),
+            All(Layer::Top),
+        ]
+    };
+    order.iter().copied()
 }
 
 pub(crate) fn is_lower_layer(layer: Layer) -> bool {
@@ -138,9 +152,12 @@ impl<'a> LayerBuckets<'a> {
     #[inline]
     pub(crate) fn chrome_passes(&self, has_popups: bool) -> impl Iterator<Item = ChromePass> {
         let desktop_menu = has_popups
-            && self.overlay.iter().any(layout_editor)
+            && self
+                .overlay
+                .iter()
+                .any(|l| ChromePass::LayoutEditor.includes(l.namespace()))
             && self.background.iter().any(|l| {
-                l.namespace().starts_with("workspace-wallpaper:")
+                ChromePass::DesktopMenu.includes(l.namespace())
                     && PopupManager::popups_for_surface(l.wl_surface())
                         .next()
                         .is_some()
@@ -156,11 +173,7 @@ impl<'a> LayerBuckets<'a> {
             Layer::Background => &self.background,
             Layer::Top => &self.top,
         };
-        bucket.iter().filter(move |l| match pass {
-            ChromePass::All(_) => true,
-            ChromePass::AboveMenu => !layout_editor(l),
-            ChromePass::BelowMenu => layout_editor(l),
-        })
+        bucket.iter().filter(move |l| pass.includes(l.namespace()))
     }
 
     #[inline]
@@ -331,16 +344,52 @@ mod tests {
             passes(false).map(ChromePass::layer).collect::<Vec<_>>(),
             [Layer::Overlay, Layer::Bottom, Layer::Background, Layer::Top],
         );
-        assert!(matches!(
-            passes(true).collect::<Vec<_>>().as_slice(),
+    }
+
+    #[test]
+    fn only_the_desktop_menu_moves_over_the_layout_editor() {
+        let surfaces = [
+            (Layer::Background, "other-background"),
+            (Layer::Background, "workspace-wallpaper:DP-1"),
+            (Layer::Bottom, "workspace-widget:example"),
+            (Layer::Overlay, "workspace-bar-tray"),
+            (Layer::Overlay, "workspace-edit-hud"),
+            (Layer::Overlay, "workspace-shot"),
+            (Layer::Top, "workspace-bar:top"),
+        ];
+        let ordered = |open| {
+            passes(open)
+                .flat_map(|pass| {
+                    surfaces.iter().filter_map(move |&(layer, name)| {
+                        (pass.layer() == layer && pass.includes(name)).then_some(name)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ordered(true),
             [
-                ChromePass::AboveMenu,
-                ChromePass::All(Layer::Bottom),
-                ChromePass::All(Layer::Background),
-                ChromePass::BelowMenu,
-                ChromePass::All(Layer::Top)
+                "workspace-shot",
+                "workspace-wallpaper:DP-1",
+                "workspace-bar-tray",
+                "workspace-edit-hud",
+                "workspace-widget:example",
+                "other-background",
+                "workspace-bar:top",
             ]
-        ));
+        );
+        assert_eq!(
+            ordered(false),
+            [
+                "workspace-bar-tray",
+                "workspace-edit-hud",
+                "workspace-shot",
+                "workspace-widget:example",
+                "other-background",
+                "workspace-wallpaper:DP-1",
+                "workspace-bar:top",
+            ]
+        );
     }
 
     #[test]

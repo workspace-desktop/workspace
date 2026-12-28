@@ -36,6 +36,14 @@ export const INSERT_CSS =
 
 let openTray = null; // one tray for all bars of this process
 
+// When the part before the selected gap disappears, its two gaps become one.
+// On a packed bar the surviving gap can belong to the previous slot.
+export function gapAfterEdit(active, previous, next, packed) {
+    if (!active || next.includes(active)) return active;
+    const before = previous[previous.indexOf(active) - 1];
+    return before && (packed || before._slot === active._slot) && next.includes(before) ? before : null;
+}
+
 /**
  * `window` and `overlay`: the bar's; `slots`: { start, center, end }; `packed`:
  * the slots follow each other instead of sitting at both ends and in the
@@ -232,11 +240,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
                 next.push(gap);
             });
         }
-        // Keep the tray at the same insertion point if the part before it went away.
-        if (tray && active && old.has(active._at)) {
-            const before = gaps[gaps.indexOf(active) - 1];
-            if (before?._slot === active._slot && !old.has(before._at)) active = before;
-        }
+        if (tray) active = gapAfterEdit(active, gaps, next, packed);
         for (const gap of old.values()) dropGap(gap);
         gaps = next;
         if (active && !gaps.includes(active)) {
