@@ -429,6 +429,35 @@ fn save_during_recursive_deletion() {
 }
 
 #[test]
+fn late_head_preserves_submodules() {
+    in_home(
+        "sweep::tests::stuck::late_head_preserves_submodules",
+        || {
+            let f = Fixture::new();
+            let cache = f.folder.join("delete-me--cache");
+            put(
+                &cache.join("CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55",
+            );
+            git(&cache, &["init", "-q", "--bare", "--template=", "git/db"]);
+            let db = cache.join("git/db");
+            git(&db, &["init", "-q", "--bare", "--template=", "modules/sub"]);
+            let saved = db.join("modules/sub/HEAD");
+            let before = fs::read(&saved).unwrap();
+            let head = db.join("HEAD");
+            BEFORE_CLAIM.set(Some(Box::new(move || {
+                File::open(head)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(now() + 7200))
+                    .unwrap();
+            })));
+            refused(&f.clean(), RECENT);
+            assert_eq!(fs::read(saved).unwrap(), before);
+        },
+    );
+}
+
+#[test]
 fn repository_at_the_cache_root() {
     in_home("sweep::tests::stuck::repository_at_the_cache_root", || {
         let f = Fixture::new();
@@ -893,8 +922,81 @@ fn keeps_git_pipe(f: &Fixture, name: &str, fifo: &Path) {
         let (reason, offer) = found(&report, name);
         assert!(offer.is_none(), "{name}: {reason}");
         assert_eq!(report.ready, 0, "{:?}", report.items);
-        assert!(f.folder.join(name).exists() && fifo.exists());
+        assert!(f.folder.join(name).exists());
+        assert_eq!(kind(&rustix::fs::lstat(fifo).unwrap()), FileType::Fifo);
     }
+}
+
+#[test]
+fn pipe_in_clone_ref() {
+    in_home("sweep::tests::stuck::pipe_in_clone_ref", || {
+        let f = Fixture::new();
+        f.clone("clone", &[]);
+        let admin = f.mark("clone").join(".git");
+        let fifo = f.home.join("wait");
+        pipe(&fifo);
+        symlink(&fifo, admin.join("WAIT_HEAD")).unwrap();
+        let head = admin.join("HEAD");
+        let original = fs::read(&head).unwrap();
+        put(&head, "ref: WAIT_HEAD\n");
+        keeps_git_pipe(&f, "delete-me--clone", &fifo);
+        fs::write(&head, original).unwrap();
+        let other = admin.join("refs/heads/another");
+        for target in ["WAIT_HEAD", "refs/../WAIT_HEAD", "refs/heads/a\nb"] {
+            put(&other, &format!("ref: {target}\n"));
+            keeps_git_pipe(&f, "delete-me--clone", &fifo);
+        }
+        fs::remove_file(other).unwrap();
+        fs::remove_file(admin.join("WAIT_HEAD")).unwrap();
+        assert_eq!(f.clean().ready, 1);
+        assert!(fifo.exists());
+    });
+}
+
+#[test]
+fn pipe_in_worktree_ref() {
+    in_home("sweep::tests::stuck::pipe_in_worktree_ref", || {
+        let f = Fixture::new();
+        f.worktree("tree");
+        f.mark("tree");
+        let common = f.home.join("repo/.git");
+        let admin = common.join("worktrees/tree");
+        let fifo = common.join("local/wait");
+        pipe(&fifo);
+        for head in [admin.join("HEAD"), common.join("HEAD")] {
+            let original = fs::read(&head).unwrap();
+            put(&head, "ref: local/wait\n");
+            keeps_git_pipe(&f, "delete-me--tree", &fifo);
+            fs::write(head, original).unwrap();
+        }
+        for path in [
+            common.join("refs/heads/another"),
+            admin.join("refs/worktree/another"),
+        ] {
+            put(&path, "ref: local/wait\n");
+            keeps_git_pipe(&f, "delete-me--tree", &fifo);
+            fs::remove_file(path).unwrap();
+        }
+        assert_eq!(f.clean().ready, 1);
+        assert!(fifo.exists());
+    });
+}
+
+#[test]
+fn pipe_in_worktree_reftable() {
+    in_home("sweep::tests::stuck::pipe_in_worktree_reftable", || {
+        let f = Fixture::new();
+        f.worktree("tree");
+        f.mark("tree");
+        let common = f.home.join("repo/.git");
+        let fifo = common.join("worktrees/tree/reftable/tables.list");
+        pipe(&fifo);
+        put(
+            &common.join("config"),
+            "[core]\n repositoryformatversion = 1\n[extensions]\n refStorage = reftable\n",
+        );
+        keeps_git_pipe(&f, "delete-me--tree", &fifo);
+    });
 }
 
 #[test]
@@ -1112,16 +1214,7 @@ fn forced_on_a_drive() {
     in_home("sweep::tests::stuck::forced_on_a_drive", || {
         let mut f = used::Fixture::new();
         let on = |f: &used::Fixture, path: &str| {
-            store(&[&f.cfg]);
-            let preview = run_in(
-                &f.cfg,
-                false,
-                &moment(now() + 7200),
-                rustix::fs::stat(settings::config()).unwrap(),
-                directory(&f.folder).unwrap(),
-                Some(f.drive()),
-            )
-            .unwrap();
+            let preview = f.scan(false).unwrap();
             let seen = preview
                 .force
                 .into_iter()
@@ -1168,6 +1261,38 @@ fn forced_on_a_drive() {
         f.cfg.skip.insert("work/delete-me--d/space".into(), id);
         refused(&on(&f, "work/delete-me--d"), OWN);
         assert!(inner.join("file").exists());
+
+        // A separate space stays protected if a marked folder hides its new location.
+        let moved = f.folder.join("work/delete-me--moved");
+        fs::create_dir(&moved).unwrap();
+        let hidden = moved.join("space");
+        fs::rename(inner, &hidden).unwrap();
+        let private = hidden.join("private");
+        fs::create_dir(&private).unwrap();
+        set(&private, 0);
+        set(&moved, 0);
+        refused(&on(&f, "work/delete-me--moved"), OWN);
+        assert_eq!(mode(&moved), 0);
+        set(&moved, 0o700);
+        assert_eq!(mode(&private), 0);
+        assert!(hidden.join("file").exists());
+
+        // The drive still leaves out its old path, but not a similarly named sibling.
+        let replacement = f.put("work/delete-me--d/space/new");
+        let parent = f.folder.join("work/delete-me--d");
+        set(&parent, 0);
+        let (reason, offer) = found(&f.scan(false).unwrap(), "work/delete-me--d");
+        assert_eq!(reason, OWN);
+        assert!(offer.is_none());
+        refused(&on(&f, "work/delete-me--d"), OWN);
+        assert_eq!(mode(&parent), 0);
+        set(&parent, 0o700);
+        assert!(replacement.exists());
+        let sibling = f.put("work/delete-me--draft/file");
+        let report = f.sweep().unwrap();
+        assert_eq!(report.ready, 1, "{:?}", report.items);
+        assert!(!sibling.exists() && replacement.exists());
+
         // The user switched the folder off.
         f.put("other/delete-me--e/file");
         f.prefer("other", "");

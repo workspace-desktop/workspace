@@ -297,6 +297,11 @@ somebody's work.
 
 * A worktree needs a commit that another branch or a remote contains, and no
   Git refs of its own. Cleanup also removes its registration.
+  If Workspace cannot verify a linked worktree's registration, it keeps
+  the worktree and hides **Delete anyway**. Examples include a second
+  `commondir` in the shared repository, an alternate object store, a
+  symbolic link under `refs` or `objects`, or a symbolic ref that leads
+  outside `refs/`.
 * In a clone every branch, tag, note and other ref has to lead to commits that
   came from a remote on the network. A remote in a folder on this computer does
   not count, and neither does a clone made from one. The history of a

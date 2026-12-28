@@ -51,7 +51,7 @@ impl Fixture {
         self.scan(true)
     }
 
-    fn scan(&self, delete: bool) -> Result<Report> {
+    pub(super) fn scan(&self, delete: bool) -> Result<Report> {
         store(&[&self.cfg]);
         run_in(
             &self.cfg,

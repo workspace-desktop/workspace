@@ -300,8 +300,6 @@ pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
         !dir.join("annex").try_exists()?,
         "{} has files of git-annex.",
     )?;
-    // The histories of its refs are in another format there.
-    check(!dir.join("reftable").try_exists()?, UNKNOWN)?;
     // Its refs and files would be in another folder.
     check(!dir.join("commondir").try_exists()?, UNKNOWN)?;
     let oid = head(dir, end)?;

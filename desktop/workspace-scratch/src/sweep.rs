@@ -657,7 +657,12 @@ impl Run<'_> {
         check(owned(&st) && same(&fs::fstat(fd)?, &st), CHANGED)
     }
 
+    fn separate_space(&self, st: &Stat) -> bool {
+        kind(st) == FileType::Directory && self.own.contains(&st.st_ino)
+    }
+
     fn safe(&self, st: &Stat) -> Result<()> {
+        check(!self.separate_space(st), OWN)?;
         // A writer can still reach a file by another name during deletion.
         // Allow only the ctime change we recorded after removing a hard link.
         if self.forced && kind(st) == FileType::RegularFile {
@@ -690,9 +695,6 @@ impl Run<'_> {
         let firm = |reason: &str| Some((Why::Firm, reason.to_owned()));
         if !owned(st) {
             return firm("Another user owns this item.");
-        }
-        if kind == FileType::Directory && self.own.contains(&st.st_ino) {
-            return firm(OWN);
         }
         if self.shared
             && kind != FileType::Directory
@@ -739,6 +741,13 @@ impl Run<'_> {
         let mut st = fs::fstat(fd)?;
         check(owned(&st), "Another user owns this item.")?;
         let dir = kind(&st) == FileType::Directory;
+        // A separate space can move under a folder the preview could not read.
+        // Leave its contents and their permissions alone.
+        if self.separate_space(&st) {
+            check(!self.forced, OWN)?;
+            item.keep(Why::Firm, OWN);
+            return Ok(());
+        }
         // Two writes can share a timestamp. At a second boundary the kernel's
         // coarse file clock can also lag the clock that timed the preview.
         // A directory moved into an unreadable tree can contain old files.
@@ -1049,9 +1058,20 @@ impl Run<'_> {
                 }
                 return Ok(());
             }
-            if self.own.contains(&st.st_ino) && kind(&st) == FileType::Directory
+            if self.separate_space(&st)
                 || path.to_str().is_some_and(|p| self.cfg.skip.contains_key(p))
             {
+                return Ok(());
+            }
+            // The saved path stays excluded even if a different folder takes its place.
+            if marked
+                && self
+                    .cfg
+                    .skip
+                    .keys()
+                    .any(|p| Path::new(p).starts_with(&path))
+            {
+                self.record(&path, OWN.into(), None);
                 return Ok(());
             }
             let mut kept = false;
@@ -1093,8 +1113,12 @@ impl Run<'_> {
                     match self.repositories(&path, &fd, item.repos.clone(), loose) {
                         Ok(repos) => git = Some(repos),
                         Err(e) => {
-                            let blocked =
-                                matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::ResourceBusy);
+                            let blocked = matches!(
+                                e.kind(),
+                                ErrorKind::TimedOut
+                                    | ErrorKind::ResourceBusy
+                                    | ErrorKind::InvalidData
+                            );
                             item.keep(if blocked { Why::Firm } else { Why::Git }, &e.to_string());
                         }
                     }
@@ -1472,6 +1496,9 @@ impl Run<'_> {
                 // Without HEAD, recovery leaves this directory hidden. Keep
                 // its name recoverable until its submodules are gone too.
                 if settings::exists(fd, "modules")? {
+                    // Check for a late save before touching submodules, then again before unlinking HEAD.
+                    let head = child(fd, Path::new("HEAD"), OFlags::PATH)?;
+                    self.safe(&fs::fstat(&head)?)?;
                     self.erase_child(fd, path, Path::new("modules"), depth)?;
                     recovery::sync_dir(fd)?;
                 }

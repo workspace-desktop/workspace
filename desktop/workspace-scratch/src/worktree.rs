@@ -205,28 +205,56 @@ pub fn unused(admin: &Path, end: Instant) -> Result<()> {
     unused_dir(&fd, "Git is using {}.")
 }
 
-/// Git looks up loose objects and refs by name and can open a pipe there.
+/// A symbolic ref can send Git to a pipe outside the refs we checked.
+/// Check each link in the chain, including HEAD, without following it.
+fn check_ref(fd: &File) -> Result<()> {
+    let mut bytes = vec![];
+    open_regular(fd)?.take(4097).read_to_end(&mut bytes)?;
+    let Some(target) = bytes.strip_prefix(b"ref:") else {
+        return Ok(());
+    };
+    let target = target.trim_ascii();
+    if bytes.len() > 4096
+        || !target.starts_with(b"refs/")
+        || target.iter().any(u8::is_ascii_control)
+        || target
+            .split(|&b| b == b'/')
+            .any(|p| matches!(p, b"" | b"." | b".."))
+    {
+        return Err(Error::new(ErrorKind::InvalidData, UNKNOWN));
+    }
+    Ok(())
+}
+
 /// A linked worktree's object store is outside the item we already walked.
-/// Use the directory entries for regular files, including large object stores.
-fn git_files(dir: &File, name: &Path, depth: u8, end: Instant) -> Result<()> {
+/// Check object types from directory entries. Only refs need their contents read.
+fn git_files(dir: &File, name: &Path, depth: u8, end: Instant, refs: bool) -> Result<()> {
     check(depth < 96, UNKNOWN)?;
     let fd = match child(dir, name, OFlags::PATH) {
         Err(e) if depth == 0 && e.kind() == ErrorKind::NotFound => return Ok(()),
         fd => fd?,
     };
     match FileType::from_raw_mode(fstat(&fd)?.st_mode) {
+        FileType::RegularFile if depth > 0 && refs => check_ref(&fd),
         FileType::RegularFile if depth > 0 => Ok(()),
         FileType::Directory => each(&fd, |entry, kind| {
             if Instant::now() >= end {
                 return Err(Error::new(ErrorKind::TimedOut, UNKNOWN));
             }
-            if kind == FileType::RegularFile {
+            if !refs && kind == FileType::RegularFile {
                 return Ok(());
             }
-            git_files(&fd, entry, depth + 1, end)
+            git_files(&fd, entry, depth + 1, end, refs)
         }),
         _ => Err(Error::other(UNKNOWN)),
     }
+}
+
+fn check_refs(dir: &File, end: Instant) -> Result<()> {
+    // Both the shared repository and the worktree can have their own tables.
+    check(!settings::exists(dir, "reftable")?, UNKNOWN)?;
+    check_ref(&child(dir, Path::new("HEAD"), OFlags::PATH)?)?;
+    git_files(dir, Path::new("refs"), 0, end, true)
 }
 
 /// Git may read these itself. Only a linked checkout needs both pointers.
@@ -237,7 +265,7 @@ fn check_metadata(path: &Path, dir: &File, end: Instant) -> Result<()> {
             fd => open_regular(&fd?).map(drop),
         };
     let linked = settings::exists(dir, "commondir")?;
-    readable(dir, "HEAD", true)?;
+    check_refs(dir, end)?;
     readable(dir, "gitdir", linked)?;
     readable(dir, "index", false)?;
     check_includes(path, dir, !linked && path.ends_with(".git"), end)?;
@@ -252,9 +280,8 @@ fn check_metadata(path: &Path, dir: &File, end: Instant) -> Result<()> {
         // Git also runs directly on the common directory. A second pointer
         // would send it to an unchecked repository.
         check(!settings::exists(&shared, "commondir")?, UNKNOWN)?;
-        readable(&shared, "HEAD", true)?;
+        check_refs(&shared, end)?;
         check_includes(common, &shared, false, end)?;
-        git_files(dir, Path::new("refs"), 0, end)?;
         &shared
     } else {
         dir
@@ -262,8 +289,7 @@ fn check_metadata(path: &Path, dir: &File, end: Instant) -> Result<()> {
     for name in ["packed-refs", "shallow", "info/grafts"] {
         readable(repository, name, false)?;
     }
-    git_files(repository, Path::new("refs"), 0, end)?;
-    git_files(repository, Path::new("objects"), 0, end)?;
+    git_files(repository, Path::new("objects"), 0, end, false)?;
     // Alternate object stores can in turn name more stores outside this one.
     check(
         !settings::exists(repository, "objects/info/alternates")?,
@@ -657,8 +683,6 @@ impl Worktree {
                     .is_some_and(|s| s.starts_with('-')),
             UNKNOWN,
         )?;
-        // Its HEAD and its histories are in another format there.
-        check(!common.join("reftable").try_exists()?, UNKNOWN)?;
         unused(&admin, end)?;
         no_submodules(&admin)?;
         no_own_refs(&admin, end)?;
