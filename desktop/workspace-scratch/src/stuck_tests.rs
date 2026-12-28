@@ -349,11 +349,11 @@ fn preview_pages() {
         let f = Fixture::new();
         for i in 0..=PAGE_SIZE {
             let path = f.folder.join(format!("delete-me--{i}"));
-            // These previews run on the real clock. A file saved just now
-            // would require a later preview before it could be removed.
-            fs::create_dir_all(path.join("empty")).unwrap();
+            put(&path.join("file"), "data");
             set(&path, 0o000);
         }
+        // The real preview clock must be past the last file's timestamp.
+        std::thread::sleep(Duration::from_millis(2100));
         let first = preview(&f.cfg, 0).unwrap();
         let last = preview(&f.cfg, 1).unwrap();
         assert_eq!((first.items.len(), last.items.len()), (PAGE_SIZE, 1));
@@ -388,6 +388,44 @@ fn save_after_the_last_check() {
         assert!(!pending(&f.cfg).unwrap());
         assert_eq!(f.press("delete-me--project").ready, 1);
     });
+}
+
+#[test]
+fn save_during_recursive_deletion() {
+    in_home(
+        "sweep::tests::stuck::save_during_recursive_deletion",
+        || {
+            let f = Fixture::new();
+            let name = Path::new("delete-me--tree");
+            let top = f.folder.join(name);
+            let file = top.join("file");
+            put(&file, "kept");
+            let alias = f.home.join("alias");
+            fs::hard_link(&file, &alias).unwrap();
+            std::thread::sleep(Duration::from_millis(2100));
+            let mut run = f.run();
+            run.checked_at = now() as i64;
+            run.cutoff = i64::MAX;
+            run.forced = true;
+            let dir = directory(&top).unwrap();
+            let mut item = Item::default();
+            run.inspect(&dir, &mut item).unwrap();
+            assert!(item.reason.is_none());
+            // The other name still works after claiming the whole folder.
+            let claimed = Path::new("claimed");
+            fs::rename(&top, f.folder.join(claimed)).unwrap();
+            fs::write(&alias, "edit").unwrap();
+            fs::remove_file(&alias).unwrap();
+            let err = run
+                .erase_child(&dir, claimed, Path::new("file"), 0)
+                .unwrap_err();
+            assert_eq!(err.to_string(), CHANGED);
+            assert_eq!(
+                fs::read_to_string(f.folder.join("claimed/file")).unwrap(),
+                "edit"
+            );
+        },
+    );
 }
 
 #[test]
@@ -747,6 +785,7 @@ fn pipe_in_registration_metadata() {
             "index",
             "config.worktree",
             "../../config",
+            "../../HEAD",
         ] {
             let fifo = admin.join(field);
             let saved = admin.join("saved");
@@ -772,6 +811,80 @@ fn pipe_in_registration_metadata() {
             }
         }
         assert_eq!(f.clean().ready, 1);
+    });
+}
+
+fn keeps_included_pipe(f: &Fixture, name: &str, fifo: &Path) {
+    for delete in [false, true] {
+        let mut command = Command::new("/usr/bin/bash");
+        // A mistaken read must stop the first Git command. Otherwise a
+        // second command could wait on the pipe after the writer is gone.
+        command.args(["-c", "echo ready; echo '[invalid' >\"$1\"", "x"]);
+        command.arg(fifo).stderr(Stdio::null());
+        let writer = ready(command);
+        let report = if delete { f.clean() } else { f.preview() };
+        assert!(still_waiting(writer), "Git opened the included pipe");
+        let (reason, offer) = found(&report, name);
+        assert!(offer.is_none(), "{name}: {reason}");
+        assert_eq!(report.ready, 0, "{:?}", report.items);
+        assert!(f.folder.join(name).exists() && fifo.exists());
+    }
+}
+
+#[test]
+fn pipe_in_git_include() {
+    in_home("sweep::tests::stuck::pipe_in_git_include", || {
+        let f = Fixture::new();
+        let checkout = f.worktree("tree");
+        set(&checkout, 0o555);
+        f.mark("tree");
+        let common = f.home.join("repo/.git");
+        let config = common.join("config");
+        let original = fs::read_to_string(&config).unwrap();
+        let fifo = common.join("worktrees/tree/local/wait");
+        pipe(&fifo);
+        let direct = "[include]\n path = worktrees/tree/local/wait\n";
+        put(&common.join("more"), direct);
+        for extra in [
+            direct,
+            "[include]\n path = more\n",
+            "[includeIf \"gitdir:**/tree/\"]\n path = worktrees/tree/local/wait\n",
+        ] {
+            put(&config, &format!("{original}\n{extra}"));
+            keeps_included_pipe(&f, "delete-me--tree", &fifo);
+        }
+        let local = common.join("worktrees/tree/config.worktree");
+        put(
+            &config,
+            &format!("{original}\n[extensions]\n worktreeConfig = true\n"),
+        );
+        put(&local, "[include]\n path = local/wait\n");
+        keeps_included_pipe(&f, "delete-me--tree", &fifo);
+        fs::remove_file(local).unwrap();
+        fs::remove_file(fifo).unwrap();
+        let shared = f.home.join("shared");
+        put(&shared, "[user]\n name = Test\n");
+        symlink(&shared, common.join("link")).unwrap();
+        for value in ["../../shared", "link", "~/.gitconfig", "missing"] {
+            put(
+                &config,
+                &format!("{original}\n[include]\n path = {value}\n"),
+            );
+            assert!(f.kept("delete-me--tree").1.is_none(), "{value}");
+            assert_eq!(f.clean().ready, 0);
+        }
+        put(&common.join("more"), "[user]\n name = Test\n");
+        put(&config, &format!("{original}\n[include]\n path = more\n"));
+        assert_eq!(f.clean().ready, 1);
+        let clone = f.clone("clone", &[]);
+        let outside = f.home.join("wait");
+        pipe(&outside);
+        git(
+            &clone,
+            &["config", "include.path", outside.to_str().unwrap()],
+        );
+        f.mark("clone");
+        keeps_included_pipe(&f, "delete-me--clone", &outside);
     });
 }
 
@@ -1000,6 +1113,42 @@ fn forced_on_a_drive() {
 }
 
 #[test]
+fn moved_under_unreadable_directory() {
+    in_home(
+        "sweep::tests::stuck::moved_under_unreadable_directory",
+        || {
+            let f = Fixture::new();
+            let name = "delete-me--tree";
+            let hidden = f.folder.join(name).join("private");
+            let inside = hidden.join("inside");
+            fs::create_dir_all(&inside).unwrap();
+            set(&hidden, 0o300);
+            let incoming = f.folder.join("incoming");
+            put(&incoming.join("saved"), "mine");
+            let old = rustix::fs::lstat(incoming.join("saved")).unwrap();
+            let before = rustix::fs::lstat(&hidden).unwrap();
+            std::thread::sleep(Duration::from_millis(2100));
+            let offer = found(&scan(&f.cfg, false).unwrap(), name).1.unwrap();
+            assert!(offer.partial);
+            let moved = inside.join("arrived");
+            fs::rename(&incoming, &moved).unwrap();
+            let saved = moved.join("saved");
+            assert_eq!(
+                state_of(&before),
+                state_of(&rustix::fs::lstat(&hidden).unwrap())
+            );
+            assert_eq!(
+                state_of(&old),
+                state_of(&rustix::fs::lstat(&saved).unwrap())
+            );
+            refused(&f.confirm(&offer), CHANGED);
+            assert_eq!(fs::read_to_string(saved).unwrap(), "mine");
+            assert_eq!(f.clean().ready, 1);
+        },
+    );
+}
+
+#[test]
 fn hidden_save_after_preview() {
     in_home("sweep::tests::stuck::hidden_save_after_preview", || {
         let f = Fixture::new();
@@ -1009,7 +1158,9 @@ fn hidden_save_after_preview() {
         put(&hidden, "kept");
         set(&top, 0o300);
         let before = rustix::fs::lstat(&top).unwrap();
+        std::thread::sleep(Duration::from_millis(2100));
         let preview = now();
+        assert!(rustix::fs::stat(&hidden).unwrap().st_ctime < preview as i64 - 1);
         let offer = found(&scan_at(&f.cfg, false, preview).unwrap(), name)
             .1
             .unwrap();

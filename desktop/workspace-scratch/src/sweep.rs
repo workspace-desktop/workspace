@@ -660,6 +660,15 @@ impl Run<'_> {
     }
 
     fn safe(&self, st: &Stat) -> Result<()> {
+        // A writer can still reach a file by another name during deletion.
+        // Allow only the ctime change we recorded after removing a hard link.
+        if self.forced && kind(st) == FileType::RegularFile {
+            check(
+                st.st_ctime < self.checked_at.saturating_sub(1)
+                    || self.links.get(&(st.st_dev, st.st_ino)) == Some(&LinkState::from(st)),
+                CHANGED,
+            )?;
+        }
         match self.reason(st) {
             Some((why, reason)) if !self.skips(why) => Err(Error::other(reason)),
             _ => Ok(()),
@@ -715,7 +724,7 @@ impl Run<'_> {
     }
 
     fn inspect(&self, fd: &File, item: &mut Item) -> Result<()> {
-        self.inspect_entry(fd, fd, item, 0, Git::Find)
+        self.inspect_entry(fd, fd, item, 0, Git::Find, false)
     }
 
     fn inspect_entry(
@@ -725,6 +734,7 @@ impl Run<'_> {
         item: &mut Item,
         depth: u8,
         mut git: Git,
+        hidden: bool,
     ) -> Result<()> {
         check(depth < 96, "This folder is too deep to check.")?;
         self.checkpoint()?;
@@ -733,7 +743,11 @@ impl Run<'_> {
         let dir = kind(&st) == FileType::Directory;
         // Two writes can share a timestamp. At a second boundary the kernel's
         // coarse file clock can also lag the clock that timed the preview.
-        if kind(&st) == FileType::RegularFile && st.st_ctime >= self.checked_at.saturating_sub(1) {
+        // A directory moved into an unreadable tree can contain old files.
+        // Check every newly visible entry before changing its permissions.
+        if (hidden || kind(&st) == FileType::RegularFile)
+            && st.st_ctime >= self.checked_at.saturating_sub(1)
+        {
             check(!self.forced, CHANGED)?;
             item.fresh_file = true;
         }
@@ -858,7 +872,8 @@ impl Run<'_> {
                     }
                 }
                 item.at.push(name);
-                let result = self.inspect_entry(root, &sub, item, depth + 1, git);
+                let result =
+                    self.inspect_entry(root, &sub, item, depth + 1, git, hidden || unreadable);
                 item.at.pop();
                 result
             })?;
@@ -1422,7 +1437,7 @@ impl Run<'_> {
                 self.recheck(&claimed, fd, Some(seen), Some(before))?;
             }
         }
-        self.erase(parent, &claimed, fd, depth)
+        self.erase(parent, &claimed, fd, before, depth)
     }
 
     fn erase_child(&mut self, fd: &File, path: &Path, name: &Path, depth: u8) -> Result<()> {
@@ -1436,7 +1451,14 @@ impl Run<'_> {
         self.claim(fd, &path.join(name), &sub, &before, depth + 1, None)
     }
 
-    fn erase(&mut self, parent: &File, path: &Path, fd: &File, depth: u8) -> Result<()> {
+    fn erase(
+        &mut self,
+        parent: &File,
+        path: &Path,
+        fd: &File,
+        before: &Stat,
+        depth: u8,
+    ) -> Result<()> {
         check(depth < 96, CHANGED)?;
         self.verify(parent, path, fd)?;
         let st = fs::fstat(fd)?;
@@ -1454,6 +1476,10 @@ impl Run<'_> {
                 if settings::exists(fd, "modules")? {
                     self.erase_child(fd, path, Path::new("modules"), depth)?;
                     recovery::sync_dir(fd)?;
+                }
+                if self.forced {
+                    let head = child(fd, Path::new("HEAD"), OFlags::PATH)?;
+                    self.safe(&fs::fstat(&head)?)?;
                 }
                 recovery::no_repository(fd)?;
                 #[cfg(test)]
@@ -1482,6 +1508,9 @@ impl Run<'_> {
             let final_stat = fs::fstat(fd)?;
             check(
                 LinkState::from(&st) == LinkState::from(&final_stat)
+                    // The rename changes ctime but must leave mtime alone.
+                    && (final_stat.st_mtime, final_stat.st_mtime_nsec)
+                        == (before.st_mtime, before.st_mtime_nsec)
                     && final_stat.st_mtime < self.cutoff,
                 CHANGED,
             )?;
