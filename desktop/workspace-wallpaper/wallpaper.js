@@ -924,6 +924,7 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     let curKey = null;
     let closed = false;
     let iconsWidget = null; // set below; must stay ABOVE every content swap
+    let iconsTeardown = null;
     const paintBase = () => {
         base.css_classes = [theme === 'dark' ? 'wp-dark' : 'wp-light', ...(curContent ? [] : ['wp-none'])];
     };
@@ -960,7 +961,9 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     const desktop = resolveDesktop(wp);
     if (primary && desktop.icons) {
         try {
-            iconsWidget = attachDesktopIcons(overlay, { stacks: desktop.stacks });
+            const attached = attachDesktopIcons(overlay, { stacks: desktop.stacks });
+            iconsWidget = attached.widget;
+            iconsTeardown = attached.teardown;
         } catch (e) {
             logError(e, 'workspace-wallpaper: desktop icons failed to build (wallpaper continues)');
         }
@@ -979,6 +982,9 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     // or a removed slideshow keeps ticking on a dead stack.
     const teardown = () => {
         closed = true;
+        iconsTeardown?.();
+        iconsTeardown = null;
+        iconsWidget = null;
         if (curContent && curContent._slideTimer) GLib.source_remove(curContent._slideTimer);
         curContent = null;
         win.destroy();

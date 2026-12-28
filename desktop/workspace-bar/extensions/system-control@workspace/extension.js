@@ -25,7 +25,7 @@ import { debouncer, isClosedError, lineChild, spawnBounded, throttler } from '..
 import {
     DAEMON_MISSING, availablePowerProfiles, readPowerProfileProperty, setPowerProfile, watchPowerProfiles,
 } from '../../../workspace-settings/lib/power-profiles.js';
-import { currentAccentName, desktopAppIcon, onAccentChange } from '../../../workspace-theme/accent-icons.js';
+import { currentAccentName, desktopAppIconWith, onAccentChange } from '../../../workspace-theme/accent.js';
 import { captureIndicators } from '../../../workspace-theme/privacy.js';
 import { lockText, watchLock } from '../../../workspace-theme/agent-lock.js';
 import { switchStyle } from '../../../workspace-theme/style-switch.js';
@@ -2861,7 +2861,7 @@ export function buildMedia(ctx, life) {
                 shownAccent = accent;
                 const info = playerAppInfo(ctx, p, appInfoCache);
                 desktopName = clampText(info?.get_display_name());
-                appIcon = desktopAppIcon(info, accent);
+                appIcon = desktopAppIconWith(ctx.Gio, info, accent);
                 if (image.get_storage_type() !== Gtk.ImageType.PAINTABLE) showIcon();
             }
             const name = desktopName || p.identity || playerBusId(p);

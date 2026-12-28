@@ -18,7 +18,7 @@
 // Dash is Unity's size. See dashSize() in dash-model.js for the bounds.
 // `separator`: true draws a thin line between the button and the apps before it.
 
-import { desktopAppIcon } from '../../../workspace-theme/accent-icons.js';
+import { desktopAppIcon, onAccentChange } from '../../../workspace-theme/accent-icons.js';
 import { recentFiles as readRecentFiles } from '../../../workspace-theme/privacy.js';
 import {
     DASH, LENS_FILTERS, appPassesFilter, dashAttach, dashGap, dashHeaderHeight, dashSize, filePassesFilter,
@@ -365,11 +365,17 @@ export function enable(ctx) {
         child.update_property([Gtk.AccessibleProperty.LABEL], [label]);
         return child;
     };
+    let openAppIcons = [];
+    let stopAccent = null;
+    const applyAppIcon = (icon, info) => {
+        const gi = desktopAppIcon(info);
+        if (gi) icon.set_from_gicon(gi);
+        else icon.set_from_icon_name('application-x-executable');
+    };
     const appTile = (a) =>
         tile(a.name, (icon) => {
-            const gi = desktopAppIcon(a.info);
-            if (gi) icon.set_from_gicon(gi);
-            else icon.set_from_icon_name('application-x-executable');
+            applyAppIcon(icon, a.info);
+            openAppIcons.push({ icon, info: a.info });
         }, wrapTip(a.info.get_description() || a.name));
     const fileTip = (uri) => {
         const path = Gio.File.new_for_uri(uri).get_path();
@@ -554,6 +560,7 @@ export function enable(ctx) {
 
     const clearContent = () => {
         for (let c = content.get_first_child(); c; c = content.get_first_child()) content.remove(c);
+        openAppIcons = [];
         first = null;
     };
 
@@ -758,10 +765,18 @@ export function enable(ctx) {
 
     // ---- open and close -----------------------------------------------------------
     let closedAt = 0;
+    const dropAccentSub = () => {
+        if (stopAccent) {
+            stopAccent();
+            stopAccent = null;
+        }
+        openAppIcons = [];
+    };
     ctx.connect(pop, 'closed', () => {
         closedAt = GLib.get_monotonic_time();
         btn.remove_css_class('dash-open');
         thumbs.end();
+        dropAccentSub();
         // Drop the result widgets while closed; the next open builds fresh ones.
         clearContent();
         builtQuery = null;
@@ -789,9 +804,21 @@ export function enable(ctx) {
         rebuild();
         btn.add_css_class('dash-open');
         pop.popup();
+        if (!stopAccent) {
+            stopAccent = onAccentChange(() => {
+                const kept = [];
+                for (const entry of openAppIcons) {
+                    if (!entry.icon.get_parent()) continue;
+                    applyAppIcon(entry.icon, entry.info);
+                    kept.push(entry);
+                }
+                openAppIcons = kept;
+            });
+        }
         search.grab_focus();
     });
     ctx.onCleanup(() => {
+        dropAccentSub();
         // Popdown before unparenting: tearing a mapped popover out of the
         // widget tree is undefined behaviour in GTK4.
         pop.popdown();

@@ -11,7 +11,7 @@ import GObject from 'gi://GObject';
 import Pango from 'gi://Pango';
 
 import { page, group, row, dim, addRow, clearCard, setAppIcon } from '../lib/widgets.js';
-import { accentIconNames } from '../../workspace-theme/accent.js';
+import { ACCENT_ICONS_KEY, accentIconNames } from '../../workspace-theme/accent.js';
 import { currentAccentName, desktopAppIcon, onAccentChange } from '../../workspace-theme/accent-icons.js';
 import { matchesQuery, parseQuery } from '../../workspace-launcher/app-search.js';
 import { searchFieldsOfInfo } from '../../workspace-launcher/apps.js';
@@ -66,7 +66,7 @@ function listEntries() {
                     name: get('Name') || name.replace(/\.desktop$/, ''),
                     exec: get('Exec') || '',
                     icon: get('Icon') || null,
-                    accentIcons: getBool('X-Workspace-AccentIcons') === true,
+                    accentIcons: get(ACCENT_ICONS_KEY)?.trim() === 'true',
                     enabled: getBool('Hidden') !== true && getBool('X-GNOME-Autostart-enabled') !== false,
                 });
             } catch (e) {
@@ -145,16 +145,40 @@ function openAppPicker(parent, installedApps, existingFiles, onPick, onClose) {
 
     let closed = false;
     let list = null;
+    let factory = null;
+    let setupId = 0;
+    let bindId = 0;
+    let unbindId = 0;
     const detachList = () => {
+        if (factory) {
+            if (setupId) factory.disconnect(setupId);
+            if (bindId) factory.disconnect(bindId);
+            if (unbindId) factory.disconnect(unbindId);
+            setupId = 0;
+            bindId = 0;
+            unbindId = 0;
+            factory = null;
+        }
         if (!list) return;
         list.set_model(null);
         list.set_factory(null);
     };
     let searchChangedId = 0;
     let searchEntry = null;
+    const boundItems = new Set();
+    const stopAccent = onAccentChange(() => {
+        if (closed) return;
+        for (const listItem of boundItems) {
+            const h = listItem.get_child();
+            const item = listItem.get_item();
+            if (h?._icon && item) setAppIcon(h._icon, desktopAppIcon(item.app));
+        }
+    });
     const finish = () => {
         if (closed) return false;
         closed = true;
+        stopAccent();
+        boundItems.clear();
         // SearchEntry debounces search-changed by 150 ms; drop a pending one
         // so it cannot filter a closed picker.
         if (searchEntry && searchChangedId) searchEntry.disconnect(searchChangedId);
@@ -183,6 +207,9 @@ function openAppPicker(parent, installedApps, existingFiles, onPick, onClose) {
     win.connect('close-request', () => {
         if (finish()) detachList();
         return false;
+    });
+    win.connect('destroy', () => {
+        finish();
     });
 
     const v = new Gtk.Box({
@@ -217,8 +244,8 @@ function openAppPicker(parent, installedApps, existingFiles, onPick, onClose) {
     const filtered = new Gtk.FilterListModel({ model: store, filter });
     const selection = new Gtk.NoSelection({ model: filtered });
 
-    const factory = new Gtk.SignalListItemFactory();
-    factory.connect('setup', (_f, listItem) => {
+    factory = new Gtk.SignalListItemFactory();
+    setupId = factory.connect('setup', (_f, listItem) => {
         const h = new Gtk.Box({ spacing: 12, valign: Gtk.Align.CENTER });
         h.add_css_class('startup-picker-row');
         const icon = new Gtk.Image({ pixel_size: 28, valign: Gtk.Align.CENTER });
@@ -235,10 +262,11 @@ function openAppPicker(parent, installedApps, existingFiles, onPick, onClose) {
         h._tag = null;
         listItem.set_child(h);
     });
-    factory.connect('bind', (_f, listItem) => {
+    bindId = factory.connect('bind', (_f, listItem) => {
         const h = listItem.get_child();
         const item = listItem.get_item();
         if (!h || !item) return;
+        boundItems.add(listItem);
         setAppIcon(h._icon, desktopAppIcon(item.app));
         h._label.set_label(item.displayName);
         if (item.added) {
@@ -260,6 +288,9 @@ function openAppPicker(parent, installedApps, existingFiles, onPick, onClose) {
         }
         listItem.set_activatable(!item.added);
         listItem.set_selectable(false);
+    });
+    unbindId = factory.connect('unbind', (_f, listItem) => {
+        boundItems.delete(listItem);
     });
 
     list = new Gtk.ListView({

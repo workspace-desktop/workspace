@@ -291,9 +291,11 @@ fn icon_name(name: &str) -> Option<&str> {
     {
         return None;
     }
-    let base = [".png", ".svg", ".xpm"]
-        .iter()
-        .find_map(|ext| name.strip_suffix(ext))
+    let base = name
+        .rsplit_once('.')
+        .and_then(|(stem, ext)| {
+            matches!(ext.to_ascii_lowercase().as_str(), "png" | "svg" | "xpm").then_some(stem)
+        })
         .unwrap_or(name);
     (!base.is_empty()).then_some(base)
 }
@@ -3043,9 +3045,27 @@ mod tests {
             accent_icon_name("cockpit.svg", "purple"),
             Some("cockpit-purple".into())
         );
+        assert_eq!(
+            accent_icon_name("cockpit.SVG", "purple"),
+            Some("cockpit-purple".into())
+        );
+        assert_eq!(
+            accent_icon_name("cockpit.PNG", "green"),
+            Some("cockpit-green".into())
+        );
+        assert_eq!(
+            accent_icon_name("cockpit.XPM", "teal"),
+            Some("cockpit-teal".into())
+        );
+        assert_eq!(accent_icon_name("é.SVG", "orange"), Some("é-orange".into()));
         for bad in ["", ".", "..", "a/b", "/tmp/demo.png", "a\0b", "a\nb"] {
             assert_eq!(accent_icon_name(bad, "orange"), None, "{bad:?}");
         }
+        assert_eq!(accent_icon_name(&"é".repeat(125), "orange"), None);
+        assert_eq!(
+            accent_icon_name(&"é".repeat(124), "orange"),
+            Some(format!("{}-orange", "é".repeat(124)))
+        );
         assert_eq!(accent_icon_name(&"x".repeat(250), "orange"), None);
         assert_eq!(accent_icon_name("cockpit", "magenta"), None);
         assert_eq!(accent_icon_name("cockpit", ""), None);

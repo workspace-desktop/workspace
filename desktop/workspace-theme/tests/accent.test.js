@@ -4,8 +4,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
-    ACCENT_WIDGET_CSS, GNOME_ACCENTS, accentDefinitionsCss, accentForeground, accentIconNames, accentIsThemes,
-    nearestGnomeAccent, shellForTheme,
+    ACCENT_ICONS_KEY, ACCENT_WIDGET_CSS, GNOME_ACCENTS, accentDefinitionsCss, accentForeground, accentIconNames,
+    accentIsThemes, currentAccentName, desktopAppIconWith, nearestGnomeAccent, onAccentChange,
+    resetAccentIconStateForTest, setAccentHex, shellForTheme,
 } from '../accent.js';
 
 // The Settings swatches that are dark enough for white text.
@@ -97,16 +98,56 @@ for (const hex of [...accents.map(a => a.hex), '#000000', '#ffffff', '#767676', 
         ['cockpit-orange', 'cockpit', 'system-file-manager']);
     assert.deepEqual(accentIconNames(['cockpit.svg', 'system-file-manager'], 'purple'),
         ['cockpit-purple', 'cockpit.svg', 'system-file-manager']);
+    assert.deepEqual(accentIconNames(['cockpit.SVG', 'system-file-manager'], 'purple'),
+        ['cockpit-purple', 'cockpit.SVG', 'system-file-manager']);
+    assert.deepEqual(accentIconNames(['cockpit.PNG'], 'green'), ['cockpit-green', 'cockpit.PNG']);
+    assert.deepEqual(accentIconNames(['cockpit.XPM'], 'teal'), ['cockpit-teal', 'cockpit.XPM']);
     assert.deepEqual(accentIconNames(['cockpit', 'cockpit-purple', 'system-file-manager'], 'purple'),
         ['cockpit-purple', 'cockpit', 'system-file-manager']);
     assert.equal(nearestGnomeAccent('#ed5b00'), 'orange');
     assert.equal(nearestGnomeAccent('#808080'), 'slate');
     assert.ok(Object.hasOwn(GNOME_ACCENTS, 'orange'));
-    for (const badNames of [[], null, ['../cockpit'], ['a/b'], [''], ['.'], ['..'], ['a\nb'], ['a\0b'], ['x'.repeat(250)]]) {
+    const maxUtf8Base = 'é'.repeat(124);
+    assert.deepEqual(accentIconNames([maxUtf8Base], 'orange'), [`${maxUtf8Base}-orange`, maxUtf8Base]);
+    for (const badNames of [
+        [], null, ['../cockpit'], ['a/b'], [''], ['.'], ['..'], ['.hidden'], ['a..b'], ['a\nb'], ['a\0b'],
+        ['x'.repeat(250)], ['é'.repeat(125)],
+    ]) {
         assert.deepEqual(accentIconNames(badNames, 'orange'), badNames);
     }
     assert.deepEqual(accentIconNames(['cockpit'], 'not-an-accent'), ['cockpit']);
     assert.deepEqual(accentIconNames(['cockpit'], ''), ['cockpit']);
+
+    resetAccentIconStateForTest();
+    const seen = [];
+    const stop = onAccentChange((name) => seen.push(name));
+    setAccentHex('#3584e4');
+    assert.equal(currentAccentName(), 'blue');
+    assert.deepEqual(seen, [], 'initial setup does not notify listeners');
+    setAccentHex('#ed5b00');
+    assert.equal(currentAccentName(), 'orange');
+    assert.deepEqual(seen, ['orange']);
+    stop();
+    setAccentHex('#9141ac');
+    assert.deepEqual(seen, ['orange'], 'unsubscribed listener is not called');
+
+    class FakeThemedIcon {
+        constructor(names) { this.names = names; }
+        get_names() { return this.names; }
+        static new_from_names(names) { return new FakeThemedIcon(names); }
+    }
+    class FakeFileIcon {}
+    const FakeGio = { ThemedIcon: FakeThemedIcon, FileIcon: FakeFileIcon };
+    const themed = new FakeThemedIcon(['cockpit']);
+    const optedIn = {
+        get_icon: () => themed,
+        get_string: (k) => (k === ACCENT_ICONS_KEY ? 'true' : null),
+    };
+    assert.deepEqual(desktopAppIconWith(FakeGio, optedIn, 'orange').get_names(), ['cockpit-orange', 'cockpit']);
+    const fileIcon = new FakeFileIcon();
+    assert.equal(desktopAppIconWith(FakeGio, { ...optedIn, get_icon: () => fileIcon }, 'orange'), fileIcon);
+    assert.equal(desktopAppIconWith(FakeGio, { ...optedIn, get_string: () => '1' }, 'orange'), themed);
+    resetAccentIconStateForTest();
 }
 
 console.log('accent: all checks passed');

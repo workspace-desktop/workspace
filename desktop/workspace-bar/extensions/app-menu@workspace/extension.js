@@ -32,7 +32,7 @@ import { isClosedError } from '../../subprocess.js';
 //
 // Launching inherits the bar's environment, so apps open INSIDE the shell.
 
-import { desktopAppIcon } from '../../../workspace-theme/accent-icons.js';
+import { desktopAppIcon, onAccentChange } from '../../../workspace-theme/accent-icons.js';
 import { holdClicks } from '../../../workspace-theme/clicks.js';
 import { recentFiles as readRecentFiles } from '../../../workspace-theme/privacy.js';
 import { rankApps } from '../../../workspace-launcher/app-search.js';
@@ -294,11 +294,18 @@ export function enable(ctx) {
     const favoriteApps = () => favoriteIds()
         .map((id) => apps.find((a) => a.info.get_id() === id))
         .filter(Boolean);
-    const appIconOf = (a, size) => {
-        const icon = new Gtk.Image({ pixel_size: size });
-        const gicon = desktopAppIcon(a.info);
+    let openIcons = [];
+    let stopAccent = null;
+    const setAppImage = (icon, info) => {
+        const gicon = desktopAppIcon(info);
         if (gicon) icon.set_from_gicon(gicon);
         else icon.set_from_icon_name('application-x-executable');
+    };
+    const appIconOf = (a, size) => {
+        const icon = new Gtk.Image({ pixel_size: size });
+        setAppImage(icon, a.info);
+        if (openIcons.length > 256) openIcons = openIcons.filter(({ icon: img }) => !!img.get_parent());
+        openIcons.push({ icon, info: a.info });
         return icon;
     };
     // Cells rebuilt at every open connect with plain widget.connect, never
@@ -307,6 +314,7 @@ export function enable(ctx) {
     // plain handler goes with its widget, and launch() catches its own errors.
     const clear = (w) => {
         for (let c = w.get_first_child(); c; c = w.get_first_child()) w.remove(c);
+        openIcons = openIcons.filter(({ icon }) => !!icon.get_parent());
     };
 
     const logind = (action) => {
@@ -1150,6 +1158,28 @@ export function enable(ctx) {
 
     // The search field's popover (search: true), which shares the app inventory.
     let searchPop = null;
+    const syncAccentSub = () => {
+        const active = pop.get_visible() || !!searchPop?.get_visible();
+        if (active) {
+            if (!stopAccent) {
+                stopAccent = onAccentChange(() => {
+                    const kept = [];
+                    for (const entry of openIcons) {
+                        if (!entry.icon.get_parent()) continue;
+                        setAppImage(entry.icon, entry.info);
+                        kept.push(entry);
+                    }
+                    openIcons = kept;
+                });
+            }
+            return;
+        }
+        if (stopAccent) {
+            stopAccent();
+            stopAccent = null;
+        }
+        openIcons = [];
+    };
     const panel = { tiles: buildTiles, centered: buildCentered, columns: buildColumns, kickoff: buildKickoff }[style]();
     pop.set_child(panel.child);
     // The cells hold icon textures; dropping them while the menu is closed keeps
@@ -1159,6 +1189,7 @@ export function enable(ctx) {
         panel.onClosed();
         // The search popover shares the inventory; keep it while that one is open.
         if (!searchPop?.get_visible()) apps = [];
+        syncAccentSub();
     });
 
     // "centered": point the popover at the middle of the bar's screen instead of
@@ -1197,9 +1228,15 @@ export function enable(ctx) {
         if (style === 'centered') centerOnScreen();
         if (style === 'columns') sitOnBar();
         pop.popup();
+        syncAccentSub();
         panel.focus.grab_focus();
     });
     ctx.onCleanup(() => {
+        if (stopAccent) {
+            stopAccent();
+            stopAccent = null;
+        }
+        openIcons = [];
         // Popdown BEFORE unparenting: tearing a mapped popover out of the
         // widget tree mid-display is undefined-behavior territory in GTK4.
         pop.popdown();
@@ -1273,6 +1310,7 @@ export function enable(ctx) {
         ctx.connect(spop, 'closed', () => {
             clear(results);
             if (!pop.get_visible()) apps = [];
+            syncAccentSub();
         });
         ctx.connect(field, 'clicked', () => {
             if (spop.get_visible()) {
@@ -1284,6 +1322,7 @@ export function enable(ctx) {
             fill();
             spop.set_position(positionAway(Gtk, ctx.barEdge));
             spop.popup();
+            syncAccentSub();
             entry.grab_focus();
         });
         ctx.onCleanup(() => {

@@ -21,6 +21,11 @@ export const DEFAULT_ACCENT = '#3584e4';
 export const ACCENT_ICONS_KEY = 'X-Workspace-AccentIcons';
 
 const HEX = /^#[0-9a-fA-F]{6}$/;
+const UTF8 = new TextEncoder();
+
+let _accentName = null;
+let _configReader = null;
+const _listeners = new Set();
 
 /** `hex` trimmed and lowercased when it is #rrggbb, else null. */
 export function parseHex(hex) {
@@ -84,13 +89,89 @@ export function accentIconNames(names, accentName) {
     if (!Array.isArray(names) || names.length === 0) return names;
     if (typeof accentName !== 'string' || !Object.hasOwn(GNOME_ACCENTS, accentName)) return names;
     const base = names[0];
-    if (typeof base !== 'string' || !base || base === '.' || base === '..') return names;
+    if (typeof base !== 'string' || !base || base.startsWith('.') || base.includes('..')) return names;
     if (base.includes('/') || base.includes('\0') || base.includes('\n')) return names;
     const stripped = base.replace(/\.(png|svg|xpm)$/i, '');
-    if (!stripped || stripped === '.' || stripped === '..') return names;
-    if (stripped.length + 1 + accentName.length > 255) return names;
+    if (!stripped || stripped.startsWith('.') || stripped.includes('..')) return names;
     const variant = `${stripped}-${accentName}`;
+    if (UTF8.encode(variant).length > 255) return names;
     return [variant, ...names.filter((n) => n !== variant)];
+}
+
+/** Register a reader callback used by `currentAccentName()` before `setAccentHex()` runs. */
+export function registerAccentReader(fn) {
+    _configReader = typeof fn === 'function' ? fn : null;
+}
+
+/** The active GNOME accent name matching `shell.accent` (default `'blue'`). */
+export function currentAccentName() {
+    if (_accentName === null && _configReader) _accentName = _configReader();
+    return _accentName ?? nearestGnomeAccent(DEFAULT_ACCENT) ?? 'blue';
+}
+
+/**
+ * Record the current `shell.accent` hex color. Fires `onAccentChange` listeners
+ * only when the resolved GNOME accent name changes after initial setup.
+ */
+export function setAccentHex(hex) {
+    const next = nearestGnomeAccent(hex) ?? 'blue';
+    if (_accentName === null) {
+        _accentName = next;
+        return;
+    }
+    if (next === _accentName) return;
+    _accentName = next;
+    for (const cb of [..._listeners]) {
+        try {
+            cb(next);
+        } catch (e) {
+            if (typeof globalThis.logError === 'function') globalThis.logError(e, '[theme] accent icon listener failed');
+            else console.error('[theme] accent icon listener failed', e);
+        }
+    }
+}
+
+/** Subscribe to changes in the active GNOME accent name. Returns an unsubscribe function. */
+export function onAccentChange(cb) {
+    if (typeof cb !== 'function') return () => {};
+    _listeners.add(cb);
+    return () => {
+        _listeners.delete(cb);
+    };
+}
+
+/** Whether a DesktopAppInfo opts into accent-colored icons. */
+export function desktopWantsAccentIcons(info) {
+    try {
+        return typeof info?.get_string === 'function'
+            && info.get_string(ACCENT_ICONS_KEY)?.trim() === 'true';
+    } catch (e) {
+        return false;
+    }
+}
+
+/**
+ * Return a GIcon for `info` using the supplied `Gio` module, prepending
+ * `<Icon>-<accentName>` when the entry sets `X-Workspace-AccentIcons=true`
+ * and uses a themed icon.
+ */
+export function desktopAppIconWith(Gio, info, accentName = currentAccentName()) {
+    const icon = info?.get_icon?.() ?? null;
+    if (!icon || !Gio || !accentName || !Object.hasOwn(GNOME_ACCENTS, accentName)) return icon;
+    if (!desktopWantsAccentIcons(info)) return icon;
+    if (Gio.FileIcon && icon instanceof Gio.FileIcon) return icon;
+    if (Gio.ThemedIcon && icon instanceof Gio.ThemedIcon) {
+        const names = icon.get_names();
+        const next = accentIconNames(names, accentName);
+        return next === names ? icon : Gio.ThemedIcon.new_from_names(next);
+    }
+    return icon;
+}
+
+/** Reset cached accent state and listeners (for unit tests only). */
+export function resetAccentIconStateForTest() {
+    _accentName = null;
+    _listeners.clear();
 }
 
 /**
