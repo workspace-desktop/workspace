@@ -10,6 +10,8 @@ import {
     parseUnit,
     cpuPercent,
     sameProcess,
+    processKey,
+    summarizeRecentPeak,
     summarizeMemory,
     buildSharedRow,
     CLK_TCK,
@@ -20,6 +22,10 @@ const check = (name, ok) => { if (ok) print(`ok - ${name}`); else { failures++; 
 
 // Process classification
 check('workspace-core is Rust', classify(['/home/test-user/.local/lib/workspace/workspace-core', '--tty'], 'workspace-core')?.kind === 'rust');
+check('workspace-core agent worker is excluded from shell accounting',
+    classify(['/home/test-user/.local/lib/workspace/workspace-core', '--agent-worker', 'run-123'], 'workspace-core') === null);
+check('workspace-core agent worker with equals form is excluded',
+    classify(['/home/test-user/.local/lib/workspace/workspace-core', '--agent-worker=run-123'], 'workspace-core') === null);
 const bar = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/workspace-bar/bar.js'], 'gjs');
 check('the bar is JS, named by component dir', bar?.kind === 'js' && bar.name === 'workspace-bar' && bar.role === 'component');
 const grid = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/workspace-grid/grid.js', '--start-hidden'], 'gjs');
@@ -32,9 +38,36 @@ check('workspace-scratch is Rust scratch cleaner', classify(['/home/test-user/.l
 check('workspace-xsettings is Rust XSettings', classify(['/home/test-user/.local/lib/workspace/workspace-xsettings'], 'workspace-xsett')?.kind === 'rust');
 check('workspace-agent is Rust agent bridge', classify(['/usr/bin/workspace-agent', 'list'], 'workspace-agent')?.kind === 'rust');
 check('xwayland-satellite by truncated comm, in our unit', classify(['/usr/bin/xwayland-satellite', ':12'], 'xwayland-satell', { unit: 'workspace-xwayland.service' })?.kind === 'x11');
-check('xwayland-satellite as the Core child', classify(['/usr/bin/xwayland-satellite', ':12'], 'xwayland-satell', { parentComm: 'workspace-core' })?.kind === 'x11');
+check('xwayland-satellite as the Core child', classify(['/usr/bin/xwayland-satellite', ':12'], 'xwayland-satell', { parentComm: 'workspace-core', parentArgv: ['/usr/lib/workspace/workspace-core', '--tty'] })?.kind === 'x11');
+check('xwayland-satellite under an agent worker is excluded',
+    classify(['/usr/bin/xwayland-satellite', ':40', '-listenfd', '3', '-listenfd', '4'], 'xwayland-satell', {
+        parentComm: 'workspace-core',
+        parentArgv: ['/usr/lib/workspace/workspace-core', '--agent-worker', 'run-123'],
+        unit: 'workspace-compositor.service',
+    }) === null);
 check('a host desktop satellite is not ours', classify(['/usr/bin/xwayland-satellite', ':1'], 'xwayland-satell', { unit: 'app-foo.scope', parentComm: 'systemd' }) === null);
 check('Xwayland under our satellite', classify(['/usr/bin/Xwayland', ':12', '-rootless'], 'Xwayland', { parentComm: 'xwayland-satell' })?.kind === 'x11');
+check('Xwayland under desktop satellite with full ancestor context',
+    classify(['/usr/bin/Xwayland', ':12', '-rootless'], 'Xwayland', {
+        parentComm: 'xwayland-satell',
+        parentUnit: 'workspace-xwayland.service',
+        grandparentComm: 'systemd',
+        grandparentArgv: ['/usr/lib/systemd/systemd', '--user'],
+    })?.kind === 'x11');
+check('Xwayland under an agent worker satellite is excluded',
+    classify(['/usr/bin/Xwayland', ':40', '-rootless'], 'Xwayland', {
+        parentComm: 'xwayland-satell',
+        parentUnit: 'workspace-compositor.service',
+        grandparentComm: 'workspace-core',
+        grandparentArgv: ['/usr/lib/workspace/workspace-core', '--agent-worker', 'run-123'],
+    }) === null);
+check('Xwayland under an unrelated host satellite is excluded',
+    classify(['/usr/bin/Xwayland', ':1', '-rootless'], 'Xwayland', {
+        parentComm: 'xwayland-satell',
+        parentUnit: 'app-foo.scope',
+        grandparentComm: 'systemd',
+        grandparentArgv: ['/usr/lib/systemd/systemd', '--user'],
+    }) === null);
 check('a host GNOME Xwayland is not ours', classify(['/usr/bin/Xwayland', ':0'], 'Xwayland', { parentComm: 'gnome-shell' }) === null);
 check('a dev checkout path classifies too', classify(['gjs', '-m', '/home/x/Projects/Workspace/desktop/workspace-shot/shot.js'], 'gjs')?.name === 'workspace-shot');
 check('an unrelated gjs is not ours', classify(['gjs', '-m', '/usr/share/gnome-shell/foo.js'], 'gjs') === null);
@@ -116,6 +149,26 @@ check('cpu: zero elapsed time is 0', cpuPercent({ ticks: 100, at: 10.0 }, 150, 1
 check('same process while starttime matches', sameProcess({ starttime: 4242 }, { starttime: 4242 }) === true);
 check('recycled pid is different process', sameProcess({ starttime: 4242 }, { starttime: 9000 }) === false);
 check('no previous sample is not same process', sameProcess(undefined, { starttime: 1 }) === false);
+
+// Recent CPU peak vs exit age and recycled-PID identity
+{
+    const evs = [
+        { at: 10, pid: 500, starttime: 1111, name: 'workspace-scratch', kind: 'rust', cpu: 88 },
+        { at: 80, pid: 600, starttime: 2222, name: 'workspace-bar', kind: 'js', cpu: 12 },
+    ];
+    const exits = new Map([[processKey(500, 1111), 95]]);
+    // Peaked 90s ago, exited 5s ago; PID 500 was even recycled by another process (starttime 9999).
+    const seen = new Map([[500, 9999], [600, 2222]]);
+    const peak = summarizeRecentPeak(evs, seen, exits, 100);
+    check('recent peak preserves peak age separately from exit age and ignores recycled PID',
+        peak?.name === 'workspace-scratch' && peak.ageSecs === 90 && peak.exitAgeSecs === 5 && peak.alive === false);
+
+    // Same PID + same starttime still alive reports alive: true and exitAgeSecs: null.
+    const seenAlive = new Map([[500, 1111], [600, 2222]]);
+    const livePeak = summarizeRecentPeak(evs, seenAlive, exits, 100);
+    check('recent peak with matching PID and starttime is reported alive',
+        livePeak?.alive === true && livePeak.ageSecs === 90 && livePeak.exitAgeSecs === null);
+}
 
 if (failures) { print(`${failures} failure(s)`); System.exit(1); }
 print('all procs checks passed');

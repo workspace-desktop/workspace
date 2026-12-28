@@ -8,7 +8,8 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import { utf16ToCharMapper } from './state-data.js';
+import { utf16ToCharMapper, workspaceFileEntries, workspaceWatchList } from './state-data.js';
+import { watchPaths } from '../../../workspace-theme/config-path.js';
 
 const MAX_VIEW_BYTES = 512 * 1024;
 
@@ -30,19 +31,9 @@ const JSON_LIGHT = {
     error: '#b3261e',
 };
 
-/** Curated list of Workspace config and state files. */
+/** Curated list of Workspace config and state files, honoring WORKSPACE_* overrides. */
 export function configEntries() {
-    const cfg = GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace']);
-    const state = GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace']);
-    return [
-        { id: 'config', name: 'config.json', group: 'Config', kind: 'json', path: GLib.build_filenamev([cfg, 'config.json']), desc: 'Shell, bars, input, appearance' },
-        { id: 'displays', name: 'displays.json', group: 'Config', kind: 'json', path: GLib.build_filenamev([cfg, 'displays.json']), desc: 'Monitor layout, scale, primary' },
-        { id: 'workspaces', name: 'workspaces.json', group: 'Config', kind: 'json', path: GLib.build_filenamev([cfg, 'workspaces.json']), desc: 'Workspace policy and layouts' },
-        { id: 'scratch', name: 'scratch.json', group: 'Config', kind: 'json', path: GLib.build_filenamev([cfg, 'scratch.json']), desc: 'Scratch cleanup folders and timers' },
-        { id: 'theme', name: 'theme.css', group: 'Config', kind: 'css', path: GLib.build_filenamev([cfg, 'theme.css']), desc: 'Active user CSS theme' },
-        { id: 'bar-faults', name: 'bar/faults.json', group: 'State', kind: 'json', path: GLib.build_filenamev([state, 'bar', 'faults.json']), desc: 'Bar extension strikes and quarantines' },
-        { id: 'grid-layout', name: 'grid/layout.json', group: 'State', kind: 'json', path: GLib.build_filenamev([state, 'grid', 'layout.json']), desc: 'App grid sort, order, folders' },
-    ];
+    return workspaceFileEntries();
 }
 
 function fmtSize(bytes) {
@@ -76,7 +67,7 @@ export const ConfigView = GObject.registerClass(
             this.toCharOffset = (i) => i;
             this.searchQuery = '';
             this.lightText = null;
-            this.monitors = [];
+            this.pathWatcher = null;
 
             // Sidebar list of files
             const sidebarBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6, width_request: 230 });
@@ -199,15 +190,23 @@ export const ConfigView = GObject.registerClass(
             }
         }
 
-        _watchDirs() {
-            const dirs = new Set(this.entries.map((e) => GLib.path_get_dirname(e.path)));
-            for (const d of dirs) {
-                try {
-                    const mon = Gio.File.new_for_path(d).monitor_directory(Gio.FileMonitorFlags.NONE, null);
-                    mon.connect('changed', () => this.scheduleReload());
-                    this.monitors.push(mon);
-                } catch (e) { /* folder may not exist yet */ }
+        _syncEntryPaths() {
+            const latest = new Map(configEntries().map((e) => [e.id, e.path]));
+            for (const entry of this.entries) {
+                const next = latest.get(entry.id);
+                if (next) entry.path = next;
             }
+        }
+
+        _watchDirs() {
+            this.pathWatcher = watchPaths(
+                () => {
+                    this._syncEntryPaths();
+                    return workspaceWatchList(this.entries);
+                },
+                () => this.scheduleReload(),
+                { delayMs: 250 }
+            );
         }
 
         scheduleReload() {
@@ -234,6 +233,7 @@ export const ConfigView = GObject.registerClass(
         }
 
         refreshSidebarMeta() {
+            this._syncEntryPaths();
             for (const entry of this.entries) {
                 const slot = this.rowWidgets.get(entry.id);
                 if (!slot) continue;
@@ -247,6 +247,7 @@ export const ConfigView = GObject.registerClass(
         }
 
         loadActive() {
+            this._syncEntryPaths();
             const entry = this.activeEntry;
             if (!entry) return;
             this.recolour();
@@ -397,6 +398,7 @@ export const ConfigView = GObject.registerClass(
         }
 
         openExternal() {
+            this._syncEntryPaths();
             if (!this.activeEntry) return;
             try {
                 const uri = Gio.File.new_for_path(this.activeEntry.path).get_uri();
@@ -412,9 +414,7 @@ export const ConfigView = GObject.registerClass(
                 GLib.source_remove(this.reloadTimer);
                 this.reloadTimer = 0;
             }
-            for (const m of this.monitors) {
-                try { m.cancel(); } catch (e) { /* already cancelled */ }
-            }
-            this.monitors = [];
+            try { this.pathWatcher?.cancel(); } catch (e) { /* already cancelled */ }
+            this.pathWatcher = null;
         }
     });

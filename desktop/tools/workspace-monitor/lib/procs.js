@@ -68,6 +68,9 @@ export function expectedUsage(name) {
     return EXPECTED_BY_NAME.get(name) ?? { level: 'low', warnCpu: 25 };
 }
 
+const isAgentWorkerArgv = (args) => Array.isArray(args)
+    && args.some((a) => a === '--agent-worker' || a.startsWith('--agent-worker='));
+
 /**
  * Classify a process from its argv and comm. Returns null when it is not part of
  * the shell.
@@ -89,14 +92,29 @@ export function classify(argv, comm, ctx = {}) {
         }
     }
     if (native) {
-        // Count the X11 bridge only when it belongs to our session.
+        // Hidden agent workspaces run separate `workspace-core --agent-worker`
+        // processes and are excluded from desktop shell RAM/CPU accounting.
+        if (native.name === 'workspace-core' && isAgentWorkerArgv(argv)) {
+            return null;
+        }
+        // Count the X11 bridge only when it belongs to our desktop session
+        // (never host desktops or dedicated agent-worker bridges).
         if (native.kind === 'x11') {
             const parent = ctx.parentComm ?? '';
             const unit = ctx.unit ?? '';
-            const ours = native.name === 'Xwayland'
-                ? parent.startsWith('xwayland-satell')
-                : unit === 'workspace-xwayland.service' || parent === 'workspace-core';
-            if (!ours) return null;
+            if (native.name === 'Xwayland') {
+                if (!parent.startsWith('xwayland-satell')) return null;
+                if (isAgentWorkerArgv(ctx.grandparentArgv)) return null;
+                if (ctx.parentUnit !== undefined || ctx.grandparentComm !== undefined) {
+                    const parentOurs = ctx.parentUnit === 'workspace-xwayland.service'
+                        || ctx.grandparentComm === 'workspace-core';
+                    if (!parentOurs) return null;
+                }
+            } else {
+                if (isAgentWorkerArgv(ctx.parentArgv)) return null;
+                const ours = unit === 'workspace-xwayland.service' || parent === 'workspace-core';
+                if (!ours) return null;
+            }
         }
         return native;
     }
@@ -199,6 +217,13 @@ function readText(path) {
     }
 }
 
+function readArgv(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return [];
+    const raw = readText(`/proc/${pid}/cmdline`);
+    if (!raw) return [];
+    return raw.split('\0').filter((a, i, arr) => !(i === arr.length - 1 && a === ''));
+}
+
 /** Enumerate shell processes right now: [{pid, ...classify, comm, argv, unit, stat}]. */
 export function scanShellProcesses() {
     const out = [];
@@ -226,7 +251,25 @@ export function scanShellProcesses() {
             if (!stat) continue;
             const parentComm = (readText(`/proc/${stat.ppid}/comm`) ?? '').trim();
             const unit = parseUnit(readText(`/proc/${pid}/cgroup`) ?? '');
-            const info = classify(argv, comm, { parentComm, unit });
+            const ctx = { parentComm, unit };
+            const isX11Candidate = base === 'xwayland-satellite' || base === 'Xwayland'
+                || comm.startsWith('xwayland-satell') || comm === 'Xwayland';
+            if (isX11Candidate) {
+                ctx.parentArgv = readArgv(stat.ppid);
+                if (base === 'Xwayland' || comm === 'Xwayland') {
+                    const parentStatText = readText(`/proc/${stat.ppid}/stat`);
+                    const parentStat = parentStatText ? parseStat(parentStatText) : null;
+                    ctx.parentUnit = parseUnit(readText(`/proc/${stat.ppid}/cgroup`) ?? '');
+                    if (parentStat && parentStat.ppid > 0) {
+                        ctx.grandparentComm = (readText(`/proc/${parentStat.ppid}/comm`) ?? '').trim();
+                        ctx.grandparentArgv = readArgv(parentStat.ppid);
+                    } else {
+                        ctx.grandparentComm = '';
+                        ctx.grandparentArgv = [];
+                    }
+                }
+            }
+            const info = classify(argv, comm, ctx);
             if (!info) continue;
             out.push({ pid, comm, argv, unit, stat, ...info });
         }
@@ -380,6 +423,32 @@ export function buildSharedRow(procs, summary) {
     };
 }
 
+/** Stable process identity key so recycled PIDs never alias exited processes. */
+export function processKey(pid, starttime) {
+    return `${pid}:${starttime}`;
+}
+
+/**
+ * Pick the highest CPU event in the window and compute peak age separately
+ * from exit age, verifying liveness by both PID and starttime.
+ */
+export function summarizeRecentPeak(cpuEvents, seenStarttimes, exitTimes, now) {
+    let recentPeak = null;
+    for (const ev of cpuEvents) {
+        if (!recentPeak || ev.cpu > recentPeak.cpu) recentPeak = ev;
+    }
+    if (!recentPeak) return null;
+    const alive = seenStarttimes.get(recentPeak.pid) === recentPeak.starttime;
+    const exitedAt = alive ? null : (exitTimes.get(processKey(recentPeak.pid, recentPeak.starttime)) ?? null);
+    return {
+        ...recentPeak,
+        ageSecs: Math.max(0, Math.round(now - recentPeak.at)),
+        alive,
+        exitedAt,
+        exitAgeSecs: exitedAt !== null ? Math.max(0, Math.round(now - exitedAt)) : null,
+    };
+}
+
 /**
  * Sampler: call `tick()` once per interval. Keeps per-pid CPU deltas, bounded
  * per-pid history, and recent CPU spikes (including short-lived exited processes).
@@ -392,11 +461,27 @@ export class Sampler {
         this.lastRollup = new Map(); // pid -> {rollup, rssKb, tick}
         this.lastStale = new Map(); // pid -> bool
         this.sharedSeries = []; // totalSharedKb history aligned with tickCount
-        this.recentExits = []; // [{pid, name, kind, peakCpu, peakPssKb, exitedAt}]
-        this.cpuEvents = []; // [{at, pid, name, kind, cpu}] for 2-minute peak attribution
+        this.recentExits = []; // [{pid, starttime, name, kind, peakCpu, peakPssKb, exitedAt}]
+        this.exitTimes = new Map(); // `${pid}:${starttime}` -> exitedAt
+        this.cpuEvents = []; // [{at, pid, starttime, name, kind, cpu}] for 2-minute peak attribution
         this.bootSecs = bootTimeSecs();
         this.tickCount = 0;
         this.rrCursor = 0;
+    }
+
+    _recordExit(pid, info, now) {
+        this.exitTimes.set(processKey(pid, info.starttime), now);
+        if (info.peakCpu >= 5.0 || info.peakPssKb >= 2048) {
+            this.recentExits.unshift({
+                pid,
+                starttime: info.starttime,
+                name: info.name,
+                kind: info.kind,
+                peakCpu: info.peakCpu,
+                peakPssKb: info.peakPssKb,
+                exitedAt: now,
+            });
+        }
     }
 
     /** @returns {{procs: object[], totals: object, summary: object, sharedRow: object, recentPeak: object|null, recentExits: object[]}} */
@@ -404,7 +489,7 @@ export class Sampler {
         this.tickCount += 1;
         const now = GLib.get_monotonic_time() / 1e6;
         const procs = [];
-        const seen = new Set();
+        const seenStarttimes = new Map();
         const scanned = scanShellProcesses();
         // Refresh at most 2 steady processes per tick in round-robin order so
         // smaps_rollup never stalls the GTK main loop for 25+ ms at once.
@@ -423,6 +508,7 @@ export class Sampler {
             const ticks = stat.utime + stat.stime;
             let prev = this.prev.get(p.pid);
             if (prev && !sameProcess(prev, stat)) {
+                this._recordExit(p.pid, prev, now);
                 this.forget(p.pid);
                 prev = undefined;
             }
@@ -456,7 +542,7 @@ export class Sampler {
             });
 
             if (cpu >= 1.0) {
-                this.cpuEvents.push({ at: now, pid: p.pid, name: p.name, kind: p.kind, cpu });
+                this.cpuEvents.push({ at: now, pid: p.pid, starttime: stat.starttime, name: p.name, kind: p.kind, cpu });
             }
 
             const stale = this.tickCount % 5 === 1
@@ -480,7 +566,7 @@ export class Sampler {
                 s.rss.shift();
             }
 
-            seen.add(p.pid);
+            seenStarttimes.set(p.pid, stat.starttime);
             const exp = expectedUsage(p.name);
             procs.push({
                 ...p,
@@ -506,23 +592,17 @@ export class Sampler {
 
         // Record notable exited processes before forgetting them so spikes remain explainable.
         for (const [pid, info] of [...this.prev.entries()]) {
-            if (!seen.has(pid)) {
-                if (info.peakCpu >= 5.0 || info.peakPssKb >= 2048) {
-                    this.recentExits.unshift({
-                        pid,
-                        name: info.name,
-                        kind: info.kind,
-                        peakCpu: info.peakCpu,
-                        peakPssKb: info.peakPssKb,
-                        exitedAt: now,
-                    });
-                }
+            if (!seenStarttimes.has(pid)) {
+                this._recordExit(pid, info, now);
                 this.forget(pid);
             }
         }
         const windowCutoff = now - this.history;
         this.recentExits = this.recentExits.filter((e) => e.exitedAt >= windowCutoff).slice(0, 6);
         this.cpuEvents = this.cpuEvents.filter((e) => e.at >= windowCutoff);
+        for (const [k, t] of this.exitTimes.entries()) {
+            if (t < windowCutoff) this.exitTimes.delete(k);
+        }
 
         const summary = summarizeMemory(procs);
         this.sharedSeries.push(summary.totalSharedKb);
@@ -531,17 +611,7 @@ export class Sampler {
         procs.sort((a, b) => b.cpu - a.cpu || (b.privateKb ?? b.rssKb) - (a.privateKb ?? a.rssKb) || a.name.localeCompare(b.name));
         const sharedRow = buildSharedRow(procs, summary);
 
-        let recentPeak = null;
-        for (const ev of this.cpuEvents) {
-            if (!recentPeak || ev.cpu > recentPeak.cpu) recentPeak = ev;
-        }
-        if (recentPeak) {
-            recentPeak = {
-                ...recentPeak,
-                ageSecs: Math.max(0, Math.round(now - recentPeak.at)),
-                alive: seen.has(recentPeak.pid),
-            };
-        }
+        const recentPeak = summarizeRecentPeak(this.cpuEvents, seenStarttimes, this.exitTimes, now);
 
         const recentExits = this.recentExits.map((e) => ({
             ...e,

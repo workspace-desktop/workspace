@@ -6,11 +6,17 @@ import {
     buildBarFallback,
     buildComponentInventory,
     buildGridFallback,
+    createRefreshCoalescer,
     overviewStageName,
     parseAgentListText,
+    parseBarInspectReply,
+    parseGridInspectReply,
     readDesktopWidgets,
+    summarizeAgentWorkspaces,
     utf16ToCharMapper,
+    workspaceFileEntries,
 } from '../lib/state-data.js';
+import { watchPaths } from '../../../workspace-theme/config-path.js';
 
 let failures = 0;
 const check = (name, ok) => { if (ok) print(`ok - ${name}`); else { failures++; print(`FAIL - ${name}`); } };
@@ -122,6 +128,151 @@ check('agent list empty text returns []', parseAgentListText('').length === 0);
 
 // Overview stages
 check('overview stages map cleanly', overviewStageName(0) === 'Hidden' && overviewStageName(1) === 'Window Picker' && overviewStageName(2) === 'App Grid');
+
+// Inspector error payloads are rejected instead of treated as live snapshots
+{
+    let barRejected = false;
+    try {
+        parseBarInspectReply(JSON.stringify({ version: 1, error: 'inspect failed', barCount: 0, bars: [], quarantined: [] }));
+    } catch (e) {
+        barRejected = e.message.includes('inspect failed');
+    }
+    check('Bar1.Inspect error payload is rejected before source=live', barRejected);
+
+    const barLive = parseBarInspectReply(JSON.stringify({ version: 1, barCount: 1, bars: [{ id: 'top' }], quarantined: [] }));
+    check('valid Bar1.Inspect reply is accepted as live', barLive.source === 'live' && barLive.barCount === 1);
+
+    let gridRejected = false;
+    try {
+        parseGridInspectReply(JSON.stringify({ version: 1, loaded: true, error: 'inspect failed' }));
+    } catch (e) {
+        gridRejected = e.message.includes('inspect failed');
+    }
+    check('Grid1.Inspect error payload is rejected before source=live', gridRejected);
+
+    const gridLive = parseGridInspectReply(JSON.stringify({ version: 1, loaded: true, phase: 'visible' }));
+    check('valid Grid1.Inspect reply is accepted as live', gridLive.source === 'live' && gridLive.phase === 'visible');
+}
+
+// Agent workspaces preserve unavailable run list when only lock-state succeeds
+{
+    const unavailable = summarizeAgentWorkspaces({ runs: null, lockState: { locked: true }, listError: 'timeout' });
+    check('agent summary keeps unavailable list distinct from zero runs when locked',
+        unavailable.hasRuns === false && unavailable.locked === true
+        && unavailable.badgeText === 'Locked · list unavailable'
+        && unavailable.emptyText.includes('timeout'));
+
+    const empty = summarizeAgentWorkspaces({ runs: [], lockState: { locked: false }, listError: null });
+    check('agent summary shows 0 live runs only when list actually succeeded',
+        empty.hasRuns === true && empty.badgeText === '0 live runs');
+}
+
+// Environment overrides for config/state file paths
+{
+    const env = {
+        WORKSPACE_CONFIG: '/custom/cfg.json',
+        WORKSPACE_THEME: '/custom/my.css',
+        WORKSPACE_DISPLAYS: '/custom/disp.json',
+        WORKSPACE_WORKSPACES: '/custom/ws.json',
+    };
+    const entries = workspaceFileEntries({
+        getenv: (k) => env[k] ?? null,
+        configDir: '/xdg/cfg/workspace',
+        stateDir: '/xdg/state/workspace',
+        resolveConfig: () => env.WORKSPACE_CONFIG,
+        fallbackConfig: () => env.WORKSPACE_CONFIG,
+    });
+    const byId = Object.fromEntries(entries.map((e) => [e.id, e.path]));
+    check('workspaceFileEntries honors WORKSPACE_CONFIG/THEME/DISPLAYS/WORKSPACES overrides',
+        byId.config === '/custom/cfg.json'
+        && byId.theme === '/custom/my.css'
+        && byId.displays === '/custom/disp.json'
+        && byId.workspaces === '/custom/ws.json'
+        && byId['bar-faults'] === '/xdg/state/workspace/bar/faults.json');
+}
+
+// Refresh coalescer: never starves under burst triggers while slow refresh is in flight
+{
+    let starts = 0;
+    let applied = 0;
+    let followUps = 0;
+    let resolveSlow = null;
+    const coalescer = createRefreshCoalescer(
+        (isCurrent) => new Promise((resolve) => {
+            starts += 1;
+            resolveSlow = () => {
+                if (isCurrent()) applied += 1;
+                resolve();
+            };
+        }),
+        () => { followUps += 1; }
+    );
+    coalescer.trigger();
+    coalescer.trigger();
+    coalescer.trigger();
+    check('refresh coalescer keeps one run in flight and queues follow-up on burst',
+        starts === 1 && coalescer.isInFlight() && coalescer.hasQueued());
+    resolveSlow();
+    const spin = (ms) => {
+        const end = Date.now() + ms;
+        while (Date.now() < end) GLib.MainContext.default().iteration(false);
+    };
+    spin(20);
+    check('in-flight refresh completes and schedules exactly one coalesced follow-up',
+        applied === 1 && followUps === 1 && !coalescer.isInFlight() && !coalescer.hasQueued());
+
+    // Cancel discards stale hidden run and lets immediate reactivation start cleanly
+    coalescer.trigger();
+    const staleResolve = resolveSlow;
+    coalescer.cancel();
+    coalescer.trigger();
+    const freshResolve = resolveSlow;
+    staleResolve();
+    freshResolve();
+    spin(20);
+    check('cancelled in-flight refresh is discarded while reactivated refresh applies',
+        starts === 3 && applied === 2 && followUps === 1);
+}
+
+// watchPaths catches edits to symlink targets outside the config directory
+{
+    const symRoot = GLib.dir_make_tmp('ws-mon-watch-XXXXXX');
+    let watcher = null;
+    try {
+        const cfgDir = GLib.build_filenamev([symRoot, 'cfg']);
+        const targetDir = GLib.build_filenamev([symRoot, 'dotfiles']);
+        GLib.mkdir_with_parents(cfgDir, 0o700);
+        GLib.mkdir_with_parents(targetDir, 0o700);
+        const realFile = GLib.build_filenamev([targetDir, 'config.json']);
+        const linkFile = GLib.build_filenamev([cfgDir, 'config.json']);
+        GLib.file_set_contents(realFile, '{"a":1}\n');
+        Gio.File.new_for_path(linkFile).make_symbolic_link(realFile, null);
+        let hits = 0;
+        watcher = watchPaths(() => [linkFile], () => { hits += 1; }, { delayMs: 40 });
+        GLib.file_set_contents(realFile, '{"a":2}\n');
+        const deadline = Date.now() + 1000;
+        while (hits === 0 && Date.now() < deadline) {
+            GLib.MainContext.default().iteration(false);
+            GLib.usleep(10000);
+        }
+        check('watchPaths triggers reload when a symlinked config target changes', hits >= 1);
+    } finally {
+        try { watcher?.cancel(); } catch (_) { /* ignore */ }
+        const rmSym = (path) => {
+            const f = Gio.File.new_for_path(path);
+            const info = f.query_info('standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+            if (info.get_file_type() === Gio.FileType.DIRECTORY) {
+                const en = f.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+                for (let child = en.next_file(null); child; child = en.next_file(null)) {
+                    rmSym(GLib.build_filenamev([path, child.get_name()]));
+                }
+                en.close(null);
+            }
+            f.delete(null);
+        };
+        try { rmSym(symRoot); } catch (_) { /* best effort */ }
+    }
+}
 
 // Desktop widgets reader using real workspace-widgets placement schema (column, row, columns, rows)
 const tmpRoot = GLib.dir_make_tmp('ws-mon-widgets-XXXXXX');

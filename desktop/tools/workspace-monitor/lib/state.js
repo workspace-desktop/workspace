@@ -14,11 +14,16 @@ import {
     buildBarFallback,
     buildComponentInventory,
     buildGridFallback,
+    createRefreshCoalescer,
     overviewStageName,
     parseAgentListText,
+    parseBarInspectReply,
+    parseGridInspectReply,
     readDesktopWidgets,
     readJsonSafe,
+    summarizeAgentWorkspaces,
 } from './state-data.js';
+import { configCandidates, resolveConfigPath, userConfigPath, watchPaths } from '../../../workspace-theme/config-path.js';
 
 const CORE_BUS = 'org.workspacedesktop.Core';
 const BAR_BUS = 'org.workspacedesktop.Bar';
@@ -134,24 +139,25 @@ export async function readBusNames() {
 export async function readBarInspect() {
     const v = await callBus(BAR_BUS, '/org/workspacedesktop/Bar', 'org.workspacedesktop.Bar1', 'Inspect', null);
     const [json] = v.deep_unpack();
-    return { ...JSON.parse(json), source: 'live' };
+    return parseBarInspectReply(json);
 }
 
 export async function readGridInspect() {
     const v = await callBus(GRID_BUS, '/org/workspacedesktop/Grid', 'org.workspacedesktop.Grid1', 'Inspect', null);
     const [json] = v.deep_unpack();
-    return { ...JSON.parse(json), source: 'live' };
+    return parseGridInspectReply(json);
 }
 
 export async function readAgentWorkspaces() {
     const [listRes, lockRes] = await Promise.allSettled([callAgentFd('list'), callAgentFd('lock-state')]);
     const runs = listRes.status === 'fulfilled' ? parseAgentListText(listRes.value) : null;
+    const listError = listRes.status === 'rejected' ? (listRes.reason?.message ?? String(listRes.reason)) : null;
     let lockState = null;
     if (lockRes.status === 'fulfilled' && lockRes.value) {
         try { lockState = JSON.parse(lockRes.value); } catch (e) { lockState = null; }
     }
     if (runs === null && lockState === null) throw new Error('AgentWorkspaces1 unavailable');
-    return { runs: runs ?? [], lockState };
+    return { runs, listError, lockState };
 }
 
 function pill(text, tone = 'muted', tooltip = null) {
@@ -263,7 +269,11 @@ export const StateView = GObject.registerClass(
             this._compRowCells = new Map();
             this.pollTimer = 0;
             this.openExpanders = new Set();
-            this.monitors = [];
+            this.pathWatcher = null;
+            this.refresher = createRefreshCoalescer(
+                (isCurrent) => this._runRefresh(isCurrent),
+                () => this.scheduleRefresh()
+            );
 
             const bar = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 6 });
             bar.add_css_class('monitor-toolbar');
@@ -321,12 +331,16 @@ export const StateView = GObject.registerClass(
                 ));
             }
 
-            try {
-                const cfgDir = GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace']);
-                const mon = Gio.File.new_for_path(cfgDir).monitor_directory(Gio.FileMonitorFlags.NONE, null);
-                mon.connect('changed', () => this.scheduleRefresh());
-                this.monitors.push(mon);
-            } catch (e) { /* directory may not exist yet */ }
+            const stateRoot = GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace']);
+            this.pathWatcher = watchPaths(
+                () => [
+                    ...configCandidates(),
+                    GLib.build_filenamev([stateRoot, 'bar', 'faults.json']),
+                    GLib.build_filenamev([stateRoot, 'grid', 'layout.json']),
+                ],
+                () => this.scheduleRefresh(),
+                { delayMs: 250 }
+            );
         }
 
         /** Only perform D-Bus queries and widget rebuilds while the State page is visible. */
@@ -345,8 +359,8 @@ export const StateView = GObject.registerClass(
                     });
                 }
             } else {
-                // Cancel any in-flight async refresh so hidden pages never rebuild widgets.
-                this.gen = (this.gen ?? 0) + 1;
+                // Invalidate any in-flight async refresh so hidden pages never rebuild widgets.
+                this.refresher.cancel();
                 this.dirty = true;
                 if (this.pendingRefresh) {
                     GLib.source_remove(this.pendingRefresh);
@@ -446,10 +460,14 @@ export const StateView = GObject.registerClass(
             this.componentsSlot.append(card);
         }
 
-        async refresh() {
+        refresh() {
             if (this.torn || !this.active) return;
+            return this.refresher.trigger();
+        }
+
+        async _runRefresh(isCurrent) {
+            if (this.torn || !this.active || !isCurrent()) return;
             this.dirty = false;
-            const gen = (this.gen = (this.gen ?? 0) + 1);
             const attempt = (p) => p.then((v) => ({ ok: true, v }), (e) => ({ ok: false, message: e?.message ?? String(e) }));
 
             const [busRes, coreRes, diagRes, ovRes, barRes, gridRes, agentRes, wsRes, winsRes, outRes] = await Promise.all([
@@ -464,13 +482,13 @@ export const StateView = GObject.registerClass(
                 attempt(readWindows()),
                 attempt(readOutputs()),
             ]);
-            if (gen !== this.gen || this.torn || !this.active) return;
+            if (!isCurrent() || this.torn || !this.active) return;
 
             this.lastBusNames = busRes.ok ? busRes.v : [];
             const busSet = new Set(this.lastBusNames);
             const procs = this.latestSample?.procs ?? [];
 
-            const cfgPath = GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace', 'config.json']);
+            const cfgPath = resolveConfigPath() ?? userConfigPath();
             const faultsPath = GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace', 'bar', 'faults.json']);
             const gridLayoutPath = GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace', 'grid', 'layout.json']);
 
@@ -548,7 +566,8 @@ export const StateView = GObject.registerClass(
                 flow.append(kvChip('Frame avg / max', `${avgMs.toFixed(2)} ms / ${maxMs.toFixed(2)} ms`, maxMs > 16 ? 'warn' : 'ok'));
                 flow.append(kvChip('Frames / skips', `${d.frames_total ?? 0} / ${d.damage_skips ?? 0} skipped`));
                 const blurVram = Number.isFinite(d.blur_kib) ? fmtMb(d.blur_kib) : '-';
-                flow.append(kvChip('Backdrop blur', `${c?.BlurActive ? 'Active' : 'Off'} · ${d.backdrop_blurs ?? 0} regions · ${blurVram}`));
+                const blurOps = d.backdrop_blurs ?? 0;
+                flow.append(kvChip('Backdrop blur', `${c?.BlurActive ? 'Active' : 'Off'} · ${blurOps} total blur ${blurOps === 1 ? 'op' : 'ops'} · ${blurVram}`));
             } else {
                 flow.append(kvChip('Diagnostics1', diagRes.message, 'warn'));
             }
@@ -750,15 +769,12 @@ export const StateView = GObject.registerClass(
                 card.append(new Gtk.Label({ label: agentRes.message, xalign: 0, css_classes: ['dim-label'] }));
                 return card;
             }
-            const { runs, lockState } = agentRes.v;
-            const locked = Boolean(lockState?.locked);
-            const badgeText = locked
-                ? `Locked · ${runs.length} run${runs.length === 1 ? '' : 's'}`
-                : `${runs.length} live run${runs.length === 1 ? '' : 's'}`;
-            const card = makeCard('Agent workspaces (excluded from shell RAM/CPU)', pill(badgeText, locked ? 'warn' : (runs.length > 0 ? 'info' : 'muted')));
+            const { runs } = agentRes.v;
+            const info = summarizeAgentWorkspaces(agentRes.v);
+            const card = makeCard('Agent workspaces (excluded from shell RAM/CPU)', pill(info.badgeText, info.tone));
 
-            if (!runs.length) {
-                card.append(new Gtk.Label({ label: 'No active hidden agent screens.', xalign: 0, css_classes: ['dim-label'] }));
+            if (!info.hasRuns || !runs.length) {
+                card.append(new Gtk.Label({ label: info.emptyText, xalign: 0, css_classes: ['dim-label'] }));
             } else {
                 const rows = runs.map((r) => [
                     r.id.length > 12 ? `${r.id.slice(0, 12)}...` : r.id,
@@ -841,7 +857,7 @@ export const StateView = GObject.registerClass(
         teardown() {
             this.torn = true;
             this.active = false;
-            this.gen = (this.gen ?? 0) + 1;
+            this.refresher.cancel();
             if (this.pendingRefresh) {
                 GLib.source_remove(this.pendingRefresh);
                 this.pendingRefresh = 0;
@@ -852,9 +868,7 @@ export const StateView = GObject.registerClass(
             }
             for (const id of this.subs) Gio.DBus.session.signal_unsubscribe(id);
             this.subs = [];
-            for (const m of this.monitors) {
-                try { m.cancel(); } catch (e) { /* already cancelled */ }
-            }
-            this.monitors = [];
+            try { this.pathWatcher?.cancel(); } catch (e) { /* already cancelled */ }
+            this.pathWatcher = null;
         }
     });

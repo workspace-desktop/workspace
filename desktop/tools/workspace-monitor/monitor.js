@@ -260,7 +260,14 @@ class ProcessesPage {
         const { procs, totals, summary, sharedRow, recentPeak, recentExits } = sample;
         this.tCpu.value.set_label(`${summary.totalCpu.toFixed(1)} %`);
         if (recentPeak && recentPeak.cpu >= 5) {
-            const status = recentPeak.alive ? `${recentPeak.ageSecs}s ago` : `exited ${recentPeak.ageSecs}s ago`;
+            let status;
+            if (recentPeak.alive) {
+                status = `${recentPeak.ageSecs}s ago`;
+            } else if (recentPeak.exitAgeSecs !== null && recentPeak.exitAgeSecs !== undefined) {
+                status = `${recentPeak.ageSecs}s ago, exited ${recentPeak.exitAgeSecs}s ago`;
+            } else {
+                status = `${recentPeak.ageSecs}s ago, exited`;
+            }
             this.tCpu.detail.set_label(`2m peak: ${recentPeak.name} ${recentPeak.cpu.toFixed(0)}% (${status})`);
             this.tCpu.detail.set_visible(true);
         } else {

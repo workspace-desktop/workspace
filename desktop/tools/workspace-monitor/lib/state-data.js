@@ -5,6 +5,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { resolveBar } from '../../../workspace-bar/config.js';
 import { classifyQuarantineCode, normalizeMargin } from '../../../workspace-bar/inspect.js';
+import { configCandidates, resolveConfigPath, userConfigPath } from '../../../workspace-theme/config-path.js';
 
 /** Core shell components displayed in the inventory even when currently stopped. */
 export const KNOWN_COMPONENTS = [
@@ -354,4 +355,129 @@ export function overviewStageName(stage) {
     if (stage === 1) return 'Window Picker';
     if (stage === 2) return 'App Grid';
     return stage === null || stage === undefined ? 'Unknown' : `Stage ${stage}`;
+}
+
+/**
+ * Resolve Workspace's config and state file paths, honoring the documented
+ * WORKSPACE_CONFIG, WORKSPACE_THEME, WORKSPACE_DISPLAYS, and WORKSPACE_WORKSPACES
+ * environment overrides.
+ */
+export function workspaceFileEntries({
+    getenv = (k) => GLib.getenv(k),
+    configDir = GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace']),
+    stateDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace']),
+    resolveConfig = () => resolveConfigPath(),
+    fallbackConfig = () => userConfigPath(),
+} = {}) {
+    const rawConfigPath = resolveConfig() || fallbackConfig();
+    const configPath = rawConfigPath ? Gio.File.new_for_path(rawConfigPath).get_path() : rawConfigPath;
+    const displaysPath = getenv('WORKSPACE_DISPLAYS') || GLib.build_filenamev([configDir, 'displays.json']);
+    const workspacesPath = getenv('WORKSPACE_WORKSPACES') || GLib.build_filenamev([configDir, 'workspaces.json']);
+    const scratchPath = GLib.build_filenamev([configDir, 'scratch.json']);
+    const themePath = getenv('WORKSPACE_THEME') || GLib.build_filenamev([configDir, 'theme.css']);
+    return [
+        { id: 'config', name: 'config.json', group: 'Config', kind: 'json', path: configPath, desc: 'Shell, bars, input, appearance' },
+        { id: 'displays', name: 'displays.json', group: 'Config', kind: 'json', path: displaysPath, desc: 'Monitor layout, scale, primary' },
+        { id: 'workspaces', name: 'workspaces.json', group: 'Config', kind: 'json', path: workspacesPath, desc: 'Workspace policy and layouts' },
+        { id: 'scratch', name: 'scratch.json', group: 'Config', kind: 'json', path: scratchPath, desc: 'Scratch cleanup folders and timers' },
+        { id: 'theme', name: 'theme.css', group: 'Config', kind: 'css', path: themePath, desc: 'Active user CSS theme' },
+        { id: 'bar-faults', name: 'bar/faults.json', group: 'State', kind: 'json', path: GLib.build_filenamev([stateDir, 'bar', 'faults.json']), desc: 'Bar extension strikes and quarantines' },
+        { id: 'grid-layout', name: 'grid/layout.json', group: 'State', kind: 'json', path: GLib.build_filenamev([stateDir, 'grid', 'layout.json']), desc: 'App grid sort, order, folders' },
+    ];
+}
+
+/** Paths to watch for live config/state reloads (includes all config.json candidates). */
+export function workspaceWatchList(entries, candidates = configCandidates()) {
+    return [...new Set([...candidates, ...entries.map((e) => e.path)].filter(Boolean))];
+}
+
+/** Validate a Bar1.Inspect JSON reply, rejecting inspector error payloads before marking live. */
+export function parseBarInspectReply(json) {
+    const data = JSON.parse(json);
+    if (!data || typeof data !== 'object' || Array.isArray(data) || data.error || !Array.isArray(data.bars)) {
+        throw new Error(data?.error ? `Bar1.Inspect: ${data.error}` : 'Bar1.Inspect: invalid reply');
+    }
+    return { ...data, source: 'live' };
+}
+
+/** Validate a Grid1.Inspect JSON reply, rejecting inspector error payloads before marking live. */
+export function parseGridInspectReply(json) {
+    const data = JSON.parse(json);
+    if (!data || typeof data !== 'object' || Array.isArray(data) || data.error || typeof data.phase !== 'string') {
+        throw new Error(data?.error ? `Grid1.Inspect: ${data.error}` : 'Grid1.Inspect: invalid reply');
+    }
+    return { ...data, source: 'live' };
+}
+
+/** Summarize agent workspace list + lock state without turning an unavailable list into 0 runs. */
+export function summarizeAgentWorkspaces({ runs, lockState, listError = null }) {
+    const locked = Boolean(lockState?.locked);
+    const hasRuns = Array.isArray(runs);
+    if (!hasRuns) {
+        return {
+            hasRuns: false,
+            locked,
+            badgeText: locked ? 'Locked · list unavailable' : 'List unavailable',
+            tone: locked ? 'warn' : 'muted',
+            emptyText: listError ? `Agent run list unavailable (${listError}).` : 'Agent run list unavailable.',
+        };
+    }
+    return {
+        hasRuns: true,
+        locked,
+        badgeText: locked
+            ? `Locked · ${runs.length} run${runs.length === 1 ? '' : 's'}`
+            : `${runs.length} live run${runs.length === 1 ? '' : 's'}`,
+        tone: locked ? 'warn' : (runs.length > 0 ? 'info' : 'muted'),
+        emptyText: 'No active hidden agent screens.',
+    };
+}
+
+/**
+ * Coalesce async refreshes so at most one refresh runs for the current active
+ * session and bursts of triggers queue a single follow-up instead of cancelling
+ * the in-flight batch forever. Calling `cancel()` invalidates any in-flight
+ * result when the view hides or tears down.
+ */
+export function createRefreshCoalescer(runFn, scheduleFollowUp) {
+    let session = 0;
+    let inFlightSession = null;
+    let queued = false;
+
+    const trigger = () => {
+        if (inFlightSession === session) {
+            queued = true;
+            return null;
+        }
+        const mySession = session;
+        inFlightSession = mySession;
+        queued = false;
+        const isCurrent = () => mySession === session;
+        let result;
+        try {
+            result = Promise.resolve(runFn(isCurrent));
+        } catch (e) {
+            result = Promise.reject(e);
+        }
+        return result.finally(() => {
+            if (inFlightSession !== mySession) return;
+            inFlightSession = null;
+            if (queued && mySession === session) {
+                queued = false;
+                scheduleFollowUp();
+            }
+        });
+    };
+
+    const cancel = () => {
+        session += 1;
+        queued = false;
+    };
+
+    return {
+        trigger,
+        cancel,
+        isInFlight: () => inFlightSession === session,
+        hasQueued: () => queued,
+    };
 }
