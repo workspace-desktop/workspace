@@ -5136,13 +5136,14 @@ pub fn slide_elements(
                 || (for_capture && state.is_prompt_surface(l.wl_surface()))
                 || (state.capture_hides_shot && state.is_shot_surface(l.wl_surface())))
         });
-        for kind in crate::popuporder::CHROME_LAYERS_FRONT_FIRST {
+        for pass in buckets.chrome_passes(has_popups) {
+            let kind = pass.layer();
             if (kind == WlrLayer::Top && bars_hidden >= 1.0)
                 || (!has_popups && crate::popuporder::is_lower_layer(kind))
             {
                 continue;
             }
-            for l in buckets.on(kind) {
+            for l in buckets.on(pass) {
                 if crate::popuporder::is_lower_layer(kind) {
                     out.extend(
                         crate::scene::lower_layer_popup_elements(renderer, &map, l, oscale)
@@ -5475,11 +5476,15 @@ pub fn overview_elements(
                         || state.is_prompt_surface(l.wl_surface()))))
         });
         // The grid goes under the rest of the chrome, as it does for input.
-        let passes = crate::popuporder::CHROME_LAYERS_FRONT_FIRST
-            .into_iter()
-            .map(|kind| (kind, false))
-            .chain(std::iter::once((WlrLayer::Overlay, true)));
-        for (kind, grid_pass) in passes {
+        let passes = buckets
+            .chrome_passes(has_popups)
+            .map(|pass| (pass, false))
+            .chain(std::iter::once((
+                crate::popuporder::ChromePass::All(WlrLayer::Overlay),
+                true,
+            )));
+        for (pass, grid_pass) in passes {
+            let kind = pass.layer();
             if (kind == WlrLayer::Top && bars_hidden >= 1.0)
                 || (!has_popups && crate::popuporder::is_lower_layer(kind))
                 || (grid_pass && lay.grid_alpha <= 0.002)
@@ -5487,7 +5492,7 @@ pub fn overview_elements(
                 continue;
             }
             for l in buckets
-                .on(kind)
+                .on(pass)
                 .filter(|l| (l.namespace() == GRID_NAMESPACE) == grid_pass)
             {
                 if crate::popuporder::is_lower_layer(kind) {

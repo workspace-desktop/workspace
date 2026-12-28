@@ -12,7 +12,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 
 import { CARRY_CSS, attachCarry, isHeld } from './carry.js';
 import { inEditMode, endEditMode, onEditMode } from './edit-flag.js';
-import { extHide, insertAt, upsertExt } from './items.js';
+import { extHide, insertAt, removeSpacer, upsertExt } from './items.js';
 import { SPACER, firstSettings, partList, partPicture } from './parts.js';
 import { Gap, Motion, Room, Stage } from './stage.js';
 import { grownFrom } from './surface.js';
@@ -35,6 +35,22 @@ export const INSERT_CSS =
     + CARRY_CSS;
 
 let openTray = null; // one tray for all bars of this process
+
+// When the part before the selected gap disappears, its two gaps become one.
+// On a packed bar the surviving gap can belong to the previous slot.
+export function gapAfterEdit(active, previous, next, packed, removedSpacer = null) {
+    if (!active) return null;
+    // Removing a spacer renumbers later spacers. Follow the visual position
+    // instead of a key that may now belong to a different spacer.
+    if (removedSpacer !== null && previous.length === next.length + 1) {
+        const removed = previous.findIndex(g => g._at === `${g._slot}/spacer:${removedSpacer}`);
+        const selected = previous.indexOf(active);
+        if (removed > 0 && selected >= 0) return next[selected < removed ? selected : selected - 1];
+    }
+    if (next.includes(active)) return active;
+    const before = previous[previous.indexOf(active) - 1];
+    return before && (packed || before._slot === active._slot) && next.includes(before) ? before : null;
+}
 
 /**
  * `window` and `overlay`: the bar's; `slots`: { start, center, end }; `packed`:
@@ -61,6 +77,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
     let limit = 0; // ends leave() on a bar that is not drawn
     let gaps = []; // in the order of the bar
     let active = null; // the gap in use
+    let removingSpacer = null; // its old index during the synchronous placement change
     let clicks = 0; // on plus signs: the answer to an old one opens nothing
     let tray = null;
     let place = null; // where the bar was on its screen when the tray opened
@@ -197,6 +214,14 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             arrive(uuid, r);
             seatRoom(uuid, r);
         }
+        // A removed part is no longer in the slot that ghostsFor walks.
+        // Drop its stand-in before counting gaps, also when it changed slots.
+        for (const [uuid, ghost] of ghosts) {
+            if (host.extensionWidget(uuid)?.get_parent() !== ghost.get_parent()) {
+                dropRoom(ghost);
+                ghosts.delete(uuid);
+            }
+        }
         holdStill(showing());
         const old = new Map(gaps.map((g) => [g._at, g]));
         const next = [];
@@ -224,6 +249,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
                 next.push(gap);
             });
         }
+        if (tray) active = gapAfterEdit(active, gaps, next, packed, removingSpacer);
         for (const gap of old.values()) dropGap(gap);
         gaps = next;
         if (active && !gaps.includes(active)) {
@@ -713,6 +739,14 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         openAt,
         closeTray,
         partAt,
+        removeSpacerAt(index) {
+            removingSpacer = index;
+            try {
+                return apply(removeSpacer(getItems(), index));
+            } finally {
+                removingSpacer = null;
+            }
+        },
         /**
          * Opens a menu for the point (x, y) of the bar in front of the tray. False when this bar
          * has no tray, or only a guess where on the screen it is. A tray that could lie over the
