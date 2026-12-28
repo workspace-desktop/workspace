@@ -1,7 +1,7 @@
 {
   "uuid": "media@workspace",
   "name": "Media",
-  "description": "Shows the current track with playback controls. Hides when nothing is playing. Right-click to pin a player.",
+  "description": "Shows album art, track title, artist, and a waveform in the bar. Click for playback controls and seeking. Hides when no player runs.",
   "version": "1",
   "position": "center",
   "order": 5,

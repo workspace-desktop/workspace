@@ -1353,7 +1353,7 @@ function installHandleCss() {
             '.quick-settings .qs-pill:checked { background: @workspace_accent; color: @workspace_accent_fg; }' +
             '.quick-settings .qs-pill:checked:hover { background: mix(@workspace_accent, @workspace_accent_fg, 0.12); }' +
             // A focus ring in the accent would vanish on an accent fill.
-            '.quick-settings .qs-pill:checked:focus-visible, .quick-settings .qs-media-play:focus-visible,' +
+            '.quick-settings .qs-pill:checked:focus-visible, .workspace-menu .qs-media-play:focus-visible,' +
                 ' .workspace-menu button.suggested-action:focus-visible,' +
                 ' .bar-surface button.suggested-action:focus-visible { outline-color: alpha(@workspace_accent_fg, 0.8); }' +
             // The chevron half of an ON split pill: the accent, a step darker.
@@ -1362,25 +1362,48 @@ function installHandleCss() {
             '.quick-settings scale trough { min-height: 14px; border-radius: 99px; background: alpha(currentColor, 0.15); }' +
             '.quick-settings scale highlight { border-radius: 99px; background: @workspace_accent; }' +
             '.quick-settings scale slider { min-width: 18px; min-height: 18px; border-radius: 99px; background: #ffffff; }' +
-            // Media cards: artwork and text on top (one flat button that raises
-            // the player), a slim seek bar, and the transport row with a round,
-            // filled play button. Selectors carry `button` so they outrank
-            // `.workspace-menu button:hover`.
-            '.quick-settings .qs-media-card { background: alpha(currentColor, 0.06); border-radius: 18px; padding: 10px 12px 8px 10px; }' +
-            '.quick-settings button.qs-media-head { padding: 0; border-radius: 12px; }' +
-            '.quick-settings button.qs-media-head:hover { background: alpha(currentColor, 0.06); }' +
-            '.quick-settings .qs-media-art { min-width: 56px; min-height: 56px; border-radius: 10px; }' +
-            '.quick-settings .qs-media-art.fallback { background: alpha(currentColor, 0.1); }' +
-            '.quick-settings .qs-media-title { font-weight: 700; }' +
-            '.quick-settings .qs-media-app { font-size: 0.8em; opacity: 0.6; }' +
-            '.quick-settings .qs-media-time { font-size: 0.8em; opacity: 0.7; font-feature-settings: "tnum"; min-width: 32px; }' +
-            '.quick-settings scale.qs-media-seek trough { min-height: 4px; }' +
-            '.quick-settings scale.qs-media-seek slider { min-width: 12px; min-height: 12px; margin: -4px; }' +
-            '.quick-settings scale.qs-media-seek.ro slider { min-width: 0; min-height: 0; margin: 0; opacity: 0; }' +
-            '.quick-settings button.qs-media-ctl { min-width: 32px; min-height: 32px; padding: 4px; border-radius: 99px; }' +
-            '.quick-settings button.qs-media-play { min-width: 40px; min-height: 40px; padding: 0; border-radius: 99px; background: @workspace_accent; color: @workspace_accent_fg; }' +
-            '.quick-settings button.qs-media-play:hover { background: mix(@workspace_accent, @workspace_accent_fg, 0.12); }' +
-            '.quick-settings button.qs-media-ctl:disabled, .quick-settings button.qs-media-play:disabled { opacity: 0.4; }' +
+            // Media cards (shared by Quick Settings and the bar Media popover):
+            // artwork and text on top (one flat button that raises the player),
+            // a slim seek bar, and the transport row with a round, filled play
+            // button. Selectors carry `button` so they outrank `.workspace-menu button:hover`.
+            '.workspace-menu .qs-media-card { background: alpha(currentColor, 0.06); border-radius: 18px; padding: 10px 12px 8px 10px; }' +
+            '.workspace-menu button.qs-media-head { padding: 0; border-radius: 12px; }' +
+            '.workspace-menu button.qs-media-head:hover { background: alpha(currentColor, 0.06); }' +
+            '.workspace-menu button.qs-media-pin { min-width: 28px; min-height: 28px; padding: 4px; border-radius: 99px; opacity: 0.55; }' +
+            '.workspace-menu button.qs-media-pin:hover { opacity: 0.95; background: alpha(currentColor, 0.1); }' +
+            '.workspace-menu button.qs-media-pin.pinned { opacity: 1; color: @workspace_accent; background: alpha(@workspace_accent, 0.14); }' +
+            '.workspace-menu .qs-media-art { min-width: 56px; min-height: 56px; border-radius: 10px; }' +
+            '.workspace-menu .qs-media-art.fallback { background: alpha(currentColor, 0.1); }' +
+            '.workspace-menu .qs-media-title { font-weight: 700; }' +
+            '.workspace-menu .qs-media-app { font-size: 0.8em; opacity: 0.6; }' +
+            '.workspace-menu .qs-media-time { font-size: 0.8em; opacity: 0.7; font-feature-settings: "tnum"; min-width: 32px; }' +
+            '.workspace-menu scale.qs-media-seek trough { min-height: 4px; border-radius: 99px; background: alpha(currentColor, 0.15); }' +
+            '.workspace-menu scale.qs-media-seek highlight { border-radius: 99px; background: @workspace_accent; }' +
+            '.workspace-menu scale.qs-media-seek slider { min-width: 12px; min-height: 12px; margin: -4px; border-radius: 99px; background: #ffffff; }' +
+            '.workspace-menu scale.qs-media-seek.ro slider { min-width: 0; min-height: 0; margin: 0; opacity: 0; }' +
+            '.workspace-menu button.qs-media-ctl { min-width: 32px; min-height: 32px; padding: 4px; border-radius: 99px; }' +
+            '.workspace-menu button.qs-media-play { min-width: 40px; min-height: 40px; padding: 0; border-radius: 99px; background: @workspace_accent; color: @workspace_accent_fg; }' +
+            '.workspace-menu button.qs-media-play:hover { background: mix(@workspace_accent, @workspace_accent_fg, 0.12); }' +
+            '.workspace-menu button.qs-media-ctl:disabled, .workspace-menu button.qs-media-play:disabled { opacity: 0.4; }' +
+            '.workspace-menu.media-bar-popover .media-bar-popover-stack { min-width: 316px; }' +
+            // Bar Media widget: rounded square cover art, two-line track title
+            // over artist, and a four-bar accent waveform. Explicit :backdrop
+            // selectors keep the secondary line muted and the waveform accented
+            // past the bar's backdrop contrast override above.
+            '.bar-surface button.media-bar-btn { padding: 2px 10px 2px 4px; border-radius: 12px; }' +
+            '.bar-surface button.media-bar-btn.media-bar-compact { padding: 2px 8px 2px 3px; border-radius: 10px; }' +
+            '.bar-surface button.media-bar-btn.media-bar-tall { padding: 4px 12px 4px 6px; border-radius: 14px; }' +
+            '.bar-surface button.media-bar-btn.media-bar-vertical { padding: 4px 3px; border-radius: 10px; }' +
+            '.bar-surface .media-bar-art { border-radius: 7px; }' +
+            '.bar-surface .media-bar-compact .media-bar-art { border-radius: 5px; }' +
+            '.bar-surface .media-bar-tall .media-bar-art { border-radius: 9px; }' +
+            '.bar-surface .media-bar-art.fallback { background: alpha(currentColor, 0.12); }' +
+            '.bar-surface label.media-bar-title { font-weight: 600; font-size: 0.86em; line-height: 1.08; }' +
+            '.bar-surface .media-bar-tall label.media-bar-title { font-size: 0.96em; line-height: 1.12; }' +
+            '.bar-surface .media-bar-compact label.media-bar-title { font-size: 0.86em; }' +
+            '.bar-surface label.media-bar-artist, .bar-surface:backdrop label.media-bar-artist { font-size: 0.74em; line-height: 1.06; opacity: 0.68; }' +
+            '.bar-surface .media-bar-tall label.media-bar-artist, .bar-surface:backdrop .media-bar-tall label.media-bar-artist { font-size: 0.82em; line-height: 1.1; opacity: 0.68; }' +
+            '.bar-surface .media-bar-wave, .bar-surface:backdrop .media-bar-wave { color: @workspace_accent; }' +
             '.workspace-menu calendar label.day-number { padding: 5px 7px; border-radius: 8px; }' +
             '.workspace-menu calendar label.day-number.other-month { opacity: 0.35; }' +
             '.workspace-menu calendar label.day-number:selected { background: alpha(currentColor, 0.3); }' +

@@ -34,6 +34,7 @@ import {
 } from '../extensions/system-control@workspace/extension.js';
 import { lineSplitter, MAX_LINE_BYTES } from '../subprocess.js';
 import { msToNextMinute } from '../extensions/clock@workspace/extension.js';
+import { mediaBarMetrics, waveformLevels } from '../extensions/media@workspace/extension.js';
 import { enable as workspaceSwitcher } from '../extensions/workspace-switcher@workspace/extension.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -511,6 +512,51 @@ const here = dirname(fileURLToPath(import.meta.url));
     assert.deepEqual(lit(), [true]);
     answer();
     assert.deepEqual(lit(), [false, false, false, false, true]);
+}
+
+// --- media bar metrics and waveform levels ----------------------------------------
+
+{
+    const def = mediaBarMetrics(36, 'top');
+    assert.equal(def.stacked, true);
+    assert.equal(def.vertical, false);
+    assert.equal(def.sizeClass, 'media-bar-default');
+    assert.equal(def.artPx, 28);
+
+    const tall = mediaBarMetrics(56, 'top');
+    assert.equal(tall.stacked, true);
+    assert.equal(tall.sizeClass, 'media-bar-tall');
+    assert.equal(tall.artPx, 40);
+
+    const compact = mediaBarMetrics(28, 'bottom');
+    assert.equal(compact.stacked, false);
+    assert.equal(compact.sizeClass, 'media-bar-compact');
+    assert.equal(compact.artPx, 22);
+
+    const side = mediaBarMetrics(40, 'left');
+    assert.equal(side.vertical, true);
+    assert.equal(side.stacked, false);
+    assert.equal(side.sizeClass, 'media-bar-vertical');
+    assert.equal(side.artPx, 30);
+
+    // Invalid or zero bar sizes fall back to default 36 px.
+    assert.deepEqual(mediaBarMetrics(0, 'top'), def);
+    assert.deepEqual(mediaBarMetrics(NaN, 'top'), def);
+
+    const paused = waveformLevels(1.5, false, false);
+    assert.equal(paused.length, 4);
+    assert.ok(paused.every((v) => v === paused[0] && v >= 0.22 && v <= 0.35), 'paused bars sit low and level');
+
+    const reduced = waveformLevels(1.5, true, true);
+    assert.deepEqual(reduced, waveformLevels(9.2, true, true), 'reduced mode stays static across time');
+    assert.ok(reduced.every((v) => v >= 0.22 && v <= 1), 'reduced bars stay in range');
+
+    const liveA = waveformLevels(0.5, true, false);
+    const liveB = waveformLevels(1.2, true, false);
+    assert.equal(liveA.length, 4);
+    assert.ok(liveA.every((v) => v >= 0.22 && v <= 1), 'live bars stay in range');
+    assert.notDeepEqual(liveA, liveB, 'playing waveform moves over time');
+    assert.ok(waveformLevels(NaN, true, false).every((v) => Number.isFinite(v) && v >= 0.22 && v <= 1));
 }
 
 console.log('ext-helpers: all assertions passed');
