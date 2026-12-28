@@ -505,8 +505,11 @@ export function enable(ctx) {
         const url = mediaArtUrl(p);
         const key = url ? `${px}@${sf}|${url}` : '';
         if (key === barArtKey && !barArtRetry) {
-            if (!key) showBarFallback(p);
-            else if (barShownArtKey === key) artImage.set_pixel_size(px);
+            if (!key || (barShownArtKey !== key && artImage.get_storage_type() !== Gtk.ImageType.PAINTABLE)) {
+                showBarFallback(p);
+            } else if (barShownArtKey === key) {
+                artImage.set_pixel_size(px);
+            }
             return;
         }
         const oldArtKey = barArtKey;
@@ -660,12 +663,16 @@ export function enable(ctx) {
                 const v = variantNumber(params.get_child_value(0));
                 if (v === null) return;
                 p.setPos(Math.max(0, v), true);
-                if (popoverOpen) {
-                    popoverCards.get(p.busName)?.render();
-                    syncTick();
-                }
+                if (popoverOpen) queueRender();
             }
         );
+    };
+
+    const clearRetry = (p) => {
+        if (!p.retryId) return;
+        const id = p.retryId;
+        p.retryId = 0;
+        removeTimeout(id);
     };
 
     const unsubscribeSeeked = (p) => {
@@ -730,10 +737,10 @@ export function enable(ctx) {
         return p._desktopName || p.identity || playerBusId(p);
     };
 
-    // Match buildMediaCard eligibility once properties have been fetched so an
-    // empty stopped player never leaves a dead pill whose popover has no cards,
-    // while still allowing a late player awaiting its first fetch retry to appear.
-    const barEligible = (p) => p.ready && (!p.fetched || playerHasContent(p));
+    // Match buildMediaCard eligibility once properties have been fetched (or all
+    // retries are exhausted) so an empty or dead player never leaves a permanent
+    // pill whose popover has no cards.
+    const barEligible = (p) => p.ready && (playerHasContent(p) || (!p.fetched && !p.fetchExhausted));
 
     const pickActive = () => {
         const eligible = [...players.values()].filter(barEligible);
@@ -750,9 +757,12 @@ export function enable(ctx) {
         if (!active) {
             activePlaying = false;
             stopWaveAnim();
+            if (popoverOpen) {
+                popover?.popdown();
+                closePopoverState();
+            }
             root.set_visible(false);
             clearBarArt();
-            if (popoverOpen) popover?.popdown();
             return;
         }
         const p = players.get(active);
@@ -777,7 +787,7 @@ export function enable(ctx) {
         root.set_visible(true);
 
         if (hasFullGtk) {
-            const stateWord = activePlaying ? 'Playing' : 'Paused';
+            const stateWord = activePlaying ? 'Playing' : p.status === 'Stopped' ? 'Stopped' : 'Paused';
             const summary = secondary ? `${primary}, ${secondary}` : primary;
             pill.set_tooltip_text(`${summary} (${stateWord})`);
             pill.update_property?.([Gtk.AccessibleProperty.LABEL], [`${summary}, ${stateWord}. Media controls`]);
@@ -866,6 +876,7 @@ export function enable(ctx) {
     };
 
     const fetch = (name, p, attempt = 0) => {
+        clearRetry(p);
         const gen = ++p.gen;
         Gio.DBus.session.call(
             name, MPRIS_PATH, PROPS_IFACE, 'GetAll',
@@ -882,15 +893,20 @@ export function enable(ctx) {
                 p.applied = gen;
                 if (props) {
                     p.fetched = true;
+                    p.fetchExhausted = false;
                     copyVariantDict(props, p.rawProps, true);
                     applyProps(p);
                     if (!p.rootReady && p.owner) readRoot(p);
                     if (popoverOpen && p.length > 0 && !p.posKnown) p.refreshPosition();
                 } else if (attempt < FETCH_RETRY_MS.length) {
-                    ctx.timeoutAdd(FETCH_RETRY_MS[attempt], () => {
+                    p.fetchExhausted = false;
+                    p.retryId = ctx.timeoutAdd(FETCH_RETRY_MS[attempt], () => {
+                        p.retryId = 0;
                         if (!disposed && players.get(name) === p && gen === p.gen) fetch(name, p, attempt + 1);
                         return GLib.SOURCE_REMOVE;
                     });
+                } else {
+                    p.fetchExhausted = true;
                 }
                 if (!p.ready) {
                     p.ready = true;
@@ -916,6 +932,7 @@ export function enable(ctx) {
         const p = players.get(name);
         if (!p) return;
         p.gone = true;
+        clearRetry(p);
         players.delete(name);
         try { Gio.DBus.session.signal_unsubscribe(p.sub); } catch (e) { /* bus gone */ }
         unsubscribeSeeked(p);
@@ -940,6 +957,8 @@ export function enable(ctx) {
             rawProps: new Map(),
             ready: false,
             fetched: false,
+            fetchExhausted: false,
+            retryId: 0,
             gen: 0,
             applied: 0,
             identity: '',
@@ -989,10 +1008,7 @@ export function enable(ctx) {
                     p.posBusy = false;
                     if (v !== null && p.posGen === gen) {
                         p.setPos(Math.max(0, v), true);
-                        if (popoverOpen) {
-                            popoverCards.get(name)?.render();
-                            syncTick();
-                        }
+                        if (popoverOpen) queueRender();
                     }
                     if (p.posAgain) {
                         p.posAgain = false;
@@ -1050,24 +1066,18 @@ export function enable(ctx) {
             name, PROPS_IFACE, 'PropertiesChanged', MPRIS_PATH, PLAYER_IFACE,
             Gio.DBusSignalFlags.NONE,
             (_c, _s, _p, _i, _m, params) => {
-                if (disposed || players.get(name) !== p) return;
+                if (disposed || players.get(name) !== p || params?.get_type_string() !== '(sa{sv}as)') return;
                 try {
                     const changed = params.get_child_value(1);
                     const gone = params.get_child_value(2).get_strv();
                     const { propChanged, position } = copyVariantDict(changed, p.rawProps, false);
                     if (propChanged) applyProps(p);
-                    if (position !== null) {
-                        p.setPos(Math.max(0, position), true);
-                        if (popoverOpen && !propChanged) {
-                            popoverCards.get(name)?.render();
-                            syncTick();
-                        }
-                    }
+                    if (position !== null) p.setPos(Math.max(0, position), true);
                     if (gone.some((k) => PLAYER_PROP_KEYS.has(k))) {
                         fetch(name, p);
                         return;
                     }
-                    if (p.ready && propChanged) queueRender();
+                    if (p.ready && (propChanged || (position !== null && popoverOpen))) queueRender();
                 } catch (e) {
                     ctx.logError(e, 'media: PropertiesChanged handler threw');
                 }
@@ -1114,6 +1124,7 @@ export function enable(ctx) {
         try { Gio.DBus.session.signal_unsubscribe(watchId); } catch (e) { /* bus gone */ }
         for (const p of players.values()) {
             p.gone = true;
+            clearRetry(p);
             try { Gio.DBus.session.signal_unsubscribe(p.sub); } catch (e) { /* bus gone */ }
             unsubscribeSeeked(p);
         }
@@ -1169,10 +1180,12 @@ export function enable(ctx) {
             const p = active ? players.get(active) : null;
             if (p && p.canControl) {
                 const playing = p.status === 'Playing';
-                entries.push({
-                    label: playing ? 'Pause' : 'Play',
-                    activate: () => p.call(playing ? 'Pause' : 'Play'),
-                });
+                if (playing ? p.canPause : p.canPlay) {
+                    entries.push({
+                        label: playing ? 'Pause' : 'Play',
+                        activate: () => p.call(playing ? 'Pause' : 'Play'),
+                    });
+                }
                 if (p.canGoPrevious) {
                     entries.push({
                         label: 'Previous track',
@@ -1188,6 +1201,7 @@ export function enable(ctx) {
             }
             const seen = new Set();
             for (const pl of players.values()) {
+                if (!barEligible(pl)) continue;
                 const short = playerBusId(pl);
                 if (seen.has(short)) continue;
                 seen.add(short);

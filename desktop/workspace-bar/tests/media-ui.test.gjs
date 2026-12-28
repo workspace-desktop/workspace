@@ -243,6 +243,7 @@ check(Boolean(waveArea), 'waveform drawing area mounted');
 check(pillBtn.has_css_class('media-bar-default'), '36 px bar applies default size class');
 
 // Switching track to an HTTP cover URL loads via sandboxCheck('/proc') + artLoader.
+const prevPaintable = artImg.get_paintable();
 p1.props[PLAYER_IFACE].Metadata = new GLib.Variant('a{sv}', {
     'mpris:trackid': new GLib.Variant('o', '/org/example/track/1b'),
     'xesam:title': new GLib.Variant('s', 'HTTP Art Track'),
@@ -251,7 +252,9 @@ p1.props[PLAYER_IFACE].Metadata = new GLib.Variant('a{sv}', {
     'mpris:artUrl': new GLib.Variant('s', httpArtUrl),
 });
 p1.changed({ Metadata: p1.props[PLAYER_IFACE].Metadata });
-check(until(() => titleLabel.get_label() === 'HTTP Art Track' && httpHits >= 1 && artImg.get_storage_type() === Gtk.ImageType.PAINTABLE, 5000),
+check(until(() => titleLabel.get_label() === 'HTTP Art Track' && httpHits >= 1
+    && artImg.get_storage_type() === Gtk.ImageType.PAINTABLE
+    && artImg.get_paintable() !== prevPaintable, 5000),
     'host player loads http album art through sandboxCheck(/proc)');
 
 // Restore original title for remaining checks.
@@ -353,6 +356,31 @@ check(titleLabel.get_label() === 'Out of Control', 'playing player stays active 
 const menu = ext.contextMenu();
 const pinAmberol = menu.find((e) => e.label === 'Pin Amberol');
 check(Boolean(pinAmberol), 'context menu lists Pin Amberol');
+
+// Context menu omits Pause/Play when player reports CanPause=false / CanPlay=false.
+p1.props[PLAYER_IFACE].CanPause = new GLib.Variant('b', false);
+p1.changed({ CanPause: p1.props[PLAYER_IFACE].CanPause });
+spin(200);
+check(!ext.contextMenu().some((e) => e.label === 'Pause'), 'context menu omits Pause when CanPause=false');
+p1.props[PLAYER_IFACE].CanPause = new GLib.Variant('b', true);
+p1.props[PLAYER_IFACE].PlaybackStatus = new GLib.Variant('s', 'Paused');
+p1.props[PLAYER_IFACE].CanPlay = new GLib.Variant('b', false);
+p1.changed({
+    CanPause: p1.props[PLAYER_IFACE].CanPause,
+    PlaybackStatus: p1.props[PLAYER_IFACE].PlaybackStatus,
+    CanPlay: p1.props[PLAYER_IFACE].CanPlay,
+});
+spin(200);
+check(!ext.contextMenu().some((e) => e.label === 'Play'), 'context menu omits Play when CanPlay=false');
+p1.props[PLAYER_IFACE].PlaybackStatus = new GLib.Variant('s', 'Playing');
+p1.props[PLAYER_IFACE].CanPlay = new GLib.Variant('b', true);
+p1.changed({
+    PlaybackStatus: p1.props[PLAYER_IFACE].PlaybackStatus,
+    CanPlay: p1.props[PLAYER_IFACE].CanPlay,
+});
+spin(200);
+check(ext.contextMenu().some((e) => e.label === 'Pause'), 'context menu restores Pause when CanPause=true');
+
 pinAmberol.activate();
 spin(100);
 check(titleLabel.get_label() === 'Midnight Run', 'pinning switches bar to pinned player');
