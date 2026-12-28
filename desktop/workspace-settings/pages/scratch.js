@@ -33,6 +33,9 @@ const purpose = (builds, tmp) => builds ? 'builds' : tmp ? 'temporary' : 'custom
 
 const size = n => GLib.format_size(n);
 const clean = text => String(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '�');
+// Keep different names distinct when asking which folder to delete.
+const confirmPath = path => JSON.stringify(path).slice(1, -1).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+    c => '\\u{' + c.codePointAt(0).toString(16) + '}');
 const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 /** What automatic cleanup does with these settings. */
 const cleanupText = (s, reads) => !s.enabled ? 'Off. Workspace deletes nothing by itself.'
@@ -910,8 +913,8 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
         }
 
         async function confirmOne(expected, offer, reason, current) {
-            const path = clean(GLib.build_filenamev([expected.folder, offer.path]));
-            const name = clean(GLib.path_get_basename(offer.path));
+            const path = confirmPath(GLib.build_filenamev([expected.folder, offer.path]));
+            const name = confirmPath(GLib.path_get_basename(offer.path));
             if (offer.partial) {
                 const more = await confirmDialog(ctx.getWindow(), {
                     message: 'Workspace could not check every file',

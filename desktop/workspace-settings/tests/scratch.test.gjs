@@ -387,6 +387,8 @@ if (ARGV[0] !== '--child') {
         && !named('force').length, 'quote the full path and reason without deleting anything');
     has('Copied the question for Codex.');
     await press(button('Delete anyway…'), 'start deletion');
+    const shownPath = HOME + '/Scratch/builds/a/delete-me--repo\\"\\n\\u{202e}';
+    check(dialog.text.includes(shownPath) && !dialog.text.includes('�'), 'show the exact name with escaped control characters');
     check(dialog.main === 0 && dialog.danger === 1 && dialog.buttons[0] === 'Cancel'
         && dialog.text.includes(warning) && dialog.text.includes(GLib.format_size(offer.bytes))
         && dialog.text.includes('cannot undo') && dialog.text.includes('only copy'), 'destructive confirmation defaults to Cancel');
@@ -409,6 +411,7 @@ if (ARGV[0] !== '--child') {
     await press(button('Refresh'), 'partial size');
     check(!button('Ask Codex…'), 'only Git warnings offer the assistant');
     await press(button('Delete anyway…'), 'unreadable folder');
+    check(dialog.text.includes(shownPath), 'the permission warning identifies the same path');
     check(dialog.buttons[1] === 'Review deletion' && dialog.text.includes('change permissions'), 'separate warning about unreadable files');
     dialog.answer(1);
     await wait(10);

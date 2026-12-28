@@ -495,9 +495,7 @@ fn cache(dir: &File) -> bool {
     let read = || {
         let name = Path::new("CACHEDIR.TAG");
         let file = child(dir, name, OFlags::PATH)?;
-        // Opening a named pipe would wake a program that waits for a reader.
-        check(file.metadata()?.is_file(), CHANGED)?;
-        let file = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        let file = crate::open_regular(&file)?;
         let mut start = vec![];
         file.take(TAG.len() as u64).read_to_end(&mut start)?;
         Ok::<_, Error>(start)
@@ -1477,11 +1475,11 @@ impl Run<'_> {
                     self.erase_child(fd, path, Path::new("modules"), depth)?;
                     recovery::sync_dir(fd)?;
                 }
-                if self.forced {
-                    let head = child(fd, Path::new("HEAD"), OFlags::PATH)?;
-                    self.safe(&fs::fstat(&head)?)?;
-                }
+                let head = child(fd, Path::new("HEAD"), OFlags::PATH)?;
+                let before = fs::fstat(&head)?;
+                self.safe(&before)?;
                 recovery::no_repository(fd)?;
+                self.record_links(&head, &before)?;
                 #[cfg(test)]
                 self.cut.step()?;
             }
@@ -1532,9 +1530,13 @@ impl Run<'_> {
         if depth == 0 {
             recovery::sync_dir(parent)?;
         }
-        // Renaming and unlinking one name changes ctime on every hard link.
-        // Accept only the exact state observed through the still-open inode.
-        if kind(&st) != FileType::Directory && st.st_nlink > 1 {
+        self.record_links(fd, &st)
+    }
+
+    // Renaming and unlinking one name changes ctime on every hard link.
+    // Accept only the exact state observed through the still-open inode.
+    fn record_links(&mut self, fd: &File, st: &Stat) -> Result<()> {
+        if kind(st) != FileType::Directory && st.st_nlink > 1 {
             let after = fs::fstat(fd)?;
             check(
                 after.st_nlink == st.st_nlink - 1

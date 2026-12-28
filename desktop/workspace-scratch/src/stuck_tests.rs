@@ -771,6 +771,54 @@ fn still_waiting(mut writer: Child) -> bool {
 }
 
 #[test]
+fn linked_head_and_late_head_change() {
+    in_home(
+        "sweep::tests::stuck::linked_head_and_late_head_change",
+        || {
+            let f = Fixture::new();
+            for name in ["clean", "dirty"] {
+                let repo = f.clone(name, &[]);
+                if name == "dirty" {
+                    put(&repo.join("tracked"), "edit");
+                }
+                fs::hard_link(repo.join(".git/HEAD"), repo.join(".git/second")).unwrap();
+                f.mark(name);
+            }
+            std::thread::sleep(Duration::from_millis(2100));
+            let mut run = f.run();
+            run.checked_at = now() as i64;
+            run.cutoff = run.checked_at;
+            let root = directory(&f.folder).unwrap();
+            let report = run.finish(&root).unwrap();
+            assert_eq!(report.ready, 1, "{:?}", report.items);
+            assert!(!f.folder.join("delete-me--clean").exists());
+            let mut preview = f.run();
+            preview.delete = false;
+            preview.checked_at = now() as i64;
+            preview.cutoff = preview.checked_at;
+            let offer = found(&preview.finish(&root).unwrap(), "delete-me--dirty")
+                .1
+                .unwrap();
+            assert_eq!(f.confirm(&offer).ready, 1);
+            assert!(!f.folder.join("delete-me--dirty").exists());
+            // A write to HEAD leaves its parent unchanged.
+            f.clone("late", &[]);
+            let head = f.mark("late").join(".git/HEAD");
+            let late = head.clone();
+            BEFORE_CLAIM.set(Some(Box::new(move || {
+                fs::write(&late, "ref: refs/heads/new\n").unwrap();
+                File::open(late)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(now() + 7200))
+                    .unwrap();
+            })));
+            refused(&f.clean(), RECENT);
+            assert_eq!(fs::read_to_string(head).unwrap(), "ref: refs/heads/new\n");
+        },
+    );
+}
+
+#[test]
 fn pipe_in_registration_metadata() {
     in_home("sweep::tests::stuck::pipe_in_registration_metadata", || {
         let f = Fixture::new();
@@ -786,6 +834,17 @@ fn pipe_in_registration_metadata() {
             "config.worktree",
             "../../config",
             "../../HEAD",
+            "../../commondir",
+            "../../packed-refs",
+            "../../shallow",
+            "../../info/grafts",
+            "../../objects/info/alternates",
+            "../../objects/info/commit-graph",
+            "../../objects/pack/multi-pack-index",
+            "../../objects/info/commit-graphs/commit-graph-chain",
+            "../../objects/ab/cdef",
+            "../../refs/heads/wait",
+            "refs/worktree/wait",
         ] {
             let fifo = admin.join(field);
             let saved = admin.join("saved");
@@ -794,12 +853,7 @@ fn pipe_in_registration_metadata() {
                 fs::rename(&fifo, &saved).unwrap();
             }
             pipe(&fifo);
-            let writer = waiting_writer(&fifo);
-            let (reason, offer) = f.kept("delete-me--tree");
-            let report = f.clean();
-            assert!(still_waiting(writer), "opened {field} for reading");
-            assert!(offer.is_none(), "{field}: {reason}");
-            assert_eq!(report.ready, 0, "{field}: {:?}", report.items);
+            keeps_git_pipe(&f, "delete-me--tree", &fifo);
             assert!(marked.exists() && fifo.exists());
             fs::remove_file(&fifo).unwrap();
             if present {
@@ -810,20 +864,32 @@ fn pipe_in_registration_metadata() {
                 set(&fifo, original);
             }
         }
+        // Even a regular file can redirect Git to an unchecked directory.
+        for field in ["../../commondir", "../../objects/info/alternates"] {
+            let pointer = admin.join(field);
+            put(&pointer, "/home/elsewhere\n");
+            assert!(f.kept("delete-me--tree").1.is_none());
+            assert_eq!(f.clean().ready, 0);
+            assert!(marked.exists());
+            fs::remove_file(pointer).unwrap();
+        }
         assert_eq!(f.clean().ready, 1);
+        assert!(!marked.exists() && !admin.exists());
     });
 }
 
-fn keeps_included_pipe(f: &Fixture, name: &str, fifo: &Path) {
+fn keeps_git_pipe(f: &Fixture, name: &str, fifo: &Path) {
     for delete in [false, true] {
         let mut command = Command::new("/usr/bin/bash");
-        // A mistaken read must stop the first Git command. Otherwise a
-        // second command could wait on the pipe after the writer is gone.
-        command.args(["-c", "echo ready; echo '[invalid' >\"$1\"", "x"]);
+        // After a mistaken read, keep the next Git command from blocking.
+        command.args(["-c", r#"echo ready; exec 7>"$1"; mv "$1" "$1.opened"; echo '[invalid' >"$1"; echo '[invalid' >&7"#, "x"]);
         command.arg(fifo).stderr(Stdio::null());
         let writer = ready(command);
         let report = if delete { f.clean() } else { f.preview() };
-        assert!(still_waiting(writer), "Git opened the included pipe");
+        assert!(
+            still_waiting(writer),
+            "Git opened {fifo:?}, delete={delete}"
+        );
         let (reason, offer) = found(&report, name);
         assert!(offer.is_none(), "{name}: {reason}");
         assert_eq!(report.ready, 0, "{:?}", report.items);
@@ -851,7 +917,7 @@ fn pipe_in_git_include() {
             "[includeIf \"gitdir:**/tree/\"]\n path = worktrees/tree/local/wait\n",
         ] {
             put(&config, &format!("{original}\n{extra}"));
-            keeps_included_pipe(&f, "delete-me--tree", &fifo);
+            keeps_git_pipe(&f, "delete-me--tree", &fifo);
         }
         let local = common.join("worktrees/tree/config.worktree");
         put(
@@ -859,7 +925,7 @@ fn pipe_in_git_include() {
             &format!("{original}\n[extensions]\n worktreeConfig = true\n"),
         );
         put(&local, "[include]\n path = local/wait\n");
-        keeps_included_pipe(&f, "delete-me--tree", &fifo);
+        keeps_git_pipe(&f, "delete-me--tree", &fifo);
         fs::remove_file(local).unwrap();
         fs::remove_file(fifo).unwrap();
         let shared = f.home.join("shared");
@@ -884,7 +950,7 @@ fn pipe_in_git_include() {
             &["config", "include.path", outside.to_str().unwrap()],
         );
         f.mark("clone");
-        keeps_included_pipe(&f, "delete-me--clone", &outside);
+        keeps_git_pipe(&f, "delete-me--clone", &outside);
     });
 }
 
