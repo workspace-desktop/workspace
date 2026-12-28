@@ -278,7 +278,10 @@ impl Run<'_> {
         // The next check could not say what these are without their names. The registrations
         // in a `.git` folder can look like repositories.
         let dir = fs::FileType::from_raw_mode(fs::fstat(fd)?.st_mode) == fs::FileType::Directory;
-        let whole = dir && (entry.name == b"worktrees" || settings::git_admin(fd)?);
+        let whole = dir
+            && (entry.name == b"worktrees"
+                || entry.name == b"modules" && settings::git_admin(parent)?
+                || settings::git_admin(fd)?);
         if depth == 0 || whole || dir && settings::exists(fd, ".git")? {
             self.sync_journal()?;
         }

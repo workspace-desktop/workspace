@@ -14,7 +14,7 @@ export async function helper() {
 }
 
 // A file name or an error can contain quotes, line breaks or text direction marks.
-// Keep it as one quoted value, including when pasted into a terminal.
+// Keep it on one line in the assistant's chat input.
 export function quoted(value) {
     return JSON.stringify(String(value)).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
         c => c.split('').map(unit => '\\u' + unit.charCodeAt(0).toString(16).padStart(4, '0')).join(''));

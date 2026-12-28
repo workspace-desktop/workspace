@@ -94,13 +94,14 @@ fn remotes(dir: &Path, end: Instant) -> Result<Vec<(String, bool)>> {
 /// The commit and the time of `git clone`, from the first line of the history.
 fn cloned(fd: &File) -> Result<Option<(String, u64)>> {
     let log = Path::new(".git/logs/HEAD");
-    let file = match child(fd, log, OFlags::RDONLY | OFlags::NONBLOCK) {
+    let file = match child(fd, log, OFlags::PATH) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         file => file?,
     };
-    check(file.metadata()?.is_file(), UNKNOWN)?;
     let mut bytes = vec![];
-    file.take(16384).read_to_end(&mut bytes)?;
+    crate::open_regular(&file)?
+        .take(16384)
+        .read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes);
     let Some((who, url)) = text
         .split_once('\n')
@@ -292,15 +293,13 @@ fn received(dir: &Path, name: &str, id: &str, remotes: &[(String, bool)]) -> Res
 pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
     let admin = child(fd, Path::new(".git"), OFlags::PATH | OFlags::DIRECTORY)?;
     check(file_id(&admin)? == file_id(&directory(dir)?)?, UNKNOWN)?;
-    unused(dir)?;
+    unused(dir, end)?;
     no_submodules(dir)?;
     // The files themselves can be in here.
     check(
         !dir.join("annex").try_exists()?,
         "{} has files of git-annex.",
     )?;
-    // The histories of its refs are in another format there.
-    check(!dir.join("reftable").try_exists()?, UNKNOWN)?;
     // Its refs and files would be in another folder.
     check(!dir.join("commondir").try_exists()?, UNKNOWN)?;
     let oid = head(dir, end)?;
@@ -318,7 +317,7 @@ pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
                         && !renamed(&checkout, &entry, end)?,
                     NEEDED,
                 )?;
-                unused(&entry)?;
+                unused(&entry, end)?;
                 no_submodules(&entry)?;
                 no_own_refs(&entry, end)?;
                 let commit = head(&entry, end)?;

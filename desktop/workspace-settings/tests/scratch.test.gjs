@@ -76,6 +76,21 @@ if (ARGV[0] !== '--child') {
     let broken = false;
     let fail = '';
     let report = {};
+    let forced = { ready: 1 };
+    let draftError = '';
+    let cleanError = '';
+    const drafts = [];
+    let assistant = null;
+    let lookups = 0;
+    const help = async () => ({
+        helper: async () => { lookups++; return assistant; },
+        quoted: (await import('../../workspace-assistant/troubleshoot.js')).quoted,
+        openDraft: async (recipient, prompt) => {
+            if (draftError) return { ok: false, error: draftError };
+            drafts.push({ recipient, prompt });
+            return { ok: true, text: 'Paste the question into Codex.' };
+        },
+    });
     let only = null;
     let reads = true;
     let left = null;
@@ -84,14 +99,17 @@ if (ARGV[0] !== '--child') {
     let freed;
     const calls = [];
     const errors = [];
+    const headings = [];
     const copy = v => JSON.parse(JSON.stringify(v));
     const describe = s => s.raw ? { name: s.raw.name, error: 'unknown field' } : { settings: s, last: null, free: 200 * gb, total: 500 * gb, reads,
         ...(only ? { only_marked: only } : {}),
         ...(s.drive ? { drive: { free: 1, total: 2, areas: areas.map(a => ({ ...a, enabled: !a.own && s.drive[a.name] === a.key, new: !a.own && !(a.name in s.drive) })) } } : {}) };
-    const mock = async (op, value) => {
-        calls.push(op === 'status' ? op : [op, copy(value)]);
+    const mock = async (op, value, number) => {
+        calls.push(op === 'status' ? op : [op, copy(value), number]);
         await wait((op === 'status' && slow.shift()) || 1);
         if (fail) throw new Error(fail);
+        if (op === 'clean' && cleanError) throw Error(cleanError);
+        if (op === 'force') return copy(forced);
         if (op === 'status') return copy({ broken, spaces: spaces.map(describe), freed,
             presets: { temporary: preset('agent-tmp'), builds: preset('builds', 'On your separate drive.') } });
         if (op === 'places') return { reason: null, places: [
@@ -114,7 +132,7 @@ if (ARGV[0] !== '--child') {
     };
     const named = op => calls.filter(c => c[0] === op);
     let dialog = null;
-    AskDialog.prototype.choose = function (_, __, done) { dialog = { text: `${this.message} ${this.detail}`, buttons: this.buttons, answer: n => done({ choose_finish: () => n }, null) }; };
+    AskDialog.prototype.choose = function (_, __, done) { dialog = { text: `${this.message} ${this.detail}`, buttons: this.buttons, main: this.default_button, danger: this.destructive_button, answer: n => done({ choose_finish: () => n }, null) }; };
 
     let teardown;
     const agents = ['claude-code', 'codex', 'gemini-cli', 'droid'].map(id => ({ id, kind: 'cli', installed: id !== 'droid' }));
@@ -128,9 +146,10 @@ if (ARGV[0] !== '--child') {
     const rss = () => Number(new TextDecoder().decode(GLib.file_get_contents('/proc/self/status')[1]).match(/VmRSS:\s+(\d+)/)[1]);
     const before = rss();
     const start = GLib.get_monotonic_time();
-    const ctx = { getWindow: () => window, onTeardown: cb => { teardown = cb; }, oops: msg => errors.push(msg) };
+    const ctx = { getWindow: () => window, onTeardown: cb => { teardown = cb; },
+        oops: (msg, title) => { errors.push(msg); headings.push(title); } };
     const widget = buildScratch(ctx, mock, () => lastBuilds(`${HOME}/reports`),
-        async () => ({ ...agentTools, agentFiles: t => agentTools.agentFiles(t, { agents }) }));
+        async () => ({ ...agentTools, agentFiles: t => agentTools.agentFiles(t, { agents }) }), help);
     const buildTime = (GLib.get_monotonic_time() - start) / 1000;
     check(calls.length === 0, 'a page that is not shown starts no helper');
 
@@ -337,6 +356,89 @@ if (ARGV[0] !== '--child') {
     has(GLib.format_size(500 * gb), `1 to delete, 1 to keep. ${GLib.format_size(3 * gb)}`, 'Keep', 'The item changed too recently.', 'Off. Workspace deletes nothing by itself. Marked items in use stay too, and so does work in Git', 'Files that Git ignores go with the item.');
     check(!line('Want a folder that deletes everything?'), 'this folder can do that itself');
     fits('space');
+    check(!button('Delete anyway…') && !lookups, 'items that wait need no help');
+    const offer = { path: 'a/delete-me--repo"\n\u202e', seen: 'preview-1', bytes: 2 * gb, partial: false, git: true };
+    const warning = 'This clone has commits that no remote has.';
+    report = { ready: 0, kept: 2, items: [['delete-me--used', 'A process is using this item.'], ['a/delete-me--repo', warning]],
+        force: [null, offer] };
+    await press(button('Refresh'), 'show one choice');
+    check(!button('Ask Codex…') && button('Delete anyway…') && lookups === 1, 'no default assistant');
+    assistant = { id: 'codex', name: 'Codex' };
+    await press(button('Refresh'), 'check the assistant again');
+    fits('a Git warning');
+    await press(button('Ask Codex…'), 'review the question');
+    check(dialog.main === 0 && dialog.buttons[1] === 'Copy and open' && dialog.text.includes('clipboard')
+        && dialog.text.includes(warning) && !drafts.length, 'the question stays on screen before confirmation');
+    dialog.answer(0);
+    await wait(10);
+    check(!drafts.length, 'cancel leaves the clipboard and assistant alone');
+    draftError = 'Your assistant changed.';
+    await press(button('Ask Codex…'), 'try an unavailable assistant');
+    dialog.answer(1);
+    await wait(20);
+    check(errors.pop() === draftError && headings.pop() === 'Could not open draft', 'the error identifies the draft');
+    draftError = '';
+    await press(button('Ask Codex…'), 'ask for a draft');
+    dialog.answer(1);
+    await wait(20);
+    check(drafts.length === 1 && drafts[0].recipient === assistant && drafts[0].prompt.includes(warning)
+        && drafts[0].prompt.includes(HOME + '/Scratch/builds/a/delete-me--repo')
+        && !/[\p{Cc}\p{Cf}]/u.test(drafts[0].prompt) && drafts[0].prompt.includes('Do not delete anything')
+        && !named('force').length, 'quote the full path and reason without deleting anything');
+    has('Copied the question for Codex.');
+    await press(button('Delete anyway…'), 'start deletion');
+    const shownPath = HOME + '/Scratch/builds/a/delete-me--repo\\"\\n\\u{202e}';
+    check(dialog.text.includes(shownPath) && !dialog.text.includes('�'), 'show the exact name with escaped control characters');
+    check(dialog.main === 0 && dialog.danger === 1 && dialog.buttons[0] === 'Cancel'
+        && dialog.text.includes(warning) && dialog.text.includes(GLib.format_size(offer.bytes))
+        && dialog.text.includes('cannot undo') && dialog.text.includes('only copy'), 'destructive confirmation defaults to Cancel');
+    dialog.answer(0);
+    await wait(10);
+    check(!named('force').length, 'the user cancelled');
+    await press(button('Delete anyway…'), 'stale confirmation');
+    await press(button('Refresh'), 'replace the preview');
+    dialog.answer(1);
+    await wait(10);
+    check(!named('force').length, 'a stale confirmation never applies to a new preview');
+    await press(button('Delete anyway…'), 'confirm one folder');
+    dialog.answer(1);
+    await wait(50);
+    const sent = named('force');
+    check(sent.length === 1 && sent[0][1].space.id === base.id && sent[0][1].path === offer.path && sent[0][1].seen === offer.seen
+        && !named('clean').length && calls.at(-1)[0] === 'preview', 'one exact path, then refresh');
+    report.force[1] = { ...offer, seen: 'partial', partial: true, git: false };
+    report.items[1][1] = 'Workspace cannot read a folder in this item.';
+    await press(button('Refresh'), 'partial size');
+    check(!button('Ask Codex…'), 'only Git warnings offer the assistant');
+    await press(button('Delete anyway…'), 'unreadable folder');
+    check(dialog.text.includes(shownPath), 'the permission warning identifies the same path');
+    check(dialog.buttons[1] === 'Review deletion' && dialog.text.includes('change permissions'), 'separate warning about unreadable files');
+    dialog.answer(1);
+    await wait(10);
+    check(dialog.text.includes('At least ') && dialog.danger === 1 && named('force').length === 1, 'still needs confirmation');
+    forced = { ready: 0, kept: 1, items: [['a/delete-me--repo', 'Changed since preview.']] };
+    dialog.answer(1);
+    await wait(50);
+    check(named('force').length === 2 && errors.pop() === 'Changed since preview.' && headings.pop() === 'Could not delete',
+        'a refused deletion explains why');
+    const first = { ready: 0, kept: 51, items: Array.from({ length: 50 }, (_, i) => [`delete-me--${i}`, 'In use.']) };
+    report = first;
+    await press(button('Refresh'), 'show the first page');
+    has('Showing items 1 to 50 of 51.');
+    check(!button('Previous page') && !button('Delete anyway…'), 'skip actions on the first page');
+    report = { ready: 0, kept: 51, offset: 50, items: [['delete-me--repo', warning]], force: [offer] };
+    await press(button('Next page'), 'show later warnings');
+    has('Showing item 51 of 51.');
+    check(named('preview').at(-1)[2] === 1 && !button('Next page') && button('Delete anyway…') && button('Ask Codex…'),
+        'the last page offers both actions');
+    await press(button('Delete anyway…'), 'review the last item');
+    report = first;
+    await press(button('Previous page'), 'read the earlier items again');
+    dialog.answer(1);
+    await wait(10);
+    check(named('preview').at(-1)[2] === 0 && named('force').length === 2, 'changing pages cancels an older confirmation');
+    report = {};
+    await press(button('Refresh'), 'original preview');
     const fold = all().find(w => w instanceof Gtk.Expander);
     fold.expanded = true;
     await wait(20);
@@ -401,6 +503,12 @@ if (ARGV[0] !== '--child') {
     dialog.answer(1);
     await wait(50);
     check(named('clean').length === 1, 'cleaned once');
+    cleanError = 'The scratch folder changed.';
+    await press(button('Clean up now'), 'check the cleanup error');
+    dialog.answer(1);
+    await wait(50);
+    check(errors.pop() === cleanError && headings.pop() === 'Could not clean up', 'the error identifies the cleanup');
+    cleanError = '';
 
     // Never delete.
     spaces[0] = { ...spaces[0], enabled: true };
@@ -412,7 +520,7 @@ if (ARGV[0] !== '--child') {
     report = { pending: true };
     await press(button('Refresh'), 'refresh');
     await press(button('Restore names'), 'restore');
-    check(named('clean').length === 2, 'restoring names needs no question');
+    check(named('clean').length === 3, 'restoring names needs no question');
     report = {};
     only = 'This folder already holds other things.';
     await press(button('Refresh'), 'refresh');
@@ -444,6 +552,7 @@ if (ARGV[0] !== '--child') {
     has('Cleans tmp, work.', 'a folder that contains links or lock files stays whole');
     check(!line('New folders are off'), 'nothing new');
     await press(button('Refresh'), 'refresh');
+    for (let i = 0; i < 50 && !button('Clean up now'); i++) await wait(10);
     await press(button('Clean up now'), 'clean');
     check(dialog.text.includes('/mnt/big/tmp, /mnt/big/work again') && dialog.text.includes('stays whole') && !dialog.text.includes('/mnt/big '), 'the dialog names the folders');
     dialog.answer(0);

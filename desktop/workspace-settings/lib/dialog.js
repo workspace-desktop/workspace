@@ -75,8 +75,8 @@ export function questionWindow(parent, { title, text = '', buttons, escape, widt
  * unless the default is to cancel: then no button invites a click.
  */
 export class AskDialog {
-    constructor({ message, detail = '', buttons = ['Close'], cancel_button = -1, default_button = -1 }) {
-        Object.assign(this, { message, detail, buttons, cancel_button, default_button });
+    constructor({ message, detail = '', buttons = ['Close'], cancel_button = -1, default_button = -1, destructive_button = -1 }) {
+        Object.assign(this, { message, detail, buttons, cancel_button, default_button, destructive_button });
     }
 
     /** Ask. `done(this, result)` runs once, when the window is gone. */
@@ -95,7 +95,7 @@ export class AskDialog {
         const win = questionWindow(parent ?? null, {
             title: this.message, text: this.detail,
             buttons: this.buttons.map((label, i) => [label,
-                i === main && (i !== this.cancel_button || this.buttons.length === 1) ? 'suggested-action' : null,
+                i === this.destructive_button ? 'destructive-action' : i === main && (i !== this.cancel_button || this.buttons.length === 1) ? 'suggested-action' : null,
                 () => answer({ index: i })]),
             escape: () => answer(this.cancel_button < 0 ? { dismissed: true } : { index: this.cancel_button }),
         });
@@ -137,12 +137,13 @@ export function chooseDialog(parent, options, cancellable = null) {
 
 /** Open a two-button confirmation dialog and resolve true only when `action` is chosen. */
 export function confirmDialog(parent, {
-    message, detail = '', action, cancel = 'Cancel', defaultAction = false, cancellable = null,
+    message, detail = '', action, cancel = 'Cancel', defaultAction = false, destructive = false, cancellable = null,
 }) {
     return chooseDialog(parent, {
         message, detail,
         buttons: [cancel, action],
         cancel_button: 0,
         default_button: defaultAction ? 1 : 0,
+        destructive_button: destructive ? 1 : -1,
     }, cancellable).then((picked) => picked === 1);
 }

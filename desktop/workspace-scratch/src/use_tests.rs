@@ -51,7 +51,7 @@ impl Fixture {
         self.scan(true)
     }
 
-    fn scan(&self, delete: bool) -> Result<Report> {
+    pub(super) fn scan(&self, delete: bool) -> Result<Report> {
         store(&[&self.cfg]);
         run_in(
             &self.cfg,
@@ -72,7 +72,7 @@ impl Fixture {
 }
 
 /// Wait until a helper process says it is ready.
-fn ready(mut command: Command) -> Child {
+pub fn ready(mut command: Command) -> Child {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -86,7 +86,7 @@ fn ready(mut command: Command) -> Child {
     child
 }
 
-fn finish(mut child: Child) {
+pub fn finish(mut child: Child) {
     assert!(child.try_wait().unwrap().is_none());
     drop(child.stdin.take());
     child.wait().unwrap();
@@ -102,7 +102,7 @@ print('ready',flush=True)
 sys.stdin.read()";
 
 /// `bwrap` needs user namespaces. Some build machines do not allow them.
-fn sandbox(binds: &[(&Path, &str)], args: &[&str]) -> Option<Child> {
+pub fn sandbox(binds: &[(&Path, &str)], args: &[&str]) -> Option<Child> {
     let bwrap = || {
         let mut c = Command::new("/usr/bin/bwrap");
         c.args(["--ro-bind", "/", "/", "--dev", "/dev", "--tmpfs", "/run"]);
@@ -487,9 +487,12 @@ impl Fixture {
             original: Cell::new(rustix::fs::stat(settings::config()).unwrap()),
             drive: Some(self.drive()),
             shared: false,
+            loose: false,
+            forced: false,
             start: Instant::now(),
             cursor: Default::default(),
             visited: Cell::new(0),
+            checked_at: now() as i64,
             cutoff: 0,
             read_delay: 0,
             watch: Default::default(),

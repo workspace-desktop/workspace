@@ -1,9 +1,9 @@
 use crate::{
-    check, clone, directory, file_id, read_small, settings,
+    check, clone, directory, file_id, open_regular, read_small, settings,
     sweep::{child, display, each, recovery::rest_of_git, CHANGED},
     Result,
 };
-use rustix::fs::{fstat, renameat_with, OFlags, RenameFlags};
+use rustix::fs::{fstat, renameat_with, FileType, OFlags, RenameFlags};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Seek};
@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 pub struct Worktree {
+    gitfile: PathBuf,
     common: PathBuf,
     admin: PathBuf,
     identity: String,
@@ -74,11 +75,14 @@ pub fn inspect(
     result.map_err(|e: Error| {
         let name = if top { what.into() } else { display(rest) };
         let text = e.to_string();
-        Error::other(match text.strip_prefix("{}") {
-            Some(tail) if top => format!("T{}{tail}", &name[1..]),
-            _ if text.contains("{}") => text.replacen("{}", &name, 1),
-            _ => format!("Could not verify {name}. {text}"),
-        })
+        Error::new(
+            e.kind(),
+            match text.strip_prefix("{}") {
+                Some(tail) if top => format!("T{}{tail}", &name[1..]),
+                _ if text.contains("{}") => text.replacen("{}", &name, 1),
+                _ => format!("Could not verify {name}. {text}"),
+            },
+        )
     })
 }
 
@@ -195,8 +199,127 @@ pub fn no_own_refs(admin: &Path, end: Instant) -> Result<()> {
     check(refs.is_empty(), "{} has Git refs of its own.")
 }
 
-/// Fails while Git is in the middle of something.
-pub fn unused(admin: &Path) -> Result<()> {
+/// Refuse a busy repository. For a linked worktree, return its checkout pointer.
+pub fn unused(admin: &Path, end: Instant) -> Result<Option<PathBuf>> {
+    let fd = directory(admin)?;
+    let checkout = check_metadata(admin, &fd, end)?;
+    unused_dir(&fd, "Git is using {}.")?;
+    Ok(checkout)
+}
+
+/// A symbolic ref can send Git to a pipe outside the refs we checked.
+/// Check each link in the chain, including HEAD, without following it.
+fn check_ref(fd: &File) -> Result<()> {
+    let mut bytes = vec![];
+    open_regular(fd)?.take(4097).read_to_end(&mut bytes)?;
+    let Some(target) = bytes.strip_prefix(b"ref:") else {
+        return Ok(());
+    };
+    let target = target.trim_ascii();
+    if bytes.len() > 4096
+        || !target.starts_with(b"refs/")
+        || target.iter().any(u8::is_ascii_control)
+        || target
+            .split(|&b| b == b'/')
+            .any(|p| matches!(p, b"" | b"." | b".."))
+    {
+        return Err(Error::new(ErrorKind::InvalidData, UNKNOWN));
+    }
+    Ok(())
+}
+
+/// A linked worktree's object store is outside the item we already walked.
+/// Check object types from directory entries. Only refs need their contents read.
+fn git_files(dir: &File, name: &Path, depth: u8, end: Instant, refs: bool) -> Result<()> {
+    check(depth < 96, UNKNOWN)?;
+    let fd = match child(dir, name, OFlags::PATH) {
+        Err(e) if depth == 0 && e.kind() == ErrorKind::NotFound => return Ok(()),
+        fd => fd?,
+    };
+    match FileType::from_raw_mode(fstat(&fd)?.st_mode) {
+        FileType::RegularFile if depth > 0 && refs => check_ref(&fd),
+        FileType::RegularFile if depth > 0 => Ok(()),
+        FileType::Directory => each(&fd, |entry, kind| {
+            if Instant::now() >= end {
+                return Err(Error::new(ErrorKind::TimedOut, UNKNOWN));
+            }
+            if !refs && kind == FileType::RegularFile {
+                return Ok(());
+            }
+            git_files(&fd, entry, depth + 1, end, refs)
+        }),
+        _ => Err(Error::other(UNKNOWN)),
+    }
+}
+
+fn check_refs(dir: &File, end: Instant) -> Result<()> {
+    // Both the shared repository and the worktree can have their own tables.
+    check(!settings::exists(dir, "reftable")?, UNKNOWN)?;
+    check_ref(&child(dir, Path::new("HEAD"), OFlags::PATH)?)?;
+    git_files(dir, Path::new("refs"), 0, end, true)
+}
+
+/// A linked worktree's registration must point back to a checkout.
+/// Marking the checkout can leave the old path missing.
+fn checkout_file(admin: &File) -> Result<PathBuf> {
+    let file = child(admin, Path::new("gitdir"), OFlags::PATH)?;
+    let mut text = String::new();
+    open_regular(&file)?.take(16385).read_to_string(&mut text)?;
+    check(text.len() <= 16384, UNKNOWN)?;
+    let value = text.strip_suffix('\n').unwrap_or(&text);
+    check(
+        !value.contains(['\0', '\n', '\r']) && value.ends_with("/.git"),
+        UNKNOWN,
+    )?;
+    Ok(PathBuf::from(value))
+}
+
+/// Check Git's files before calling Git. Return the checkout pointer for a linked worktree.
+fn check_metadata(path: &Path, dir: &File, end: Instant) -> Result<Option<PathBuf>> {
+    let readable = |dir: &File, name: &str| match child(dir, Path::new(name), OFlags::PATH) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        fd => open_regular(&fd?).map(drop),
+    };
+    let linked = settings::exists(dir, "commondir")?;
+    check_refs(dir, end)?;
+    let checkout = if linked {
+        Some(checkout_file(dir)?)
+    } else {
+        readable(dir, "gitdir")?;
+        None
+    };
+    readable(dir, "index")?;
+    check_includes(path, dir, !linked && path.ends_with(".git"), end)?;
+    let shared;
+    let repository = if linked {
+        let common = path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| Error::other(UNKNOWN))?;
+        check(line(&path.join("commondir"))? == "../..", UNKNOWN)?;
+        shared = directory(common)?;
+        // Git also runs directly on the common directory. A second pointer
+        // would send it to an unchecked repository.
+        check(!settings::exists(&shared, "commondir")?, UNKNOWN)?;
+        check_refs(&shared, end)?;
+        check_includes(common, &shared, false, end)?;
+        &shared
+    } else {
+        dir
+    };
+    for name in ["packed-refs", "shallow", "info/grafts"] {
+        readable(repository, name)?;
+    }
+    git_files(repository, Path::new("objects"), 0, end, false)?;
+    // Alternate object stores can in turn name more stores outside this one.
+    check(
+        !settings::exists(repository, "objects/info/alternates")?,
+        UNKNOWN,
+    )?;
+    Ok(checkout)
+}
+
+fn unused_dir(admin: &File, reason: &str) -> Result<()> {
     for flag in [
         "locked",
         "rebase-apply",
@@ -208,9 +331,217 @@ pub fn unused(admin: &Path) -> Result<()> {
         "BISECT_LOG",
         "index.lock",
     ] {
-        check(!admin.join(flag).try_exists()?, "Git is using {}.")?;
+        if settings::exists(admin, flag)? {
+            return Err(Error::new(ErrorKind::ResourceBusy, reason.to_owned()));
+        }
     }
     Ok(())
+}
+
+fn registration(gitfile: &File) -> Result<PathBuf> {
+    let mut text = String::new();
+    open_regular(gitfile)?
+        .take(4097)
+        .read_to_string(&mut text)?;
+    check(text.len() < 4097, UNKNOWN)?;
+    Ok(PathBuf::from(
+        text.trim_end_matches('\n')
+            .strip_prefix("gitdir: ")
+            .ok_or_else(|| Error::other(UNKNOWN))?,
+    ))
+}
+
+/// A submodule can point back to its checkout with a path like ../../../sub.
+/// Resolve it from the pinned item without crossing a link or mount. A missing
+/// checkout is fine after deinit, provided no later ".." could lead outside.
+fn inside(item: &File, at: &Path, value: &str) -> bool {
+    if value.is_empty() || value.starts_with(['~', '%', '/']) {
+        return false;
+    }
+    let path = Path::new(value);
+    let mut parts = path
+        .components()
+        .skip_while(|part| *part == Component::ParentDir);
+    if parts.any(|part| part == Component::ParentDir) {
+        return false;
+    }
+    match child(item, &at.join(path), OFlags::PATH | OFlags::DIRECTORY) {
+        Ok(_) => true,
+        Err(e) => e.kind() == ErrorKind::NotFound,
+    }
+}
+
+/// Have Git parse only this file. It must not open an include before we
+/// know whether the target is a pipe.
+fn config_fields(mut file: File, end: Instant) -> Result<String> {
+    let mut bytes = vec![];
+    file.by_ref().take((1 << 20) + 1).read_to_end(&mut bytes)?;
+    check(bytes.len() <= 1 << 20, UNKNOWN)?;
+    // Most build caches have neither key. Avoid starting Git for each entry.
+    bytes.make_ascii_lowercase();
+    if !bytes.windows(8).any(|s| s == b"worktree") && !bytes.windows(7).any(|s| s == b"include") {
+        return Ok(String::new());
+    }
+    file.rewind()?;
+    output(
+        git(Path::new("/dev/null"), end)
+            .args(["config", "--file", "-", "--no-includes", "--list", "-z"])
+            .stdin(file),
+    )
+}
+
+fn include(key: &str) -> bool {
+    key == "include.path" || key.starts_with("includeif.") && key.ends_with(".path")
+}
+
+fn config_entries(
+    admin: &File,
+    end: Instant,
+    mut visit: impl FnMut(&str, &str) -> Result<()>,
+) -> Result<()> {
+    for name in ["config", "config.worktree"] {
+        let fd = match child(admin, Path::new(name), OFlags::PATH) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            fd => fd?,
+        };
+        let config = config_fields(open_regular(&fd)?, end)?;
+        for entry in config.split_terminator('\0') {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            visit(key, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Check direct includes before any command that reads repository settings.
+/// Leave nested includes and paths that need Git's expansion alone.
+fn check_includes(path: &Path, admin: &File, clone: bool, end: Instant) -> Result<()> {
+    let mut left = 10;
+    config_entries(admin, end, |key, value| {
+        if include(key) {
+            check(
+                left > 0 && !value.is_empty() && !value.starts_with(['~', '%']),
+                UNKNOWN,
+            )?;
+            left -= 1;
+            let target = Path::new(value);
+            let fd = if target.is_relative() {
+                child(admin, target, OFlags::PATH)?
+            } else if let Ok(local) = target.strip_prefix(path) {
+                child(admin, local, OFlags::PATH)?
+            } else {
+                // Ordinary clones can share a settings file in the user's home.
+                // A linked worktree must keep its includes in Git's directory.
+                let home = settings::home();
+                check(clone && home.is_absolute(), UNKNOWN)?;
+                let local = target
+                    .strip_prefix(&home)
+                    .map_err(|_| Error::other(UNKNOWN))?;
+                child(&directory(&home)?, local, OFlags::PATH)?
+            };
+            let fields = config_fields(open_regular(&fd)?, end)?;
+            for entry in fields.split_terminator('\0') {
+                let key = entry.split_once('\n').map_or(entry, |(key, _)| key);
+                check(!include(key), UNKNOWN)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A config include can redirect the checkout too. Do not follow it during
+/// an override. The ordinary clone check reads Git's effective settings.
+fn local_checkout(item: &File, at: &Path, admin: &File, end: Instant) -> Result<()> {
+    let reason = "Another checkout may need this repository.";
+    config_entries(admin, end, |key, value| {
+        check(
+            !include(key) && (key != "core.worktree" || inside(item, at, value)),
+            reason,
+        )
+    })
+}
+
+fn check_checkout(old: &Path, path: &Path, rest: &Path, marker: &str) -> Result<()> {
+    // A worktree may have been registered through an area's bind mount.
+    // Compare open parent directories even when marking broke the old path.
+    let old_dir = old
+        .parent()
+        .filter(|dir| dir.ends_with(rest))
+        .and_then(|dir| dir.ancestors().nth(rest.components().count()))
+        .ok_or_else(|| Error::other(UNKNOWN))?;
+    let old_parent = old_dir.parent().ok_or_else(|| Error::other(UNKNOWN))?;
+    let parent = path.parent().ok_or_else(|| Error::other(UNKNOWN))?;
+    let a = fstat(directory(old_parent)?)?;
+    let b = fstat(directory(parent)?)?;
+    let same_name = old_dir.file_name() == path.file_name();
+    check(
+        old.ends_with(".git")
+            && old.is_absolute()
+            && a.st_dev == b.st_dev
+            && a.st_ino == b.st_ino
+            && (same_name || !old.try_exists()?),
+        UNKNOWN,
+    )?;
+    let recorded = old_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| Error::other(UNKNOWN))?;
+    let marked = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix(marker))
+        .ok_or_else(|| Error::other(UNKNOWN))?;
+    check(
+        same_name
+            || marked == recorded
+            || marked
+                .strip_prefix(recorded)
+                .is_some_and(|s| s.starts_with('-')),
+        UNKNOWN,
+    )
+}
+
+/// Check a clone or worktree even when the user accepted the loss of its commits.
+/// The worktree registration lives outside the item. Never change it here.
+pub fn check_idle(
+    git: &File,
+    item: &File,
+    at: &Path,
+    marker: &str,
+    original: Option<&Path>,
+    end: Instant,
+) -> Result<()> {
+    let busy = "Git is using this repository.";
+    let info = git.metadata()?;
+    if info.is_dir() {
+        unused_dir(git, busy)?;
+        return local_checkout(item, at, git, end);
+    }
+    let unknown = "Could not check the Git registration.";
+    check(info.is_file(), unknown)?;
+    let link = format!("/proc/self/fd/{}", git.as_raw_fd());
+    let admin = registration(git).map_err(|_| Error::other(unknown))?;
+    // Both worktrees and submodules can record a relative Git directory.
+    // A missing or unreadable registration cannot tell us whether Git is busy.
+    let checkout = fs::read_link(link)?;
+    let path = checkout
+        .parent()
+        .ok_or_else(|| Error::other(unknown))?
+        .join(admin);
+    let dir = directory(&path).map_err(|_| Error::other(unknown))?;
+    check(settings::git_admin(&dir)?, unknown)?;
+    // Resolve ".." in a relative pointer before comparing absolute includes.
+    let path = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+        .map_err(|_| Error::other(unknown))?;
+    if let Some(pointer) = check_metadata(&path, &dir, end).map_err(|_| Error::other(unknown))? {
+        let rest = at.parent().ok_or_else(|| Error::other(unknown))?;
+        let root = original
+            .or_else(|| checkout.ancestors().nth(at.components().count()))
+            .ok_or_else(|| Error::other(unknown))?;
+        check_checkout(&path.join(pointer), root, rest, marker)
+            .map_err(|_| Error::other(unknown))?;
+    }
+    unused_dir(&dir, busy)
 }
 
 pub fn is_commit_id(text: &str) -> bool {
@@ -367,16 +698,8 @@ impl Worktree {
         marker: &str,
         end: Instant,
     ) -> Result<Self> {
-        let gitfile = child(fd, Path::new(".git"), OFlags::RDONLY | OFlags::NONBLOCK)?;
-        check(gitfile.metadata()?.is_file(), UNKNOWN)?;
-        let mut text = String::new();
-        gitfile.take(4097).read_to_string(&mut text)?;
-        check(text.len() < 4097, UNKNOWN)?;
-        let admin = PathBuf::from(
-            text.trim_end_matches('\n')
-                .strip_prefix("gitdir: ")
-                .ok_or_else(|| Error::other(UNKNOWN))?,
-        );
+        let gitfile = child(fd, Path::new(".git"), OFlags::PATH)?;
+        let admin = registration(&gitfile)?;
         let entries = admin.parent().ok_or_else(|| Error::other(UNKNOWN))?;
         let common = entries
             .parent()
@@ -400,52 +723,14 @@ impl Worktree {
             UNKNOWN,
         )?;
         let identity = file_id(&directory(&admin)?)?;
-        let old = PathBuf::from(line(&admin.join("gitdir"))?);
-        // A worktree may have been registered through an area's bind mount.
-        // Compare open parent directories even when marking broke the old path.
-        let old_dir = old
-            .parent()
-            .filter(|dir| dir.ends_with(rest))
-            .and_then(|dir| dir.ancestors().nth(rest.components().count()))
-            .ok_or_else(|| Error::other(UNKNOWN))?;
-        let old_parent = old_dir.parent().ok_or_else(|| Error::other(UNKNOWN))?;
-        let parent = path.parent().ok_or_else(|| Error::other(UNKNOWN))?;
-        let a = fstat(directory(old_parent)?)?;
-        let b = fstat(directory(parent)?)?;
-        let same_name = old_dir.file_name() == path.file_name();
-        check(
-            old.ends_with(".git")
-                && old.is_absolute()
-                && a.st_dev == b.st_dev
-                && a.st_ino == b.st_ino
-                && (same_name || !old.try_exists()?),
-            UNKNOWN,
-        )?;
-        let recorded = old_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| Error::other(UNKNOWN))?;
-        let marked = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix(marker))
-            .ok_or_else(|| Error::other(UNKNOWN))?;
-        check(
-            same_name
-                || marked == recorded
-                || marked
-                    .strip_prefix(recorded)
-                    .is_some_and(|s| s.starts_with('-')),
-            UNKNOWN,
-        )?;
-        // Its HEAD and its histories are in another format there.
-        check(!common.join("reftable").try_exists()?, UNKNOWN)?;
-        unused(&admin)?;
+        let old = unused(&admin, end)?.ok_or_else(|| Error::other(UNKNOWN))?;
+        check_checkout(&old, path, rest, marker)?;
         no_submodules(&admin)?;
         no_own_refs(&admin, end)?;
         let state = state(&admin)?;
         let oid = head(&admin, end)?;
         let worktree = Self {
+            gitfile: rest.join(".git"),
             common,
             admin,
             identity,
@@ -476,10 +761,22 @@ impl Worktree {
         Ok(refs.lines().any(|name| name != own))
     }
 
-    /// The registration is outside the item, so only this sees a change there.
+    /// A registration can change while we check the other worktrees in
+    /// the item. Check both pointers once more before claiming the item.
+    pub fn check_registration(&self, item: &File) -> Result<()> {
+        let gitfile = child(item, &self.gitfile, OFlags::PATH)?;
+        let dir = directory(&self.admin)?;
+        check(
+            registration(&gitfile)? == self.admin
+                && file_id(&dir)? == self.identity
+                && checkout_file(&dir)? == self.old,
+            CHANGED,
+        )
+    }
+
     pub fn unchanged(&self) -> Result<()> {
         // `git reset --soft` only moves the branch.
-        let same = unused(&self.admin).is_ok()
+        let same = unused(&self.admin, self.end).is_ok_and(|old| old.as_ref() == Some(&self.old))
             && no_submodules(&self.admin).is_ok()
             && no_own_refs(&self.admin, self.end).is_ok()
             && self.state == state(&self.admin)?
@@ -490,9 +787,7 @@ impl Worktree {
     pub fn prune(self) -> Result<()> {
         let msg = "Deleted the worktree. Check its Git registration.";
         check(
-            self.identity == file_id(&directory(&self.admin)?)?
-                && !self.old.try_exists()?
-                && self.old == Path::new(&line(&self.admin.join("gitdir"))?),
+            self.identity == file_id(&directory(&self.admin)?)? && !self.old.try_exists()?,
             msg,
         )?;
         self.unchanged()?;
@@ -519,6 +814,7 @@ impl Worktree {
         renameat_with(&source, name, &dest, name, RenameFlags::NOREPLACE)?;
         let moved = temp.path().join("worktrees").join(name);
         let result = (|| {
+            private_registration(&registration, 0)?;
             check(
                 file_id(&child(
                     &dest,
@@ -526,7 +822,7 @@ impl Worktree {
                     OFlags::PATH | OFlags::DIRECTORY,
                 )?)? == self.identity
                     // Git can have written there up to the rename, and to the other branches.
-                    && unused(&moved).is_ok()
+                    && unused(&moved, self.end).is_ok_and(|old| old.as_ref() == Some(&self.old))
                     && no_submodules(&moved).is_ok()
                     && no_own_refs(&moved, self.end).is_ok()
                     && self.state == state(&moved)?
@@ -551,8 +847,8 @@ impl Worktree {
     }
 }
 
-// Git prunes the registration recursively. Leave it for the user if a
-// different account owns any part of it or can replace its contents.
+// Git prunes the registration recursively. Leave it alone if another user
+// can change it or a program could be waiting on a pipe or socket.
 fn private_registration(dir: &File, depth: u8) -> Result<()> {
     check(
         depth < 96 && settings::private_dir(dir, &fstat(dir)?),
@@ -562,8 +858,10 @@ fn private_registration(dir: &File, depth: u8) -> Result<()> {
         let fd = child(dir, name, OFlags::PATH)?;
         let st = fstat(&fd)?;
         check(st.st_uid == rustix::process::getuid().as_raw(), UNKNOWN)?;
-        if fd.metadata()?.is_dir() {
-            private_registration(&fd, depth + 1)?;
+        match FileType::from_raw_mode(st.st_mode) {
+            FileType::Directory => private_registration(&fd, depth + 1)?,
+            FileType::RegularFile | FileType::Symlink => (),
+            _ => return Err(Error::other(UNKNOWN)),
         }
         Ok(())
     })

@@ -15,6 +15,8 @@ use settings::{file_name, lock, Level, Settings};
 use spaces::Store;
 use std::fs::File;
 use std::io::{self, Error, Read, Result};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 fn check(ok: bool, message: &str) -> Result<()> {
@@ -57,17 +59,26 @@ fn file_id(fd: &File) -> Result<String> {
     }
 }
 
+/// Check the pinned file before opening it for reading. Even a nonblocking
+/// open would wake a writer waiting on a named pipe.
+fn open_regular(fd: &File) -> Result<File> {
+    check(fd.metadata()?.is_file(), "Expected a regular file.")?;
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
 fn read_small(path: &Path, max: u64) -> Result<Vec<u8>> {
     let f = File::from(openat2(
         CWD,
         path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        OFlags::PATH | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
     )?);
-    check(f.metadata()?.is_file(), "Expected a regular file.")?;
     let mut bytes = Vec::new();
-    f.take(max + 1).read_to_end(&mut bytes)?;
+    open_regular(&f)?.take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(Error::new(io::ErrorKind::InvalidData, "File is too large."));
     }
@@ -103,14 +114,15 @@ fn execute() -> Result<serde_json::Value> {
         Some("save") => return Ok(json!(spaces::save(input()?)?)),
         Some("remove") => return Ok(json!(spaces::remove(input()?)?)),
         Some("status") => return spaces::status(),
-        Some("preview" | "run" | "clean") => (),
+        Some("preview" | "run" | "clean" | "force") => (),
         _ => {
             return Err(Error::other(
-                "Expected status, places, add, save, remove, preview, clean or run.",
+                "Expected status, places, add, save, remove, preview, clean, force or run.",
             ))
         }
     }
     let store = Store::load()?;
+    let mut target = None;
     let space = if op == "run" {
         // The timer of the first space names no ID.
         let id = std::env::args_os().nth(2);
@@ -120,7 +132,12 @@ fn execute() -> Result<serde_json::Value> {
             _ => return Ok(json!(null)),
         }
     } else {
-        let space = input::<Settings>()?;
+        let space = if op == "force" {
+            let force = target.insert(input::<sweep::Force>()?);
+            force.space.clone()
+        } else {
+            input::<Settings>()?
+        };
         store.current(&space)?;
         space
     };
@@ -131,7 +148,22 @@ fn execute() -> Result<serde_json::Value> {
         None
     };
     idle()?;
-    let result = sweep::scan(&space, delete);
+    let result = match &target {
+        Some(target) => sweep::force(target),
+        None if !delete => {
+            let page = std::env::args_os()
+                .nth(2)
+                .map(|v| {
+                    v.to_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .ok_or_else(|| Error::other("Invalid preview page."))
+                })
+                .transpose()?
+                .unwrap_or(0);
+            sweep::preview(&space, page)
+        }
+        None => sweep::scan(&space, delete),
+    };
     if delete {
         let summary = match &result {
             Ok(report) => report.summary(),

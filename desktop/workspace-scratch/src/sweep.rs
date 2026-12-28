@@ -13,7 +13,7 @@ use crate::{
     Result,
 };
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -24,6 +24,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+const PAGE_SIZE: usize = 50;
 
 #[derive(Default, Serialize)]
 pub struct Report {
@@ -45,11 +47,37 @@ pub struct Report {
     /// Folders that went away with a hidden name still in them.
     lost: Vec<String>,
     prune_failed: u64,
+    /// How many earlier items this preview page skips.
+    offset: u64,
     items: Vec<(String, String)>,
+    /// For each of these items what `force` needs, when it can delete the item.
+    force: Vec<Option<Offer>>,
     /// Other users can reach at least one of the folders.
     shared: bool,
     /// What went wrong with the record of unmarked items.
     record: String,
+}
+
+/// A kept item that the user can delete anyway.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct Offer {
+    path: String,
+    seen: String,
+    bytes: u64,
+    /// The check could not read all of it, so there can be more.
+    partial: bool,
+    /// Something in it may be saved nowhere else.
+    git: bool,
+}
+
+/// One marked item that the user wants to delete although the cleanup keeps it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Force {
+    pub space: Settings,
+    /// The path in the space and the state from the preview.
+    path: PathBuf,
+    seen: String,
 }
 
 impl Report {
@@ -193,6 +221,13 @@ const LINKS: &str = "Shared folders keep links and special files.";
 const SESSION: &str = "This looks like a session file.";
 const INTERNAL: &str = "This folder contains Git's internal files.";
 const OWN: &str = "Another scratch space is in this folder.";
+const SPECIAL: &str = "This item is a special file.";
+const PIPE: &str =
+    "A program may be waiting for this named pipe. Deleting it could leave the program stuck.";
+const UNKNOWN_USE: &str = "Could not check whether a process is using this item.";
+const UNREADABLE: &str = "Workspace cannot read a folder in this item.";
+const OPEN: &str = "Other users can write to a folder in this item.";
+const AGAIN: &str = "This item changed or is gone. Refresh and look at it again.";
 
 pub fn child(parent: &File, name: &Path, flags: OFlags) -> Result<File> {
     Ok(fs::openat2(
@@ -230,6 +265,31 @@ pub fn writable(dir: &File) -> Result<()> {
     .map_err(|_| Error::other("Cannot write to this folder."))
 }
 
+fn readable(dir: &File) -> bool {
+    let mode = fs::Access::READ_OK | fs::Access::EXEC_OK;
+    fs::accessat(dir, ".", mode, AtFlags::empty()).is_ok()
+}
+
+/// Does only the mode keep the user from changing this folder? They can change that. A
+/// folder with the immutable flag has another error.
+fn read_only(dir: &File, st: &Stat) -> bool {
+    st.st_mode & 0o200 == 0
+        && fs::accessat(dir, ".", fs::Access::WRITE_OK, AtFlags::empty())
+            == Err(rustix::io::Errno::ACCESS)
+}
+
+/// Change the mode of the open file itself. `fchmod` refuses a file opened with `O_PATH`.
+fn set_mode(fd: &File, mode: u32) -> Result<()> {
+    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    Ok(fs::chmod(path, Mode::from_raw_mode(mode & 0o7777))?)
+}
+
+/// Changes with every change to the folder or file itself.
+fn state_of(st: &Stat) -> String {
+    let (dev, ino) = (st.st_dev, st.st_ino);
+    format!("{dev}:{ino}:{}:{}", st.st_ctime, st.st_ctime_nsec)
+}
+
 fn same(a: &Stat, b: &Stat) -> bool {
     a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
@@ -243,12 +303,18 @@ struct Run<'a> {
     root: File,
     drive: Option<Drive>,
     shared: bool,
+    /// Nobody marked the item at hand.
+    loose: bool,
+    /// The user confirmed the matching preview for this one marked item.
+    forced: bool,
     /// Inodes of folders that are spaces of their own.
     own: HashSet<u64>,
     original: Cell<Stat>,
     start: Instant,
     cursor: PathBuf,
     visited: Cell<u64>,
+    /// The first second of the scan, or of the preview the user confirmed.
+    checked_at: i64,
     cutoff: i64,
     /// A file can have been read this many seconds after its recorded time.
     read_delay: i64,
@@ -300,12 +366,11 @@ fn unopened(fd: &File) -> Result<()> {
         .read(true)
         .custom_flags(libc::O_NOATIME | libc::O_NONBLOCK)
         .open(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
-    let unknown = "Could not check whether a process is using this item.";
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } == 0 {
         return Ok(());
     }
     let busy = Error::last_os_error().kind() == ErrorKind::WouldBlock;
-    check(false, if busy { USED } else { unknown })
+    check(false, if busy { USED } else { UNKNOWN_USE })
 }
 
 #[derive(PartialEq)]
@@ -323,11 +388,28 @@ impl From<&Stat> for LinkState {
     }
 }
 
+/// What kind of reason keeps an item. A later one in this list counts more.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Why {
+    /// It goes by itself after a time.
+    Wait,
+    /// Permissions on a folder the user owns.
+    Access,
+    /// Something in a repository may be saved nowhere else.
+    Git,
+    /// Only a change to the item or to what uses it helps.
+    Firm,
+}
+
 #[derive(Default)]
 struct Item {
-    /// Nobody marked it.
-    loose: bool,
-    reason: Option<String>,
+    reason: Option<(Why, String)>,
+    /// The check could not read all of it.
+    partial: bool,
+    /// Another checkout may need this repository, or we could not rule out a Git operation.
+    protected_git: bool,
+    /// Another save of the same size can still get this file's timestamp.
+    fresh_file: bool,
     /// Where the check is, and every folder with a `.git` so far, from the item.
     at: PathBuf,
     repos: Vec<PathBuf>,
@@ -337,9 +419,42 @@ struct Item {
     /// Everything in it. A new Rust version can count this differently. Then
     /// the wait starts again.
     state: DefaultHasher,
+    /// During the permission change, also count just what the preview saw.
+    visible: Option<DefaultHasher>,
+    /// Use the original name for Git registrations and the original ctime
+    /// for the preview fingerprint after claiming the top folder.
+    before_rename: Option<(PathBuf, LinkState)>,
 }
 
 impl Item {
+    fn hash_entry(st: &Stat, hash: &mut DefaultHasher) {
+        let changed = (st.st_mtime, st.st_mtime_nsec, LinkState::from(st).changed);
+        (st.st_ino, st.st_mode, st.st_size, changed).hash(hash);
+    }
+
+    fn keep(&mut self, why: Why, reason: &str) {
+        if self.reason.as_ref().is_none_or(|(old, _)| *old < why) {
+            self.reason = Some((why, reason.into()));
+        }
+    }
+
+    /// Bind the answer to the warning and everything the preview could read.
+    fn offer(&self, path: &Path, st: &Stat, checked_at: i64) -> Option<Offer> {
+        let (why, reason) = self.reason.as_ref()?;
+        if self.protected_git || self.fresh_file || !matches!(why, Why::Access | Why::Git) {
+            return None;
+        }
+        let mut hash = self.state.clone();
+        (path, reason, self.partial, checked_at).hash(&mut hash);
+        Some(Offer {
+            path: path.to_str()?.into(),
+            seen: format!("p:{checked_at}:{}:{:016x}", state_of(st), hash.finish()),
+            bytes: self.bytes,
+            partial: self.partial,
+            git: *why == Why::Git,
+        })
+    }
+
     /// This number changes with any change inside, and with a read where reads count.
     fn state(&self) -> u64 {
         let mut state = self.state.clone();
@@ -379,8 +494,8 @@ fn cache(dir: &File) -> bool {
     const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
     let read = || {
         let name = Path::new("CACHEDIR.TAG");
-        let file = child(dir, name, OFlags::RDONLY | OFlags::NONBLOCK)?;
-        check(file.metadata()?.is_file(), CHANGED)?;
+        let file = child(dir, name, OFlags::PATH)?;
+        let file = crate::open_regular(&file)?;
         let mut start = vec![];
         file.take(TAG.len() as u64).read_to_end(&mut start)?;
         Ok::<_, Error>(start)
@@ -401,7 +516,9 @@ fn fetched(at: &Path) -> bool {
 /// uv puts an empty `.git` file into its cache, which is no checkout.
 fn placeholder(file: &File, git: Git) -> Result<bool> {
     let st = fs::fstat(file)?;
-    Ok(git == Git::Tagged && kind(&st) == FileType::RegularFile && st.st_size == 0)
+    Ok(matches!(git, Git::Tagged | Git::Cache)
+        && kind(&st) == FileType::RegularFile
+        && st.st_size == 0)
 }
 
 fn owned(st: &Stat) -> bool {
@@ -540,67 +657,180 @@ impl Run<'_> {
         check(owned(&st) && same(&fs::fstat(fd)?, &st), CHANGED)
     }
 
-    fn safe(&self, st: &Stat) -> Result<()> {
-        check(owned(st), "Another user owns this item.")?;
-        check(
-            matches!(
-                kind(st),
-                FileType::Symlink | FileType::RegularFile | FileType::Directory
-            ),
-            "This item is a special file.",
-        )?;
-        check(
-            kind(st) != FileType::Directory || !self.own.contains(&st.st_ino),
-            OWN,
-        )?;
-        if self.shared && kind(st) != FileType::Directory {
-            check(st.st_nlink == 1 && kind(st) == FileType::RegularFile, LINKS)?;
-        }
-        if let Some(uses) = &self.uses {
-            let uses = uses.as_ref().map_err(|e| Error::other(e.to_string()))?;
-            check(!uses.active(st), USED)?;
-        }
-        check(
-            st.st_mtime < self.cutoff
-                && (st.st_ctime < self.cutoff
-                    || self.links.get(&(st.st_dev, st.st_ino)) == Some(&LinkState::from(st))),
-            RECENT,
-        )
+    fn separate_space(&self, st: &Stat) -> bool {
+        kind(st) == FileType::Directory && self.own.contains(&st.st_ino)
     }
 
-    fn inspect(&self, fd: &File, item: &mut Item, depth: u8, mut git: Git) -> Result<()> {
+    fn safe(&self, st: &Stat) -> Result<()> {
+        check(!self.separate_space(st), OWN)?;
+        // A writer can still reach a file by another name during deletion.
+        // Allow only the ctime change we recorded after removing a hard link.
+        if self.forced && kind(st) == FileType::RegularFile {
+            check(
+                st.st_ctime < self.checked_at.saturating_sub(1)
+                    || self.links.get(&(st.st_dev, st.st_ino)) == Some(&LinkState::from(st)),
+                CHANGED,
+            )?;
+        }
+        match self.reason(st) {
+            Some((why, reason)) if !self.skips(why) => Err(Error::other(reason)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Does the user take the decision for reasons of this kind?
+    fn skips(&self, why: Why) -> bool {
+        self.forced && why != Why::Firm
+    }
+
+    fn keep(&self, item: &mut Item, why: Why, reason: &str) {
+        if !self.skips(why) {
+            item.keep(why, reason);
+        }
+    }
+
+    /// Why this file or folder has to stay, if it has to.
+    fn reason(&self, st: &Stat) -> Option<(Why, String)> {
+        let kind = kind(st);
+        let firm = |reason: &str| Some((Why::Firm, reason.to_owned()));
+        if !owned(st) {
+            return firm("Another user owns this item.");
+        }
+        if self.shared
+            && kind != FileType::Directory
+            && !(st.st_nlink == 1 && kind == FileType::RegularFile)
+        {
+            return firm(LINKS);
+        }
+        match &self.uses {
+            Some(Err(e)) => return firm(&e.to_string()),
+            Some(Ok(uses)) if uses.active(st) => return firm(USED),
+            _ => (),
+        }
+        // A process waiting to open a named pipe has no file descriptor yet.
+        if kind == FileType::Fifo {
+            return firm(PIPE);
+        }
+        if !matches!(
+            kind,
+            FileType::Symlink | FileType::RegularFile | FileType::Directory
+        ) {
+            return firm(SPECIAL);
+        }
+        let old = st.st_mtime < self.cutoff
+            && (st.st_ctime < self.cutoff
+                || self.links.get(&(st.st_dev, st.st_ino)) == Some(&LinkState::from(st)));
+        (!old).then(|| (Why::Wait, RECENT.into()))
+    }
+
+    fn inspect(&self, fd: &File, item: &mut Item) -> Result<()> {
+        self.inspect_entry(fd, fd, item, 0, Git::Find, false)
+    }
+
+    fn inspect_entry(
+        &self,
+        root: &File,
+        fd: &File,
+        item: &mut Item,
+        depth: u8,
+        mut git: Git,
+        hidden: bool,
+    ) -> Result<()> {
         check(depth < 96, "This folder is too deep to check.")?;
         self.checkpoint()?;
-        let st = fs::fstat(fd)?;
+        let mut st = fs::fstat(fd)?;
         check(owned(&st), "Another user owns this item.")?;
+        let dir = kind(&st) == FileType::Directory;
+        // A separate space can move under a folder the preview could not read.
+        // Leave its contents and their permissions alone.
+        if self.separate_space(&st) {
+            check(!self.forced, OWN)?;
+            item.keep(Why::Firm, OWN);
+            return Ok(());
+        }
+        // Two writes can share a timestamp. At a second boundary the kernel's
+        // coarse file clock can also lag the clock that timed the preview.
+        // A directory moved into an unreadable tree can contain old files.
+        // Check every newly visible entry before changing its permissions.
+        if (hidden || kind(&st) == FileType::RegularFile)
+            && st.st_ctime >= self.checked_at.saturating_sub(1)
+        {
+            check(!self.forced, CHANGED)?;
+            item.fresh_file = true;
+        }
+        if dir && !settings::private_dir(fd, &st) {
+            item.keep(Why::Firm, OPEN);
+            if self.forced {
+                return Err(Error::other(OPEN));
+            }
+        }
+        let unreadable = dir && !self.loose && st.st_mode & 0o500 != 0o500 && !readable(fd);
+        if let Some(visible) = &mut item.visible {
+            Item::hash_entry(&st, visible);
+        }
+        let mut boundary = None;
+        if unreadable && self.forced {
+            // Only the first pass may open folders. The preview saw this
+            // entry with its old permissions, and nothing below it.
+            check(item.visible.is_some(), CHANGED)?;
+            boundary = item.visible.clone();
+            self.safe(&st)?;
+            // A refusal may leave the folder open. Preserve other readers.
+            set_mode(fd, st.st_mode | 0o700)?;
+            st = fs::fstat(fd)?;
+        }
         item.bytes = item
             .bytes
             .saturating_add((st.st_blocks as u64).saturating_mul(512));
-        if kind(&st) == FileType::RegularFile {
+        // A read is no change to an item that somebody marked.
+        if self.loose && kind(&st) == FileType::RegularFile {
             item.read = item.read.max(st.st_atime);
         }
-        let changed = (st.st_mtime, st.st_mtime_nsec, LinkState::from(&st).changed);
-        (st.st_ino, st.st_mode, st.st_size, changed).hash(&mut item.state);
-        if let Err(e) = self.safe(&st) {
-            if item.reason.is_none() || item.reason.as_deref() == Some(RECENT) {
-                item.reason = Some(e.to_string());
+        let mut entry = st;
+        if depth == 0 {
+            if let Some((_, before)) = &item.before_rename {
+                (entry.st_ctime, entry.st_ctime_nsec) = before.changed;
             }
         }
-        if item.loose && item.reason.is_none() && kind(&st) == FileType::RegularFile {
-            item.reason = unopened(fd).err().map(|e| e.to_string());
+        Item::hash_entry(&entry, &mut item.state);
+        if let Some((why, reason)) = self.reason(&st) {
+            self.keep(item, why, &reason);
         }
-        if kind(&st) == FileType::Directory {
-            check(
-                settings::private_dir(fd, &st),
-                "Other users can write to this folder.",
-            )?;
-            writable(fd)?;
+        let admin = item.at.ends_with(".git") && !placeholder(fd, git)?;
+        if admin && !dir {
+            self.check_git(root, fd, git, item)?;
+        }
+        if self.loose && item.reason.is_none() && kind(&st) == FileType::RegularFile {
+            if let Err(e) = unopened(fd) {
+                self.keep(item, Why::Firm, &e.to_string());
+            }
+        }
+        if dir {
+            if unreadable && !self.forced {
+                item.partial = true;
+                self.keep(item, Why::Access, UNREADABLE);
+                return Ok(());
+            }
+            // A cache root can itself be a bare repository.
             if git == Git::Tagged && fetched(&item.at) {
                 git = Git::Cache;
-            } else if git == Git::Find && !item.loose && cache(fd) {
+            } else if git == Git::Find && !self.loose && cache(fd) {
                 git = Git::Tagged;
             }
-            if !item.loose
+            if admin || matches!(git, Git::Admin | Git::Cache) && settings::git_admin(fd)? {
+                if settings::exists(fd, "worktrees")? {
+                    item.protected_git = true;
+                    check(
+                        !self.forced && git != Git::Cache,
+                        "Another checkout may need this repository.",
+                    )?;
+                }
+                self.check_git(root, fd, git, item)?;
+            }
+            if self.loose || !read_only(fd, &st) {
+                writable(fd)?;
+            }
+            if !self.loose
                 && !matches!(git, Git::Admin | Git::Cache)
                 && recovery::rest_of_git(fd, item.at.file_name())?
                 && settings::exists(fd, "worktrees")?
@@ -621,7 +851,9 @@ impl Run<'_> {
                                 || at.parent() == Some(Path::new(".git/worktrees"))
                                 || at.starts_with(".git/modules")
                         });
-            check(known || !settings::git_admin(fd)?, INTERNAL)?;
+            if !known && settings::git_admin(fd)? {
+                item.keep(Why::Firm, INTERNAL);
+            }
             each(fd, |name, _| {
                 check(
                     !self.shared || !session_name(name, &self.cfg.marker),
@@ -630,18 +862,18 @@ impl Run<'_> {
                 let sub = child(fd, name, OFlags::PATH)?;
                 let mut git = git;
                 if name == Path::new(".git") && git != Git::Cache && !placeholder(&sub, git)? {
-                    check(git != Git::Admin, INTERNAL)?;
                     let clone = kind(&fs::fstat(&sub)?) == FileType::Directory;
-                    if item.loose && clone {
-                        item.reason = Some("This folder contains a full Git clone.".into());
+                    if self.loose && clone {
+                        item.keep(Why::Firm, "This folder contains a full Git clone.");
                         return Ok(());
-                    } else if item.loose && depth > 0 {
-                        item.reason = Some("This folder contains another Git worktree.".into());
+                    } else if self.loose && depth > 0 {
+                        item.keep(Why::Firm, "This folder contains another Git worktree.");
+                    } else if git == Git::Admin {
+                        item.keep(Why::Firm, INTERNAL);
+                    } else if item.repos.len() >= 256 {
+                        let many = "It has more than 256 Git repositories.";
+                        item.keep(Why::Firm, many);
                     } else {
-                        check(
-                            item.repos.len() < 256,
-                            "It has more than 256 Git repositories.",
-                        )?;
                         item.repos.push(item.at.clone());
                     }
                     if clone {
@@ -649,10 +881,29 @@ impl Run<'_> {
                     }
                 }
                 item.at.push(name);
-                let result = self.inspect(&sub, item, depth + 1, git);
+                let result =
+                    self.inspect_entry(root, &sub, item, depth + 1, git, hidden || unreadable);
                 item.at.pop();
                 result
             })?;
+            if boundary.is_some() {
+                item.visible = boundary;
+            }
+        }
+        Ok(())
+    }
+
+    /// Outside a cache, the ordinary Git check gives the more specific reason.
+    /// Never offer to skip that check if we cannot verify the registration.
+    fn check_git(&self, root: &File, fd: &File, git: Git, item: &mut Item) -> Result<()> {
+        let end = self.start + Duration::from_secs(limit());
+        let original = item.before_rename.as_ref().map(|(path, _)| path.as_path());
+        let marker = if self.loose { "" } else { &self.cfg.marker };
+        if let Err(e) = worktree::check_idle(fd, root, &item.at, marker, original, end) {
+            if self.forced || git == Git::Cache {
+                return Err(e);
+            }
+            item.protected_git = true;
         }
         Ok(())
     }
@@ -698,7 +949,13 @@ impl Run<'_> {
         uses.mounted(path).err().map(|e| e.to_string())
     }
 
-    fn discover(&mut self, parent: &File, prefix: &Path, depth: u8) -> Result<()> {
+    fn discover(
+        &mut self,
+        parent: &File,
+        prefix: &Path,
+        depth: u8,
+        target: Option<&Force>,
+    ) -> Result<()> {
         check(depth < 96, "This folder is too deep to check.")?;
         if settings::git_admin(parent)? {
             return Ok(());
@@ -731,6 +988,9 @@ impl Run<'_> {
             self.checkpoint()?;
             let bytes = name.as_os_str().as_bytes();
             let path = prefix.join(name);
+            if target.is_some_and(|f| !f.path.starts_with(&path)) {
+                return Ok(());
+            }
             if self.drive.is_some() && depth == 0 {
                 let Ok(area) = self.area(name) else {
                     return Ok(());
@@ -742,14 +1002,18 @@ impl Run<'_> {
                 let shared = area.shared;
                 self.shared = shared;
                 self.report.shared |= shared;
-                return self.discover(&dir, &path, 1);
+                return self.discover(&dir, &path, 1, target);
             }
             let marked = bytes.starts_with(self.cfg.marker.as_bytes());
+            if marked && target.is_some_and(|f| f.path.as_os_str() != path.as_os_str()) {
+                return Ok(());
+            }
             let session = self.shared && session_name(name, &self.cfg.marker);
             if session && !marked {
                 return Ok(());
             }
             let loose = !marked
+                && target.is_none()
                 && depth == 0
                 && self.drive.is_none()
                 && self.cfg.level == Level::Untouched
@@ -779,6 +1043,7 @@ impl Run<'_> {
                         self.record(
                             &path,
                             "Cannot check this item or it is on another mount.".into(),
+                            None,
                         );
                     }
                     return Ok(());
@@ -793,24 +1058,33 @@ impl Run<'_> {
                 // Say why a marked item stays. Everything else is not our business.
                 if marked {
                     let reason = if session { SESSION } else { LINKS };
-                    self.record(&path, reason.into());
+                    self.record(&path, reason.into(), None);
                 }
                 return Ok(());
             }
-            if self.own.contains(&st.st_ino) && kind(&st) == FileType::Directory
+            if self.separate_space(&st)
                 || path.to_str().is_some_and(|p| self.cfg.skip.contains_key(p))
             {
+                return Ok(());
+            }
+            // The saved path stays excluded even if a different folder takes its place.
+            if marked
+                && self
+                    .cfg
+                    .skip
+                    .keys()
+                    .any(|p| Path::new(p).starts_with(&path))
+            {
+                self.record(&path, OWN.into(), None);
                 return Ok(());
             }
             let mut kept = false;
             if marked || loose {
                 self.current()?;
-                let mut item = Item {
-                    loose,
-                    ..Item::default()
-                };
+                self.loose = loose;
+                let mut item = Item::default();
                 if loose && session_name(name, &self.cfg.marker) {
-                    item.reason = Some(SESSION.into());
+                    item.keep(Why::Firm, SESSION);
                 }
                 let aliases = self
                     .drive
@@ -823,37 +1097,58 @@ impl Run<'_> {
                         .iter()
                         .any(|alias| alias.parent() == Some(&projects))
                 {
-                    item.reason = Some("Only you can remove a whole project.".into());
+                    item.keep(Why::Firm, "Only you can remove a whole project.");
                 }
                 if let Some(reason) = self.used(&path, &aliases) {
-                    item.reason = Some(reason);
+                    item.keep(Why::Firm, &reason);
                 }
-                if let Err(e) =
-                    writable(parent).and_then(|_| self.inspect(&fd, &mut item, 0, Git::Find))
-                {
-                    self.report.skipped += 1;
-                    item.reason = Some(format!("Could not check the whole item. {e}"));
+                let checked = writable(parent).and_then(|_| self.inspect(&fd, &mut item));
+                if let Err(e) = checked {
+                    item.partial = true;
+                    item.keep(Why::Firm, &format!("Could not check the whole item. {e}"));
                 } else if loose {
-                    let unread = self.unread(&item).err().map(|e| e.to_string());
-                    item.reason = item.reason.or(unread);
+                    if let Err(e) = self.unread(&item) {
+                        item.keep(Why::Wait, &e.to_string());
+                    }
                 }
                 self.report.waiting = self.report.waiting.saturating_add(item.bytes);
-                if item.reason.is_none() {
-                    let result = (|| {
-                        let git = (!item.repos.is_empty())
-                            .then(|| self.repositories(&path, &fd, item.repos.clone(), loose))
-                            .transpose()?;
-                        if self.delete {
-                            let seen = loose.then(|| item.state());
-                            self.remove(parent, &path, &fd, &st, git, seen)?;
+                let mut git = None;
+                if item.reason.is_none() && !item.repos.is_empty() {
+                    match self.repositories(&path, &fd, item.repos.clone(), loose) {
+                        Ok(repos) => git = Some(repos),
+                        Err(e) => {
+                            let blocked = matches!(
+                                e.kind(),
+                                ErrorKind::TimedOut
+                                    | ErrorKind::ResourceBusy
+                                    | ErrorKind::InvalidData
+                            );
+                            item.keep(if blocked { Why::Firm } else { Why::Git }, &e.to_string());
                         }
-                        Ok::<(), Error>(())
-                    })();
-                    item.reason = result.err().map(|e| e.to_string());
+                    }
                 }
-                let reason = item.reason.unwrap_or_default();
+                let offer = if marked && self.cfg.level != Level::Never {
+                    item.offer(&path, &st, self.checked_at)
+                } else {
+                    None
+                };
+                if let Some(target) = target {
+                    if offer.as_ref().is_some_and(|o| o.seen == target.seen) {
+                        let result = self.remove_confirmed(parent, &path, &fd, &st, &item);
+                        item.reason = result.err().map(|e| (Why::Firm, e.to_string()));
+                    } else {
+                        item.keep(Why::Firm, AGAIN);
+                    }
+                } else if self.delete && item.reason.is_none() {
+                    let seen = loose.then(|| item.state());
+                    if let Err(e) = self.remove(parent, &path, &fd, &st, git, seen) {
+                        item.keep(Why::Firm, &e.to_string());
+                    }
+                }
+                let reason = item.reason.map(|(_, reason)| reason).unwrap_or_default();
                 kept = !reason.is_empty();
-                self.record(&path, reason.clone());
+                self.report.skipped += u64::from(item.partial && kept);
+                self.record(&path, reason.clone(), offer.filter(|_| !self.delete));
                 if !first && !reason.is_empty() && self.start.elapsed().as_secs() >= limit() {
                     // Give this item a whole run before moving on.
                     self.cursor = path;
@@ -864,7 +1159,7 @@ impl Run<'_> {
             if (!(marked || loose) || (loose && kept))
                 && kind(&st) == FileType::Directory
                 && (!settings::private_dir(&fd, &st)
-                    || self.discover(&fd, &path, depth + 1).is_err())
+                    || self.discover(&fd, &path, depth + 1, target).is_err())
             {
                 self.current()?;
                 self.report.skipped += 1;
@@ -885,7 +1180,7 @@ impl Run<'_> {
             self.watch.save(&self.cfg.id, false);
         }
         let result = self
-            .discover(root, Path::new(""), 0)
+            .discover(root, Path::new(""), 0, None)
             .and_then(|_| self.current());
         if untouched {
             // A preview saves this too. Otherwise the wait could never start
@@ -914,19 +1209,98 @@ impl Run<'_> {
         Ok(self.report)
     }
 
-    fn record(&mut self, path: &Path, reason: String) {
+    /// Delete one item that the user has seen in a preview.
+    fn force(mut self, target: &Force, root: &File) -> Result<Report> {
+        // A save inside an unreadable folder can leave the folder unchanged.
+        // Check newly visible files against the time of the preview.
+        // Only a full match with the recomputed offer can authorize deletion.
+        if let Some(preview) = target
+            .seen
+            .strip_prefix("p:")
+            .and_then(|s| s.split_once(':'))
+            .and_then(|(date, _)| date.parse::<i64>().ok())
+            .filter(|date| (0..=self.checked_at).contains(date))
+        {
+            self.checked_at = preview;
+        }
+        // Check the Git warning even when the item would otherwise just wait.
+        self.cutoff = i64::MAX;
+        match self.discover(root, Path::new(""), 0, Some(target)) {
+            Err(e) if e.kind() == ErrorKind::TimedOut => self.report.incomplete = true,
+            result => result?,
+        }
+        if self.report.ready + self.report.kept == 0 && !self.report.incomplete {
+            self.record(&target.path, AGAIN.into(), None);
+        }
+        Ok(self.report)
+    }
+
+    /// Recheck the item with access to folders the preview could not read.
+    fn remove_confirmed(
+        &mut self,
+        parent: &File,
+        path: &Path,
+        fd: &File,
+        before: &Stat,
+        item: &Item,
+    ) -> Result<()> {
+        self.verify(parent, path, fd)?;
+        check(state_of(before) == state_of(&fs::fstat(fd)?), AGAIN)?;
+        self.forced = true;
+        let closed_top = item.partial && !readable(fd);
+        let result = (|| {
+            let seen = if item.partial {
+                let mut full = Item {
+                    visible: Some(DefaultHasher::new()),
+                    ..Item::default()
+                };
+                self.inspect(fd, &mut full)?;
+                if let Some((_, reason)) = full.reason {
+                    return Err(Error::other(reason));
+                }
+                check(
+                    full.visible
+                        .as_ref()
+                        .is_some_and(|v| v.finish() == item.state.finish()),
+                    CHANGED,
+                )?;
+                full.state()
+            } else {
+                item.state()
+            };
+            let st = fs::fstat(fd)?;
+            self.remove(parent, path, fd, &st, None, Some(seen))
+        })();
+        self.forced = false;
+        // Hidden names inside need the new mode until they are back.
+        if closed_top && result.is_err() && self.journal()?.metadata()?.len() == 0 {
+            set_mode(fd, before.st_mode)?;
+        }
+        result
+    }
+
+    fn record(&mut self, path: &Path, reason: String, offer: Option<Offer>) {
         if reason.is_empty() {
             self.report.ready += 1;
         } else {
             self.report.kept += 1;
         }
-        if self.report.items.len() < 50 {
+        if self.report.ready + self.report.kept > self.report.offset
+            && self.report.items.len() < PAGE_SIZE
+        {
             self.report.items.push((display(path), reason));
+            self.report.force.push(offer);
         }
     }
 
     /// Checks everything but Git again before an item goes.
-    fn recheck(&mut self, path: &Path, fd: &File, seen: Option<u64>) -> Result<()> {
+    fn recheck(
+        &mut self,
+        path: &Path,
+        fd: &File,
+        seen: Option<u64>,
+        renamed: Option<(&Path, &Stat)>,
+    ) -> Result<()> {
         let uses = self
             .uses
             .as_mut()
@@ -937,15 +1311,16 @@ impl Run<'_> {
         self.report.inaccessible = self.report.inaccessible.max(uses.inaccessible);
         self.report.others = self.report.others.max(uses.others);
         let mut item = Item {
-            loose: seen.is_some(),
+            before_rename: renamed
+                .map(|(old, st)| (self.cfg.folder.join(old), LinkState::from(st))),
             ..Item::default()
         };
-        self.inspect(fd, &mut item, 0, Git::Find)?;
-        if let Some(reason) = item.reason.take() {
+        self.inspect(fd, &mut item)?;
+        if let Some((_, reason)) = item.reason.take() {
             return Err(Error::other(reason));
         }
         check(seen.is_none_or(|state| state == item.state()), CHANGED)?;
-        if seen.is_some() {
+        if self.loose {
             self.unread(&item)?;
         }
         if self.uses_at.elapsed().as_secs() >= LIMIT {
@@ -1005,7 +1380,7 @@ impl Run<'_> {
         // faster, because the system remembers the folders.
         loop {
             let start = Instant::now();
-            self.recheck(path, fd, seen)?;
+            self.recheck(path, fd, seen, None)?;
             let since = git.as_ref().map_or(start, |repos| repos.at);
             let long = since.elapsed().as_secs() >= LIMIT;
             #[cfg(test)]
@@ -1017,13 +1392,24 @@ impl Run<'_> {
                 break;
             }
             if let Some(repos) = git {
-                git = Some(self.repositories(path, fd, repos.list, seen.is_some())?);
+                git = Some(self.repositories(path, fd, repos.list, self.loose)?);
             }
         }
-        for worktree in git.iter().flat_map(|repos| &repos.worktrees) {
+        let worktrees = git
+            .as_ref()
+            .map_or(&[][..], |repos| repos.worktrees.as_slice());
+        for worktree in worktrees {
             worktree.unchanged()?;
         }
-        if let Err(e) = self.claim(parent, path, fd, before, 0) {
+        #[cfg(test)]
+        if let Some(save) = tests::BEFORE_CLAIM.take() {
+            save();
+        }
+        for worktree in worktrees {
+            worktree.check_registration(fd)?;
+        }
+        let confirmed = if self.forced { seen } else { None };
+        if let Err(e) = self.claim(parent, path, fd, before, 0, confirmed) {
             self.restore()?;
             return Err(e);
         }
@@ -1043,6 +1429,7 @@ impl Run<'_> {
         fd: &File,
         before: &Stat,
         depth: u8,
+        confirmed: Option<u64>,
     ) -> Result<()> {
         let st = fs::fstat(fd)?;
         check(
@@ -1076,33 +1463,64 @@ impl Run<'_> {
         if depth == 0 && kind(before) == FileType::Directory {
             // Recovery needs this name on disk before anything inside can go.
             recovery::sync_dir(parent)?;
+            if let Some(seen) = confirmed {
+                // A save deep inside can leave the top folder unchanged.
+                // Only start deleting once the old path can no longer be used.
+                self.verify(parent, &claimed, fd)?;
+                self.recheck(&claimed, fd, Some(seen), Some((path, before)))?;
+            }
         }
-        self.erase(parent, &claimed, fd, depth)
+        self.erase(parent, &claimed, fd, before, depth)
     }
 
-    fn erase(&mut self, parent: &File, path: &Path, fd: &File, depth: u8) -> Result<()> {
+    fn erase_child(&mut self, fd: &File, path: &Path, name: &Path, depth: u8) -> Result<()> {
+        check(
+            !self.shared || !session_name(name, &self.cfg.marker),
+            "This folder contains session files.",
+        )?;
+        let sub = child(fd, name, OFlags::PATH)?;
+        let before = fs::fstat(&sub)?;
+        self.safe(&before)?;
+        self.claim(fd, &path.join(name), &sub, &before, depth + 1, None)
+    }
+
+    fn erase(
+        &mut self,
+        parent: &File,
+        path: &Path,
+        fd: &File,
+        before: &Stat,
+        depth: u8,
+    ) -> Result<()> {
         check(depth < 96, CHANGED)?;
         self.verify(parent, path, fd)?;
         let st = fs::fstat(fd)?;
         let flags = if kind(&st) == FileType::Directory {
             check(settings::private_dir(fd, &st), CHANGED)?;
+            if st.st_mode & 0o200 == 0 {
+                // An interruption can leave it like this. It is marked anyway.
+                set_mode(fd, st.st_mode | 0o200)?;
+            }
             if settings::git_admin(fd)? {
                 // Recovery needs to find it as long as it is a repository.
                 recovery::sync_dir(parent)?;
+                // Without HEAD, recovery leaves this directory hidden. Keep
+                // its name recoverable until its submodules are gone too.
+                if settings::exists(fd, "modules")? {
+                    // Check for a late save before touching submodules, then again before unlinking HEAD.
+                    let head = child(fd, Path::new("HEAD"), OFlags::PATH)?;
+                    self.safe(&fs::fstat(&head)?)?;
+                    self.erase_child(fd, path, Path::new("modules"), depth)?;
+                    recovery::sync_dir(fd)?;
+                }
+                let head = child(fd, Path::new("HEAD"), OFlags::PATH)?;
+                let before = fs::fstat(&head)?;
+                self.safe(&before)?;
                 recovery::no_repository(fd)?;
+                self.record_links(&head, &before)?;
                 #[cfg(test)]
                 self.cut.step()?;
             }
-            let mut delete = |name: &Path| {
-                check(
-                    !self.shared || !session_name(name, &self.cfg.marker),
-                    "This folder contains session files.",
-                )?;
-                let sub = child(fd, name, OFlags::PATH)?;
-                let before = fs::fstat(&sub)?;
-                self.safe(&before)?;
-                self.claim(fd, &path.join(name), &sub, &before, depth + 1)
-            };
             // When the time ends in the middle of a checkout or a cache, the next
             // cleanup needs these to check the rest.
             let last = ["CACHEDIR.TAG", ".gitignore", ".git"];
@@ -1110,12 +1528,12 @@ impl Run<'_> {
                 if last.iter().any(|kept| name == Path::new(kept)) {
                     Ok(())
                 } else {
-                    delete(name)
+                    self.erase_child(fd, path, name, depth)
                 }
             })?;
             for name in last {
                 if settings::exists(fd, name)? {
-                    delete(Path::new(name))?;
+                    self.erase_child(fd, path, Path::new(name), depth)?;
                 }
             }
             AtFlags::REMOVEDIR
@@ -1126,6 +1544,9 @@ impl Run<'_> {
             let final_stat = fs::fstat(fd)?;
             check(
                 LinkState::from(&st) == LinkState::from(&final_stat)
+                    // The rename changes ctime but must leave mtime alone.
+                    && (final_stat.st_mtime, final_stat.st_mtime_nsec)
+                        == (before.st_mtime, before.st_mtime_nsec)
                     && final_stat.st_mtime < self.cutoff,
                 CHANGED,
             )?;
@@ -1147,9 +1568,13 @@ impl Run<'_> {
         if depth == 0 {
             recovery::sync_dir(parent)?;
         }
-        // Renaming and unlinking one name changes ctime on every hard link.
-        // Accept only the exact state observed through the still-open inode.
-        if kind(&st) != FileType::Directory && st.st_nlink > 1 {
+        self.record_links(fd, &st)
+    }
+
+    // Renaming and unlinking one name changes ctime on every hard link.
+    // Accept only the exact state observed through the still-open inode.
+    fn record_links(&mut self, fd: &File, st: &Stat) -> Result<()> {
+        if kind(st) != FileType::Directory && st.st_nlink > 1 {
             let after = fs::fstat(fd)?;
             check(
                 after.st_nlink == st.st_nlink - 1
@@ -1171,7 +1596,49 @@ pub fn scan(cfg: &Settings, delete: bool) -> Result<Report> {
     scan_when(cfg, delete, &Moment::now()?)
 }
 
+/// Keep the output bounded even when a space has thousands of marked items.
+pub fn preview(cfg: &Settings, page: u64) -> Result<Report> {
+    let (original, root, drive) = ready(cfg)?;
+    let mut run = start(
+        cfg,
+        false,
+        &Moment::now()?,
+        original,
+        root.try_clone()?,
+        drive,
+    )?;
+    run.report.offset = page.saturating_mul(PAGE_SIZE as u64);
+    run.finish(&root)
+}
+
 fn scan_when(cfg: &Settings, delete: bool, now: &Moment) -> Result<Report> {
+    let (original, root, drive) = ready(cfg)?;
+    run_in(cfg, delete, now, original, root, drive)
+}
+
+/// Delete one marked item although the cleanup keeps it. Only for the button in Settings.
+pub fn force(target: &Force) -> Result<Report> {
+    let (original, root, drive) = ready(&target.space)?;
+    force_in(target, original, root, drive, &Moment::now()?)
+}
+
+fn force_in(
+    target: &Force,
+    original: Stat,
+    root: File,
+    drive: Option<Drive>,
+    now: &Moment,
+) -> Result<Report> {
+    check(
+        target.space.level != Level::Never,
+        "This space never deletes anything.",
+    )?;
+    let run = start(&target.space, true, now, original, root.try_clone()?, drive)?;
+    run.force(target, &root)
+}
+
+/// Open a space after the checks that every run needs.
+fn ready(cfg: &Settings) -> Result<(Stat, File, Option<Drive>)> {
     let original = fs::statat(fs::CWD, settings::config(), AtFlags::SYMLINK_NOFOLLOW)?;
     let store = Store::load()?;
     store.current(cfg)?;
@@ -1180,7 +1647,7 @@ fn scan_when(cfg: &Settings, delete: bool, now: &Moment) -> Result<Report> {
     if cfg.level == Level::Untouched {
         cfg.dedicated(&root)?;
     }
-    run_in(cfg, delete, now, original, root, drive)
+    Ok((original, root, drive))
 }
 
 fn open(cfg: &Settings) -> Result<(File, Option<Drive>)> {
@@ -1230,11 +1697,14 @@ fn start<'a>(
         root,
         drive,
         shared: false,
+        loose: false,
+        forced: false,
         own: cfg.own_inodes()?,
         start: Instant::now(),
         cursor: PathBuf::new(),
         visited: Cell::new(0),
         delete,
+        checked_at: now.date as i64,
         cutoff: now.date as i64 - i64::from(cfg.untouched) * 60,
         read_delay: read_delay(vfs.f_flag.bits()),
         watch: Watch::open(&cfg.id, now),

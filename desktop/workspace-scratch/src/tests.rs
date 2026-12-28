@@ -13,6 +13,7 @@ use std::sync::Mutex;
 thread_local! {
     /// Runs once after a check and lets that check count as one that took minutes.
     pub(super) static LONG_CHECK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    pub(super) static BEFORE_CLAIM: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 fn now() -> u64 {
@@ -273,10 +274,8 @@ fn cases() {
     fs::create_dir_all(&readonly).unwrap();
     fs::write(readonly.join("module"), "keep").unwrap();
     fs::set_permissions(&readonly, Permissions::from_mode(0o555)).unwrap();
-    assert_eq!(scan_at(&cfg, false, future()).unwrap().kept, 1);
-    assert_eq!(clean().kept, 1);
-    assert!(readonly.join("module").exists());
-    fs::set_permissions(&readonly, Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(scan_at(&cfg, false, future()).unwrap().ready, 1);
+    assert_eq!(rustix::fs::stat(&readonly).unwrap().st_mode & 0o777, 0o555);
     assert_eq!(clean().ready, 1);
     let large = folder.join("delete-me--build");
     fs::create_dir(&large).unwrap();
@@ -485,11 +484,14 @@ fn cases() {
         root: fd.try_clone().unwrap(),
         drive: None,
         shared: false,
+        loose: false,
+        forced: false,
         own: HashSet::new(),
         original: Cell::new(rustix::fs::stat(settings::config()).unwrap()),
         start: Instant::now(),
         cursor: Default::default(),
         visited: Cell::new(0),
+        checked_at: future() as i64,
         cutoff: future() as i64,
         read_delay: 0,
         watch: Default::default(),
@@ -613,7 +615,7 @@ fn cases() {
     save();
 
     run.start -= std::time::Duration::from_secs(111);
-    run.record(Path::new("earlier"), String::new());
+    run.record(Path::new("earlier"), String::new(), None);
     let partial = run.finish(&fd).unwrap();
     assert!(partial.incomplete && partial.ready == 1);
     assert!(partial.summary().contains("ran out of time"));
@@ -931,9 +933,12 @@ fn drive_cases() {
         original: Cell::new(rustix::fs::stat(settings::config()).unwrap()),
         drive: Some(inventory(&cfg)),
         shared: true,
+        loose: false,
+        forced: false,
         start: Instant::now(),
         cursor: Default::default(),
         visited: Cell::new(0),
+        checked_at: (now() + 7200) as i64,
         cutoff: (now() + 7200) as i64,
         read_delay: 0,
         watch: Default::default(),
@@ -955,7 +960,7 @@ fn drive_cases() {
     let before = rustix::fs::fstat(&fd).unwrap();
     fs::rename(folder.join(path), tmp.join("swapped")).unwrap();
     fs::write(folder.join(path), "replacement").unwrap();
-    assert!(run.claim(&parent, path, &fd, &before, 0).is_err());
+    assert!(run.claim(&parent, path, &fd, &before, 0, None).is_err());
     assert_eq!(fs::read(folder.join(path)).unwrap(), b"replacement");
     run.restore().map_err(Error::from).unwrap();
     fs::rename(tmp.join("swapped"), folder.join(path)).unwrap();
@@ -1034,3 +1039,6 @@ mod used;
 
 #[path = "git_tests.rs"]
 mod repos;
+
+#[path = "stuck_tests.rs"]
+mod stuck;

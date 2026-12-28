@@ -5,13 +5,13 @@ const URL: &str = "https://example.invalid/x.git";
 const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# A cache.\n";
 const OLD: &str = "2020-01-01T00:00:00Z";
 
-struct Fixture {
-    home: PathBuf,
-    folder: PathBuf,
-    cfg: Settings,
+pub struct Fixture {
+    pub home: PathBuf,
+    pub folder: PathBuf,
+    pub cfg: Settings,
 }
 
-fn put(path: &Path, text: &str) {
+pub fn put(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
 }
@@ -30,7 +30,7 @@ fn old(path: &Path, args: &[&str]) {
     assert!(cmd.status().unwrap().success());
 }
 
-fn commit(path: &Path, text: &str) {
+pub fn commit(path: &Path, text: &str) {
     put(&path.join("tracked"), text);
     git(path, &["commit", "-qam", text]);
 }
@@ -49,7 +49,7 @@ fn sent(path: &Path, name: &str, what: &str) {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub fn new() -> Self {
         rustix::process::umask(Mode::from_raw_mode(0o077));
         let home = settings::home();
         let folder = home.join("Scratch");
@@ -79,7 +79,7 @@ impl Fixture {
     }
 
     /// A clone that looks as if it came from the network.
-    fn clone(&self, to: &str, args: &[&str]) -> PathBuf {
+    pub fn clone(&self, to: &str, args: &[&str]) -> PathBuf {
         let path = self.folder.join(to);
         let from = format!("file://{}", self.home.join("origin").display());
         let all = [&["clone", "-q"], args, &[&from, path.to_str().unwrap()]].concat();
@@ -93,7 +93,7 @@ impl Fixture {
     }
 
     /// A worktree of a repository outside the scratch folder.
-    fn worktree(&self, to: &str) -> PathBuf {
+    pub fn worktree(&self, to: &str) -> PathBuf {
         let repo = self.home.join("repo");
         if !repo.exists() {
             let origin = self.home.join("origin");
@@ -106,17 +106,17 @@ impl Fixture {
         path
     }
 
-    fn mark(&self, name: &str) -> PathBuf {
+    pub fn mark(&self, name: &str) -> PathBuf {
         let marked = self.folder.join(format!("delete-me--{name}"));
         fs::rename(self.folder.join(name), &marked).unwrap();
         marked
     }
 
-    fn clean(&self) -> Report {
+    pub fn clean(&self) -> Report {
         scan_at(&self.cfg, true, now() + 7200).unwrap()
     }
 
-    fn run(&self) -> Run<'_> {
+    pub fn run(&self) -> Run<'_> {
         let config = rustix::fs::stat(settings::config()).unwrap();
         let folder = directory(&self.folder).unwrap();
         start(&self.cfg, true, &moment(now() + 7200), config, folder, None).unwrap()
@@ -138,20 +138,24 @@ impl Fixture {
             let part = rustix::fs::stat(marked.join(part)).unwrap();
             run.own.insert(part.st_ino);
         }
-        assert!(run.claim(&parent, item, &fd, &before, 0).is_err());
+        assert!(run.claim(&parent, item, &fd, &before, 0, None).is_err());
         then();
         run.restore().map_err(Error::from).unwrap();
     }
 
     /// The power goes after so many steps. True when the item had gone before that.
-    fn cut(&self, marked: &Path, after: usize) -> bool {
+    pub fn cut(&self, marked: &Path, after: usize, forced: bool) -> bool {
         let mut run = self.run();
+        run.forced = forced;
+        if forced {
+            run.cutoff = i64::MAX;
+        }
         let parent = directory(&self.folder).unwrap();
         let item = Path::new(marked.file_name().unwrap());
         let fd = child(&parent, item, OFlags::PATH).unwrap();
         let before = rustix::fs::fstat(&fd).unwrap();
         run.cut.after.set(Some(after));
-        let gone = run.claim(&parent, item, &fd, &before, 0).is_ok();
+        let gone = run.claim(&parent, item, &fd, &before, 0, None).is_ok();
         let journal = run.journal().unwrap();
         journal.set_len(0).unwrap();
         if !gone {
@@ -904,6 +908,70 @@ fn damaged_branch() {
     });
 }
 
+#[test]
+fn late_registration_change() {
+    in_home("sweep::tests::repos::late_registration_change", || {
+        let f = Fixture::new();
+        let tree = f.worktree("tree");
+        fs::set_permissions(&tree, Permissions::from_mode(0o555)).unwrap();
+        let marked = f.mark("tree");
+        let pointer = f.home.join("repo/.git/worktrees/tree/gitdir");
+        let original = fs::read(&pointer).unwrap();
+        let other = format!("{}/other/.git\n", f.home.display());
+        let result = f.late("tree", || fs::write(&pointer, other.as_bytes()).unwrap());
+        assert!(marked.join("tracked").exists());
+        assert_eq!(result.unwrap_err().to_string(), CHANGED);
+        assert_eq!(fs::read(&pointer).unwrap(), other.as_bytes());
+        assert_eq!(
+            fs::metadata(&marked).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        // It can also change while another checkout in the same item is checked.
+        fs::write(&pointer, &original).unwrap();
+        let late = pointer.clone();
+        BEFORE_CLAIM.set(Some(Box::new(move || fs::write(late, other).unwrap())));
+        let report = f.clean();
+        assert_eq!(report.ready, 0, "{:?}", report.items);
+        assert!(marked.join("tracked").exists());
+        fs::write(&pointer, original).unwrap();
+        assert_eq!(f.clean().ready, 1);
+        assert!(!marked.exists() && !pointer.exists());
+    });
+}
+
+#[test]
+fn late_registration_forward() {
+    in_home("sweep::tests::repos::late_registration_forward", || {
+        let f = Fixture::new();
+        let other = fs::read(f.worktree("other").join(".git")).unwrap();
+        let tree = f.worktree("tree");
+        fs::set_permissions(&tree, Permissions::from_mode(0o555)).unwrap();
+        let marked = f.mark("tree");
+        let pointer = marked.join(".git");
+        let original = fs::read(&pointer).unwrap();
+        // A save just after the scan must stop cleanup before it reaches any tracked files.
+        let late = pointer.clone();
+        let data = other.clone();
+        BEFORE_CLAIM.set(Some(Box::new(move || {
+            fs::write(&late, data).unwrap();
+            fs::File::open(late)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(now() + 7200))
+                .unwrap();
+        })));
+        let report = f.clean();
+        assert_eq!(report.ready, 0, "{:?}", report.items);
+        assert!(marked.join("tracked").exists());
+        assert_eq!(
+            fs::metadata(&marked).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(fs::read(&pointer).unwrap(), other);
+        fs::write(&pointer, original).unwrap();
+        assert_eq!(f.clean().ready, 1);
+    });
+}
+
 /// Something changes between the check and the end of a long one.
 #[test]
 fn late_changes() {
@@ -1160,7 +1228,7 @@ fn power_cuts() {
             let mut cuts = 0;
             loop {
                 copy(&saved, &marked);
-                if f.cut(&marked, cuts) {
+                if f.cut(&marked, cuts, false) {
                     break;
                 }
                 let report = f.clean();

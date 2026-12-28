@@ -262,21 +262,51 @@ would lose its access list or attributes. It keeps the old version in `$XDG_STAT
 * `never`. Settings lists the marked items and deletes nothing.
 
 Every level keeps the same protections. Cleanup stays on one mount. It keeps
-items in use, read-only folders, bare repositories, other Git metadata and
+items in use, bare repositories, other Git metadata and
 whole projects directly under `~/Projects`. It looks for open files, working
 folders, running programs, loaded libraries and folders that a sandbox,
 container or overlay mount uses. While Bubblewrap runs with an overlay, or an
 overlay mount names a folder with a relative path, everything stays. It checks
 installed commands, app launchers, user services and scheduled jobs for paths
 to the item, with and without the mark. It checks again right before it deletes
-each item. When it cannot read an item, the item stays.
+each item. When it cannot read an item, automatic cleanup keeps it.
+
+Inside a marked item, cleanup can make a read-only folder you own writable
+once it starts deleting the item. An interruption can leave it writable.
+Cleanup keeps sockets, devices, named pipes and folders other users can
+write to. The preview never changes permissions.
+
+In **Next cleanup**, **Delete anyway** lets you remove one marked item with
+a Git warning or an unreadable folder. You see the path, size and
+reason before you confirm. Files and commits saved only there will be lost.
+For a Git warning you can ask your default coding assistant to check what
+to save. Review the draft with the path and warning, then choose **Copy
+and open** to paste the question into your assistant.
+
+If Workspace could not read everything, it warns you separately. The size
+is a lower bound. After you confirm, Workspace changes permissions on folders
+you own so it can check inside. Some may stay readable even if it stops.
+Workspace refuses if the item changed since the preview, another user owns
+anything inside, a program uses it or another checkout needs the repository.
+When you override a warning for a worktree, its Git registration stays.
+Timers and **Clean up now** never override a warning.
 
 Cleanup checks each Git clone and worktree in a marked item, also in the
 folders below. The item goes when nothing in them is the only copy of
 somebody's work.
 
 * A worktree needs a commit that another branch or a remote contains, and no
-  Git refs of its own. Cleanup also removes its registration.
+  Git refs of its own. Automatic cleanup requires absolute paths in both
+  directions and removes the registration. **Delete anyway** also accepts
+  valid relative paths and leaves the registration in place.
+  The registration's `gitdir` file must contain one path ending in `/.git`
+  that points back to the checkout. Workspace accounts for a renamed
+  checkout or parent folder when it checks this path.
+  If Workspace cannot verify a linked worktree's registration, it keeps
+  the worktree and hides **Delete anyway**. Examples include a second
+  `commondir` in the shared repository, an alternate object store, a
+  symbolic link under `refs` or `objects`, or a symbolic ref that leads
+  outside `refs/`.
 * In a clone every branch, tag, note and other ref has to lead to commits that
   came from a remote on the network. A remote in a folder on this computer does
   not count, and neither does a clone made from one. The history of a
@@ -404,8 +434,9 @@ it in the file.
 The user timer `workspace-scratch-<id>.timer` runs `workspace-scratch run
 <id>` at idle priority. The first space keeps `workspace-scratch.timer`. Each
 scheduled run has ten minutes, and one that you start in Settings has two. The
-last result is in `$XDG_STATE_HOME/workspace/scratch/`. The preview shows up to 50 items. If the
-time runs out, the next cleanup continues where this one stopped. Previews
+last result is in `$XDG_STATE_HOME/workspace/scratch/`. The preview shows up
+to 50 items per page. Changing pages checks the space again. If the time
+runs out, the next cleanup continues where this one stopped. Previews
 never change that position. The helper estimates sizes from allocated blocks
 and can count hard links more than once.
 
