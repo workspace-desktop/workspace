@@ -50,7 +50,7 @@ daily use.
 Ubuntu has no `xwayland-satellite`, which X11 apps need, and Leap has no `gtk4-layer-shell`,
 so their repositories have these too.
 
-Debian 13 has Rust 1.85 and Workspace needs 1.89, so there is no package. With a newer
+Debian 13 has Rust 1.85 and Workspace needs 1.92, so there is no package. With a newer
 Rust from [rustup.rs](https://rustup.rs) you can build it yourself.
 
 The BSDs have no systemd and no logind, which start and watch the session.

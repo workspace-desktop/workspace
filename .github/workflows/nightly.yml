@@ -140,6 +140,7 @@ jobs:
           $AS_RUNNER cargo build --release --locked --manifest-path desktop/workspace-core/Cargo.toml
           $AS_RUNNER cargo build --release --locked --manifest-path desktop/workspace-storage/Cargo.toml
           $AS_RUNNER cargo build --release --locked --manifest-path desktop/workspace-usage/Cargo.toml
+          $AS_RUNNER cargo build --release --locked --manifest-path desktop/workspace-picker/Cargo.toml
           $AS_RUNNER cargo build --release --locked --manifest-path desktop/workspace-resolver/Cargo.toml
           $AS_RUNNER cargo build --release --locked --manifest-path desktop/workspace-scratch/Cargo.toml
           if [ -f desktop/workspace-voice/Cargo.toml ]; then

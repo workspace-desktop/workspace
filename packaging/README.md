@@ -49,11 +49,11 @@ pacman hook runs it, because pacman ignores a failed `pre_remove()`.
 
 ## Build
 
-Build the six crates in release mode, with Rust 1.89 or newer:
+Build the seven crates in release mode, with Rust 1.92 or newer:
 
 ```sh
 export CARGO_TARGET_DIR=$PWD/target
-for crate in workspace-core workspace-voice workspace-scratch workspace-storage workspace-usage workspace-resolver; do
+for crate in workspace-core workspace-voice workspace-scratch workspace-storage workspace-usage workspace-picker workspace-resolver; do
     cargo build --release --locked --manifest-path desktop/$crate/Cargo.toml
 done
 ```

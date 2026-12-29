@@ -18,6 +18,8 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Polkit from 'gi://Polkit';
 import PolkitAgent from 'gi://PolkitAgent';
+import { exportFileChooser, viewFile } from './file-chooser.js';
+import { NAME as FILE_MANAGER, exportFileManager } from './file-manager.js';
 import { exportInhibitors } from './inhibit.js';
 
 import { resolveConfigPath, watchConfig, watchPaths } from '../workspace-theme/config-path.js';
@@ -266,6 +268,14 @@ const THEME_CSS = GLib.getenv('WORKSPACE_THEME')
     || GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace', 'theme.css']);
 const APP_STYLES_RECORD = GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace', 'app-styles.json']);
 const STYLE_KEYS = ['color-scheme', 'high-contrast', 'font-name', 'monospace-font-name', 'icon-theme'];
+async function readThemeCss() {
+    try {
+        const { currentTheme } = await import('../workspace-theme/bundled.js');
+        return currentTheme(GLib, utf8Decoder.decode(GLib.file_get_contents(THEME_CSS)[1]));
+    } catch (e) {
+        return ''; // no theme file: the stock look
+    }
+}
 let appStylesIo = null;
 let appStylesLast = '';
 let themeWatch = null;
@@ -278,11 +288,7 @@ async function syncStyles() {
         themeWatch?.cancel();
         themeWatch = null;
     }
-    let themeCss = '';
-    try {
-        const { currentTheme } = await import('../workspace-theme/bundled.js');
-        themeCss = currentTheme(GLib, utf8Decoder.decode(GLib.file_get_contents(THEME_CSS)[1]));
-    } catch (e) { /* no theme file: the stock look */ }
+    const themeCss = await readThemeCss();
     const iface = loadGnomeSchemas().get(IFACE_SCHEMA);
     const want = {
         // GTK has a high contrast look of its own, and ours would hide it.
@@ -419,6 +425,56 @@ const settingsImpl = {
         // Unknown key: the documented not-found error so the caller falls back to its default.
         invocation.return_dbus_error('org.freedesktop.portal.Settings.Error.NotFound', `no such setting ${ns}/${key}`);
     },
+};
+
+// ---- files -----------------------------------------------------------------------------
+// The colors and the font for the window that chooses files. It has those of the GTK and Qt
+// apps, and the module loads with the first call.
+async function pickerLook() {
+    const { appPalette } = await import('../workspace-theme/app-styles.js');
+    const { LAYOUT_KEY, layoutChoice } = await import('../workspace-theme/window-buttons.js');
+    const dark = gnomeString(IFACE_SCHEMA, 'color-scheme') === 'prefer-dark';
+    return {
+        ...appPalette({ themeCss: await readThemeCss(), dark, accent: shellLook.accent }),
+        font: gnomeString(IFACE_SCHEMA, 'font-name') ?? '',
+        close_left: layoutChoice(gnomeString('org.gnome.desktop.wm.preferences', LAYOUT_KEY) ?? '').side === 'left',
+        text_scale: gnomeValue(IFACE_SCHEMA, 'text-scaling-factor', (st, k) => st.get_double(k)) ?? 1,
+    };
+}
+
+// The picker of Workspace says nothing to a screen reader yet. That of GTK does.
+function screenReaderOn() {
+    const schema = Gio.SettingsSchemaSource.get_default()?.lookup('org.gnome.desktop.a11y.applications', true);
+    return Boolean(schema?.has_key('screen-reader-enabled'))
+        && new Gio.Settings({ settings_schema: schema }).get_boolean('screen-reader-enabled');
+}
+
+// Start a file manager as the launcher starts apps, outside of the portal.
+const outside = async (start, token) => {
+    // The number of the portal's own connection to Core means nothing to it.
+    const env = [`WAYLAND_DISPLAY=${GLib.getenv('CORE_WAYLAND_DISPLAY') ?? GLib.getenv('WAYLAND_DISPLAY') ?? ''}`, 'WORKSPACE_CONTROL_FD='];
+    if (token) env.push(`XDG_ACTIVATION_TOKEN=${token}`);
+    try {
+        start(await import('../workspace-launcher/apps.js'), env);
+    } catch (e) {
+        logError(e, 'workspace-portal: the file manager did not start');
+    }
+};
+const fileManager = {
+    launch: (app, uris, token) => outside((apps, env) => {
+        // A folder of this computer goes as a path, which every program takes.
+        const paths = uris.map((uri) => {
+            try {
+                return Gio.File.new_for_uri(uri).get_path();
+            } catch (e) {
+                return null; // a name that is not text, which only an address can say here
+            }
+        });
+        if (paths.every(Boolean)) apps.spawnOnCore(app, paths, [], env);
+        else apps.spawnOnCore(app, [], uris, env);
+    }, token),
+    run: (argv, app, token) => outside((apps, env) => apps.spawnArgvOnCore(argv, app.get_id(), null, env, app.get_name()), token),
+    view: (uri, inside) => viewFile(uri, inside, pickerLook).catch((e) => logError(e, 'workspace-portal: the file could not be shown')),
 };
 
 // A stable, framing-safe capture name (bare filename: no '/', '..', whitespace).
@@ -863,14 +919,16 @@ function currentSessionId() {
     return Polkit.UnixSession.new_for_process_sync(pid, null).get_session_id();
 }
 
+// Whether this is an actual Workspace session, and not a test inside another desktop.
+const inWorkspace = (GLib.getenv('XDG_CURRENT_DESKTOP') || '')
+    .split(':')
+    .some((name) => name.trim().toLowerCase() === 'workspace');
+
 function setupPolkitAgent() {
     // Only become the session's polkit agent in an ACTUAL workspace session. Otherwise a
     // dev/portal smoke on a foreign desktop (e.g. a nested Core under a GNOME login) could
     // register our agent for that session and hijack its real polkit prompts.
-    const desktop = (GLib.getenv('XDG_CURRENT_DESKTOP') || '')
-        .split(':')
-        .map((name) => name.trim().toLowerCase());
-    if (!desktop.includes('workspace')) {
+    if (!inWorkspace) {
         log('workspace-portal: not a workspace session; skipping polkit agent registration');
         return;
     }
@@ -959,13 +1017,19 @@ Gio.bus_own_name(
                 refreshServed(null);
             } catch (e) { /* nothing to serve: apps fall back to their defaults */ }
             settingsObj.export(connection, OBJECT_PATH);
-            log(`workspace-portal: exported Screenshot, Settings and Inhibit on ${BUS_NAME} at ${OBJECT_PATH}`);
+            exportFileChooser(connection, { trusted: isTrustedFrontend, look: pickerLook, useGtk: screenReaderOn });
+            log(`workspace-portal: exported Screenshot, Settings, Inhibit and FileChooser on ${BUS_NAME} at ${OBJECT_PATH}`);
         } catch (e) {
             logError(e, 'workspace-portal: failed to export portal interfaces');
             loop.quit();
         }
     },
     () => {
+        // In another desktop, "show in files" is not ours to answer.
+        if (inWorkspace) {
+            Gio.bus_own_name(Gio.BusType.SESSION, FILE_MANAGER, Gio.BusNameOwnerFlags.NONE,
+                (connection) => exportFileManager(connection, fileManager), null, null);
+        }
         try {
             startAppearance(settingsObj);
         } catch (e) {
