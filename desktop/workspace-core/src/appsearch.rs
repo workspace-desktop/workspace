@@ -1776,11 +1776,12 @@ fn usable_work_dir(dir: Option<&str>) -> Option<&Path> {
 /// Why `program` can't start from `dir`, looked up as exec does it. systemd-run
 /// looks for it too, but only writes what it finds into the log of the launch.
 fn cannot_start(program: &str, dir: Option<&Path>) -> Option<std::io::Error> {
+    let from = dir.unwrap_or(Path::new(""));
     let files: Vec<PathBuf> = if program.contains('/') {
-        vec![dir.unwrap_or(Path::new("")).join(program)]
+        vec![from.join(program)]
     } else {
         std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|folder| folder.join(program))
+            .map(|folder| from.join(folder).join(program))
             .collect()
     };
     if files.iter().any(|file| is_executable_file(file)) {

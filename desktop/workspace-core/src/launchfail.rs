@@ -794,7 +794,9 @@ mod tests {
             let child = child.unwrap();
             // The kernel gives it its name a moment after spawn() returned.
             let comm = format!("/proc/{}/comm", child.id());
+            let since = Instant::now();
             while !std::fs::read(&comm).unwrap().starts_with(b"xwayland") {
+                assert!(since.elapsed() < Duration::from_secs(10), "{comm}");
                 std::thread::sleep(Duration::from_millis(1));
             }
             child
