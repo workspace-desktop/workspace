@@ -35,7 +35,7 @@ assert.equal(desktop.report.checks.screens.connectors, 2);
 assert.deepEqual(desktop.report.checks.network.adapters.map((a) => a.kind).sort(), ['cable', 'wifi'], 'docker0 is no adapter');
 assert.equal(desktop.report.checks.sound.outputs, 1, 'the empty output does not count');
 const { state: _s, ...inputs } = desktop.report.checks.input;
-assert.deepEqual(inputs, { keyboards: 1, mice: 1, touchpads: 0, touchscreens: 0, pens: 0, controllers: 1 }, 'a mouse with keys is a mouse');
+assert.deepEqual(inputs, { keyboards: 1, mice: 1, touchpads: 0, touchscreens: 0, pens: 2, controllers: 1 }, 'a mouse with keys is a mouse, and two pens without an address are two');
 assert.equal(desktop.report.checks.shell.memory_mb, 250);
 assert.ok(!desktop.asked.includes('gestures') && desktop.asked.includes('game') && desktop.asked.includes('second_screen'));
 

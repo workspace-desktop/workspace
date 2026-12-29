@@ -95,7 +95,9 @@ const press = (label, n) => button(label, n).emit('clicked');
 const narrow = (name) => check(win.child.visible_child.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420, `${name} fits 420 px`);
 
 narrow('The start');
+const start = button('Start');
 press('Start');
+check(!start.sensitive, 'A second press while the page fades starts nothing');
 await until(() => says('The checks are done'), 'The checks run by themselves');
 check(says('Intel card, graphics driver i915') && says('Problem') && says('Not tested'), 'Each check has its line and its state');
 narrow('The list');

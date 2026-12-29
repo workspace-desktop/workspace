@@ -197,7 +197,7 @@ async function input(io) {
         if (path.includes('/virtual/') && !path.includes('/uhid/')) continue;
         const kinds = io.read(`/run/udev/data/c${io.read(`${dir}/dev`)?.trim()}`) ?? '';
         // One device often has several entries. They share this key, which stays in here.
-        const key = `${(io.read(`${dir}/device/phys`) ?? n).trim().replace(/\/input\d+$/, '')} ${io.read(`${dir}/device/uniq`) ?? ''}`;
+        const key = `${(io.read(`${dir}/device/phys`)?.trim() || n).replace(/\/input\d+$/, '')} ${io.read(`${dir}/device/uniq`) ?? ''}`;
         for (const [kind, name] of Object.entries(INPUTS)) if (kinds.includes(`E:ID_INPUT_${name}=1`)) found[kind].add(key);
     }
     // Many mice also call themselves a keyboard, and many touchpads a mouse.

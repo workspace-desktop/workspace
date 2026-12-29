@@ -114,7 +114,7 @@ export const COMPUTERS = {
         stats: { fps: 143.8, frame_ms_avg: 1.24, frame_ms_max: 6.9 }, outputs: [output({}), output({ enabled: false })],
         egl: EGL('AMD Radeon RX 6700 XT (radeonsi, navi22)'), audio: [...SOUND, audio('Sink', 'auto_null')],
         net: [['enp5s0', 'cable', 'r8169'], ['wlxa4c3f0123456', 'wifi', 'mt7921e'], ['docker0', 'cable', null]], bluetooth: 'btusb',
-        input: [KEYBOARD, ...MOUSE, INPUT(['JOYSTICK'], 'a4:c3:f0:12:34:56', 'a4:c3:f0:12:34:56')], units: RUNNING, ...extra,
+        input: [KEYBOARD, ...MOUSE, INPUT(['JOYSTICK'], 'a4:c3:f0:12:34:56', 'a4:c3:f0:12:34:56'), INPUT(['TABLET'], ''), INPUT(['TABLET'], '')], units: RUNNING, ...extra,
     }),
     laptop: () => computer({
         root: '/home/marla/.local/lib/workspace', os: ['ubuntu', '26.04'], kernel: '7.0.0-marla-thinkpad', cpu: ['Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz', 4, 8], memory: 7.6,

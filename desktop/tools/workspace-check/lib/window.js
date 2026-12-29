@@ -56,6 +56,12 @@ export function checkWindow(app, services = {}) {
         stack.set_visible_child_name(name);
     };
 
+    // The old page still takes clicks while it fades out.
+    const step = (label, next) => {
+        const pressed = button(label, () => { pressed.set_sensitive(false); next(); }, 'suggested-action');
+        return pressed;
+    };
+
     const answers = {};
     let results = null;
 
@@ -69,7 +75,7 @@ export function checkWindow(app, services = {}) {
         // It moves with every picture the screen shows, which is what "Drawing speed" measures.
         const bar = new Gtk.ProgressBar({ pulse_step: 0.01 });
         const tick = bar.add_tick_callback(() => { bar.pulse(); return GLib.SOURCE_CONTINUE; });
-        const next = button('Next', ask, 'suggested-action');
+        const next = step('Next', ask);
         next.set_sensitive(false);
         const p = page('Checking this computer', [group(null, [...rows.values()])], [bar, next]);
         show('checks', p);
@@ -109,7 +115,7 @@ export function checkWindow(app, services = {}) {
         });
         show('questions', page('What only you can tell', [
             dim('Try what you like and leave the rest. The window can stay open meanwhile.'), group(null, rows),
-        ], [button('Next', finish, 'suggested-action')]));
+        ], [step('Next', finish)]));
     }
 
     function finish() {
@@ -176,7 +182,7 @@ export function checkWindow(app, services = {}) {
     show('start', page('Hardware check', [
         new Gtk.Label({ xalign: 0, wrap: true, label: 'See which parts of this computer work with Workspace. The checks take about ten seconds, then you answer a few questions.' }),
         dim('The report holds your hardware, the versions of your system, the results and your answers. Nothing is sent until you press Send.'),
-    ], [button('Start', () => check().catch(logError), 'suggested-action')]));
+    ], [step('Start', () => check().catch(logError))]));
     return win;
 }
 
