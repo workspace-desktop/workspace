@@ -140,6 +140,15 @@ fn burst_spent() -> u64 {
     })
 }
 
+/// A test acts as if a burst had only `left` of its budget, or none were going on.
+#[cfg(test)]
+pub(crate) fn spend_burst(left: Option<u64>) {
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+    let now = left.map_or((None, 0), |left| (Some(later), BURST_BUDGET - left));
+    BURST_ON.with(|b| b.set(left.is_some()));
+    BURST.with(|b| b.set(now));
+}
+
 /// End the current burst: the next new window gets a full search again. The
 /// event loop calls this after every dispatch.
 pub fn burst_end() {
@@ -257,6 +266,9 @@ pub struct Chill {
     seen_clear: Option<Rect>,
     /// The group before the clear area changed, for when it is as it was again.
     moved_for: Option<AreaChange>,
+    /// The clear area changed while the user had a window in hand, and no arrange without one has
+    /// come yet.
+    changed_in_hand: bool,
 }
 
 /// What [`Chill`] notes when the clear area changes: a bar that starts again is gone for a moment.
@@ -1093,14 +1105,22 @@ impl Layout for Chill {
         // ends with no make-room after it asks for an arrange ([`snaps_changed`]),
         // and any other change waits for the next arrange.
         let snapped = snapped_on(space, area);
-        if !crate::grabs::interactive_grab_held() {
+        let changed = area_moved(self.seen_clear, area.clear);
+        if crate::grabs::interactive_grab_held() {
+            self.changed_in_hand |= changed;
+        } else if changed && burst_spent() >= BURST_BUDGET {
+            // Nobody can say where the group is now ([`group_on`]).
+            RECENTRE_WAITING.with(|w| w.set(true));
+        } else {
+            let in_hand = std::mem::take(&mut self.changed_in_hand);
             let resnapped = snapped != self.snapped;
             let before = std::mem::replace(&mut self.snapped, snapped);
             // The screen or its bars changed: the group centres in the new
             // area. Not on the first arrange, so switching to Chill moves nobody.
             let was = self.seen_clear.replace(area.clear);
             if let Some(was) = was.filter(|was| area_moved(Some(*was), area.clear)) {
-                let waits = self.waits();
+                // The drop can have put a window where it had no place before.
+                let waits = in_hand || self.waits();
                 if waits || !self.area_is_back(space, area, was, before) {
                     self.recentre = true;
                 }
@@ -1144,7 +1164,8 @@ impl Layout for Chill {
             }
         }
         self.note_members(space, area);
-        if let Some(change) = &mut self.moved_for {
+        let waits = self.waits();
+        if let Some(change) = self.moved_for.as_mut().filter(|_| !waits) {
             change.after.get_or_insert_with(|| self.members.clone());
         }
     }

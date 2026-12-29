@@ -827,6 +827,78 @@ fn a_full_group_stays_when_the_bar_starts_again() {
 }
 
 impl Tiles {
+    /// Windows below a bar that do not fit there together, where the user has put them.
+    fn full_group() -> (Self, (WlSurface, ZwlrLayerSurfaceV1)) {
+        let mut tiles = Self::new("chill", 3);
+        let bar = tiles.desk.bar(40);
+        for (slot, size) in [(860, 500), (800, 480), (660, 280)].into_iter().enumerate() {
+            let window = tiles.windows[slot].clone();
+            tiles.desk.ask(&window, size);
+            tiles.desk.draw(slot);
+        }
+        tiles.settle();
+        let window = tiles.windows[1].clone();
+        tiles.desk.drag(&window, (463.0, 319.0));
+        tiles.desk.button(ButtonState::Released);
+        tiles.settle();
+        (tiles, bar)
+    }
+
+    fn bar_goes(&mut self, (surface, bar): (WlSurface, ZwlrLayerSurfaceV1)) {
+        bar.destroy();
+        surface.destroy();
+        self.desk.pump();
+        self.desk.state().arrange_all();
+    }
+
+    fn group_at(&self) -> [Point<i32, Logical>; 3] {
+        [0, 1, 2].map(|i| self.desk.at(&self.windows[i]).unwrap())
+    }
+}
+
+/// The bar starts again while an app opens so many windows that the group has to wait before it
+/// moves. It is where it was all the same.
+#[test]
+fn a_full_group_that_had_to_wait_stays_when_the_bar_starts_again() {
+    // What is left can be enough to look at the group, and not to move it.
+    for left in [0, 1, 9] {
+        let (mut tiles, bar) = Tiles::full_group();
+        let before = tiles.group_at();
+        crate::layout::chill::spend_burst(Some(left));
+        tiles.bar_goes(bar);
+        assert_eq!(tiles.group_at(), before, "{left}: it does not wait");
+        crate::layout::chill::spend_burst(None);
+        tiles.settle();
+        assert_ne!(tiles.group_at(), before, "{left}: the bar is no difference");
+        tiles.desk.bar(40);
+        tiles.settle();
+        assert_eq!(tiles.group_at(), before, "{left}");
+    }
+}
+
+/// The bar starts again while the user has a window in hand. They drop it where the bar was. It
+/// is not below the bar when that is back.
+#[test]
+fn a_window_that_was_dropped_without_the_bar_is_not_below_it() {
+    for x in [60.0, 380.0, 700.0] {
+        for i in 0..3 {
+            let (mut tiles, bar) = Tiles::full_group();
+            let window = tiles.windows[i].clone();
+            tiles.desk.drag(&window, (700.0, 300.0));
+            tiles.bar_goes(bar);
+            tiles.desk.point((x, 48.0));
+            tiles.desk.button(ButtonState::Released);
+            tiles.settle();
+            tiles.desk.bar(40);
+            tiles.settle();
+            let at = tiles.group_at();
+            let clear = at.iter().all(|at| at.y >= 40);
+            assert!(clear, "window {i} at {x}: {at:?}");
+        }
+    }
+}
+
+impl Tiles {
     /// Four windows in two tiles, each with two tabs.
     fn tabs(name: &'static str, x: f64, mode: &str) -> Self {
         let mut tiles = Self::on(name, (x + 640.0, 400.0), mode, 4);
