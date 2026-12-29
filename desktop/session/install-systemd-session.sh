@@ -496,6 +496,7 @@ install -m755 "$HERE/session/workspace-update.sh" "$PREFIX/workspace-update"
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$PREFIX/workspace-update" "$HOME/.local/bin/workspace-update"
 ln -sfn "$PREFIX/workspace-widgets/workspace-widget" "$HOME/.local/bin/workspace-widget"
+ln -sfn "$PREFIX/tools/workspace-check/run-check.sh" "$HOME/.local/bin/workspace-check"
 # No link: it finds the rest of the shell from its own path.
 rm -f "$HOME/.local/bin/workspace-ext"
 printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$PREFIX/tools/workspace-ext/workspace-ext" > "$HOME/.local/bin/workspace-ext"
