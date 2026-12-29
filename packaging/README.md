@@ -124,8 +124,7 @@ setuid program gets `/run/wrappers/bin`. Only root can write to these.
 
 `nix/paths.py` puts them in, and stops the build when the code names a path in `/usr` or
 `/bin` that the table does not know. If your change did that, add the path to `paths`, or
-to `allow` with the reason why it can stay. `python3 packaging/nix/paths.py` explains the
-rest of the table.
+to `allow` with the reason why it can stay.
 
 `nix/module.nix` does what a package cannot do on NixOS: the entry on the login screen,
 the PAM file, `pkexec`, the portals and the system services. `/etc/systemd/system` is
