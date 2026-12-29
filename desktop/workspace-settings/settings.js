@@ -374,7 +374,7 @@ app.connect('activate', () => {
         if (p.lab && !shown(p)) return false;
         return p.title.toLowerCase().includes(q) ||
             p.group.toLowerCase().includes(q) ||
-            (p.keywords || []).some((k) => k.includes(q)) ||
+            (p.keywords || []).some((k) => k.toLowerCase().includes(q)) ||
             matches.some((m) => m.page === p);
     });
     const find = () => {
@@ -386,7 +386,9 @@ app.connect('activate', () => {
         nav.invalidate_filter();
         nav.invalidate_headers();
         clearCard(results);
-        for (const m of matches.slice(0, 8)) {
+        // The page of the same name is in the list already.
+        const listed = matches.filter((m) => m.row.title !== m.page.title);
+        for (const m of listed.slice(0, 8)) {
             const row = new Gtk.ListBoxRow();
             const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
             v.append(new Gtk.Label({ label: m.row.title, xalign: 0 }));
@@ -397,7 +399,7 @@ app.connect('activate', () => {
             row._match = m;
             results.append(row);
         }
-        results.set_visible(matches.length > 0);
+        results.set_visible(listed.length > 0);
     };
     results.connect('row-activated', (_l, row) => {
         if (row?._match) selectPageById(row._match.page.id, row._match.row.id);
