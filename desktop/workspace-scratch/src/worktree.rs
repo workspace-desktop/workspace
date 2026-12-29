@@ -375,7 +375,7 @@ fn local_checkout(item: &File, at: &Path, admin: &File, end: Instant) -> Result<
 /// Does the repository itself say that it has no checkout? One that somebody made with
 /// `--separate-git-dir` looks the same, and only its checkout knows where it is.
 pub fn bare(admin: &File, end: Instant) -> bool {
-    let list = own_settings(admin, &["bare"], end).unwrap_or_default();
+    let list = own_settings(admin, &["bare", "worktree"], end).unwrap_or_default();
     let mut values = list.iter().filter(|(key, _)| key == "core.bare").peekable();
     values.peek().is_some()
         && values.all(|(_, value)| value == "true")

@@ -1200,6 +1200,21 @@ fn repositories_nobody_can_check() {
         // This one says nothing at all.
         git(&f.folder, &["init", "-q", "--bare", "silent/1f"]);
         fs::remove_file(f.folder.join("silent/1f/config")).unwrap();
+        // The second settings file of a repository can name a checkout too.
+        let both = f.home.join("both");
+        git(&f.home, &["init", "-q", "--bare", "both"]);
+        let bare = || {
+            worktree::bare(
+                &directory(&both).unwrap(),
+                Instant::now() + Duration::from_secs(9),
+            )
+        };
+        assert!(bare());
+        put(
+            &both.join("config.worktree"),
+            "[core]\n\tworktree = /elsewhere\n",
+        );
+        assert!(!bare());
         f.expect(&[
             (
                 "one",
