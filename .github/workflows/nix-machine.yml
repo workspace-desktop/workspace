@@ -44,11 +44,14 @@ jobs:
       - name: Build the package
         run: docker exec "$NAME" nix build --no-link --print-build-logs path:/src
       - name: Run the machine
-        # The same as `nix flake check` does, but the pictures stay when a test fails.
+        # The same as `nix flake check` does, but the pictures stay when a test fails. Not as root,
+        # because virtiofsd then wants more rights than the container has. The group may use
+        # /dev/kvm: without that the machine still runs, but many times slower.
         run: |
           docker exec "$NAME" nix build --out-link /machine --print-build-logs path:/src#checks.x86_64-linux.desktop.driver
-          docker exec "$NAME" mkdir /pictures
-          docker exec "$NAME" /machine/bin/nixos-test-driver --output_directory /pictures
+          docker exec "$NAME" install -d -o 1000 /pictures
+          docker exec --user "1000:$(stat -c %g /dev/kvm)" --env HOME=/tmp "$NAME" \
+            /machine/bin/nixos-test-driver --output_directory /pictures
       - name: Take the pictures out
         if: always()
         run: docker cp "$NAME":/pictures pictures
