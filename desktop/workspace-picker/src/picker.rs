@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 /// Keys and clicks count only after this time without any, once the window is there. Somebody
 /// who was typing when it opened does not confirm it that way.
-pub const QUIET: Duration = Duration::from_millis(400);
+const QUIET: Duration = Duration::from_millis(400);
 
 type Then = Box<dyn FnOnce(&mut Picker, &Context) + Send>;
 
@@ -614,7 +614,7 @@ impl Picker {
     }
 
     /// Follow a path that was typed.
-    pub fn go_to(&mut self, ctx: &Context, typed: &str) {
+    fn go_to(&mut self, ctx: &Context, typed: &str) {
         let path = self.full(typed);
         let saves = self.ask.what == What::Save;
         self.run(ctx, move || {

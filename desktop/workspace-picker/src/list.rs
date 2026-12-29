@@ -308,7 +308,9 @@ impl To<'_> {
         }
         self.send(&mut files);
         // Links come last, because they can lead to such a drive too.
-        self.several(links, true);
+        if !links.is_empty() {
+            self.several(links, true);
+        }
         Ok(())
     }
 
