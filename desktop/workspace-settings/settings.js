@@ -11,6 +11,7 @@ import { installUserTheme } from '../workspace-theme/theme.js';
 import { holdClicks } from '../workspace-theme/clicks.js';
 
 import { PAGES } from './pages/index.js';
+import { bestFit, findRows } from './lib/find-rows.js';
 import { labOn } from './lib/labs.js';
 import { activeConfig, clearCard } from './lib/widgets.js';
 import { gamepadKnown, watchGamepads } from './lib/gamepads.js';
@@ -294,8 +295,7 @@ app.connect('activate', () => {
     search.add_css_class('settings-search');
     sidebar.append(search);
 
-    // Deep-search results: individual SETTINGS inside pages (from each page's
-    // static `sections` index), GNOME-style — "Refresh Rate · Displays".
+    // The settings that fit, from search-index.json, each with the page it is on.
     const results = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.NONE, visible: false });
     results.add_css_class('settings-search-results');
     sidebar.append(results);
@@ -375,6 +375,8 @@ app.connect('activate', () => {
             row.set_header(null);
         }
     });
+    let searched = [];   // The pages the search looks through, with their rows.
+    let matches = [];
     nav.set_filter_func((row) => {
         const q = search.get_text().trim().toLowerCase();
         const p = row._page;
@@ -382,54 +384,45 @@ app.connect('activate', () => {
         if (p.lab && !shown(p)) return false;
         return p.title.toLowerCase().includes(q) ||
             p.group.toLowerCase().includes(q) ||
-            (p.keywords || []).some((k) => k.includes(q));
+            (p.keywords || []).some((k) => k.includes(q)) ||
+            matches.some((m) => m.page === p);
     });
-    const rebuildResults = () => {
+    const find = () => {
+        searched = PAGES.filter((p) => !p.lab || shown(p)).map((page) => ({
+            page,
+            rows: [...(knownRows().get(page.id)?.values() ?? [])].filter((r) => !r.requires || GLib.find_program_in_path(r.requires)),
+        }));
+        matches = findRows(searched, search.get_text().trim().toLowerCase());
+        nav.invalidate_filter();
+        nav.invalidate_headers();
         clearCard(results);
-        const q = search.get_text().trim().toLowerCase();
-        if (!q) {
-            results.set_visible(false);
-            return;
-        }
-        const matches = [];
-        for (const p of PAGES) {
-            if (p.lab && !shown(p)) continue;
-            for (const s of (p.sections || [])) {
-                if (s.requires && !GLib.find_program_in_path(s.requires)) continue;
-                const hay = [s.title, ...(s.keywords || [])].join(' ').toLowerCase();
-                if (hay.includes(q)) matches.push({ page: p, setting: s.title });
-                if (matches.length >= 8) break;
-            }
-            if (matches.length >= 8) break;
-        }
-        for (const m of matches) {
+        for (const m of matches.slice(0, 8)) {
             const row = new Gtk.ListBoxRow();
             const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
-            v.append(new Gtk.Label({ label: m.setting, xalign: 0 }));
+            v.append(new Gtk.Label({ label: m.row.title, xalign: 0 }));
             const pg = new Gtk.Label({ label: m.page.title, xalign: 0 });
             pg.add_css_class('settings-search-result-page');
             v.append(pg);
             row.set_child(v);
-            row._page = m.page;
+            row._match = m;
             results.append(row);
         }
         results.set_visible(matches.length > 0);
     };
     results.connect('row-activated', (_l, row) => {
-        if (row?._page) {
-            const idx = PAGES.indexOf(row._page);
-            if (idx >= 0) nav.select_row(nav.get_row_at_index(idx));
-        }
+        if (row?._match) selectPageById(row._match.page.id, row._match.row.id);
     });
     // row-activated needs activatable rows; make clicks work via activate-on-single-click.
     results.set_activate_on_single_click(true);
 
-    search.connect('search-changed', () => {
-        nav.invalidate_filter();
-        nav.invalidate_headers();
-        rebuildResults();
-    });
+    search.connect('search-changed', find);
     search.connect('activate', () => {
+        find();   // Enter can come before the list has followed the last letters.
+        const best = bestFit(searched, matches, search.get_text().trim().toLowerCase());
+        if (best) {
+            selectPageById(best.page.id, best.row?.id);
+            return;
+        }
         for (let i = 0; i < PAGES.length; i++) {
             const row = nav.get_row_at_index(i);
             if (row && row.get_child_visible()) {
