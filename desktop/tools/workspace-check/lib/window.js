@@ -81,7 +81,8 @@ export function checkWindow(app, services = {}) {
             r._badge.add_css_class(`check-${result.state}`);
             r._badge.set_visible(true);
             rows.get(CHECKS[CHECKS.indexOf(c) + 1]?.id)?._subtitle.set_label('Checking');
-        });
+        }, true);
+        if (!results) return; // The window closed.
         bar.remove_tick_callback(tick);
         bar.set_visible(false);
         p.heading.set_label('The checks are done');

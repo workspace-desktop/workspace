@@ -7,16 +7,23 @@
 // --one <id> runs a single check and prints its result. The other three start one such
 // process for each check (lib/io.js). Problems it finds do not change the exit code.
 
+import GLib from 'gi://GLib';
 import System from 'system';
 
 import { CHECKS, STATES, system } from './lib/checks.js';
-import { io, runAll } from './lib/io.js';
+import { io, runAll, stopAll } from './lib/io.js';
 import { buildReport, reportText } from './lib/report.js';
 
 const [mode] = ARGV;
+if (mode !== '--one') {
+    // Ctrl+C and a logout reach only this process. The checks run in sessions of their own.
+    const onSignal = await import('gi://GLibUnix').then((m) => m.default.signal_add).catch(() => null) ?? GLib.unix_signal_add;
+    for (const signal of [1, 2, 15]) onSignal(GLib.PRIORITY_HIGH, signal, () => { stopAll(); System.exit(128 + signal); });
+}
 if (mode === '--one') {
     const check = CHECKS.find((c) => c.id === ARGV[1]);
     if (!check) System.exit(2);
+    io.moving = ARGV[2] === 'moving';
     print(JSON.stringify(await check.run(io)));
 } else if (mode === '--json') {
     print(reportText(buildReport({ facts: system(io), results: await runAll() })).trimEnd());

@@ -10,26 +10,42 @@ import { CHECKS, limitOf, untested } from './checks.js';
 
 const TOOL = GLib.path_get_dirname(GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]));
 export const ROOT = GLib.path_get_dirname(GLib.path_get_dirname(TOOL));
+// What runs right now, as functions that end it.
 const running = new Set();
+let stopped = false;
 
-/** Run a program with a limit. Resolves to { ok, stdout } and never rejects. */
-export const run = (argv, ms) => new Promise((resolve) => {
+/**
+ * Run a program with a limit. Resolves to { ok, stdout, timedOut } and never rejects.
+ * With `all`, the programs it started itself end with it.
+ */
+export const run = (argv, ms, all = false) => new Promise((resolve) => {
     let proc;
     let timer = 0;
+    let pid;
+    const end = () => {
+        proc.force_exit();
+        // They can be in process groups of their own, `timeout` makes one. The session holds them all.
+        if (all) Gio.Subprocess.new(['pkill', '-KILL', '-s', pid], Gio.SubprocessFlags.STDERR_SILENCE);
+    };
     const done = (ok, stdout = '', timedOut = false) => {
         if (timer) GLib.source_remove(timer);
         timer = 0;
-        running.delete(proc);
+        running.delete(end);
         resolve({ ok, stdout, timedOut });
+        // A check that crashed leaves its helpers behind.
+        if (pid && (all || timedOut)) end();
     };
     try {
         const launcher = new Gio.SubprocessLauncher({ flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE });
         launcher.setenv('LC_ALL', 'C', true);
-        proc = launcher.spawnv(argv);
-        running.add(proc);
+        // No helper needs a screen, and a connection to :12 starts the bridge for X11 apps.
+        launcher.unsetenv('DISPLAY');
+        launcher.unsetenv('WAYLAND_DISPLAY');
+        proc = launcher.spawnv(all ? ['setsid', ...argv] : argv);
+        pid = proc.get_identifier();
+        running.add(end);
         timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
             timer = 0;
-            proc.force_exit();
             done(false, '', true);
             return GLib.SOURCE_REMOVE;
         });
@@ -47,9 +63,10 @@ export const run = (argv, ms) => new Promise((resolve) => {
     }
 });
 
-/** The window closed: end what still runs. */
+/** The window closed: end what still runs, and start no further check. */
 export function stopAll() {
-    for (const proc of running) proc.force_exit();
+    stopped = true;
+    for (const end of running) end();
 }
 
 const read = (path) => {
@@ -62,6 +79,8 @@ const read = (path) => {
 
 export const io = {
     root: ROOT,
+    // True while the window moves its bar, so few pictures mean something.
+    moving: false,
     read,
     list: (path) => {
         const names = [];
@@ -98,8 +117,8 @@ export const io = {
  * Run one check in a process of its own. A driver that hangs, or a crash, then costs
  * this check alone and never the window.
  */
-export async function runCheck(check) {
-    const out = await run(['gjs', '-m', `${TOOL}/check.js`, '--one', check.id], limitOf(check));
+export async function runCheck(check, moving = false) {
+    const out = await run(['gjs', '-m', `${TOOL}/check.js`, '--one', check.id, ...(moving ? ['moving'] : [])], limitOf(check), true);
     if (out.timedOut) return untested(`No answer after ${limitOf(check) / 1000} seconds`);
     try {
         return JSON.parse(out.stdout);
@@ -108,10 +127,12 @@ export async function runCheck(check) {
     }
 }
 
-export async function runAll(onResult = () => {}) {
+/** The results by id, or null when stopAll() came first. */
+export async function runAll(onResult = () => {}, moving = false) {
     const results = {};
     for (const check of CHECKS) {
-        results[check.id] = await runCheck(check);
+        results[check.id] = await runCheck(check, moving);
+        if (stopped) return null;
         onResult(check, results[check.id]);
     }
     return results;

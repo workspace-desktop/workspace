@@ -6,7 +6,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Soup from 'gi://Soup?version=3.0';
 
 import { CHECKS, system } from '../lib/checks.js';
-import { runCheck } from '../lib/io.js';
+import { run, runAll, runCheck, stopAll } from '../lib/io.js';
 import { sendReport } from '../lib/send.js';
 import { checkWindow } from '../lib/window.js';
 import { COMPUTERS } from './computers.js';
@@ -52,6 +52,24 @@ const one = await runCheck(CHECKS.find((c) => c.id === 'graphics'));
 check(['works', 'problem', 'untested'].includes(one.state) && one.data.cards, 'One check runs in its own process');
 const slow = await runCheck({ id: 'drawing', ms: 1 });
 check(slow.state === 'untested' && /No answer/.test(slow.detail), 'A check past its limit ends');
+
+// Whatever a check started ends with it, also in a process group of its own.
+const temp = GLib.dir_make_tmp('workspace-check-XXXXXX');
+const text = (file) => { try { return new TextDecoder().decode(GLib.file_get_contents(file)[1]).trim(); } catch (e) { return ''; } };
+const helper = async (name, then) => {
+    const file = `${temp}/${name}`;
+    const answer = run(['bash', '-c', `timeout 60 bash -c 'echo $$ > "$0"; exec sleep 60' "$0" & ${then}`, file], 1000, true);
+    await until(() => text(file), `${name}: a helper runs`);
+    const gone = () => !GLib.file_test(`/proc/${text(file)}`, GLib.FileTest.EXISTS);
+    check(!gone(), `${name}: it would go on`);
+    return { answer, gone };
+};
+const late = await helper('past the limit', 'wait');
+check((await late.answer).timedOut, 'The limit ends the check');
+await until(late.gone, 'and its helper');
+const crash = await helper('a crash', 'sleep 0.5; kill -9 $$');
+check(!(await crash.answer).ok, 'A check crashes');
+await until(crash.gone, 'and its helper ends too');
 
 Gtk.init();
 const app = new Gtk.Application({ application_id: 'org.workspacedesktop.Check.Test', flags: Gio.ApplicationFlags.NON_UNIQUE });
@@ -120,5 +138,14 @@ check(new TextDecoder().decode(GLib.file_get_contents(`${folder}/${name}`)[1]) =
 press('Open');
 check(opened === 'https://github.com/workspace-desktop/workspace/issues/new', 'The issue page gets no report in its address');
 win.destroy();
+
+// Closing the window in the middle of the checks.
+let answered = 0;
+const all = runAll(() => { answered++; }, true);
+const closing = await helper('the window closes', 'wait');
+stopAll();
+const before = answered;
+check(await all === null && answered === before, 'No further check starts');
+await until(closing.gone, 'and nothing runs on');
 server.disconnect();
 print('workspace-check window: all passed');
