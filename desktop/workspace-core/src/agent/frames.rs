@@ -351,6 +351,7 @@ impl Manager {
             return Err("Suspended");
         }
         let mut rows = vec![];
+        let default = slot.config.work_while_dark;
         for (id, run) in slot.runs.iter().filter(|(_, r)| !r.desk.kept) {
             let (w, h) = dimensions(run.size, SMALL);
             let state = match run.phase {
@@ -362,6 +363,7 @@ impl Manager {
             rows.push(serde_json::json!({
                 "id": id, "number": run.feed.number, "epoch": slot.epoch,
                 "locked": slot.holds(id), "gpu": run.gpu,
+                "dark": run.works_dark(default),
                 "w": w, "h": h, "state": state, "age": run.feed.started.elapsed().as_secs()
             }));
         }
@@ -671,6 +673,8 @@ impl Manager {
         self.slot.lock().unwrap().runs.insert(
             id.to_owned(),
             Run {
+                epoch: 0,
+                dark: None,
                 feed,
                 phase: Phase::Live,
                 gpu: false,
@@ -846,6 +850,8 @@ mod tests {
         manager.slot.lock().unwrap().runs.insert(
             id.clone(),
             Run {
+                epoch: 0,
+                dark: None,
                 feed: Feed::new(1),
                 phase: Phase::Live,
                 gpu: false,

@@ -237,6 +237,16 @@ impl Service {
                 self.0.set_lock(action == "lock");
                 Some(Ok(Payload::Bytes(vec![])))
             }
+            // The user's choice for one run, from the bar. An agent cannot
+            // keep the computer awake by itself.
+            "work-dark" | "pause-dark" => {
+                crate::bus::authorize_component(&header, conn).await?;
+                Some(
+                    self.0
+                        .set_dark(id, action == "work-dark")
+                        .map(|()| Payload::Bytes(vec![])),
+                )
+            }
             "watch" => {
                 if id.len() != 32 || window.len() > 128 {
                     return Err(error("BadRequest"));
@@ -330,7 +340,7 @@ impl Drop for CaptureReservation<'_> {
 }
 
 bitflags::bitflags! {
-    #[derive(Default)]
+    #[derive(Default, Clone, Copy)]
     pub(crate) struct Suspension: u8 {
         const BLANK = 1 << 2;
         const VT = 1 << 0;
@@ -341,6 +351,8 @@ bitflags::bitflags! {
 #[derive(Default)]
 struct Slot {
     // Every transition invalidates replies, even across a quick pause and resume.
+    // Odd while anything holds the real screens back. What the user sees or
+    // touches of a run ends then: Watch, previews and taking control.
     epoch: u64,
     suspension: Suspension,
     exiting: bool,
@@ -392,6 +404,31 @@ impl Slot {
     fn open_runs(&self) -> usize {
         self.runs.values().filter(|r| !r.desk.kept).count()
     }
+
+    /// Whether a new run would have to wait now.
+    fn new_run_paused(&self, private: bool) -> bool {
+        waits(self.suspension, !private && self.config.work_while_dark)
+    }
+
+    /// Gives each run whose pause changed a new epoch. True if any did.
+    fn sync_runs(&mut self) -> bool {
+        let (suspension, default) = (self.suspension, self.config.work_while_dark);
+        let mut any = false;
+        for run in self.runs.values_mut() {
+            if waits(suspension, run.works_dark(default)) != run.paused() {
+                run.epoch += 1;
+                any = true;
+            }
+        }
+        any
+    }
+}
+
+/// Another console stops every run. A dark or locked screen stops only the
+/// runs that are not set to work on then.
+fn waits(suspension: Suspension, works_dark: bool) -> bool {
+    suspension.contains(Suspension::VT)
+        || suspension.intersects(Suspension::BLANK | Suspension::LOCK) && !works_dark
 }
 
 #[derive(Clone, Copy)]
@@ -411,6 +448,12 @@ impl Phase {
 struct Run {
     /// May use the graphics card. Starting a run settles it.
     gpu: bool,
+    /// Every pause and resume of this run invalidates its replies. Odd while
+    /// it waits.
+    epoch: u64,
+    /// The user's choice for this run while the screens are dark or locked.
+    /// None follows the setting.
+    dark: Option<bool>,
     feed: frames::Feed,
     phase: Phase,
     size: (u32, u32),
@@ -425,6 +468,15 @@ struct Run {
 }
 
 impl Run {
+    fn paused(&self) -> bool {
+        self.epoch % 2 == 1
+    }
+
+    /// Voice's own runs belong to what the user does on the screen.
+    fn works_dark(&self, default: bool) -> bool {
+        !self.feed.owned && self.dark.unwrap_or(default)
+    }
+
     /// Agents, Voice and the previews can use it. After a stop it may live on
     /// for the user's windows on the desktop.
     fn open(&self) -> bool {
@@ -551,6 +603,12 @@ impl Manager {
         if before.lock_for_games != config.lock_for_games {
             self.lock_changed(&mut slot);
         } else if fps(before) != fps(config) {
+            Self::wake_all(&mut slot);
+        }
+        if before.work_while_dark != config.work_while_dark {
+            // Also while the screens are on: automatic sleep asks again.
+            let _ = slot.sync_runs();
+            self.changed();
             Self::wake_all(&mut slot);
         }
         if before.enabled != config.enabled {
@@ -723,6 +781,7 @@ impl Manager {
         let was_paused = !slot.suspension.is_empty();
         slot.suspension.set(reason, paused);
         let is_paused = !slot.suspension.is_empty();
+        let runs = slot.sync_runs();
         if was_paused != is_paused {
             slot.epoch += 1;
             Self::end_user(&mut slot);
@@ -731,14 +790,47 @@ impl Manager {
             for run in slot.runs.values_mut() {
                 run.feed.reset();
             }
+        }
+        if was_paused != is_paused || runs {
             self.changed();
             Self::wake_all(&mut slot);
         }
     }
 
+    /// The user lets one run go on, or wait, while the screens are dark or locked.
+    pub(crate) fn set_dark(&self, id: &str, works: bool) -> Result<(), &'static str> {
+        let mut slot = self.slot.lock().unwrap();
+        let run = slot
+            .runs
+            .get_mut(id)
+            .filter(|r| !r.desk.kept && !r.feed.owned)
+            .ok_or("UnknownRun")?;
+        run.dark = Some(works);
+        let _ = slot.sync_runs();
+        self.changed();
+        Self::wake_all(&mut slot);
+        Ok(())
+    }
+
+    /// An agent's run works while the screens are dark, so automatic sleep
+    /// must wait. A run the user locked does nothing and keeps nobody awake.
+    pub(crate) fn keeps_awake(&self) -> bool {
+        let slot = self.slot.lock().unwrap();
+        let default = slot.config.work_while_dark;
+        slot.runs
+            .iter()
+            .any(|(id, run)| run.open() && run.works_dark(default) && !slot.holds(id))
+    }
+
     #[cfg(test)]
     pub(crate) fn check_list(&self) -> Result<(), &'static str> {
         self.list(|_| Ok(()))
+    }
+
+    /// Whether the real screens may show the runs.
+    #[cfg(test)]
+    pub(crate) fn check_shown(&self) -> Result<(), &'static str> {
+        self.status().map(|_| ())
     }
 
     fn retry_stop(self: &Arc<Self>, id: &str) -> io::Result<()> {
@@ -750,9 +842,9 @@ impl Manager {
         Ok(())
     }
 
+    /// Starts a run. Its first epoch is 0, and its start job carries that.
     fn reserve_run(
         self: &Arc<Self>,
-        epoch: u64,
         reply: async_channel::Sender<Reply>,
         private: bool,
         want_gpu: bool,
@@ -768,7 +860,7 @@ impl Manager {
         if slot.exiting || slot.runs.contains_key(&id) {
             return Err("Unavailable");
         }
-        if epoch != slot.epoch {
+        if slot.new_run_paused(private) {
             return Err("Suspended");
         }
         let config = slot.config;
@@ -820,6 +912,8 @@ impl Manager {
             id.clone(),
             Run {
                 gpu,
+                epoch: 0,
+                dark: None,
                 feed: {
                     let mut f = frames::Feed::new(number);
                     f.owned = private;
@@ -850,7 +944,7 @@ impl Manager {
                     want_gpu,
                     Job {
                         action: Action::Start,
-                        epoch,
+                        epoch: 0,
                         reply,
                     },
                 );
@@ -874,21 +968,20 @@ impl Manager {
         finish: impl FnOnce(Payload) -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
         // Snapshot at most eight runs. A stalled worker cannot hide a cleanup failure.
-        let (epoch, rows) = {
+        // Runs that wait for the screens are listed: they answer "Suspended".
+        let rows = {
             let slot = self.slot.lock().unwrap();
             if slot.exiting {
                 return Err("Unavailable");
             }
-            if slot.epoch % 2 == 1 {
+            if slot.suspension.contains(Suspension::VT) {
                 return Err("Suspended");
             }
-            let rows = slot
-                .runs
+            slot.runs
                 .iter()
                 .filter(|(_, run)| !run.desk.kept && !run.feed.owned)
                 .map(|(id, run)| (id.clone(), run.size, run.phase))
-                .collect::<Vec<_>>();
-            (slot.epoch, rows)
+                .collect::<Vec<_>>()
         };
         let mut bytes = vec![];
         for (id, (w, h), phase) in &rows {
@@ -902,7 +995,7 @@ impl Manager {
         }
         let result = finish(Payload::Bytes(bytes));
         let slot = self.slot.lock().unwrap();
-        if slot.epoch != epoch {
+        if slot.suspension.contains(Suspension::VT) {
             return Err("Suspended");
         }
         for (id, _, phase) in &rows {
@@ -951,12 +1044,11 @@ impl Manager {
             if slot.exiting {
                 return Err("Unavailable");
             }
-            epoch = slot.epoch;
-            if epoch % 2 == 1 && action != "stop" {
-                return Err("Suspended");
-            }
             let start = matches!(action, "start" | "start-gpu") && id.is_empty();
             if start {
+                if slot.new_run_paused(false) {
+                    return Err("Suspended");
+                }
                 if !slot.config.enabled {
                     return Err("Disabled");
                 }
@@ -967,7 +1059,8 @@ impl Manager {
                     return Err("NoCapacity");
                 }
                 drop(slot);
-                generation = self.reserve_run(epoch, reply, false, action == "start-gpu")?;
+                generation = self.reserve_run(reply, false, action == "start-gpu")?;
+                epoch = 0;
             } else {
                 let held = slot.holds(id);
                 let in_control = slot.user.as_deref() == Some(id);
@@ -976,6 +1069,10 @@ impl Manager {
                     .get_mut(id)
                     .filter(|r| !r.desk.kept)
                     .ok_or("UnknownRun")?;
+                epoch = run.epoch;
+                if run.paused() && action != "stop" {
+                    return Err("Suspended");
+                }
                 generation = id.to_owned();
                 if action == "stop" && run.keep() {
                     let _ = reply.try_send(Ok(Payload::Bytes(vec![])));
@@ -1039,7 +1136,7 @@ impl Manager {
         // Check after sealing the fd. A stop or a pause can race the copy.
         let teardown = {
             let mut slot = self.slot.lock().unwrap();
-            let suspended = slot.epoch != epoch;
+            let suspended = slot.runs.get(&generation).is_some_and(|r| r.epoch != epoch);
             // It can show what the user does since they took control.
             if picture && result.is_ok() && slot.user.as_ref() == Some(&generation) {
                 return Err(match action {
@@ -1189,7 +1286,7 @@ impl Manager {
                         job = run.pending.pop_front();
                     }
                     (
-                        slot.epoch,
+                        slot.runs[&id].epoch,
                         slot.holds(&id),
                         slot.runs[&id].desk.busy(),
                         if slot.watch.as_ref() == Some(&id) || slot.runs[&id].feed.live.is_some() {

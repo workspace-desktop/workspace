@@ -43,7 +43,7 @@ impl Manager {
                 if epoch % 2 != 0 || tx.is_closed() {
                     return;
                 }
-                let Ok(id) = manager.reserve_run(epoch, reply, true, false) else {
+                let Ok(id) = manager.reserve_run(reply, true, false) else {
                     return;
                 };
                 let owner = OwnedRun { id, manager };

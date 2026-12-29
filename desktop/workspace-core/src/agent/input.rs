@@ -88,7 +88,10 @@ pub(super) struct Request {
     run: String,
     caller: OwnedFd,
     manager: Weak<Manager>,
+    /// The run's epoch when the input arrived.
     epoch: u64,
+    /// The screens' epoch, for input the user types into a live view.
+    shown: Option<u64>,
 }
 
 impl Request {
@@ -124,7 +127,15 @@ impl Request {
             run: id.into(),
             caller,
             manager: Arc::downgrade(manager),
-            epoch: manager.slot.lock().unwrap().epoch,
+            // An unknown run gets an odd epoch, so it is never authorized.
+            epoch: manager
+                .slot
+                .lock()
+                .unwrap()
+                .runs
+                .get(id)
+                .map_or(1, |run| run.epoch),
+            shown: None,
         })
     }
 
@@ -133,10 +144,10 @@ impl Request {
         matches!(super::poll(&mut fds, Some(&Default::default())), Ok(0))
             && self.manager.upgrade().is_some_and(|m| {
                 let slot = m.slot.lock().unwrap();
-                slot.epoch == self.epoch
-                    && self.epoch.is_multiple_of(2)
+                let run = slot.runs.get(&self.run);
+                run.is_some_and(|r| r.epoch == self.epoch && !r.paused() && !r.desk.kept)
+                    && self.shown.is_none_or(|shown| shown == slot.epoch)
                     && !slot.holds(&self.run)
-                    && slot.runs.get(&self.run).is_some_and(|r| !r.desk.kept)
                     && slot.user.as_deref() != Some(&*self.run)
             })
     }
@@ -218,8 +229,8 @@ impl Manager {
         }
         let (caller, cancel) = std::os::unix::net::UnixStream::pair().map_err(|_| "Unavailable")?;
         let mut slot = self.slot.try_lock().map_err(|_| "Busy")?;
-        let epoch = slot.epoch;
-        if epoch % 2 != 0
+        let shown = slot.epoch;
+        if shown % 2 != 0
             || !slot.config.enabled && !slot.runs.get(id).is_some_and(|r| r.feed.owned)
         {
             return Err("Suspended");
@@ -231,6 +242,7 @@ impl Manager {
         if run.feed.live.is_none() || !run.open() {
             return Err("UnknownRun");
         }
+        let epoch = run.epoch;
         let text_bytes = match input.action {
             Gesture::Type(s) | Gesture::Replace(s) => s.len(),
             _ => 0,
@@ -243,6 +255,7 @@ impl Manager {
             caller: caller.into(),
             manager: Arc::downgrade(self),
             epoch,
+            shown: Some(shown),
         };
         let (reply, rx) = async_channel::bounded(1);
         run.enqueue(super::Job {

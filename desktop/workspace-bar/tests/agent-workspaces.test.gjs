@@ -41,6 +41,7 @@ try {
     let reads = 0;
     let watched = '';
     let stops = 0;
+    const darkCalls = [];
     let previews = 0;
     let subscribed = 0;
     let peer = null;
@@ -58,6 +59,7 @@ try {
             if (action === 'status') reads++;
             if (action === 'watch') watched = id;
             if (action === 'stop') stops++;
+            if (action === 'work-dark' || action === 'pause-dark') darkCalls.push(`${action} ${id}`);
             if (action === 'lock' || action === 'unlock') lock = { ...lock, locked: action === 'lock', user: action === 'lock' };
             if (action === 'preview' && ++previews === 2) {
                 invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', 'Unavailable');
@@ -102,7 +104,7 @@ try {
     win.present();
     await until(() => reads === 1);
     check(!root.visible && reads === 1, 'No runs take no space');
-    rows = [{ id: 'a', number: 1, age: 30, w: 480, h: 270, state: 'live' }];
+    rows = [{ id: 'a', number: 1, age: 30, w: 480, h: 270, state: 'live', dark: true }];
     service.emit_signal('Changed', null);
     await until(() => root.visible);
     const button = root.get_first_child();
@@ -142,6 +144,34 @@ try {
         .find(c => c instanceof Gtk.EventControllerKey);
     const press = () => keys.emit('key-pressed', Gdk.KEY_Delete, 119, 0);
     const release = () => keys.emit('key-released', Gdk.KEY_Delete, 119, 0);
+
+    // The popup changes one run while the screen is off.
+    keys.emit('key-pressed', Gdk.KEY_Down, 116, 0);
+    let pop = null;
+    for (let c = root.get_first_child(); c; c = c.get_next_sibling()) if (c instanceof Gtk.Popover) pop = c;
+    const find = (w, type) => {
+        if (w instanceof type) return w;
+        for (let c = w.get_first_child(); c; c = c.get_next_sibling()) {
+            const hit = find(c, type);
+            if (hit) return hit;
+        }
+        return null;
+    };
+    const darkSwitch = find(pop, Gtk.Switch);
+    check(darkSwitch?.get_active() === true, 'The popup shows that the run works while the screen is off');
+    darkSwitch.set_active(false);
+    await until(() => darkCalls.length === 1);
+    check(darkCalls[0] === 'pause-dark a', 'Turning it off asks the Core to let the run wait');
+    rows = [{ ...rows[0], dark: false }];
+    service.emit_signal('Changed', null);
+    await until(() => reads > 2);
+    await wait(50);
+    check(!darkSwitch.get_active() && darkCalls.length === 1, 'A refresh keeps the choice and asks nothing');
+    darkSwitch.set_active(true);
+    await until(() => darkCalls.length === 2);
+    check(darkCalls[1] === 'work-dark a', 'Turning it on lets the run work while the screen is off');
+    rows = [{ ...rows[0], dark: true }];
+    keys.emit('key-pressed', Gdk.KEY_Escape, 9, 0);
     press();
     await wait(230);
     press();

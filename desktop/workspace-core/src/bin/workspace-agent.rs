@@ -162,6 +162,11 @@ fn hint(error: &str) -> Option<&'static str> {
             "The user locked AI workspaces, or a game is open. Your apps are frozen and go on \
              when the lock opens. Wait, or ask the user. Do not open the app on the user's screens."
         }
+        "Suspended" | "InputSentButSuspended" => {
+            "The user's screen is off or locked, or they switched to another console, and this \
+             AI workspace waits until they are back. Your apps stay open. Wait and try again \
+             later. Do not open the app on the user's screens."
+        }
         "UserInControl" | "InputSentButUserInControl" => {
             "The user is using this AI workspace right now. Wait until they give it back, then \
              take a new screenshot: the app may look different."
