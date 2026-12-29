@@ -2009,8 +2009,13 @@ impl WorkspaceCore {
         if !window.toplevel().is_some_and(|t| t.wl_surface() == surface) {
             return;
         }
-        if finished {
+        // Something else can have ended it before its last commit.
+        let ended = !finished && !crate::grabs::resize_grab::goes_on(&window);
+        if finished || ended {
             self.snap.resizing = None;
+        }
+        if ended {
+            return;
         }
         let (Some(mut rec), Some(loc)) = (record(&window), self.space.element_location(&window))
         else {

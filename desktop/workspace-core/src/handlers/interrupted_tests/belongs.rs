@@ -3,6 +3,7 @@ use super::restore::drops_on;
 use super::screens::{rect, Opened};
 use super::*;
 use crate::layout::Settled;
+use crate::snap::SnapZone;
 use crate::state::{change_test_layout, with_test_layout};
 
 const FULL: (f64, (i32, i32)) = (1.0, (1280, 0));
@@ -232,6 +233,27 @@ fn a_shadow_does_not_move_a_window_whose_monitor_goes() {
         desk.pump();
         assert_eq!(desk.at(&it.1), Some((970, 590).into()), "hidden {hidden}");
     }
+}
+
+/// Something else than the user ended the resize of a window in a half of the screen. Its app
+/// draws another size much later, which has nothing to do with that.
+#[test]
+fn a_resize_that_was_ended_does_not_go_on() {
+    let mut desk = Desk::new("chill");
+    let it = desk.tile();
+    assert!(desk.state().snap_to_zone(&it.1, SnapZone::Left));
+    desk.pump();
+    desk.draw(it.0);
+    let before = crate::snap::record(&it.1).unwrap().placed;
+    let right = crate::snap::Edges {
+        right: true,
+        ..Default::default()
+    };
+    desk.state().snap_resize_start(&it.1, right);
+    crate::grabs::resize_grab::cancel(&it.1);
+    desk.draw_as(it.0, (before.size.w - 40, before.size.h));
+    let after = crate::snap::record(&it.1).map(|r| r.placed);
+    assert_eq!(after, Some(before));
 }
 
 /// The app draws a smaller size after the last movement of the pointer. Then the user lets go.
