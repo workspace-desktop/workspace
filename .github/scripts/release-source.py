@@ -31,9 +31,9 @@ def select(event, ref, force=False):
         build = True
     elif event == 'push' and re.fullmatch(r'refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[1-9][0-9]*)?', ref):
         if subprocess.run(['git', 'merge-base', '--is-ancestor', sha, 'refs/remotes/origin/main'], check=False).returncode != 0:
-            raise ValueError('Stable release tags must point to a commit on main')
+            raise ValueError('Release tags must point to a commit on main')
         if git('rev-parse', f'{ref}^{{commit}}') != sha:
-            raise ValueError('Stable tag changed after this run was queued')
+            raise ValueError('The release tag changed after this run was queued')
         tag_oid = git('rev-parse', ref)
         channel = 'stable'
         tag = ref.removeprefix('refs/tags/')

@@ -2,7 +2,7 @@
 // Finds fake tools in a scratch home. Starts none of them.
 import GLib from 'gi://GLib';
 
-import { fakeTools, link, read, runIsolated, script, write } from '../../workspace-settings/tests/ai-fixture.js';
+import { fakeTools, fixtureFolder, link, read, runIsolated, script, write } from '../../workspace-settings/tests/ai-fixture.js';
 import { TOOLS, findAgent, handOffUri, listAgents, programDirs, realPath } from '../registry.js';
 import { validAgentId } from '../config.js';
 
@@ -134,5 +134,5 @@ async function run() {
     print(`Assistant registry passed ${count} checks.`);
 }
 
-if (GLib.getenv('FIXTURE')) await run();
+if (fixtureFolder()) await run();
 else if (!runIsolated(GLib.filename_from_uri(import.meta.url)[0])) imports.system.exit(1);

@@ -87,6 +87,15 @@ for (const name of ['bar', 'wallpaper', 'notifications']) {
     const { state, detail } = await only('shell', io);
     assert.deepEqual([state, detail.endsWith(`. Not running: ${name}`)], ['problem', true], detail);
 }
+for (const [restarts, state, end] of [[0, 'untested', 'Still starting: bar'], [3, 'problem', 'Not running: bar']]) {
+    const found = await only('shell', COMPUTERS.desktop({ units: [unit('compositor'), unit('bar', 'activating', restarts), unit('wallpaper'), unit('notifications')] }));
+    assert.deepEqual([found.state, found.detail.endsWith(end)], [state, true], found.detail);
+}
+let total = 5000;
+const again = COMPUTERS.desktop();
+const { call } = again;
+again.call = async (...a) => (a[4] === 'GetStats' ? JSON.stringify({ frames_total: total -= 4000, window_frames: 240, fps: 60, frame_ms_avg: 1, frame_ms_max: 2 }) : call(...a));
+assert.match((await only('drawing', again)).detail, /started again/);
 const portal = CHECKS.find((c) => c.id === 'portals');
 assert.equal((await portal.run(elsewhere)).state, 'problem');
 elsewhere.call = async (...a) => { if (a[4] !== 'ListActivatableNames') throw new Error('not running'); return ['org.freedesktop.portal.Desktop']; };

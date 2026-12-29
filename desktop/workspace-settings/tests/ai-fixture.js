@@ -39,7 +39,8 @@ export function runIsolated(file, { broadway = false } = {}) {
         GTK_A11Y: 'none', GDK_BACKEND: 'broadway', BROADWAY_DISPLAY: ':73', WAYLAND_DISPLAY: 'wayland-nonexistent', GIO_USE_VFS: 'local',
         FIXTURE: dir,
     };
-    for (const name of ['WORKSPACE_APP_SLICE', 'DISPLAY', 'BUN_INSTALL', 'PNPM_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'CORE_WAYLAND_DISPLAY', 'WORKSPACE_APP_PIDS_FILE', 'WORKSPACE_ROOT']) launcher.unsetenv(name);
+    for (const name of ['WORKSPACE_APP_SLICE', 'DISPLAY', 'BUN_INSTALL', 'PNPM_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'CORE_WAYLAND_DISPLAY', 'WORKSPACE_APP_PIDS_FILE', 'WORKSPACE_ROOT',
+        'WORKSPACE_THEME', 'WORKSPACE_DISPLAYS', 'WORKSPACE_WORKSPACES']) launcher.unsetenv(name);
     for (const [k, v] of Object.entries(env)) launcher.setenv(k, v, true);
     for (const d of ['home', 'bin']) GLib.mkdir_with_parents(`${dir}/${d}`, 0o755);
     let server = null;

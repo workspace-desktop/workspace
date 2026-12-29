@@ -166,12 +166,12 @@ jobs:
       - name: Release notes
         env:
           SHA: ${{ needs.source.outputs.sha }}
-          CHANNEL: ${{ needs.source.outputs.channel }}
+          VERSION: ${{ needs.source.outputs.version }}
         run: |
           set -eu
           rm -f dist/notes.md
           {
-            echo "Workspace $CHANNEL build at $SHA."
+            echo "Workspace $VERSION, built from $SHA."
             echo
             echo 'Install from the unpacked tree with `bash desktop/session/install-systemd-session.sh --no-build`.'
             echo "Built on $(. /etc/os-release && echo "$PRETTY_NAME"), $(ldd --version | head -1), $(uname -m). The binaries need that glibc or newer."
@@ -223,7 +223,7 @@ jobs:
           else
             current_tag="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)"
             if [ "$current_tag" != "$TAG_OID" ]; then
-              echo '::error::Stable tag changed during the build; refusing publication.'
+              echo '::error::The release tag changed during the build; refusing publication.'
               exit 1
             fi
             main_status="$(gh api "repos/$GH_REPO/compare/$SHA...main" --jq .status)"

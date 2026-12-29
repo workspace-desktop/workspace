@@ -231,7 +231,7 @@ check('a troubleshooting question leaves private arguments and log lines out', (
         'Uitvoeren van dochterproces ‘alex’ is mislukt', '無法執行子進程「alex」', "Failed to execute child process 'alex'", 'C:\\alex: Permission denied'])
         eq(/Reason: "[^"]+"/.test(reason(how)) && !/alex|draw/.test(reason(how)), true, `no path of ${how}`);
     for (const folder of ['/home/alex/', '~/alex/', './alex/', '../alex/', '~alex/', '$HOME/alex/', '${HOME}/alex/', '/home/alex/My Apps/',
-        '~/Private Work/', '/home/alex/a /home/alex/b/', 'file:///home/alex/', 'C:\\Users\\alex\\', '//server/alex/', 'clients/alex/', 'clients/alex corp/', 'My/alex/work/'])
+        '~/Private Work/', '/home/alex/a /home/alex/b/', 'file:///home/alex/', 'C:\\Users\\alex\\', '//server/alex/', 'clients/alex/', 'clients/alex corp/', 'My/alex/work/', 'clients/Alex (alex)/', 'work_/alex/'])
         eq(launchQuestion({ name: `Open ${folder}Notes`, code: 1 }).includes('App: "Open Notes"')
             && launchQuestion({ name: `${folder}Notes`, code: 1 }).includes('App: "Notes"'), true, `a name without ${folder}`);
     for (const [name, shown] of [['Open "/home/alex/Notes"', /App: "[^"]*Open [^/]*Notes/], ['Notes (/home/alex/x/Notes)', /App: "Notes \(Notes\)"/],
@@ -240,7 +240,7 @@ check('a troubleshooting question leaves private arguments and log lines out', (
         eq(shown.test(question) && !/alex|home|Private/.test(question), true, `${name}: ${question}`);
     }
     eq(launchQuestion({ name: `Open /home/${'alex/'.repeat(30)}Notes`, code: 1 }).includes('App: "Open Notes"'), true, 'the folders go before the name is cut');
-    for (const name of ['CD/DVD Creator', '24/7 Radio', 'Input / Output', 'Ärzte/Praxis', 'C++/Qt Designer', 'Audio / Video / Photo'])
+    for (const name of ['CD/DVD Creator', '24/7 Radio', 'Input / Output', 'Ärzte/Praxis', 'C++/Qt Designer', 'Audio / Video / Photo', 'Input/Output / Extra'])
         eq(launchQuestion({ name, code: 1 }).includes(`"${name}"`), true, `${name} has a slash that starts no path`);
     eq(reason('It ended right away with exit code 3.', { code: 3 }).includes('Reason'), false, 'the code says it already');
     eq(reason('It ended.', { code: 127, output: 'dlopen(): error loading libfuse.so.2\nprivate' })

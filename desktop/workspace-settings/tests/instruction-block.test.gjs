@@ -4,7 +4,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import System from 'system';
 
-import { exists, link, read, runIsolated, write } from './ai-fixture.js';
+import { exists, fixtureFolder, link, read, runIsolated, write } from './ai-fixture.js';
 import { toolInfo } from '../../workspace-assistant/registry.js';
 import { BEGIN, END, inspect, instructionBlock, instructionsPath, withBlock, withoutBlock, writeBlock } from '../lib/instruction-block.js';
 
@@ -166,5 +166,5 @@ function run() {
     print(`Instruction block passed ${count} checks.`);
 }
 
-if (GLib.getenv('FIXTURE')) run();
+if (fixtureFolder()) run();
 else if (!runIsolated(GLib.filename_from_uri(import.meta.url)[0])) System.exit(1);

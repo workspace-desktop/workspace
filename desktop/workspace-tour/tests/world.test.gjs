@@ -3,7 +3,7 @@
 //   dbus-run-session -- gjs -m desktop/workspace-tour/tests/world.test.gjs
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import { link, read, runIsolated, write } from '../../workspace-settings/tests/ai-fixture.js';
+import { fixtureFolder, link, read, runIsolated, write } from '../../workspace-settings/tests/ai-fixture.js';
 import { changedNotes, unnoted } from '../state.js';
 
 function check(value, why) { if (!value) throw Error(why); }
@@ -238,5 +238,5 @@ async function run() {
     check(await starting === false && !world.running && !world.subs.length, 'nothing runs after stop()');
     print('Tour settings tests passed.');
 }
-if (GLib.getenv('FIXTURE')) await run();
+if (fixtureFolder()) await run();
 else if (!runIsolated(GLib.filename_from_uri(import.meta.url)[0])) imports.system.exit(1);

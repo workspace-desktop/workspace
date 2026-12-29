@@ -14,14 +14,16 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point};
 use smithay::wayland::shell::wlr_layer::Layer;
 
-/// Only the layout editor yields to the desktop menu. Other overlays,
-/// including the launcher and screenshot tool, stay in front.
+/// Only the layout editor yields to the menu of the desktop or of a widget. Other
+/// overlays, including the launcher and screenshot tool, stay in front.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum ChromePass {
     All(Layer),
     OtherOverlays,
     DesktopMenu,
+    WidgetMenu,
     LayoutEditor,
+    OtherBottom,
     OtherBackground,
 }
 
@@ -30,6 +32,7 @@ impl ChromePass {
         match self {
             Self::All(layer) => layer,
             Self::OtherOverlays | Self::LayoutEditor => Layer::Overlay,
+            Self::WidgetMenu | Self::OtherBottom => Layer::Bottom,
             Self::DesktopMenu | Self::OtherBackground => Layer::Background,
         }
     }
@@ -41,6 +44,9 @@ impl ChromePass {
                 let editor = matches!(namespace, "workspace-bar-tray" | "workspace-edit-hud");
                 editor == (self == Self::LayoutEditor)
             }
+            Self::WidgetMenu | Self::OtherBottom => {
+                namespace.starts_with("workspace-widget:") == (self == Self::WidgetMenu)
+            }
             Self::DesktopMenu | Self::OtherBackground => {
                 namespace.starts_with("workspace-wallpaper:") == (self == Self::DesktopMenu)
             }
@@ -48,14 +54,15 @@ impl ChromePass {
     }
 }
 
-fn passes(desktop_menu: bool) -> impl Iterator<Item = ChromePass> {
+fn passes(menu: bool) -> impl Iterator<Item = ChromePass> {
     use ChromePass::*;
-    let order: &[ChromePass] = if desktop_menu {
+    let order: &[ChromePass] = if menu {
         &[
             OtherOverlays,
+            WidgetMenu,
             DesktopMenu,
             LayoutEditor,
-            All(Layer::Bottom),
+            OtherBottom,
             OtherBackground,
             All(Layer::Top),
         ]
@@ -151,18 +158,20 @@ impl<'a> LayerBuckets<'a> {
 
     #[inline]
     pub(crate) fn chrome_passes(&self, has_popups: bool) -> impl Iterator<Item = ChromePass> {
-        let desktop_menu = has_popups
+        let menu = has_popups
             && self
                 .overlay
                 .iter()
                 .any(|l| ChromePass::LayoutEditor.includes(l.namespace()))
-            && self.background.iter().any(|l| {
-                ChromePass::DesktopMenu.includes(l.namespace())
-                    && PopupManager::popups_for_surface(l.wl_surface())
+            && self
+                .on(ChromePass::WidgetMenu)
+                .chain(self.on(ChromePass::DesktopMenu))
+                .any(|l| {
+                    PopupManager::popups_for_surface(l.wl_surface())
                         .next()
                         .is_some()
-            });
-        passes(desktop_menu)
+                });
+        passes(menu)
     }
 
     #[inline]
@@ -347,10 +356,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_desktop_menu_moves_over_the_layout_editor() {
+    fn only_menus_of_the_desktop_and_widgets_move_over_the_layout_editor() {
         let surfaces = [
             (Layer::Background, "other-background"),
             (Layer::Background, "workspace-wallpaper:DP-1"),
+            (Layer::Bottom, "workspace-widget-guide"),
             (Layer::Bottom, "workspace-widget:example"),
             (Layer::Overlay, "workspace-bar-tray"),
             (Layer::Overlay, "workspace-edit-hud"),
@@ -370,10 +380,11 @@ mod tests {
             ordered(true),
             [
                 "workspace-shot",
+                "workspace-widget:example",
                 "workspace-wallpaper:DP-1",
                 "workspace-bar-tray",
                 "workspace-edit-hud",
-                "workspace-widget:example",
+                "workspace-widget-guide",
                 "other-background",
                 "workspace-bar:top",
             ]
@@ -384,6 +395,7 @@ mod tests {
                 "workspace-bar-tray",
                 "workspace-edit-hud",
                 "workspace-shot",
+                "workspace-widget-guide",
                 "workspace-widget:example",
                 "other-background",
                 "workspace-wallpaper:DP-1",

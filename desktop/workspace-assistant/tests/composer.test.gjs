@@ -1,7 +1,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Gtk from 'gi://Gtk?version=4.0';
-import { read, runIsolated, sleep, write } from '../../workspace-settings/tests/ai-fixture.js';
+import { fixtureFolder, read, runIsolated, sleep, write } from '../../workspace-settings/tests/ai-fixture.js';
 import { folder } from '../magic-store.js';
 import Gdk from 'gi://Gdk?version=4.0';
 import { talk } from '../talk.js';
@@ -554,5 +554,5 @@ async function run() {
     print('GTK composer, presets and handoffs passed.');
 }
 
-if (GLib.getenv('FIXTURE')) await run();
+if (fixtureFolder()) await run();
 else if (!runIsolated(GLib.filename_from_uri(import.meta.url)[0], { broadway: true })) imports.system.exit(1);

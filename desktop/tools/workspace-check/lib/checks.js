@@ -74,11 +74,12 @@ async function drawing(io) {
     }
     let after = before;
     let waited = 0;
-    const frames = () => Math.max(0, after.frames_total - before.frames_total); // the counter starts again with Workspace
+    const frames = () => after.frames_total - before.frames_total;
     do {
         await io.sleep(waited ? 500 : 2500);
         waited += waited ? 500 : 2500;
         after = await stats();
+        if (after.frames_total < before.frames_total) return untested('Workspace started again during the check');
         // Go on while the old pictures can still drop out in time.
     } while (frames() < after.window_frames && waited < DRAWING_MS && (waited < 4000 || frames() / waited * DRAWING_MS >= after.window_frames));
 
@@ -279,13 +280,15 @@ async function shell(io) {
     const data = { parts, memory_mb: mb('pssKb') || null, swapped_mb: mb('swapPssKb'), unread: memory.filter((m) => !m).length };
     const names = (list) => list.map((u) => u.name).join(', ');
     const failed = parts.filter((u) => u.state === 'failed');
-    const off = parts.filter((u) => ALWAYS.includes(u.name) && !['active', 'failed'].includes(u.state));
+    // systemd says the same of a part that waits for its next try after an error.
+    const starting = parts.filter((u) => ALWAYS.includes(u.name) && u.state === 'activating' && !u.restarts);
+    const off = parts.filter((u) => ALWAYS.includes(u.name) && !['active', 'failed'].includes(u.state) && !starting.includes(u));
     const restarts = parts.reduce((n, u) => n + u.restarts, 0);
     const text = `${count(parts.filter((u) => u.state === 'active').length, 'part')} running`
         + (data.memory_mb ? `, ${data.unread ? 'at least ' : ''}${data.memory_mb} MB of memory` : '')
         + (data.swapped_mb ? ` and ${data.swapped_mb} MB in swap` : '')
         + (restarts ? `, ${count(restarts, 'restart')}` : '');
-    if (!failed.length && !off.length) return works(text, data);
+    if (!failed.length && !off.length) return starting.length ? untested(`${text}. Still starting: ${names(starting)}`, data) : works(text, data);
     return problem([text, failed.length && `Stopped with an error: ${names(failed)}`, off.length && `Not running: ${names(off)}`].filter(Boolean).join('. '), data);
 }
 
