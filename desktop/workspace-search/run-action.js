@@ -8,20 +8,25 @@
 //   gjs -m run-action.js media play|pause|next|previous
 //   gjs -m run-action.js brightness <0 to 100>|up|down
 //                                            both print "none" with nothing to control
-//   gjs -m run-action.js suspend
-//   gjs -m run-action.js restart|power-off --confirmed
+//   gjs -m run-action.js suspend|restart|power-off
+//                                            print what to ask first as a line of JSON,
+//                                            { "ask": question }, and go on only after the
+//                                            line "yes" on the input. The question is
+//                                            empty for a sleep that nothing speaks
+//                                            against. When another app blocks it after the
+//                                            yes, a second question comes the same way.
+//                                            Exits 0 when it is done, the answer was no,
+//                                            or the user was told why it did not work.
 //
-// Restart and power off need --confirmed: the Core passes it only after the
-// user said yes on its system prompt. Unknown ids exit 2.
+// Unknown ids exit 2.
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import System from 'system';
 
-import {
-    HELPER_TOGGLES, controlMedia, readToggle, runAction, runConfirmed, setBrightness, setToggle,
-} from './actions.js';
+import { HELPER_TOGGLES, controlMedia, readToggle, setBrightness, setToggle } from './actions.js';
 import { gioBackend } from './actions-gio.js';
+import { POWER_IDS, runPower } from './power.js';
 
 const backend = gioBackend({ GLib, Gio });
 const [id, arg] = ARGV;
@@ -48,9 +53,27 @@ async function main() {
         if (done === undefined) print('none');
         return done ? 0 : 1;
     }
-    if (id === 'suspend') return (await runAction(backend, { id, kind: 'action' })).ok ? 0 : 1;
-    if ((id === 'restart' || id === 'power-off') && arg === '--confirmed') {
-        return (await runConfirmed(backend, id)) ? 0 : 1;
+    if (POWER_IDS.includes(id) && arg === undefined) {
+        // GLib 2.80 moved it to GioUnix. Not at the top of the file: loop.run() below would
+        // then stop every later await.
+        const UnixInputStream = (await import('gi://GioUnix').catch(() => null))?.default.InputStream ?? Gio.UnixInputStream;
+        const input = new Gio.DataInputStream({ base_stream: new UnixInputStream({ fd: 0 }) });
+        const line = () => new Promise((resolve, reject) => {
+            input.read_line_async(GLib.PRIORITY_DEFAULT, null, (_s, res) => {
+                try {
+                    resolve(input.read_line_finish_utf8(res)[0]);
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        });
+        const { ok, cancelled, told } = await runPower(backend, id, {
+            confirm: async (question) => {
+                print(JSON.stringify({ ask: question }));
+                return await line() === 'yes';
+            },
+        });
+        return ok || cancelled || told ? 0 : 1;
     }
     printerr(`run-action: unknown action ${id ?? ''}`);
     return 2;
