@@ -1834,7 +1834,9 @@ the next profile without a transparency of its own puts that value back. A
 transparency set on the Appearance page clears the record. A theme that brings an
 accent (Meadow, Olive and Silver) sets `accent` the same way and keeps the record
 in `shell.accentFromTheme`: `value` is the color it set, and `previous` the one you
-had. THEMING.md explains how a theme picks the tint behind the transparency.
+had. A profile you saved with one of these themes before they set `accent` has no
+accent of the theme in it, so your own accent stays when you apply it. THEMING.md
+explains how a theme picks the tint behind the transparency.
 
 ### Styles for other apps
 
