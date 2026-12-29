@@ -107,6 +107,7 @@ Widgets:
 | `.menu-item` / `.menu-item-destructive` | a menu action and its destructive variant |
 | `.day-name` / `.day-number` / `.day-number.today` / `.day-number.other-month` | weekday headings and date cells in the calendar |
 | `.kickoff-app` / `.start-footer` | an app in the category menu and the footer of the centered and columns menus |
+| `.power-note` / `.power-entry` | in the menus with Sleep, Restart and Shut down: the note that names an app that blocks them, and each of these entries |
 | `.folder-head` / `.page-dot.current` | the app grid folder header and active page marker |
 | `.search-header` / `.search-subtitle` | launcher result groups and secondary text |
 | `.settings-sidebar` / `.settings-search` / `.settings-nav-group` / `.settings-nav-row` | Settings navigation and search |
