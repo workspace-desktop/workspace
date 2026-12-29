@@ -939,6 +939,7 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
         async function confirmOne(expected, offer, reason, current) {
             const path = confirmPath(GLib.build_filenamev([expected.folder, offer.path]));
             const name = confirmPath(GLib.path_get_basename(offer.path));
+            const problems = reason.split('\n').map(clean);
             if (offer.partial) {
                 const more = await confirmDialog(ctx.getWindow(), {
                     message: 'Workspace could not check every file',
@@ -952,7 +953,7 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
                 detail: [
                     path,
                     `${offer.partial ? 'At least ' : ''}${size(offer.bytes)}.`,
-                    reason.split('\n').map(clean).join('\n'),
+                    problems.map(p => problems.length > 1 ? `• ${p}` : p).join('\n'),
                     'Files and commits that are only in this folder will be gone for good. You cannot undo this.',
                 ].join('\n\n'),
                 action: 'Delete anyway', destructive: true, cancellable: cancel,

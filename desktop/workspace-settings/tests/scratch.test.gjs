@@ -431,7 +431,7 @@ if (ARGV[0] !== '--child') {
     dialog.answer(0);
     await wait(10);
     await press(button('Delete anyway…'), 'review several problems');
-    check(dialog.text.includes(problems.join('\n')), 'the dialog has one line for each problem');
+    check(dialog.text.includes(problems.map(p => `• ${p}`).join('\n')), 'the dialog has one line for each problem');
     dialog.answer(0);
     await wait(10);
     report.force[1] = { ...offer, seen: 'partial', partial: true, git: false };
