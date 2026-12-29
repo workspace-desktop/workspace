@@ -34,7 +34,7 @@ impl Fixture {
     }
 
     /// Why the item stays, and what the button for it would send.
-    fn kept(&self, name: &str) -> (String, Option<Offer>) {
+    pub fn kept(&self, name: &str) -> (String, Option<Offer>) {
         found(&self.preview(), name)
     }
 
@@ -579,6 +579,7 @@ fn forced_items_stay() {
         put(&locked.join(".git/index.lock"), "");
         f.mark("locked");
         git(&f.folder, &["init", "-q", "--bare", "delete-me--bare"]);
+        put(&f.folder.join("delete-me--bare/index.lock"), "");
         for name in ["delete-me--linked", "delete-me--locked", "delete-me--bare"] {
             let (reason, offer) = f.kept(name);
             assert!(offer.is_none(), "{name}: {reason}");
@@ -930,12 +931,9 @@ fn git_override_checks() {
         fs::create_dir(folder.join("worktrees")).unwrap();
         assert!(f.kept("delete-me--other").1.is_none());
 
-        for (dir, pointer) in [("bad", "damaged"), ("missing", "gitdir: ../gone")] {
-            let name = format!("delete-me--{dir}");
-            put(&f.folder.join(&name).join(".git"), pointer);
-            assert!(f.kept(&name).1.is_none());
-            assert_eq!(force(&f.target(&name)).unwrap().ready, 0);
-        }
+        put(&f.folder.join("delete-me--bad/.git"), "damaged");
+        assert!(f.kept("delete-me--bad").1.is_none());
+        assert_eq!(force(&f.target("delete-me--bad")).unwrap().ready, 0);
         let cache = f.folder.join("delete-me--uv");
         put(
             &cache.join("CACHEDIR.TAG"),

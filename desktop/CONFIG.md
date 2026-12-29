@@ -262,7 +262,7 @@ would lose its access list or attributes. It keeps the old version in `$XDG_STAT
 * `never`. Settings lists the marked items and deletes nothing.
 
 Every level keeps the same protections. Cleanup stays on one mount. It keeps
-items in use, bare repositories, other Git metadata and
+items in use, repositories without a checkout, other Git metadata and
 whole projects directly under `~/Projects`. It looks for open files, working
 folders, running programs, loaded libraries and folders that a sandbox,
 container or overlay mount uses. While Bubblewrap runs with an overlay, or an
@@ -303,10 +303,10 @@ somebody's work.
   that points back to the checkout. Workspace accounts for a renamed
   checkout or parent folder when it checks this path.
   If Workspace cannot verify a linked worktree's registration, it keeps
-  the worktree and hides **Delete anyway**. Examples include a second
-  `commondir` in the shared repository, an alternate object store, a
-  symbolic link under `refs` or `objects`, or a symbolic ref that leads
-  outside `refs/`.
+  the worktree and hides **Delete anyway**. An example is a second
+  `commondir` in the shared repository. When the repository is gone, has
+  moved or no longer knows the worktree, nothing can say what is saved. The
+  worktree stays, and **Delete anyway** can remove it.
 * In a clone every branch, tag, note and other ref has to lead to commits that
   came from a remote on the network. A remote in a folder on this computer does
   not count, and neither does a clone made from one. The history of a
@@ -335,6 +335,11 @@ somebody's work.
   `checkouts` in a folder that is named `git` or starts with `git-v`, when that
   folder or one above it in the item has a valid `CACHEDIR.TAG`. Cleanup checks
   everything else below such a tag.
+* A repository without a checkout stays, such as those that Go keeps in its
+  module cache. **Delete anyway** can remove it unless Git is using it or it
+  has worktrees.
+* Git can hang, for example on a network folder. Checking the repositories of
+  an item ends after half of the time that the run has left. The item stays.
 * An item with more than 256 repositories stays, and so does a clone with files
   of git-annex, with reftable or with SHA-256.
 

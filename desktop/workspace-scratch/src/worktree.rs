@@ -262,6 +262,10 @@ fn unused_dir(admin: &File, reason: &str) -> Result<()> {
     Ok(())
 }
 
+fn gone(path: &Path) -> bool {
+    matches!(directory(path), Err(e) if e.kind() == ErrorKind::NotFound)
+}
+
 fn registration(gitfile: &File) -> Result<PathBuf> {
     let mut text = String::new();
     open_regular(gitfile)?
@@ -390,12 +394,16 @@ pub fn check_idle(
     let link = format!("/proc/self/fd/{}", git.as_raw_fd());
     let admin = registration(git).map_err(|_| Error::other(unknown))?;
     // Both worktrees and submodules can record a relative Git directory.
-    // A missing or unreadable registration cannot tell us whether Git is busy.
+    // An unreadable registration cannot tell us whether Git is busy.
     let checkout = fs::read_link(link)?;
     let path = checkout
         .parent()
         .ok_or_else(|| Error::other(unknown))?
         .join(admin);
+    if gone(&path) {
+        // Git cannot be using what is not there.
+        return Ok(());
+    }
     let dir = directory(&path).map_err(|_| Error::other(unknown))?;
     check(settings::git_admin(&dir)?, unknown)?;
     if let Some(pointer) = linked(&path, &dir).map_err(|_| Error::other(unknown))? {
@@ -565,6 +573,15 @@ impl Worktree {
     ) -> Result<Self> {
         let gitfile = child(fd, Path::new(".git"), OFlags::PATH)?;
         let admin = registration(&gitfile)?;
+        let at = path.join(rest).join(&admin);
+        if gone(&at) {
+            let common = at.parent().and_then(Path::parent);
+            return Err(Error::other(if common.is_none_or(gone) {
+                "The repository of {} is gone or has moved."
+            } else {
+                "The repository of {} does not know it any more."
+            }));
+        }
         let entries = admin.parent().ok_or_else(|| Error::other(UNKNOWN))?;
         let common = entries
             .parent()

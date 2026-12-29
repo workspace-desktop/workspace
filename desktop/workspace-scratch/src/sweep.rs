@@ -220,6 +220,7 @@ const FULL: &str =
 const LINKS: &str = "Shared folders keep links and special files.";
 const SESSION: &str = "This looks like a session file.";
 const INTERNAL: &str = "This folder contains Git's internal files.";
+const BARE: &str = "is a Git repository without a checkout. Workspace cannot tell if it has the only copy of something.";
 const OWN: &str = "Another scratch space is in this folder.";
 const SPECIAL: &str = "This item is a special file.";
 const PIPE: &str =
@@ -798,7 +799,7 @@ impl Run<'_> {
         }
         let admin = item.at.ends_with(".git") && !placeholder(fd, git)?;
         if admin && !dir {
-            self.check_git(root, fd, git, item)?;
+            self.check_git(root, fd, self.forced || git == Git::Cache, item)?;
         }
         if self.loose && item.reason.is_none() && kind(&st) == FileType::RegularFile {
             if let Err(e) = unopened(fd) {
@@ -816,16 +817,6 @@ impl Run<'_> {
                 git = Git::Cache;
             } else if git == Git::Find && !self.loose && cache(fd) {
                 git = Git::Tagged;
-            }
-            if admin || matches!(git, Git::Admin | Git::Cache) && settings::git_admin(fd)? {
-                if settings::exists(fd, "worktrees")? {
-                    item.protected_git = true;
-                    check(
-                        !self.forced && git != Git::Cache,
-                        "Another checkout may need this repository.",
-                    )?;
-                }
-                self.check_git(root, fd, git, item)?;
             }
             if self.loose || !read_only(fd, &st) {
                 writable(fd)?;
@@ -851,8 +842,22 @@ impl Run<'_> {
                                 || at.parent() == Some(Path::new(".git/worktrees"))
                                 || at.starts_with(".git/modules")
                         });
-            if !known && settings::git_admin(fd)? {
-                item.keep(Why::Firm, INTERNAL);
+            let repository = settings::git_admin(fd)?;
+            if admin || repository && !(known && git == Git::Rest) {
+                // Nothing else says why these stay.
+                let strict = self.forced || git == Git::Cache || !known;
+                if settings::exists(fd, "worktrees")? {
+                    item.protected_git = true;
+                    check(!strict, "Another checkout may need this repository.")?;
+                }
+                self.check_git(root, fd, strict, item)?;
+            }
+            if repository && !known {
+                let name = match display(&item.at) {
+                    name if name.is_empty() => "This".into(),
+                    name => name,
+                };
+                self.keep(item, Why::Git, &format!("{name} {BARE}"));
             }
             each(fd, |name, _| {
                 check(
@@ -893,14 +898,14 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Outside a cache, the ordinary Git check gives the more specific reason.
+    /// The ordinary Git check gives the more specific reason, unless this is `strict`.
     /// Never offer to skip that check if we cannot verify the registration.
-    fn check_git(&self, root: &File, fd: &File, git: Git, item: &mut Item) -> Result<()> {
+    fn check_git(&self, root: &File, fd: &File, strict: bool, item: &mut Item) -> Result<()> {
         let end = self.start + Duration::from_secs(limit());
         let original = item.before_rename.as_ref().map(|(path, _)| path.as_path());
         let marker = if self.loose { "" } else { &self.cfg.marker };
         if let Err(e) = worktree::check_idle(fd, root, &item.at, marker, original, end) {
-            if self.forced || git == Git::Cache {
+            if strict {
                 return Err(e);
             }
             item.protected_git = true;

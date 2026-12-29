@@ -619,7 +619,7 @@ fn nested_worktrees() {
             ("again-1", "Could not verify lib-g."),
             ("moved", "Could not verify there/lib-h."),
             ("unrelated", "Could not verify lib-i."),
-            ("module", "ignored/sub belongs to another repository"),
+            ("module", "The repository of ignored/sub does not know it"),
         ]);
         assert!(!f.folder.join("delete-me--named").exists());
         assert!(at.exists() && clone.exists() && last.exists());
@@ -743,9 +743,12 @@ fn clones_in_use() {
             ("empty", ""),
             ("merge", "Git is using this clone."),
             ("far", "Could not verify this clone."),
-            ("hidden", internal),
+            (
+                "hidden",
+                ".git/mine is a Git repository without a checkout.",
+            ),
             ("twice", internal),
-            ("bare", internal),
+            ("bare", "store.git is a Git repository without a checkout."),
             ("link", "Could not verify this worktree."),
             ("many", "more than 256 Git repositories"),
         ]);
@@ -807,20 +810,20 @@ fn caches() {
             .stdin(File::open(open).unwrap())
             .spawn()
             .unwrap();
-        let internal = "This folder contains Git's internal files.";
+        let bare = "one is a Git repository without a checkout.";
         f.expect(&[
             ("tagged", ""),
-            ("untagged", internal),
-            ("wrong", internal),
-            ("linked", internal),
+            ("untagged", bare),
+            ("wrong", bare),
+            ("linked", bare),
             ("uv", ""),
             ("empty", "Could not verify this worktree."),
             ("tree", "target/try has uncommitted changes."),
             ("unpushed", "target/src/one has commits that no remote has."),
             ("saved", ""),
-            ("store", internal),
-            ("other", internal),
-            ("checkout", internal),
+            ("store", bare),
+            ("other", bare),
+            ("checkout", bare),
             ("busy", "A process is using this item."),
         ]);
         user.kill().unwrap();
@@ -952,6 +955,59 @@ fn worktrees_of_borrowing_repositories() {
                 (&changed, "This worktree has uncommitted changes."),
             ]);
             assert_eq!(f.press(&format!("delete-me--{changed}")).ready, 1);
+        }
+    });
+}
+
+/// Nothing can check these, so they stay until the user decides.
+#[test]
+fn repositories_nobody_can_check() {
+    const NAME: &str = "sweep::tests::repos::repositories_nobody_can_check";
+    in_home(NAME, || {
+        let f = Fixture::new();
+        let repo = f.home.join("repo");
+        f.worktree("pruned");
+        fs::rename(f.folder.join("pruned"), f.home.join("away")).unwrap();
+        git(&repo, &["worktree", "prune"]);
+        fs::rename(f.home.join("away"), f.folder.join("pruned")).unwrap();
+        f.expect(&[(
+            "pruned",
+            "The repository of this worktree does not know it any more.",
+        )]);
+        f.worktree("one");
+        f.worktree("deep/two");
+        let relative = "gitdir: ../../repo/.git/worktrees/one\n";
+        put(&f.folder.join("one/.git"), relative);
+        fs::rename(&repo, f.home.join("elsewhere")).unwrap();
+        // Go keeps such repositories in its module cache.
+        for name in ["go/mod/cache/vcs/1f", "busy/1f", "linked/1f"] {
+            let to = f.folder.join(name);
+            let to = ["clone", "-q", "--bare", "origin", to.to_str().unwrap()];
+            git(&f.home, &to);
+        }
+        put(&f.folder.join("busy/1f/index.lock"), "");
+        fs::create_dir(f.folder.join("linked/1f/worktrees")).unwrap();
+        f.expect(&[
+            (
+                "one",
+                "The repository of this worktree is gone or has moved.",
+            ),
+            ("deep", "The repository of two is gone or has moved."),
+            (
+                "go",
+                "mod/cache/vcs/1f is a Git repository without a checkout.",
+            ),
+            ("busy", "Git is using this repository."),
+            ("linked", "Another checkout may need this repository."),
+        ]);
+        for name in ["busy", "linked"] {
+            assert_eq!(f.kept(&format!("delete-me--{name}")).1, None);
+        }
+        for name in ["pruned", "one", "deep", "go"] {
+            let name = format!("delete-me--{name}");
+            assert!(f.kept(&name).1.unwrap().git);
+            assert_eq!(f.press(&name).ready, 1);
+            assert!(!f.folder.join(name).exists());
         }
     });
 }
@@ -1343,7 +1399,7 @@ fn unmarked_items() {
             ("missing", dirty),
             ("plain", "This folder contains another Git worktree."),
             ("clone", "This folder contains a full Git clone."),
-            ("cache", "This folder contains Git's internal files."),
+            ("cache", BARE),
         ] {
             let found = report.items.iter().find(|(item, _)| item == name);
             let reason = &found.unwrap().1;
