@@ -143,6 +143,30 @@ imports | grep -qw XCURSOR_THEME && fail "XCURSOR_THEME published without gsetti
 grep -q 'start workspace-session.target' "$T/calls" || fail "a missing gsettings blocked the login"
 mv "$T/gsettings.off" "$T/bin/gsettings"
 
+# --- the portal at logout -------------------------------------------------------
+# It ends with the session on NixOS alone, and not while the user has another desktop.
+cat > "$T/bin/loginctl" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+    show-user*) echo "27 ${OTHER:+28}" ;;
+    "show-session 27 "*) printf 'Type=wayland\nClass=user\nState=active\n' ;;
+    "show-session 28 "*) printf '%s\n' $OTHER ;;
+esac
+FAKE
+chmod +x "$T/bin/loginctl"
+portal() { # $1 = whether it has to stop, then assignments
+    local want="$1" got=no; shift
+    cursor_run XDG_SESSION_ID=27 "$@"
+    grep -q 'user stop xdg-desktop-portal.service' "$T/calls" && got=yes
+    [ "$got" = "$want" ] || fail "portal stopped: $got, want $want ($*)"
+}
+portal no WORKSPACE_NIXOS_FILE="$T/missing"
+portal yes WORKSPACE_NIXOS_FILE="$T/bin/bash"
+portal no WORKSPACE_NIXOS_FILE="$T/bin/bash" OTHER="Type=x11 Class=user State=online"
+portal yes WORKSPACE_NIXOS_FILE="$T/bin/bash" OTHER="Type=x11 Class=user State=closing"
+portal yes WORKSPACE_NIXOS_FILE="$T/bin/bash" OTHER="Type=tty Class=user State=active"
+portal yes WORKSPACE_NIXOS_FILE="$T/bin/bash" OTHER="Type=unspecified Class=manager State=active"
+
 # --- keyboard layout ------------------------------------------------------------
 # The layout comes from localectl. When only the console has one, systemd's table says
 # which one belongs to it. $1 is what localectl prints, the rest are assignments.
