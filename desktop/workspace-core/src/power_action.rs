@@ -6,7 +6,7 @@
 //! after the person was told that it failed. The question goes to the system prompt. For
 //! a sleep that nothing blocks it is empty, and the Core says yes itself.
 //!
-//! One action at a time: until it ends, another one does nothing.
+//! One action at a time: until it ends, another one only leads to a notice.
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -23,6 +23,8 @@ const ACTIONS: [(&str, &str); 3] = [
     ("restart", "The computer did not restart"),
     ("power-off", "The computer did not shut down"),
 ];
+/// The title of the notice when another one is not over yet, as in `power.js`.
+const BUSY: &str = "Already under way";
 /// Longest the helper may take to come up with its first question.
 const ASK_LIMIT: Duration = Duration::from_secs(10);
 /// Longest it may take after a yes. The system can ask for a password.
@@ -96,7 +98,8 @@ fn read_line(out: &mut ChildStdout, kept: &mut Vec<u8>, limit: Duration) -> Line
         }
         let mut buf = [0; 1024];
         match out.read(&mut buf) {
-            Ok(0) => return Line::End,
+            Ok(0) if kept.is_empty() => return Line::End,
+            Ok(0) => return Line::Bad, // it ended in the middle of a line
             Ok(n) => kept.extend_from_slice(&buf[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return Line::Bad,
@@ -171,7 +174,16 @@ impl WorkspaceCore {
     }
 
     fn start_power_helper(&mut self, id: &str, cmd: Command, limits: [Duration; 2]) {
-        if self.power_action.now.is_some() || self.power_too_late() {
+        if self.power_too_late() {
+            return;
+        }
+        if self.power_action.now.is_some() {
+            tracing::debug!(id, "power: another action is not over yet");
+            show_notice(
+                BUSY,
+                "Workspace is still busy with your last request.",
+                false,
+            );
             return;
         }
         let Some(tx) = self.panel_sender() else {
@@ -244,7 +256,11 @@ impl WorkspaceCore {
 fn power_failed(id: &str) {
     tracing::warn!(id, "power: the helper failed");
     if let Some((_, title)) = ACTIONS.iter().find(|(a, _)| *a == id) {
-        show_notice(title);
+        show_notice(
+            title,
+            "Something went wrong in Workspace. Try it again.",
+            true,
+        );
     }
 }
 
@@ -252,12 +268,11 @@ fn power_failed(id: &str) {
 use tests::show_notice;
 
 #[cfg(not(test))]
-fn show_notice(title: &'static str) {
+fn show_notice(title: &'static str, body: &'static str, urgent: bool) {
     let spawned = std::thread::Builder::new()
         .name("power-failed".into())
         .spawn(move || {
-            let body = "Something went wrong in Workspace. Try it again.";
-            if let Err(e) = crate::gpureset::notify(title, body, true) {
+            if let Err(e) = crate::gpureset::notify(title, body, urgent) {
                 tracing::warn!(error = %e, "power: could not show the notice");
             }
         });
@@ -276,7 +291,7 @@ mod tests {
 
     thread_local!(static NOTICES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) });
 
-    pub(super) fn show_notice(title: &'static str) {
+    pub(super) fn show_notice(title: &'static str, _body: &'static str, _urgent: bool) {
         NOTICES.with_borrow_mut(|n| n.push(title));
     }
 
@@ -309,8 +324,9 @@ mod tests {
         (ok, asked.into_inner().unwrap())
     }
 
-    const TWICE: &str = r#"echo '{"ask":""}'; read a; [ "$a" = yes ] || exit 1
-        echo '{"ask":"\"T3 Code\" blocks sleep.\n\nSleep anyway?"}'; read a; [ "$a" = yes ]"#;
+    // Not `echo`: the one of dash turns the \n in the text into a new line.
+    const TWICE: &str = r#"printf '%s\n' '{"ask":""}'; read a; [ "$a" = yes ] || exit 1
+        printf '%s\n' '{"ask":"\"T3 Code\" blocks sleep.\n\nSleep anyway?"}'; read a; [ "$a" = yes ]"#;
 
     #[test]
     fn the_helper_goes_on_after_each_yes() {
@@ -322,7 +338,7 @@ mod tests {
     fn a_no_ends_the_helper_before_it_does_anything() {
         let done = std::env::temp_dir().join(format!("power-action-{}", std::process::id()));
         let script = format!(
-            "echo '{{\"ask\":\"Sure?\"}}'; read a; echo > '{}'",
+            "echo '{{\"ask\":\"Sure?\"}}'; read a && echo > '{}'",
             done.display()
         );
         assert_eq!(helper(&script, 0), (true, vec!["Sure?".to_string()]));
@@ -337,6 +353,7 @@ mod tests {
             "exit 1",
             "kill -9 $$",
             "echo hello; sleep 60",
+            "printf hello",
             r#"echo '{"body":"x"}'; sleep 60"#,
             "tr '\\0' a < /dev/zero",
             "sleep 60",
@@ -444,6 +461,7 @@ mod tests {
         state.start_power_helper("suspend", sh(TWICE), limits);
         let first = state.power_action.run;
         state.start_power_helper("restart", sh(TWICE), limits);
+        assert_eq!(notices(), [BUSY]);
         assert_eq!(state.power_action.run, first);
         assert_eq!(state.power_action.now.as_ref().unwrap().id, "suspend");
         state.power_step(first, Step::Done(true));

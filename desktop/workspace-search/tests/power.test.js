@@ -11,7 +11,7 @@ const DELAY = ['shutdown:sleep', 'NetworkManager', 'Turn off networks', 'delay',
 const FILES = ['sleep:shutdown', 'Files', 'Copying 3 files.', 'block', 1000, 7];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const error = (name, text) => new Error(`GDBus.Error:${name}: ${text}`);
-// 258 and later, then 257, the version of Debian 13 and Leap 16.
+// 262 and later, then 257, the version of Debian 13 and Leap 16.
 const BLOCKED = error('org.freedesktop.login1.BlockedByInhibitorLock', 'Operation denied due to active block inhibitor');
 const BLOCKED_257 = error('org.freedesktop.DBus.Error.AccessDenied', 'Access denied due to active block inhibitor');
 
@@ -150,7 +150,7 @@ for (const name of ['InvalidArgs', 'UnknownMethod']) {
     const down = logind({ refuse: () => new Error('gone') });
     check('a bus that ends during the restart is a success', (await runPower(down, 'restart')).ok && !down.told().length);
 }
-for (const [version, refusal] of [['257', BLOCKED_257], ['258', BLOCKED]]) {
+for (const [version, refusal] of [['257', BLOCKED_257], ['262', BLOCKED]]) {
     // Can* says yes all the same, for example when polkit remembers the password.
     const b = logind({ rows: (n) => (n > 1 ? [T3] : []), refuse: (m) => (m === 'Suspend' ? refusal : undefined) });
     check(`the refusal of systemd ${version} counts more than a yes`, (await runPower(b, 'suspend')).ok
@@ -176,6 +176,10 @@ for (const [version, refusal] of [['257', BLOCKED_257], ['258', BLOCKED]]) {
         && many.told()[0][4] === '"App 0" blocks sleep.\n"App 1" blocks sleep.\n1 more app blocks sleep.', many.told()[0]?.[4]);
     const less = logind({ rows: (n) => (n > 1 ? [T3] : [T3, OTHER]), can: 'inhibited' });
     check('an app that is gone asks nothing again', (await runPower(less, 'suspend')).ok && less.asked().length === 1);
+    // Something blocks it, but logind does not say what the second time.
+    const lost = logind({ rows: (n) => (n > 1 ? undefined : [T3]), can: 'inhibited' });
+    check('a yes for one app does not count for an unknown one', (await runPower(lost, 'suspend')).ok && lost.did().length === 1
+        && same(lost.asked().map(([, q]) => q.split('\n')[0]), ['"T3 Code" blocks sleep: "Agents are working".', 'An app blocks sleep.']), JSON.stringify(lost.log));
 }
 {
     // The helper of the overview: the Core shows the questions.

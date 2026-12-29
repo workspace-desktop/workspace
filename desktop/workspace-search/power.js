@@ -18,7 +18,7 @@
 //                    added "inhibited", "inhibitor-blocked" and
 //                    "challenge-inhibitor-blocked".
 // Since systemd 257 the plain call is refused while an app blocks it, whatever its
-// `interactive` argument says. 257 answers AccessDenied, 258 has its own error for it.
+// `interactive` argument says. The answer is AccessDenied, and 262 has its own error for it.
 // Only the flag below goes on, and polkit then asks for the administrator password. Older
 // versions do not know the flag and ask that question for the plain call.
 
@@ -26,7 +26,7 @@ const LOGIND = ['org.freedesktop.login1', '/org/freedesktop/login1', 'org.freede
 const CORE = ['org.workspacedesktop.Core', '/org/workspacedesktop/Core', 'org.workspacedesktop.Core1'];
 const NOTIFY = ['org.freedesktop.Notifications', '/org/freedesktop/Notifications', 'org.freedesktop.Notifications'];
 const SKIP_INHIBITORS = 0x10; // SD_LOGIND_SKIP_INHIBITORS
-/** How logind says that a lock refused the call: the error of 258, the text of 257. */
+/** How logind says that a lock refused the call: the error of 262, the text before that. */
 const REFUSED_BY_LOCK = /BlockedByInhibitorLock|block inhibitor/;
 const URGENT = 2;
 
@@ -189,9 +189,13 @@ async function callLogind(backend, id, skip) {
     return backend.call('system', ...LOGIND, method, { sig: '(b)', values: [true] });
 }
 
-/** Whether a yes to the question about `asked` is also one to `one`. */
-const covers = (asked, one) => (asked.blocked || !one.blocked)
-    && one.apps.every(({ name }) => asked.apps.some((app) => app.name === name));
+/**
+ * Whether a yes to the question about `asked` is also one to `one`. When the names are
+ * missing the second time, another app can be the one that blocks it now.
+ */
+const covers = (asked, one) => !one.blocked || (asked.blocked
+    && (one.apps.length > 0 || asked.apps.length === 0)
+    && one.apps.every(({ name }) => asked.apps.some((app) => app.name === name)));
 
 /**
  * Do `id`, after a yes to `confirm(question)`. The question is empty for a sleep that

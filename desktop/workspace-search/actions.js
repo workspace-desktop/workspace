@@ -19,6 +19,8 @@
 //   gone(error)                      whether `call` failed because the other side
 //                                    ended before it answered (not a promise)
 //   uid                              the number of the user (not a promise)
+//   variant(signature, value)        a value for a field that takes any type (not a
+//                                    promise)
 //   nightLight()                     `nightLight` from the config in use; fails
 //                                    when the config cannot be read
 //   setNightLight(patch)             merge `patch` into it; resolves to
