@@ -175,7 +175,8 @@ export function enable(ctx) {
         showingDark = true;
         darkSwitch.set_active(active.dark !== false);
         showingDark = false;
-        darkRow.set_sensitive(active.state !== 'finished');
+        darkRow.set_visible(typeof active.dark === 'boolean');
+        darkRow.set_sensitive(!['finished', 'failed'].includes(active.state));
     }
     function show(run) {
         clearTimers();
@@ -223,8 +224,7 @@ export function enable(ctx) {
         run.dark = on;
         request(on ? 'work-dark' : 'pause-dark', run.id, '', null, (e) => {
             ctx.logError(e, 'Keep working while the screen is off');
-            run.dark = !on;
-            if (active === run) describe();
+            refresh();
         });
     });
 

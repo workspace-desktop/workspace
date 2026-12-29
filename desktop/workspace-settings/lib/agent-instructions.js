@@ -43,7 +43,8 @@ Errors:
 - GpuOff: the user gave no screen the graphics card. Start without \`--gpu\`, or ask the user.
 - GpuBusy: every screen with the graphics card is in use. Wait, or stop your own run there.
 - NoCapacity: every hidden screen is in use. Stop one of your runs or wait.
-- Suspended: the user's screen is off or locked, or they switched to another console, and the user set this run to wait then. Your apps stay open. Wait and retry later.
+- Suspended: the user switched to another console, or their screen is off or locked and they set this run to wait then. Your apps stay open. Wait and retry later.
+- InputSentButSuspended: the app got the input, then the run began to wait. Don't send it again. Take a screenshot later and look what it did.
 - CleanupPending: apps from earlier runs are still stopping. Retry in a few seconds.
 - BudgetExceeded: too many large screenshots are being taken at once. Retry.
 

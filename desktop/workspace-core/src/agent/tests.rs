@@ -619,7 +619,11 @@ fn list_starting() {
     }
     let manager = Arc::new(single_run());
     let (reply, _rx) = async_channel::bounded(1);
-    let id = manager.reserve_run(reply, false, false).unwrap();
+    let id = manager.reserve_run(0, reply, false, false).unwrap();
+    assert!(
+        manager.keeps_awake(),
+        "the next run of an agent is on its way"
+    );
     assert_eq!(
         call(&manager, "list", "", "").unwrap(),
         format!("{id}\t1920x1080\tstarting\n").as_bytes()
@@ -3218,6 +3222,53 @@ fn dark_screens() {
     manager.suspend(Suspension::BLANK, false);
     call(&manager, "stop", &waits, "").unwrap();
     assert!(!manager.keeps_awake());
+}
+
+/// Asked for before a pause and carried out after it: nothing starts and no
+/// list goes out, unless the pause was one that agents work through.
+#[test]
+fn a_short_pause_ends_requests_on_their_way() {
+    let manager = Arc::new(Manager::default());
+    let pauses = |private| manager.slot.lock().unwrap().pauses(private);
+    let start = |pauses, private| {
+        let (reply, _rx) = async_channel::bounded(1);
+        manager.reserve_run(pauses, reply, private, false)
+    };
+    for (reason, agents_go_on) in [
+        (Suspension::BLANK, true),
+        (Suspension::LOCK, true),
+        (Suspension::VT, false),
+    ] {
+        let (agent, voice) = (pauses(false), pauses(true));
+        let listed = manager.list(|_| {
+            manager.suspend(reason, true);
+            manager.suspend(reason, false);
+            Ok(())
+        });
+        assert_eq!(listed.is_ok(), agents_go_on);
+        assert_eq!(pauses(false) == agent, agents_go_on);
+        assert_eq!(start(voice, true), Err("Suspended"));
+        if !agents_go_on {
+            assert_eq!(start(agent, false), Err("Suspended"));
+        }
+    }
+    // Also when the screen was dark before the console changed.
+    manager.suspend(Suspension::BLANK, true);
+    let agent = pauses(false);
+    manager.suspend(Suspension::VT, true);
+    manager.suspend(Suspension::VT, false);
+    assert_eq!(start(agent, false), Err("Suspended"));
+    manager.suspend(Suspension::BLANK, false);
+    // An agent set to wait is like Voice.
+    manager.configure(AgentWorkspacesCfg {
+        enabled: true,
+        work_while_dark: false,
+        ..Default::default()
+    });
+    let agent = pauses(false);
+    manager.suspend(Suspension::LOCK, true);
+    manager.suspend(Suspension::LOCK, false);
+    assert_eq!(start(agent, false), Err("Suspended"));
 }
 
 mod taken;

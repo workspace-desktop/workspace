@@ -363,7 +363,8 @@ impl Manager {
             rows.push(serde_json::json!({
                 "id": id, "number": run.feed.number, "epoch": slot.epoch,
                 "locked": slot.holds(id), "gpu": run.gpu,
-                "dark": run.works_dark(default),
+                // Voice's own runs always wait, so they have no switch.
+                "dark": (!run.feed.owned).then(|| run.works_dark(default)),
                 "w": w, "h": h, "state": state, "age": run.feed.started.elapsed().as_secs()
             }));
         }

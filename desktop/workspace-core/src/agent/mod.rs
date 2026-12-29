@@ -354,6 +354,8 @@ struct Slot {
     // Odd while anything holds the real screens back. What the user sees or
     // touches of a run ends then: Watch, previews and taking control.
     epoch: u64,
+    /// Counts the switches to and from another console, which stop every run.
+    consoles: u64,
     suspension: Suspension,
     exiting: bool,
     config: AgentWorkspacesCfg,
@@ -408,6 +410,16 @@ impl Slot {
     /// Whether a new run would have to wait now.
     fn new_run_paused(&self, private: bool) -> bool {
         waits(self.suspension, !private && self.config.work_while_dark)
+    }
+
+    /// Changes with every pause a new run would have waited for, so one asked
+    /// for before a pause does not start after it.
+    fn pauses(&self, private: bool) -> u64 {
+        if !private && self.config.work_while_dark {
+            self.consoles
+        } else {
+            self.epoch
+        }
     }
 
     /// Gives each run whose pause changed a new epoch. True if any did.
@@ -779,7 +791,11 @@ impl Manager {
     pub(crate) fn suspend(&self, reason: Suspension, paused: bool) {
         let mut slot = self.slot.lock().unwrap();
         let was_paused = !slot.suspension.is_empty();
+        let before = slot.suspension;
         slot.suspension.set(reason, paused);
+        if (before ^ slot.suspension).contains(Suspension::VT) {
+            slot.consoles += 1;
+        }
         let is_paused = !slot.suspension.is_empty();
         let runs = slot.sync_runs();
         if was_paused != is_paused {
@@ -803,7 +819,7 @@ impl Manager {
         let run = slot
             .runs
             .get_mut(id)
-            .filter(|r| !r.desk.kept && !r.feed.owned)
+            .filter(|r| r.phase.active() && !r.desk.kept && !r.feed.owned)
             .ok_or("UnknownRun")?;
         run.dark = Some(works);
         let _ = slot.sync_runs();
@@ -817,9 +833,9 @@ impl Manager {
     pub(crate) fn keeps_awake(&self) -> bool {
         let slot = self.slot.lock().unwrap();
         let default = slot.config.work_while_dark;
-        slot.runs
-            .iter()
-            .any(|(id, run)| run.open() && run.works_dark(default) && !slot.holds(id))
+        slot.runs.iter().any(|(id, run)| {
+            run.phase.active() && !run.desk.kept && run.works_dark(default) && !slot.holds(id)
+        })
     }
 
     #[cfg(test)]
@@ -843,8 +859,10 @@ impl Manager {
     }
 
     /// Starts a run. Its first epoch is 0, and its start job carries that.
+    /// `pauses` is [`Slot::pauses`] from when the run was asked for.
     fn reserve_run(
         self: &Arc<Self>,
+        pauses: u64,
         reply: async_channel::Sender<Reply>,
         private: bool,
         want_gpu: bool,
@@ -860,7 +878,7 @@ impl Manager {
         if slot.exiting || slot.runs.contains_key(&id) {
             return Err("Unavailable");
         }
-        if slot.new_run_paused(private) {
+        if pauses != slot.pauses(private) || slot.new_run_paused(private) {
             return Err("Suspended");
         }
         let config = slot.config;
@@ -969,7 +987,7 @@ impl Manager {
     ) -> Result<T, &'static str> {
         // Snapshot at most eight runs. A stalled worker cannot hide a cleanup failure.
         // Runs that wait for the screens are listed: they answer "Suspended".
-        let rows = {
+        let (consoles, rows) = {
             let slot = self.slot.lock().unwrap();
             if slot.exiting {
                 return Err("Unavailable");
@@ -977,11 +995,13 @@ impl Manager {
             if slot.suspension.contains(Suspension::VT) {
                 return Err("Suspended");
             }
-            slot.runs
+            let rows = slot
+                .runs
                 .iter()
                 .filter(|(_, run)| !run.desk.kept && !run.feed.owned)
                 .map(|(id, run)| (id.clone(), run.size, run.phase))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (slot.consoles, rows)
         };
         let mut bytes = vec![];
         for (id, (w, h), phase) in &rows {
@@ -995,7 +1015,7 @@ impl Manager {
         }
         let result = finish(Payload::Bytes(bytes));
         let slot = self.slot.lock().unwrap();
-        if slot.suspension.contains(Suspension::VT) {
+        if slot.consoles != consoles {
             return Err("Suspended");
         }
         for (id, _, phase) in &rows {
@@ -1058,8 +1078,9 @@ impl Manager {
                 if slot.open_runs() >= usize::from(slot.config.count) {
                     return Err("NoCapacity");
                 }
+                let pauses = slot.pauses(false);
                 drop(slot);
-                generation = self.reserve_run(reply, false, action == "start-gpu")?;
+                generation = self.reserve_run(pauses, reply, false, action == "start-gpu")?;
                 epoch = 0;
             } else {
                 let held = slot.holds(id);

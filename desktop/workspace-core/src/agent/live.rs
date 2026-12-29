@@ -27,7 +27,10 @@ impl Manager {
     // Off the compositor thread. The same launch request as workspace-agent
     // registers the slice for StopUnit and checks the worker is still live.
     pub(crate) fn prepare_live_launch(self: &Arc<Self>, id: &str) -> bool {
-        systemd::running() && zbus::block_on(self.request("launch", id, "", |_| Ok(()))).is_ok()
+        // Voice waits with the screens, also in a run that works on in the dark.
+        systemd::running()
+            && zbus::block_on(self.request("launch", id, "", |_| Ok(()))).is_ok()
+            && self.slot.lock().unwrap().epoch.is_multiple_of(2)
     }
 
     pub(crate) fn create_live(self: &Arc<Self>) -> io::Result<async_channel::Receiver<OwnedRun>> {
@@ -43,7 +46,7 @@ impl Manager {
                 if epoch % 2 != 0 || tx.is_closed() {
                     return;
                 }
-                let Ok(id) = manager.reserve_run(reply, true, false) else {
+                let Ok(id) = manager.reserve_run(epoch, reply, true, false) else {
                     return;
                 };
                 let owner = OwnedRun { id, manager };
