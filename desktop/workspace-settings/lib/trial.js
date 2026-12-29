@@ -12,6 +12,7 @@ import GLib from 'gi://GLib';
 
 import { questionWindow } from './dialog.js';
 import { applySnapshot, removeSnapshotDir, takeSnapshot } from './snapshots.js';
+import { noteConfig } from './widgets.js';
 
 // The Core goes back after the same time when nobody confirms a display change
 // (REVERT_TIMEOUT_SECS in its displays.rs).
@@ -27,7 +28,8 @@ let activeTrial = null;
  * `apply` returns an error string or null, like applyProfile. Returns that error
  * (nothing else happens on failure), or null. On a fresh setup the restore point
  * records that none of the files existed, so a revert takes the created ones
- * away again.
+ * away again. With `files` the undo of config.json is up to `onRevert`, except for
+ * a config.json that the trial made: that one goes, and the system's is in use again.
  */
 export function trialApply(ctx, { reason, what, apply, onRevert = null, files = null }) {
     if (activeTrial) return 'Choose Keep or Go back for the current change first.';
@@ -36,13 +38,16 @@ export function trialApply(ctx, { reason, what, apply, onRevert = null, files = 
         // Applying without a way back is the one thing this must never do.
         return 'Could not save a restore point, so nothing was changed. Check ~/.local/state/workspace.';
     }
+    const config = noteConfig();
     const err = apply();
+    config.written();
     if (err) {
+        config.takeBack();
         // Nothing changed, so the point taken for it would only be clutter.
         removeSnapshotDir(dir);
         return err;
     }
-    showKeepDialog(ctx, { what, dir, onRevert, files });
+    showKeepDialog(ctx, { what, dir, onRevert, files, config });
     return null;
 }
 
@@ -91,7 +96,7 @@ export function askToKeep(parent, { title, text, keep, back, late = back }) {
     return win;
 }
 
-function showKeepDialog(ctx, { what, dir, onRevert, files }) {
+function showKeepDialog(ctx, { what, dir, onRevert, files, config }) {
     const parent = typeof ctx?.getWindow === 'function' ? ctx.getWindow() : null;
     const end = () => {
         if (activeTrial !== win) return false;
@@ -106,6 +111,7 @@ function showKeepDialog(ctx, { what, dir, onRevert, files }) {
         // A failed restore leaves the files on the trial, so the rest of the trial
         // stays as well. Undoing only that would mix the trial's files with the old
         // settings.
+        if (!err) config.takeBack();
         if (!err && typeof onRevert === 'function') {
             try { onRevert(); } catch (e) { logError(e, 'workspace-settings: onRevert threw'); }
         }

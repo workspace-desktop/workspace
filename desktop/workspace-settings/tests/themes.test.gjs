@@ -6,6 +6,7 @@ import GLib from 'gi://GLib';
 import { privateBuses } from './private-buses.js';
 import { THEMES, applyTheme, applyThemeAccent, currentThemeId, otherAppsGroup } from '../pages/appearance.js';
 import { patchShell, shellConfig } from '../lib/widgets.js';
+import { trialApply } from '../lib/trial.js';
 import { appPalette, libadwaitaCss } from '../../workspace-theme/app-styles.js';
 import { stylePaths } from '../../workspace-theme/app-styles-io.js';
 import { installUserTheme } from '../../workspace-theme/theme.js';
@@ -45,6 +46,33 @@ for (const t of THEMES) {
     const both = new TextDecoder().decode(bytes).includes('light-dark(');
     if (both !== Boolean(t.dark) || both === ['light', 'dark'].includes(t.always))
         throw new Error(`${t.id} is described wrong`);
+}
+
+// A trial of a theme makes a config.json for somebody who has none. Going back takes it away.
+{
+    const folder = `${root}/xdg_config_home/workspace`;
+    const there = (name) => GLib.file_test(`${folder}/${name}`, GLib.FileTest.EXISTS);
+    if (there('config.json')) throw new Error('Expected no config.json yet');
+    GLib.unlink(`${folder}/theme.css`);
+    const trial = (answer) => {
+        let undo = null;
+        const said = trialApply({ oops: (m) => { throw new Error(m); } }, {
+            reason: 'pre-theme', what: 'the Meadow theme', files: ['theme.css'],
+            apply: () => {
+                undo = applyThemeAccent(theme('meadow'));
+                return applyTheme(theme('meadow')) ? null : 'failed';
+            },
+            onRevert: () => { if (!undo()) throw new Error('The accent stays'); },
+        });
+        if (said || shellConfig().accent !== '#386bd4' || !there('config.json')) throw new Error(`The trial did not start: ${said}`);
+        const asks = Gtk.Window.list_toplevels().find((w) => w.has_css_class('workspace-trial'));
+        asks._buttons[answer].emit('clicked');
+    };
+    trial(0);
+    if (there('config.json') || there('theme.css')) throw new Error('Going back left a file behind');
+    trial(1);
+    if (!there('config.json') || !there('theme.css')) throw new Error('Keep lost a file');
+    for (const name of ['config.json', 'theme.css']) GLib.unlink(`${folder}/${name}`);
 }
 
 // A theme with a color of its own puts it in the config. Going back and the next theme return the user's.

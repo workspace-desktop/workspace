@@ -615,6 +615,26 @@ function parseConfigFile(p) {
     }
 }
 
+// The config.json that mutateConfig wrote last, as fileIdentity tells it.
+let lastWrite = null;
+
+/**
+ * Call before a trial. The first function it returns is for right after the trial's own
+ * writes, the second takes a config.json that only they made away again. The file stays
+ * when there was one before, or when something else wrote to it since.
+ */
+export function noteConfig() {
+    const dest = settingsTarget(CONFIG_TARGET);
+    const had = dest === null || fileIdentity(dest) !== null;
+    let made = null;
+    return {
+        written: () => { made = had ? null : lastWrite; },
+        takeBack: () => {
+            if (made !== null && fileIdentity(dest) === made) GLib.unlink(dest);
+        },
+    };
+}
+
 // REPLACE the whole config document (profile apply): unlike writeConfigPatch,
 // keys absent from the new document are gone afterwards — a profile IS the
 // complete arrangement.
@@ -678,6 +698,7 @@ export function mutateConfig(mutate, { replaceWith = null } = {}) {
         }
         const doc = replaceWith ? replaceWith() : existing;
         writeSettings(dest, `${JSON.stringify(doc, null, 2)}\n`);
+        lastWrite = fileIdentity(dest);
         return true;
     } catch (e) {
         logError(e, 'workspace-settings: could not write config.json');

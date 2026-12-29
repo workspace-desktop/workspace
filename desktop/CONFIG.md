@@ -1153,7 +1153,8 @@ not a one-way door.
 Applying a pre-made workspace, a theme, or the River look that Rio mode offers goes the
 same way: a restore point is saved first, the change is applied, and a small window asks
 whether to keep it. Only Keep keeps it. Go back, Escape, closing that window or Settings,
-or 30 seconds without an answer puts the restore point back.
+or 30 seconds without an answer puts the restore point back. A `config.json` that only the
+trial made goes away again.
 
 ## Workspaces (`workspaces.json`)
 
