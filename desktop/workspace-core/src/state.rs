@@ -1328,6 +1328,8 @@ impl WorkspaceCore {
                             if let Some(tx) = &data.state.bus_signal_tx {
                                 let _ = tx.send(BusSignal::AgentsChanged);
                             }
+                            let awake = data.state.shared.agents.keeps_awake();
+                            data.state.idle_agents(awake);
                             data.state.agent_refresh();
                         }
                         DbusCmd::AgentFrame => {

@@ -22,10 +22,12 @@ if (!server) System.exit(77);
 const tmp = GLib.dir_make_tmp('aw-XXXXXX');
 const launcher = new Gio.SubprocessLauncher({ flags: Gio.SubprocessFlags.NONE });
 launcher.setenv('XDG_RUNTIME_DIR', tmp, true);
-const daemon = launcher.spawnv([server, '--unixsocket', tmp + '/socket', ':57']);
+// GTK still writes to the daemon while gjs ends, and exits with an error when it
+// is gone. So the daemon ends after this process and not before.
+launcher.spawnv(['setpriv', '--pdeathsig', 'TERM', server, '--unixsocket', tmp + '/socket', ':57']);
 const wait = ms => new Promise(resolve => GLib.timeout_add(0, ms, () => { resolve(); return false; }));
 async function until(test) {
-    for (let i = 0; i < 100 && !test(); i++) await wait(20);
+    for (let i = 0; i < 500 && !test(); i++) await wait(20);
 }
 try {
     await until(() => GLib.file_test(tmp + '/broadway58.socket', GLib.FileTest.EXISTS));
@@ -41,6 +43,8 @@ try {
     let reads = 0;
     let watched = '';
     let stops = 0;
+    const darkCalls = [];
+    let darkFails = 0;
     let previews = 0;
     let subscribed = 0;
     let peer = null;
@@ -58,6 +62,13 @@ try {
             if (action === 'status') reads++;
             if (action === 'watch') watched = id;
             if (action === 'stop') stops++;
+            if (action === 'work-dark' || action === 'pause-dark') {
+                darkCalls.push(`${action} ${id}`);
+                if (darkFails && darkFails--) {
+                    invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', 'UnknownRun');
+                    return;
+                }
+            }
             if (action === 'lock' || action === 'unlock') lock = { ...lock, locked: action === 'lock', user: action === 'lock' };
             if (action === 'preview' && ++previews === 2) {
                 invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', 'Unavailable');
@@ -78,6 +89,9 @@ try {
             } else {
                 const pixels = new Uint8Array(256 + 480 * 270 * 4);
                 pixels[0] = 1;
+                // Replacing a file waits for the drive, which can take seconds on a
+                // busy computer. A new one does not.
+                if (data.query_exists(null)) data.delete(null);
                 GLib.file_set_contents(data.get_path(), action === 'preview' ? pixels : JSON.stringify(action === 'lock-state' ? lock : rows));
                 const input = data.read(null);
                 list.append(input.get_fd());
@@ -102,7 +116,7 @@ try {
     win.present();
     await until(() => reads === 1);
     check(!root.visible && reads === 1, 'No runs take no space');
-    rows = [{ id: 'a', number: 1, age: 30, w: 480, h: 270, state: 'live' }];
+    rows = [{ id: 'a', number: 1, age: 30, w: 480, h: 270, state: 'live', dark: true }];
     service.emit_signal('Changed', null);
     await until(() => root.visible);
     const button = root.get_first_child();
@@ -142,6 +156,49 @@ try {
         .find(c => c instanceof Gtk.EventControllerKey);
     const press = () => keys.emit('key-pressed', Gdk.KEY_Delete, 119, 0);
     const release = () => keys.emit('key-released', Gdk.KEY_Delete, 119, 0);
+
+    // The popup changes one run while the screen is off.
+    keys.emit('key-pressed', Gdk.KEY_Down, 116, 0);
+    let pop = null;
+    for (let c = root.get_first_child(); c; c = c.get_next_sibling()) if (c instanceof Gtk.Popover) pop = c;
+    const find = (w, type) => {
+        if (w instanceof type) return w;
+        for (let c = w.get_first_child(); c; c = c.get_next_sibling()) {
+            const hit = find(c, type);
+            if (hit) return hit;
+        }
+        return null;
+    };
+    const darkSwitch = find(pop, Gtk.Switch);
+    check(darkSwitch?.get_active() === true, 'The popup shows that the run works while the screen is off');
+    darkSwitch.set_active(false);
+    await until(() => darkCalls.length === 1);
+    check(darkCalls[0] === 'pause-dark a', 'Turning it off asks the Core to let the run wait');
+    rows = [{ ...rows[0], dark: false }];
+    let before = reads;
+    service.emit_signal('Changed', null);
+    await until(() => reads > before);
+    await wait(200);
+    check(!darkSwitch.get_active() && darkCalls.length === 1, 'A refresh keeps the choice and asks nothing');
+    darkSwitch.set_active(true);
+    await until(() => darkCalls.length === 2);
+    check(darkCalls[1] === 'work-dark a', 'Turning it on lets the run work while the screen is off');
+    rows = [{ ...rows[0], dark: true }];
+    before = reads;
+    darkFails = 2;
+    darkSwitch.set_active(false);
+    darkSwitch.set_active(true);
+    await until(() => darkCalls.length === 4 && reads >= before + 2);
+    await wait(200);
+    check(darkSwitch.get_active(), 'After two failed changes the switch shows what the Core has');
+    before = reads;
+    rows = [{ ...rows[0], dark: null }];
+    service.emit_signal('Changed', null);
+    await until(() => reads > before);
+    await wait(200);
+    check(!darkSwitch.get_mapped(), 'A run of Voice always waits, so it has no switch');
+    rows = [{ ...rows[0], dark: true }];
+    keys.emit('key-pressed', Gdk.KEY_Escape, 9, 0);
     press();
     await wait(230);
     press();
@@ -172,13 +229,10 @@ try {
     listener.close();
     print('Agent previews passed');
 } finally {
-    daemon.force_exit();
-    daemon.wait(null);
     for (const file of ['data', 'feed', 'socket', 'broadway58.socket']) {
         const path = Gio.File.new_for_path(tmp + '/' + file);
         if (path.query_exists(null)) path.delete(null);
     }
     Gio.File.new_for_path(tmp).delete(null);
 }
-// A normal end lets GTK write to the daemon once more, which fails now that it is gone.
 System.exit(0);

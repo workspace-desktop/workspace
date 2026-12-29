@@ -95,9 +95,15 @@ all of it.
   "width": 1920, "height": 1080,
   "unwatchedFps": "full",  // or 5, 15, 30, 60
   "gpu": [1],              // the screens whose apps may use the graphics card
-  "lockForGames": true     // freeze them while a game is open
+  "lockForGames": true,    // freeze them while a game is open
+  "workWhileScreenOff": true // go on while the screen is dark or locked
 }
 ```
+
+With `workWhileScreenOff`, runs keep their hidden screens while the screen is
+dark or locked, and automatic sleep waits while one is open. Watch, previews and
+taking control still end when the screen goes dark. The bar's AI workspaces popup
+changes it for one run. Switching to another console pauses every run.
 
 The lock itself is not saved. You find it in Settings, in quick settings and next
 to the previews in the bar. While it is on, the agents' apps freeze and no new
