@@ -1984,7 +1984,7 @@ pub(crate) fn remember_prefullscreen(window: &Window, rect: Rectangle<i32, Logic
 /// `window` was maximised, or is not any more, while it is fullscreen: it goes to `rect`
 /// when that ends. Nothing for one that did not go fullscreen.
 pub(crate) fn set_prefullscreen_geometry(window: &Window, rect: Rectangle<i32, Logical>) {
-    let Some(toplevel) = window.toplevel() else {
+    let Some(toplevel) = window.toplevel().filter(|_| is_fullscreen(window)) else {
         return;
     };
     with_states(toplevel.wl_surface(), |states| {

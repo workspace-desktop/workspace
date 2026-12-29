@@ -213,6 +213,33 @@ fn a_tile_that_was_seen_meanwhile_has_a_layout_when_its_monitor_is_back() {
     }
 }
 
+/// A window is maximised and then goes fullscreen before its app has drawn that. The app has
+/// only taken note of the size.
+#[test]
+fn a_window_goes_back_to_a_maximise_its_app_did_not_draw() {
+    let config = serde_json::json!({"fullscreenToNewWorkspace": false, "maximize": "inPlace"});
+    for mode in ["floating", "chill", "mixed"] {
+        with_test_layout(config.clone(), || {
+            let mut desk = Desk::new(mode);
+            let it = desk.float((400, 300), (300, 200));
+            let top = desk.windows[it.0].2.clone();
+            top.set_maximized();
+            desk.pump();
+            desk.windows[it.0].0.commit();
+            desk.pump();
+            let area = desk.state().maximize_area_for("DP-1");
+            top.set_fullscreen(None);
+            desk.pump();
+            desk.draw(it.0);
+            top.unset_fullscreen();
+            desk.pump();
+            desk.draw(it.0);
+            settle(&mut desk);
+            assert_eq!(desk.rect(&it), area, "{mode}");
+        });
+    }
+}
+
 /// In one change the first screen goes off, and the second one stops being a copy of it.
 #[test]
 fn windows_go_to_the_copy_of_their_screen() {

@@ -206,7 +206,11 @@ impl WorkspaceCore {
         window: &Window,
         loc: Point<i32, Logical>,
     ) {
-        let rect = Rectangle::new(self.unscrolled(window, loc), self.size_to_come(window));
+        // Its app can have taken note of a maximise without having drawn it.
+        let asked = crate::layout::asked_size(window);
+        let size = asked.filter(|_| crate::layout::chill::shows_old_picture(window));
+        let size = size.unwrap_or_else(|| self.size_to_come(window));
+        let rect = Rectangle::new(self.unscrolled(window, loc), size);
         crate::layout::remember_prefullscreen(window, rect);
         // Close snap assist and release the edges until the window returns.
         self.snap_forget(window);
