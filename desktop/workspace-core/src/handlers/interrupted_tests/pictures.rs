@@ -59,3 +59,47 @@ fn a_big_picture_waits_while_the_workspaces_move() {
         "fingers rest on the touchpad"
     );
 }
+
+#[test]
+fn a_window_that_paints_on_waits_only_once() {
+    let mut desk = Desk::new("floating");
+    let (_other, _) = desk.open();
+    let (big, window) = desk.open();
+    desk.draw_as(big, BIG);
+    let before = shown(&window).0;
+    desk.state().activate_workspace(1);
+    for _ in 0..50 {
+        desk.draw_as(big, BIG);
+    }
+    assert_eq!(shown(&window).0, before);
+    assert_eq!(desk.state().waiting_pictures.len(), 1);
+    desk.state().ws_slide = None;
+    wait(&mut desk, 40);
+    assert_eq!(shown(&window).0, before + 50, "all at once");
+    assert!(desk.state().waiting_pictures.is_empty());
+
+    // One of a new size takes the waiting one with it.
+    desk.state().activate_workspace(0);
+    desk.draw_as(big, BIG);
+    assert_eq!(shown(&window).0, before + 50);
+    desk.draw_as(big, (1410, 800));
+    assert_eq!(shown(&window).0, before + 52);
+}
+
+#[test]
+fn a_window_that_closes_gets_its_waiting_pictures_back() {
+    let mut desk = Desk::new("floating");
+    let (_other, _) = desk.open();
+    let (big, _window) = desk.open();
+    desk.draw_as(big, BIG);
+    desk.state().activate_workspace(1);
+    desk.draw_as(big, BIG);
+    desk.draw_as(big, BIG);
+    let before = desk.app.buffers;
+    desk.windows[big].0.destroy();
+    desk.pump();
+    wait(&mut desk, 40);
+    // The one on the screen and the two that waited, each once.
+    assert_eq!(desk.app.buffers, before + 3);
+    assert!(desk.state().waiting_pictures.is_empty());
+}

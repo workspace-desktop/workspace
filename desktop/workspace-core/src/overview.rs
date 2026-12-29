@@ -2416,7 +2416,8 @@ impl WorkspaceCore {
         }
     }
 
-    fn free_overview_chrome(&mut self) {
+    /// The names of windows and the small shapes.
+    pub(crate) fn free_overview_chrome(&mut self) {
         self.overview.chrome.clear_idle_rasters();
         self.overview.win_labels.clear();
         self.overview.win_icon_admitted.clear();
@@ -6311,6 +6312,7 @@ fn card_windows(
             .retain(|k| live_keys.contains(k));
     }
     // While the picture moves, new pills come a few at a time, so that no picture is late.
+    let mut pills_left = false;
     let mut pill_time = if state.overview_anim_active() {
         PILL_TIME
     } else {
@@ -6514,11 +6516,18 @@ fn card_windows(
                         dark,
                         scale: bscale,
                     };
-                    let cached_ok = state
-                        .overview
-                        .win_labels
-                        .get(&win_id)
-                        .is_some_and(|c| c.key == lkey);
+                    let cached = state.overview.win_labels.get(&win_id);
+                    let cached_ok = cached.is_some_and(|c| c.key == lkey);
+                    // No name for a moment is better than that of another tab or in the
+                    // colors of another style. One that only got more room stays until then.
+                    let fits = |c: &CachedWinLabel| {
+                        let same = c.key.text == lkey.text && c.key.scale == lkey.scale;
+                        same && c.key.dark == dark && c.pill_w <= max_pill_w
+                    };
+                    if cached.is_some_and(|c| !fits(c)) {
+                        state.overview.win_labels.remove(&win_id);
+                    }
+                    pills_left |= !cached_ok && pill_time.is_zero();
                     if !cached_ok
                         && !pill_time.is_zero()
                         && (state.overview.win_labels.len() < MAX_WIN_LABELS
@@ -6614,6 +6623,10 @@ fn card_windows(
             );
             out.extend(ring.map(OverviewElement::Round));
         }
+    }
+    if pills_left {
+        // The motion may be over before the next frame.
+        state.queue_redraw();
     }
 }
 

@@ -4,7 +4,7 @@
 //! several times in a row.
 //!
 //! So a big new picture waits while the overview or a switch between workspaces moves. The
-//! window keeps its last picture until then, and the app paints no further ones. Whatever is
+//! window keeps its last picture until then, and most apps paint no further ones. Whatever is
 //! copied goes over in strips: one big piece makes the driver look for new memory, which has
 //! taken 70 ms.
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use smithay::backend::renderer::buffer_dimensions;
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::{Buffer, Rectangle, Size};
@@ -26,19 +27,27 @@ use crate::state::WorkspaceCore;
 
 /// Pixels. The graphics card has a smaller picture in less than 2 ms.
 const BIG: i64 = 1 << 20;
-/// Rows of one strip.
+/// Rows of one strip, and the most strips of one piece. A picture may be one pixel wide and
+/// millions of rows high.
 const STRIP: i32 = 64;
+const STRIPS: i32 = 128;
 /// An app that names more pieces than this has them small already, or means harm.
 const PIECES: usize = 16;
 /// No picture waits longer than this, for example while fingers hold the overview half open.
 const LONGEST: Duration = Duration::from_millis(600);
 /// One window after the other, each in a frame of its own.
 const NEXT: Duration = Duration::from_millis(16);
+/// With many windows, the last ones do not wait for their turn any longer than this.
+const LAST: Duration = Duration::from_secs(1);
 
-/// A new picture that waits.
+/// A window whose new picture waits. What it commits after that comes after it: smithay keeps
+/// the order.
 pub(crate) struct Waiting {
-    barrier: Barrier,
+    surface: WlSurface,
     client: Client,
+    barrier: Barrier,
+    /// The pictures behind the barrier. If the window closes, nobody else gives them back.
+    buffers: Vec<WlBuffer>,
     since: Instant,
 }
 
@@ -49,8 +58,8 @@ fn big_new_picture(new: &SurfaceAttributes) -> Option<Size<i32, Buffer>> {
     };
     with_buffer_contents(buffer, |_, _, _| ()).ok()?;
     let size = buffer_dimensions(buffer)?;
-    // An app may name more than there is.
-    let of = |w: i32, h: i32| i64::from(w).saturating_mul(i64::from(h));
+    // An app may name more than there is, or less than nothing.
+    let of = |w: i32, h: i32| i64::from(w.max(0)).saturating_mul(i64::from(h.max(0)));
     let scale = i64::from(new.buffer_scale).pow(2);
     let sum = new.damage.iter().fold(0i64, |sum, damage| {
         sum.saturating_add(match damage {
@@ -68,6 +77,7 @@ fn strips<Kind>(
     rows: i32,
 ) -> impl Iterator<Item = Rectangle<i32, Kind>> {
     let damage = damage.intersection(Rectangle::from_size(size));
+    let rows = rows.max(size.h / STRIPS + 1);
     damage.into_iter().flat_map(move |d| {
         let end = d.loc.y + d.size.h;
         (d.loc.y..end).step_by(rows as usize).map(move |y| {
@@ -106,30 +116,45 @@ pub(crate) fn cut_into_strips(surface: &WlSurface) {
 impl WorkspaceCore {
     /// Lets a big new picture wait while the workspaces move. Runs before each commit.
     pub(crate) fn hold_big_picture(&mut self, surface: &WlSurface) {
-        if !self.workspaces_move() || self.locked() {
+        let waits = |w: &Waiting| w.surface == *surface && !w.barrier.is_signaled();
+        let waits = self.waiting_pictures.iter().position(waits);
+        if waits.is_none() && (!self.workspaces_move() || self.locked()) {
             return;
         }
-        let big = with_states(surface, |states| {
+        let (buffer, same_size, big) = with_states(surface, |states| {
             let mut attributes = states.cached_state.get::<SurfaceAttributes>();
             let new = attributes.pending();
-            let Some(size) = big_new_picture(new) else {
-                return false;
+            let buffer = match new.buffer.as_ref() {
+                None => return (None, true, false),
+                Some(BufferAssignment::Removed) => return (None, false, false),
+                Some(BufferAssignment::NewBuffer(buffer)) => buffer.clone(),
             };
-            // A first picture, or one of a new size, is what the motion shows.
-            let size = size.to_logical(new.buffer_scale, new.buffer_transform.into());
+            let size = buffer_dimensions(&buffer)
+                .map(|size| size.to_logical(new.buffer_scale, new.buffer_transform.into()));
             let shown = states.data_map.get::<RendererSurfaceStateUserData>();
-            shown.is_some_and(|shown| {
+            let shown = shown.and_then(|shown| {
                 let shown = shown.lock().unwrap_or_else(|e| e.into_inner());
-                shown.buffer_size() == Some(size)
-            })
+                shown.buffer_size()
+            });
+            let same_size = size.is_some() && size == shown;
+            (Some(buffer), same_size, big_new_picture(new).is_some())
         });
-        let Some(client) = surface.client().filter(|_| big) else {
+        if let Some(waiting) = waits.and_then(|at| self.waiting_pictures.get_mut(at)) {
+            let buffer = buffer.filter(|buffer| !waiting.buffers.contains(buffer));
+            waiting.buffers.extend(buffer);
+            if !same_size {
+                waiting.barrier.signal();
+            }
+            return;
+        }
+        // A first picture, or one of a new size, is what the motion shows.
+        let Some(client) = surface.client().filter(|_| big && same_size) else {
             return;
         };
         if self.waiting_pictures.is_empty() {
             let timer = Timer::from_duration(NEXT);
             let next = |_, _: &mut (), data: &mut crate::CalloopData| {
-                if data.state.show_waiting_picture() {
+                if data.state.show_waiting_pictures() {
                     TimeoutAction::ToDuration(NEXT)
                 } else {
                     TimeoutAction::Drop
@@ -141,23 +166,39 @@ impl WorkspaceCore {
         }
         let barrier = Barrier::new(false);
         add_blocker(surface, barrier.clone());
-        self.waiting_pictures.push_back(Waiting {
-            barrier,
+        self.waiting_pictures.push(Waiting {
+            surface: surface.clone(),
             client,
+            barrier,
+            buffers: buffer.into_iter().collect(),
             since: Instant::now(),
         });
     }
 
     /// Shows the picture that has waited longest, if it may. False once none waits any more.
-    fn show_waiting_picture(&mut self) -> bool {
+    fn show_waiting_pictures(&mut self) -> bool {
         let moves = self.workspaces_move();
-        let due = |w: &Waiting| !moves || w.since.elapsed() >= LONGEST;
-        let due = self.waiting_pictures.front().is_some_and(due);
-        if let Some(next) = due.then(|| self.waiting_pictures.pop_front()).flatten() {
-            next.barrier.signal();
-            let dh = self.display_handle.clone();
-            self.client_compositor_state(&next.client)
+        let mut shown = false;
+        let (ready, wait) = std::mem::take(&mut self.waiting_pictures)
+            .into_iter()
+            .partition::<Vec<_>, _>(|w| {
+                let age = w.since.elapsed();
+                if w.barrier.is_signaled() || !w.surface.is_alive() || age >= LAST {
+                    return true;
+                }
+                let turn = !shown && (!moves || age >= LONGEST);
+                shown |= turn;
+                turn
+            });
+        self.waiting_pictures = wait;
+        let dh = self.display_handle.clone();
+        for waiting in ready {
+            waiting.barrier.signal();
+            self.client_compositor_state(&waiting.client)
                 .blocker_cleared(self, &dh);
+            if !waiting.surface.is_alive() {
+                waiting.buffers.iter().for_each(WlBuffer::release);
+            }
         }
         !self.waiting_pictures.is_empty()
     }
@@ -195,5 +236,9 @@ mod tests {
         );
         assert_eq!(cut(rect(2000, 0, 10, 10)), []);
         assert_eq!(cut(rect(0, 0, 0, 0)), []);
+        // One pixel wide and as high as shared memory allows.
+        let high = Size::from((1, i32::MAX / 4));
+        let whole = Rectangle::<i32, Buffer>::from_size(high);
+        assert_eq!(strips(whole, high, 64).count(), 128);
     }
 }

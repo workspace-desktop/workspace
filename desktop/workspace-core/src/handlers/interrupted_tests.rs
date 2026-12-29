@@ -25,7 +25,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Duration;
 use wayland_client::protocol::{
-    wl_buffer::WlBuffer,
+    wl_buffer::{self, WlBuffer},
     wl_callback::{self, WlCallback},
     wl_compositor::WlCompositor,
     wl_region::WlRegion,
@@ -71,6 +71,8 @@ struct App {
     menu: Option<Rectangle<i32, Logical>>,
     /// How many frame callbacks came back.
     frames: usize,
+    /// How many times a buffer came back.
+    buffers: usize,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
@@ -181,6 +183,21 @@ impl Dispatch<WlCallback, ()> for App {
     }
 }
 
+impl Dispatch<WlBuffer, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &WlBuffer,
+        event: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            app.buffers += 1;
+        }
+    }
+}
+
 wayland_client::delegate_noop!(App: ignore ZwlrLayerShellV1);
 wayland_client::delegate_noop!(App: ignore XdgPositioner);
 wayland_client::delegate_noop!(App: ignore WlCompositor);
@@ -188,7 +205,6 @@ wayland_client::delegate_noop!(App: ignore WlSurface);
 wayland_client::delegate_noop!(App: ignore WlRegion);
 wayland_client::delegate_noop!(App: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(App: ignore WlShmPool);
-wayland_client::delegate_noop!(App: ignore WlBuffer);
 wayland_client::delegate_noop!(App: ignore XdgWmBase);
 
 type Window = smithay::desktop::Window;

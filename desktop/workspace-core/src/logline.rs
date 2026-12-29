@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// This many lines can wait. The log says how many more there were.
 const LINES: usize = 4096;
@@ -54,15 +54,17 @@ extern "C" fn last_lines() {
 fn write_all(from: &Receiver<Step>, lost: &AtomicUsize, to: &mut impl Write) {
     // An error has no place to go: this is the log.
     for step in from {
-        match step {
-            Step::Line(line) => drop(to.write_all(&line)),
-            Step::Done(answer) => drop(answer.try_send(())),
+        if let Step::Line(line) = &step {
+            let _ = to.write_all(line);
         }
         match lost.swap(0, Ordering::Relaxed) {
             0 => {}
             n => drop(writeln!(to, "{n} lines of the log are lost")),
         }
         let _ = to.flush();
+        if let Step::Done(answer) = step {
+            let _ = answer.try_send(());
+        }
     }
 }
 
@@ -74,10 +76,19 @@ impl Lines {
     }
 
     fn finish(&self, most: Duration) {
+        let end = Instant::now() + most;
+        let left = || end.saturating_duration_since(Instant::now());
         let (answer, done) = sync_channel(1);
-        if self.queue.try_send(Step::Done(answer)).is_ok() {
-            let _ = done.recv_timeout(most);
+        let mut last = Step::Done(answer);
+        // All places can be taken.
+        while let Err(TrySendError::Full(again)) = self.queue.try_send(last) {
+            if left().is_zero() {
+                return;
+            }
+            last = again;
+            thread::sleep(Duration::from_millis(5));
         }
+        let _ = done.recv_timeout(left());
     }
 }
 
@@ -125,14 +136,15 @@ mod tests {
                 Ok(())
             }
         }
-        let (mut lines, from) = Lines::new(8);
+        // All places are taken when the program ends.
+        let (mut lines, from) = Lines::new(5);
         let lost = lines.lost.clone();
         let written = Arc::new(AtomicUsize::new(0));
         let mut file = Slow(written.clone());
-        thread::spawn(move || write_all(&from, &lost, &mut file));
         for _ in 0..5 {
             lines.write_all(b"line\n").unwrap();
         }
+        thread::spawn(move || write_all(&from, &lost, &mut file));
         lines.finish(Duration::from_secs(20));
         assert_eq!(written.load(Ordering::SeqCst), 5);
     }

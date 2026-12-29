@@ -364,8 +364,8 @@ pub struct WorkspaceCore {
     /// In-flight workspace-switch slide (purely visual; the logical switch is
     /// instant). `None` when settled. See workspace.rs / overview.rs.
     pub ws_slide: Option<crate::ws_slide::WsSlide>,
-    /// Big new pictures of windows, until nothing moves any more: see `pictures`.
-    pub(crate) waiting_pictures: std::collections::VecDeque<crate::pictures::Waiting>,
+    /// Windows with a big new picture that waits until nothing moves any more: see `pictures`.
+    pub(crate) waiting_pictures: Vec<crate::pictures::Waiting>,
     /// wl_surfaces whose zwlr_layer_surface role object the client has destroyed.
     /// smithay 0.7.0 resets their cached layer state to size 0×0 / no anchors but
     /// leaves its validating pre-commit hook installed, so the client's perfectly
