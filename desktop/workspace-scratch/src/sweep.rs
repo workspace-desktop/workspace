@@ -324,9 +324,8 @@ struct Run<'a> {
     uses: Option<Result<Uses>>,
     uses_at: Instant,
     report: Report,
-    links: HashMap<(u64, u64), LinkState>,
     /// What this space's own cleanups changed and then had to leave.
-    changed: RefCell<HashSet<recovery::Own>>,
+    changed: RefCell<HashMap<u64, recovery::Times>>,
     journal: Option<File>,
     /// Putting names back, which is also fine in a folder that is off.
     restoring: Cell<bool>,
@@ -710,8 +709,7 @@ impl Run<'_> {
         // Allow only the ctime change we recorded after removing a hard link.
         if self.forced && kind(st) == FileType::RegularFile {
             check(
-                st.st_ctime < self.checked_at.saturating_sub(1)
-                    || self.links.get(&(st.st_dev, st.st_ino)) == Some(&LinkState::from(st)),
+                st.st_ctime < self.checked_at.saturating_sub(1) || self.own_change(st),
                 CHANGED,
             )?;
         }
@@ -761,12 +759,9 @@ impl Run<'_> {
         ) {
             return firm(SPECIAL);
         }
-        let own = !self.loose && self.changed.borrow().contains(&recovery::own(st));
+        let own = self.own_change(st);
         let old = (st.st_mtime < self.cutoff || own && kind == FileType::Directory)
-            && (st.st_ctime < self.cutoff
-                || own
-                || linked(st) && !top
-                || self.links.get(&(st.st_dev, st.st_ino)) == Some(&LinkState::from(st)));
+            && (st.st_ctime < self.cutoff || own || linked(st) && !top);
         (!old).then(|| (Why::Wait, RECENT.into()))
     }
 
@@ -825,7 +820,7 @@ impl Run<'_> {
             // A refusal may leave the folder open. Preserve other readers.
             set_mode(fd, st.st_mode | 0o700)?;
             st = fs::fstat(fd)?;
-            self.changed.borrow_mut().insert(recovery::own(&st));
+            self.own(&st);
         }
         item.bytes = item
             .bytes
@@ -1306,7 +1301,7 @@ impl Run<'_> {
         check(state_of(before) == state_of(&fs::fstat(fd)?), AGAIN)?;
         self.forced = true;
         let closed_top = item.partial && !readable(fd);
-        let known = self.changed.borrow().len();
+        let known = self.changed.borrow().clone();
         let result = (|| {
             let seen = if item.partial {
                 let mut full = Item {
@@ -1332,10 +1327,9 @@ impl Run<'_> {
         // Hidden names inside need the new mode until they are back.
         if closed_top && result.is_err() && self.journal()?.metadata()?.len() == 0 {
             set_mode(fd, before.st_mode)?;
-            let own = recovery::own(&fs::fstat(fd)?);
-            self.changed.borrow_mut().insert(own);
+            self.own(&fs::fstat(fd)?);
         }
-        if result.is_err() && self.changed.borrow().len() > known {
+        if result.is_err() && *self.changed.borrow() != known {
             self.remember();
             // The next preview can offer this again only for files with an older timestamp.
             if cfg!(not(test)) {
@@ -1651,7 +1645,7 @@ impl Run<'_> {
 
     // Renaming and unlinking one name changes ctime on every hard link.
     // Accept only the exact state observed through the still-open inode.
-    fn record_links(&mut self, fd: &File, st: &Stat) -> Result<()> {
+    fn record_links(&self, fd: &File, st: &Stat) -> Result<()> {
         if kind(st) != FileType::Directory && st.st_nlink > 1 {
             let after = fs::fstat(fd)?;
             check(
@@ -1661,10 +1655,7 @@ impl Run<'_> {
                     && after.st_mode == st.st_mode,
                 CHANGED,
             )?;
-            self.links
-                .insert((st.st_dev, st.st_ino), LinkState::from(&after));
-        } else if !self.links.is_empty() {
-            self.links.remove(&(st.st_dev, st.st_ino));
+            self.own(&after);
         }
         Ok(())
     }
@@ -1788,7 +1779,6 @@ fn start<'a>(
         watch: Watch::open(&cfg.id, now),
         uses: None,
         uses_at: Instant::now(),
-        links: HashMap::new(),
         changed: RefCell::default(),
         journal: None,
         restoring: Cell::new(false),

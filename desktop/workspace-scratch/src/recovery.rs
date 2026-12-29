@@ -158,40 +158,51 @@ pub fn rest_of_registration(fd: &File, path: &Path) -> Result<bool> {
         && !settings::exists(fd, "objects")?)
 }
 
-/// The number of a file or folder and the times that a cleanup left on it. For a file only
-/// the ctime counts, because no cleanup writes to one.
-pub(super) type Own = (u64, i64, u64, i64, u64);
+/// The times that a cleanup left on a file or folder. For a file only the ctime counts,
+/// because no cleanup writes to one.
+pub(super) type Times = (i64, u64, i64, u64);
 
-pub(super) fn own(st: &fs::Stat) -> Own {
+fn times(st: &fs::Stat) -> Times {
     let dir = fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Directory;
     let (date, nanos) = if dir {
         (st.st_mtime, st.st_mtime_nsec)
     } else {
         (0, 0)
     };
-    (st.st_ino, date, nanos, st.st_ctime, st.st_ctime_nsec)
+    (date, nanos, st.st_ctime, st.st_ctime_nsec)
 }
 
 impl Run<'_> {
+    pub(super) fn own(&self, st: &fs::Stat) {
+        self.changed.borrow_mut().insert(st.st_ino, times(st));
+    }
+
+    /// Did a cleanup of this space make the last change to it?
+    pub(super) fn own_change(&self, st: &fs::Stat) -> bool {
+        self.changed.borrow().get(&st.st_ino) == Some(&times(st))
+    }
+
     fn own_changes(&self) -> PathBuf {
         settings::state().join(format!("changed-{}", self.cfg.identity))
     }
 
     /// Changes by an earlier cleanup do not start the wait again. Older ones no longer matter.
     pub(super) fn recall(&mut self) {
-        let list = crate::read_small(&self.own_changes(), 1 << 20).unwrap_or_default();
-        let list: Vec<Own> = serde_json::from_slice(&list).unwrap_or_default();
-        let new = list.into_iter().filter(|own| own.3 >= self.cutoff);
+        let list = crate::read_small(&self.own_changes(), 4 << 20).unwrap_or_default();
+        let list: Vec<(u64, Times)> = serde_json::from_slice(&list).unwrap_or_default();
+        let new = list.into_iter().filter(|(_, at)| at.2 >= self.cutoff);
         self.changed.borrow_mut().extend(new);
     }
 
     /// Without this file the item only waits longer, so a failure changes nothing else.
     pub(super) fn remember(&self) {
-        let mut changed = self.changed.borrow_mut();
-        // A file that had another name in the item has only one left.
-        let links = self.links.iter().filter(|(_, state)| state.links == 1);
-        changed.extend(links.map(|((_, ino), s)| (*ino, 0, 0, s.changed.0, s.changed.1)));
-        let list: Vec<_> = changed.iter().take(10_000).collect();
+        let list: Vec<_> = self
+            .changed
+            .borrow()
+            .iter()
+            .take(50_000)
+            .map(|(&ino, &at)| (ino, at))
+            .collect();
         if let Ok(bytes) = serde_json::to_vec(&list) {
             let _ = settings::replace(&self.own_changes(), &bytes);
         }
@@ -452,7 +463,7 @@ impl Run<'_> {
         }
         self.clear_journal()?;
         for fd in &changed {
-            self.changed.borrow_mut().insert(own(&fs::fstat(fd)?));
+            self.own(&fs::fstat(fd)?);
         }
         if !changed.is_empty() {
             self.remember();

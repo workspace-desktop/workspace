@@ -351,8 +351,8 @@ somebody's work.
   leaves out folders with a valid `CACHEDIR.TAG` and those that programs fill
   again, such as `node_modules`, `target`, `dist`, `build`, `vendor`, `.venv`
   and `.next`. The list is `BUILT` in `workspace-scratch/src/worktree.rs`. An
-  item stays when one repository has more than 200,000 other ignored files and
-  folders.
+  item stays when one repository has more than a million ignored files outside
+  of those folders.
 * What Cargo and uv fetched needs no check. These are the folders `db` and
   `checkouts` in a folder that is named `git` or starts with `git-v`, when that
   folder or one above it in the item has a valid `CACHEDIR.TAG`. Cleanup checks
