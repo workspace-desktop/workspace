@@ -278,6 +278,9 @@ cleanup_units() {
         fi
     fi
     systemctl --user stop workspace-session.target 2>/dev/null || true
+    # On NixOS its unit needs graphical-session.target, which then outlives the session, and
+    # the next one gets a portal that answers before our backend is there: no font setting.
+    systemctl --user stop xdg-desktop-portal.service 2>/dev/null || true
     # Explicitly, not only via PartOf: a FAILED target start never propagates
     # stop to units that already started.
     systemctl --user stop workspace-wayland.socket workspace-compositor.service 2>/dev/null || true
