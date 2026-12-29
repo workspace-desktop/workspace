@@ -494,6 +494,19 @@ fn files() {
             put(&path.join(file), "mine");
         }
         put(&f.clone("target", &[]).join("target/file"), "mine");
+        // Only this clone ignores the keys, and their build folders have tracked files.
+        for (name, file, key) in [
+            ("vendored", "vendor/app/code", "vendor/app/.env"),
+            ("signing", "build/code", "build/signing.key"),
+        ] {
+            let path = f.clone(name, &[]);
+            put(&path.join(file), "code");
+            git(&path, &["add", "."]);
+            commit(&path, "code");
+            sent(&path, "origin/main", PUSH);
+            put(&path.join(".git/info/exclude"), &format!("/{key}\n"));
+            put(&path.join(key), "KEY=1");
+        }
         let many = f.clone("many", &[]).join("ignored/many");
         fs::create_dir_all(&many).unwrap();
         for i in 0..1000 {
@@ -569,6 +582,8 @@ fn files() {
             ("exclude", "This clone has an untracked file, NOTES.md."),
             ("excluded", ""),
             ("target", "an untracked file, target/file."),
+            ("vendored", "can be the only copy, vendor/app/.env."),
+            ("signing", "can be the only copy, build/signing.key."),
             ("many", "This clone has too many ignored files to check."),
             ("user", "an untracked file, mine."),
             ("hidden", CHANGES),

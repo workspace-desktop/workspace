@@ -631,6 +631,9 @@ pub fn no_own_files(
     problems.note(check(few, "{} has too many ignored files to check."))?;
     copy(common, temp.path(), "info/exclude")?;
     list(&[standard], &mut names, &listed)?;
+    // A key next to tracked files in a build folder is on neither list yet.
+    let key = |name: &[u8]| listed(name) && secret(name);
+    list(&[standard, "--ignored", "--directory"], &mut keys, &key)?;
     problems.note(files("an untracked file,", "untracked files:", &names))?;
     problems.note(files(
         "an ignored file that can be the only copy,",
