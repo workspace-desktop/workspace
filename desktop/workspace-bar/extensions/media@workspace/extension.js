@@ -427,7 +427,8 @@ export function enable(ctx) {
                 if (p.canGoPrevious) add('previous', p, 'Previous track', () => p.call('Previous'));
                 if (p.canGoNext) add('next', p, 'Next track', () => p.call('Next'));
             }
-            const list = pin.order(shownPlayers());
+            // In the order the players came, so no row moves while the menu is open.
+            const list = shownPlayers().sort((a, b) => a.seq - b.seq);
             const pinned = pin.find(list);
             const names = list.map((p) => playerName(ctx, p));
             const used = new Map();
