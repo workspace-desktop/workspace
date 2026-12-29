@@ -237,7 +237,7 @@ async function shell(io) {
     const restarts = parts.reduce((n, u) => n + u.restarts, 0);
     const text = `${count(parts.filter((u) => u.state === 'active').length, 'part')} running`
         + (data.memory_mb ? `, ${data.unread ? 'at least ' : ''}${data.memory_mb} MB of memory` : '')
-        + (data.swapped_mb ? ` and ${data.swapped_mb} MB moved to the drive` : '')
+        + (data.swapped_mb ? ` and ${data.swapped_mb} MB in swap` : '')
         + (restarts ? `, ${count(restarts, 'restart')}` : '');
     return failed.length ? problem(`${text}. Stopped with an error: ${failed.map((u) => u.name).join(', ')}`, data) : works(text, data);
 }
