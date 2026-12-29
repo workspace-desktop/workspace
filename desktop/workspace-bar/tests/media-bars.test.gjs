@@ -118,7 +118,7 @@ for (const font of ['Adwaita Sans 11', 'Noto Sans 11']) {
         gtkSettings.gtk_font_name = font;
         gtkSettings.gtk_xft_dpi = Math.round(96 * 1024 * scale);
         spin(120); // the widget waits for the last of these changes
-        for (const [size, edge] of [0, 26, 32, 34, 36, 40, 46, 48, 56].flatMap((n) => ['top', 'bottom', 'left', 'right'].map((e) => [n, e]))) {
+        for (const [size, edge] of [0, 16, 20, 24, 26, 32, 34, 36, 40, 46, 48, 56].flatMap((n) => ['top', 'bottom', 'left', 'right'].map((e) => [n, e]))) {
             second.reshape(size, edge);
             const thick = size || 32;
             const early = second.thickness();

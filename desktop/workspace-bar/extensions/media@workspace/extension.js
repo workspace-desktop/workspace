@@ -30,21 +30,21 @@ const COMPACT_MAX_CHARS = 30;
 const MENU_SUFFIX_MAX = 32;
 const SIZE_CLASSES = ['media-bar-compact', 'media-bar-default', 'media-bar-tall', 'media-bar-vertical'];
 
-// Layout metrics for the bar pill across shipped bar sizes (26 px to 56 px) and
-// vertical side bars. Size 0 is the bar's own default, 32. `stacked` allows two
-// lines of text. Pure function so tests can check every preset headlessly.
+// Layout metrics for the bar pill across the bar's sizes (the editor goes down to
+// 16 px) and vertical side bars. Size 0 is the bar's own default, 32. `stacked` allows
+// two lines of text. Pure function so tests can check every preset headlessly.
 export function mediaBarMetrics(barSize, barEdge = 'top') {
     const size = Number.isFinite(barSize) && barSize > 0 ? Math.round(barSize) : 32;
     const vertical = barEdge === 'left' || barEdge === 'right';
     if (vertical) {
-        const artPx = Math.min(32, Math.max(20, size - 10));
+        const artPx = Math.min(32, size - 6); // 3 px of padding on both sides
         return {
             size,
             vertical: true,
             stacked: false,
             artPx,
             gap: 4,
-            waveWidth: 16,
+            waveWidth: Math.min(16, artPx),
             waveHeight: 12,
             barWidth: 2.4,
             barGap: 1.8,
@@ -81,7 +81,7 @@ export function mediaBarMetrics(barSize, barEdge = 'top') {
             sizeClass: 'media-bar-default',
         };
     }
-    const artPx = Math.min(24, Math.max(18, size - 6));
+    const artPx = Math.min(24, size - (size < 24 ? 4 : 6)); // the pill has 2 px above and below
     return {
         size,
         vertical: false,
@@ -89,7 +89,7 @@ export function mediaBarMetrics(barSize, barEdge = 'top') {
         artPx,
         gap: 6,
         waveWidth: 16,
-        waveHeight: 13,
+        waveHeight: Math.min(13, artPx),
         barWidth: 2.4,
         barGap: 1.8,
         sizeClass: 'media-bar-compact',
@@ -168,7 +168,7 @@ export function enable(ctx) {
         image: artImage,
         frame: artFrame,
         side: () => metrics.artPx,
-        iconSide: (own) => Math.max(14, Math.round(metrics.artPx * (own ? 0.72 : 0.56))),
+        iconSide: (own) => Math.min(metrics.artPx, Math.max(14, Math.round(metrics.artPx * (own ? 0.72 : 0.56)))),
     });
 
     const label = (cls) => {

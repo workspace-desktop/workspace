@@ -1257,12 +1257,12 @@ export function artLoader(ctx, life, { remoteConnectable = null, proxyResolver =
                 // The card moved on. A deadline that fires after the cancel
                 // must not answer it either: a newer load may own the key.
                 if (callerGone) return;
-                // A timeout may be a slow network, so it is not remembered. After any
-                // other failure a smaller texture of the same cover has to do.
-                if (!tex && !timedOut) {
+                // Another texture of the same cover has to do then. A timeout may be a
+                // slow network, so it is not remembered, and the next load tries again.
+                if (!tex) {
                     tex = cache.get(key);
-                    if (!tex) cache.set(key, null);
-                    else if (!sharper) madeFor.set(tex, px);
+                    if (!timedOut && !tex) cache.set(key, null);
+                    else if (!timedOut && !sharper) madeFor.set(tex, px);
                 }
                 try {
                     done(tex || null);
@@ -1446,7 +1446,7 @@ export function playerCover(ctx, art, { image, frame, side, iconSide }) {
     let wantedPx = 0;
     let shown = ''; // the address of the cover in the image
     let stopLoad = null;
-    let failed = false; // the last answer was null and not cached
+    let failed = false; // the last load ran out of time
     let icon = null;
     let iconOf = '';
     let drawn = ''; // the icon and size in the image
@@ -1506,7 +1506,7 @@ export function playerCover(ctx, art, { image, frame, side, iconSide }) {
             if (have !== undefined) return;
             stopLoad = art.load(url, px, (tex) => {
                 stopLoad = null;
-                failed = !tex && art.get(url, px) === undefined;
+                failed = art.get(url, px) === undefined;
                 if (tex) show(tex, url);
                 else if (shown !== url) showIcon();
             });

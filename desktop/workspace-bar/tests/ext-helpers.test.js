@@ -539,7 +539,8 @@ const here = dirname(fileURLToPath(import.meta.url));
     assert.equal(side.vertical, true);
     assert.equal(side.stacked, false);
     assert.equal(side.sizeClass, 'media-bar-vertical');
-    assert.equal(side.artPx, 30);
+    assert.equal(side.artPx, 32);
+    assert.equal(mediaBarMetrics(16, 'left').artPx, 10, 'the cover fits the thinnest side bar');
 
     // Invalid or zero bar sizes fall back to the default of 32 px.
     assert.deepEqual(mediaBarMetrics(0, 'top'), mediaBarMetrics(32, 'top'));

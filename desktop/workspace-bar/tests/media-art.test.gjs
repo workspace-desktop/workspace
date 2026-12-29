@@ -82,7 +82,7 @@ serve('/race.png', (m) => {
     m.pause();
 });
 const held = []; // requests the test answers itself
-for (const p of ['/first.png', '/second.png']) {
+for (const p of ['/first.png', '/second.png', '/slow-small.png', '/slow-sharp.png']) {
     serve(p, (m) => {
         held.push(m);
         m.pause();
@@ -206,11 +206,16 @@ ok(http('/a.png'), 112, 'http png');
     check(art.madeFor.get(small) === 168, 'and nobody asks for the sharper one again');
 }
 // Bars on two screens with different scales load the same cover at two sizes. One load
-// fails and the other does not: both bars show the cover, whichever ends first.
-for (const [name, failsFirst] of [['/first.png', true], ['/second.png', false]]) {
+// fails and the other does not: both bars show the cover, whichever ends first. The
+// deadline of a load is two seconds here.
+const hurried = new Proxy(GLib, {
+    get: (glib, key) => (key === 'timeout_add' ? (prio, ms, fn) => glib.timeout_add(prio, Math.min(ms, 2000), fn) : glib[key]),
+});
+for (const [name, failsFirst] of [['/first.png', true], ['/second.png', false], ['/slow-small.png'], ['/slow-sharp.png']]) {
     const uses = [];
     const shared = { alive: () => true, onCleanup: (f) => uses.push(f) };
-    const arts = sharedArt(ctx, shared);
+    const slow = name.startsWith('/slow');
+    const arts = sharedArt(slow ? { ...ctx, GLib: hurried } : ctx, shared);
     const player = { busName: 'org.mpris.MediaPlayer2.nobody', desktopEntry: '', artUrl: http(name), webArt: true };
     const covers = [1, 2].map((scale) => {
         const image = {
@@ -224,13 +229,32 @@ for (const [name, failsFirst] of [['/first.png', true], ['/second.png', false]])
         check(until(() => held.length === count + 1), `${name}: the bar at scale ${scale} asks`);
         return { image, cover };
     });
-    const answer = [() => reply(held.at(-2), 404, null), () => reply(held.at(-1), 200, pngBytes)];
-    for (const [i, step] of (failsFirst ? [0, 1] : [1, 0]).entries()) {
-        answer[step]();
-        held.at(step - 2).unpause();
-        if (i === 0) spin(300);
-    }
+    // The load that fails gets a 404, or no answer before its deadline.
+    const late = name === '/slow-sharp.png' ? 1 : 0;
+    const [bad, good] = [held.at(late - 2), held.at(-1 - late)];
+    const answer = () => {
+        reply(good, 200, pngBytes);
+        good.unpause();
+    };
+    const fail = () => {
+        if (slow) return spin(2500);
+        reply(bad, 404, null);
+        bad.unpause();
+        return spin(300);
+    };
+    if (slow) {
+        answer();
+        fail();
+    } else for (const step of failsFirst ? [fail, answer] : [answer, fail]) step();
     check(until(() => covers.every(({ image }) => image.shows instanceof Gdk.Texture)), `${name}: both show the cover`);
+    if (name === '/slow-sharp.png') {
+        const count = held.length;
+        covers[1].cover.load(player, true);
+        check(until(() => held.length === count + 1), 'the sharper one that ran out of time is asked for again');
+        reply(held.at(-1), 200, pngBytes);
+        held.at(-1).unpause();
+        check(until(() => covers[1].image.shows.get_width() === 112), 'and replaces the smaller one');
+    }
     for (const { cover } of covers) cover.dispose();
     for (const f of uses) f();
 }
