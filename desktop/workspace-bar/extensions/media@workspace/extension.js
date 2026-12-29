@@ -31,10 +31,10 @@ const MENU_SUFFIX_MAX = 32;
 const SIZE_CLASSES = ['media-bar-compact', 'media-bar-default', 'media-bar-tall', 'media-bar-vertical'];
 
 // Layout metrics for the bar pill across shipped bar sizes (26 px to 56 px) and
-// vertical side bars. Size 0 is the bar's own default. `stacked` shows two
+// vertical side bars. Size 0 is the bar's own default, 32. `stacked` allows two
 // lines of text. Pure function so tests can check every preset headlessly.
 export function mediaBarMetrics(barSize, barEdge = 'top') {
-    const size = Number.isFinite(barSize) && barSize > 0 ? Math.round(barSize) : 36;
+    const size = Number.isFinite(barSize) && barSize > 0 ? Math.round(barSize) : 32;
     const vertical = barEdge === 'left' || barEdge === 'right';
     if (vertical) {
         const artPx = Math.min(32, Math.max(20, size - 10));
@@ -183,6 +183,11 @@ export function enable(ctx) {
     textBox.add_css_class('media-bar-text');
     textBox.append(titleLabel);
     textBox.append(artistLabel);
+    // A view without a scrollbar never asks for the height of its text, so the
+    // text cannot make the bar thicker, not even for the frame before fitText runs.
+    const textView = new Gtk.ScrolledWindow({ hscrollbar_policy: Gtk.PolicyType.NEVER,
+        vscrollbar_policy: Gtk.PolicyType.EXTERNAL, propagate_natural_width: true, can_target: false,
+        can_focus: false, child: textBox });
 
     let playing = false;
     let reducedAnim = Gtk.Settings.get_default()?.gtk_enable_animations === false;
@@ -232,7 +237,7 @@ export function enable(ctx) {
         });
 
     content.append(artFrame);
-    content.append(textBox);
+    content.append(textView);
     content.append(wave);
     pill.set_child(content);
 
@@ -242,17 +247,35 @@ export function enable(ctx) {
         pill.add_css_class(metrics.sizeClass);
         content.set_orientation(metrics.vertical ? V : Gtk.Orientation.HORIZONTAL);
         content.set_spacing(metrics.gap);
+        pill.set_hexpand(metrics.vertical); // as wide as the bar, with the cover in the middle
         artFrame.set_size_request(metrics.artPx, metrics.artPx);
-        textBox.set_visible(!metrics.vertical);
+        textView.set_visible(!metrics.vertical);
         wave.set_size_request(metrics.waveWidth, metrics.waveHeight);
         popover?.set_position(positionAway(Gtk, ctx.barEdge));
     };
 
+    // Two lines when they fit the bar at the user's text size, else `line` alone,
+    // and that one smaller where even it is too tall.
+    const heightOf = (w) => w.measure(V, -1)[1];
+    let fitted = '';
     const fitText = (title, artist, line) => {
-        titleLabel.set_max_width_chars(metrics.stacked ? TITLE_MAX_CHARS : COMPACT_MAX_CHARS);
-        titleLabel.set_text(metrics.stacked ? title : line);
+        const state = () => [metrics.size, metrics.sizeClass, title, artist, line, heightOf(titleLabel)].join('\n');
+        if (fitted === state()) return;
+        const room = metrics.size - (heightOf(pill) - heightOf(content));
+        titleLabel.set_text(title);
         artistLabel.set_text(artist);
-        artistLabel.set_visible(metrics.stacked && !!artist);
+        artistLabel.set_visible(!!artist);
+        const two = metrics.stacked && heightOf(titleLabel) + heightOf(artistLabel) <= room;
+        titleLabel.set_max_width_chars(two ? TITLE_MAX_CHARS : COMPACT_MAX_CHARS);
+        if (!two) {
+            artistLabel.set_visible(false);
+            titleLabel.set_text(line);
+            const full = heightOf(titleLabel);
+            const percent = Math.max(1, Math.floor(((room - 1) / full) * 100));
+            if (full > room)
+                titleLabel.set_markup(`<span size="${percent}%">${GLib.markup_escape_text(line, -1)}</span>`);
+        }
+        fitted = state();
     };
 
     const watch = watchMpris(ctx, life, {
@@ -375,6 +398,13 @@ export function enable(ctx) {
         applyBarLayout();
         render();
     });
+    ctx.connect(pill, 'map', () => {
+        fitted = ''; // its style is known now
+        render();
+    });
+    ctx.connect(pill, 'notify::scale-factor', queueRender);
+    const settings = Gtk.Settings.get_default();
+    for (const name of ['gtk-font-name', 'gtk-xft-dpi']) ctx.connect(settings, `notify::${name}`, queueRender);
     ctx.onCleanup(onAccentChange(render));
     ctx.onCleanup(() => {
         stopWave();
