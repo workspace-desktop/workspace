@@ -61,7 +61,7 @@ const NON_INTERACTIVE = argv.includes('--non-interactive');
 const stateDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace']);
 const MARKER = GLib.build_filenamev([stateDir, 'first-run-done']);
 const UNDO = GLib.build_filenamev([stateDir, 'setup-undo.json']);
-const configPath = userConfigPath();
+let configPath = userConfigPath();
 const themePath = GLib.getenv('WORKSPACE_THEME') || GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace', 'theme.css']);
 
 /**
@@ -280,9 +280,12 @@ async function undoLeftover() {
         const all = (Array.isArray(list) ? list : []).map(from64).filter((b) => b !== null);
         return all.find((b) => sameBytes(b, now)) ?? all[0] ?? null;
     };
-    // A note of an older version does not say where the files were.
-    configAt = undo.config.at ?? settingsTarget(configPath);
-    themeAt = undo.theme.at ?? settingsTarget(themePath);
+    // A note of an older version does not say where the files were. That version always
+    // wrote the user's own config.json, also with $WORKSPACE_CONFIG.
+    const old = !('at' in undo.config);
+    if (old) configPath = GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace', 'config.json']);
+    configAt = old ? settingsTarget(configPath) : undo.config.at;
+    themeAt = old ? settingsTarget(themePath) : undo.theme.at;
     baselineExisted = undo.config.existed === true;
     baselineBytes = from64(undo.config.before);
     lastWritten = mine(undo.config.ours, configPath, baselineBytes);
@@ -294,6 +297,7 @@ async function undoLeftover() {
     }
     printerr('workspace-setup: the last run ended before it was finished; putting the settings back');
     const files = restore();
+    configPath = userConfigPath();
     if (!await restoreStyle() || !files) return false;
     dropUndo();
     baselineBytes = lastWritten = themeBefore = themeWritten = styleBefore = styleWritten = null;
@@ -517,10 +521,16 @@ function apply() {
         printerr('workspace-setup: refusing to replace a config that could not be backed up');
         return false;
     }
+    if (configAt === null) {
+        printerr(`workspace-setup: the links at ${configPath} lead nowhere; not writing`);
+        return false;
+    }
+    const themeWas = readBytes(themePath);
     if (!applyTheme()) return false;
     const bytes = new TextEncoder().encode(`${JSON.stringify(cfg, null, 2)}\n`);
-    if (!keepUndo({ config: bytes })) return false;
-    if (!writeAtomic(configPath, bytes, lastWritten === null ? baselineBytes : lastWritten)) {
+    if (!keepUndo({ config: bytes }) || !writeAtomic(configPath, bytes, lastWritten === null ? baselineBytes : lastWritten)) {
+        // A theme without its layout is half of an answer.
+        if (themeWritten !== null && sameTheme(themeWritten)) writeTheme(themeWas);
         return false;
     }
     lastWritten = bytes;

@@ -33,7 +33,8 @@ let activeTrial = null;
  */
 export function trialApply(ctx, { reason, what, apply, onRevert = null, files = null }) {
     if (activeTrial) return 'Choose Keep or Go back for the current change first.';
-    if (snapEnds().includes(null)) return 'A settings file is a link that leads nowhere, so nothing was changed.';
+    const ends = snapEnds();
+    if (ends.includes(null)) return 'A settings file is a link that leads nowhere, so nothing was changed.';
     const dir = takeSnapshot(reason, { allowEmpty: true });
     if (!dir) {
         // Applying without a way back is the one thing this must never do.
@@ -48,7 +49,7 @@ export function trialApply(ctx, { reason, what, apply, onRevert = null, files = 
         removeSnapshotDir(dir);
         return err;
     }
-    showKeepDialog(ctx, { what, dir, onRevert, files, config });
+    showKeepDialog(ctx, { what, dir, onRevert, files, config, ends });
     return null;
 }
 
@@ -97,12 +98,8 @@ export function askToKeep(parent, { title, text, keep, back, late = back }) {
     return win;
 }
 
-function showKeepDialog(ctx, { what, dir, onRevert, files, config }) {
+function showKeepDialog(ctx, { what, dir, onRevert, files, config, ends }) {
     const parent = typeof ctx?.getWindow === 'function' ? ctx.getWindow() : null;
-    // A config.json that was not there before is up to config.takeBack().
-    const restored = (files ?? SNAP_FILES).filter((f) => f !== 'config.json' || config.had);
-    const places = () => snapEnds([...new Set([...restored, 'config.json'])]);
-    const before = places();
     const end = () => {
         if (activeTrial !== win) return false;
         activeTrial = null;
@@ -111,14 +108,17 @@ function showKeepDialog(ctx, { what, dir, onRevert, files, config }) {
     };
     const revert = () => {
         if (!end()) return;
-        // A link that somebody pointed elsewhere meanwhile leads to a file of theirs.
-        const moved = places().some((place, i) => place !== before[i]);
+        const restored = (files ?? SNAP_FILES).filter((f) => f !== 'config.json' || config.had);
+        // The restore point lists a config.json that the trial made as absent, so it goes with the rest.
+        if (config.made()) restored.push('config.json');
+        // A link that somebody pointed elsewhere since the point was taken leads to a file of theirs.
+        const now = snapEnds();
+        const moved = SNAP_FILES.some((f, i) => now[i] !== ends[i] && (f === 'config.json' || restored.includes(f)));
         const err = moved ? 'A settings file is a link that points elsewhere now, so no file was changed.' : applySnapshot({ dir }, restored);
         if (err && typeof ctx?.oops === 'function') ctx.oops(`Could not revert the change. ${err}`);
         // A failed restore leaves the files on the trial, so the rest of the trial
         // stays as well. Undoing only that would mix the trial's files with the old
         // settings.
-        if (!err) config.takeBack();
         if (!err && typeof onRevert === 'function') {
             try { onRevert(); } catch (e) { logError(e, 'workspace-settings: onRevert threw'); }
         }

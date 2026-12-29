@@ -218,5 +218,18 @@ const said = applySnapshot({ dir: point });
 check('a restore point refuses a loop, and names the file', nowhere() && said.includes(config) && said.includes('no file was changed'));
 check('no restore point says that such a file was absent', takeSnapshot('manual', { allowEmpty: true }) === null);
 
+// A file in a folder that this user may not go through is not absent either. Root may.
+if (new Gio.Credentials().get_unix_user() !== 0) {
+    GLib.unlink(theme);
+    GLib.mkdir_with_parents(`${files}/closed`, 0o700);
+    GLib.file_set_contents(`${files}/closed/config.json`, '{}');
+    link(config, '../dotfiles/closed/config.json');
+    GLib.chmod(`${files}/closed`, 0o600);
+    check('a file in a closed folder is not written', settingsTarget(config) === null && failed(() => mutateConfig((cfg) => { cfg.x = 1; })));
+    check('and no restore point calls it absent', takeSnapshot('manual', { allowEmpty: true }) === null);
+    GLib.chmod(`${files}/closed`, 0o700);
+    check('it is the same as before', json(config).x === undefined);
+}
+
 print(failures ? `${failures} failure(s)` : 'linked-files: all checks passed');
 System.exit(failures ? 1 : 0);

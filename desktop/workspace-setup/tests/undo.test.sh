@@ -145,6 +145,25 @@ rm -f "$DOTS/config.json"
 WORKSPACE_CONFIG="$T/own.json" start --non-interactive --accent '#9141ac'
 grep -q '9141ac' "$T/own.json" && grep -q '"own"' "$T/own.json" && [ ! -e "$DOTS/config.json" ] || fail "the answers did not go to the config in use"
 
+# A note of an older version is about the user's own config.json, whatever $WORKSPACE_CONFIG says.
+printf '%s' '{"mine": "preview"}' > "$DOTS/config.json"
+printf '%s' '/* preview */' > "$DOTS/theme.css"
+cp "$T/own.json" "$T/own-before.json"
+note 1 '{"mine": "before"}' '{"mine": "preview"}'
+WORKSPACE_CONFIG="$T/own.json" start
+[ "$(cat "$DOTS/config.json")" = '{"mine": "before"}' ] && [ ! -e "$DOTS/theme.css" ] || fail "the preview of an older version stayed"
+cmp -s "$T/own.json" "$T/own-before.json" || fail "the old note changed the config of \$WORKSPACE_CONFIG"
+
+# The theme of a layout goes back when its config cannot be written.
+mkdir "$T/locked"
+printf '%s' '{}' > "$T/locked/config.json"
+chmod 555 "$T/locked"
+printf '%s' '/* mine */' > "$DOTS/theme.css"
+WORKSPACE_CONFIG="$T/locked/config.json" gjs -m "$HERE/setup.js" --non-interactive --preset garden > "$T/log" 2>&1 || true
+[ "$(cat "$T/locked/config.json")" = '{}' ] || fail "the test could write the config after all"
+[ "$(cat "$DOTS/theme.css")" = '/* mine */' ] || fail "the theme of a layout stayed without its config"
+chmod 755 "$T/locked"
+
 # Without the file behind the link, the answers go on top of what the desktop runs on.
 rm -f "$DOTS/config.json"
 start --non-interactive --accent '#9141ac'
@@ -152,7 +171,8 @@ start --non-interactive --accent '#9141ac'
 
 # A loop stays as it is.
 ln -sfn "$CFG" "$CFG"
-gjs -m "$HERE/setup.js" --non-interactive --accent '#9141ac' > "$T/log" 2>&1 || true
+gjs -m "$HERE/setup.js" --non-interactive --accent '#9141ac' --preset garden > "$T/log" 2>&1 || true
 [ -L "$CFG" ] || fail "a link that leads nowhere was replaced"
+[ "$(cat "$DOTS/theme.css")" = '/* mine */' ] || fail "the theme changed, and the config could not"
 
 echo "undo: all checks passed"

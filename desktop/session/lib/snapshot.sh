@@ -45,12 +45,14 @@ snap_dest() {
         name="${rest%%/*}"
         rest="${rest#"$name"}"
         rest="${rest#/}"
+        if [ ! -d "$cur" ] || [ ! -x "$cur" ]; then
+            # A folder that is missing can still be made, but . and .. need one.
+            case "$name" in .|..) return 1 ;; esac
+            [ ! -e "$cur" ] || return 1
+        fi
         case "$name" in
-            '') ;;
-            .|..)
-                [ -d "$cur" ] && [ -x "$cur" ] || return 1
-                [ "$name" = . ] || cur="$(dirname "$cur")"
-                ;;
+            ''|.) ;;
+            ..) cur="$(dirname "$cur")" ;;
             *)
                 if [ -L "${cur%/}/$name" ]; then
                     n=$((n + 1))
@@ -193,6 +195,10 @@ snapshot_restore() {
     while IFS= read -r f; do
         if [ -f "$dir/$f" ]; then
             dest="$(snap_dest "$f")" || { echo "the links at $(snap_target "$f") lead nowhere; not restored" >&2; continue; }
+            # Behind a link is a file of the user's own, which may be the only copy.
+            if [ "$dest" != "$(snap_target "$f")" ] && [ -e "$dest" ]; then
+                [ -n "$kept" ] && cmp -s "$dest" "$kept/$f" || { echo "$dest could not be saved first; not restored" >&2; continue; }
+            fi
             mkdir -p "$(dirname "$dest")" 2>/dev/null || true
             # mktemp takes a free name, and closes the file to others until it has the mode
             # of the one it replaces.

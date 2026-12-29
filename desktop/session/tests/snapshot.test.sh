@@ -16,12 +16,17 @@ mkdir -p "$HOME" "$LIVE" "$DOTS"
 
 fail() { echo "snapshot: $1" >&2; exit 1; }
 restore() { bash "$HERE/workspace-restore.sh" "$1" > "$T/log" 2>&1; }
+# take: makes a restore point and prints its name.
+take() {
+    ls "$XDG_STATE_HOME/workspace/snapshots" 2>/dev/null | sort > "$T/points"
+    bash "$HERE/workspace-restore.sh" --snapshot > /dev/null
+    ls "$XDG_STATE_HOME/workspace/snapshots" | sort | comm -13 "$T/points" -
+}
 
 printf 'config 1' > "$DOTS/config.json"
 ln -s ../../dotfiles/config.json "$LIVE/config.json"
 ln -s ../../dotfiles/theme.css "$LIVE/theme.css"
-bash "$HERE/workspace-restore.sh" --snapshot > /dev/null
-point="$(ls "$XDG_STATE_HOME/workspace/snapshots")"
+point="$(take)"
 
 printf 'config 2' > "$DOTS/config.json"
 chmod 600 "$DOTS/config.json"
@@ -57,6 +62,17 @@ if [ "$(id -u)" != 0 ]; then
     ln -sfn ../../dotfiles/closed/../new "$LIVE/config.json"
     restore "$point" || true
     [ ! -e "$DOTS/new" ] || fail "a way through a closed folder was followed"
+    # What is in there is not absent, so a restore does not take it away later.
+    printf '{}' > "$LIVE/displays.json"
+    chmod 700 "$DOTS/closed"
+    printf 'config 5' > "$DOTS/closed/config.json"
+    chmod 600 "$DOTS/closed"
+    ln -sfn ../../dotfiles/closed/config.json "$LIVE/config.json"
+    shut="$(take)"
+    chmod 700 "$DOTS/closed"
+    restore "$shut" || fail "the restore failed: $(cat "$T/log")"
+    [ "$(cat "$DOTS/closed/config.json")" = 'config 5' ] || fail "a file in a closed folder counted as absent"
+    rm -f "$LIVE/displays.json"
 fi
 ln -sfn ../../dotfiles/deep/er/config.json "$LIVE/config.json"
 restore "$point" || fail "the restore failed: $(cat "$T/log")"
@@ -69,8 +85,7 @@ rm -f "$DOTS/deep/er/config.json.restore-tmp"
 # What is behind a loop may be a file, so a point taken then does not call it absent.
 printf 'theme 2' > "$DOTS/theme.css"
 ln -sfn theme.css "$LIVE/theme.css"
-bash "$HERE/workspace-restore.sh" --snapshot > /dev/null
-looped="$(ls "$XDG_STATE_HOME/workspace/snapshots" | grep manual | grep -vx "$point")"
+looped="$(take)"
 ln -sfn ../../dotfiles/theme.css "$LIVE/theme.css"
 [ -n "$looped" ] && restore "$looped" || fail "the restore failed: $(cat "$T/log")"
 [ "$(cat "$LIVE/theme.css")" = 'theme 2' ] || fail "a file was removed that the point did not know"
@@ -88,5 +103,6 @@ printf '#!/bin/sh\ncase "$*" in *pre-restore*) exit 1 ;; esac\nexec %s "$@"\n' "
 chmod 755 "$T/bin/mkdir"
 PATH="$T/bin:$PATH" restore "$point" || true
 [ "$(cat "$LIVE/theme.css")" = 'theme 3' ] || fail "a file was removed without a copy"
+[ "$(cat "$LIVE/config.json")" = 'config 4' ] || fail "a linked file was replaced without a copy"
 
 echo "snapshot: all checks passed"

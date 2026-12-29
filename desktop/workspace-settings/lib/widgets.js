@@ -620,20 +620,22 @@ function parseConfigFile(p) {
 let lastWrite = null;
 
 /**
- * Call before a trial. `written` is for right after the trial's own writes, `takeBack`
- * takes a config.json that only they made away again. The file stays when there was one
- * before (`had`), or when something else wrote to it since.
+ * Call before a trial. `written` is for right after the trial's own writes. `made` tells
+ * whether config.json is there only because of them: there was none before (`had`), and
+ * nothing else wrote to it since. `takeBack` takes such a file away again.
  */
 export function noteConfig() {
     const dest = settingsTarget(CONFIG_TARGET);
     const had = dest === null || fileIdentity(dest) !== null;
-    let made = null;
+    let own = null;
+    const made = () => own !== null && fileIdentity(dest) === own;
     lastWrite = null; // what Settings wrote before the trial is not the trial's
     return {
         had,
-        written: () => { made = had ? null : lastWrite; },
+        made,
+        written: () => { own = had ? null : lastWrite; },
         takeBack: () => {
-            if (made !== null && fileIdentity(dest) === made) GLib.unlink(dest);
+            if (made()) GLib.unlink(dest);
         },
     };
 }

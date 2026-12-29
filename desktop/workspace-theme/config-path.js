@@ -48,8 +48,9 @@ const partsOf = (p) => p.replace(/\/+$/, '/.').split('/').filter(Boolean);
 // repointed with an event in its parent directory only, so the caller
 // watches those too. Bounded like the kernel, at most 40 links, so a loop
 // cannot hang. `ends` is false when the kernel would not get to `real`: a loop,
-// more links than that, one that cannot be read, or a `..` or `.` in something that is
-// no folder or that this user may not go through.
+// more links than that, one that cannot be read, or something on the way that is no folder
+// or that this user may not go through. A folder that is missing can still be made, but
+// `..` and `.` need one.
 function resolvePath(path) {
     const links = [];
     let parts = partsOf(GLib.path_is_absolute(path) ? path : GLib.build_filenamev([GLib.get_current_dir(), path]));
@@ -57,8 +58,10 @@ function resolvePath(path) {
     let ends = true;
     while (parts.length) {
         const name = parts.shift();
-        if (name === '..' || name === '.') {
-            if (!GLib.file_test(cur, GLib.FileTest.IS_DIR) || !GLib.file_test(cur, GLib.FileTest.IS_EXECUTABLE)) ends = false;
+        const dots = name === '..' || name === '.';
+        if (!(GLib.file_test(cur, GLib.FileTest.IS_DIR) && GLib.file_test(cur, GLib.FileTest.IS_EXECUTABLE))
+            && (dots || GLib.file_test(cur, GLib.FileTest.EXISTS))) ends = false;
+        if (dots) {
             if (name === '..') cur = GLib.path_get_dirname(cur);
             continue;
         }

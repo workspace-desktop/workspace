@@ -87,6 +87,32 @@ for (const t of THEMES) {
     if (!complaint.includes('points elsewhere') || !there('theme.css') || !GLib.file_test(`${root}/mine.css`, GLib.FileTest.EXISTS))
         throw new Error(`Going back took a file of somebody else: ${complaint}`);
     for (const name of ['config.json', 'theme.css']) GLib.unlink(`${folder}/${name}`);
+    // The folder can not be written when the answer comes. Then the trial stays whole, and says so.
+    trial(0, () => GLib.chmod(folder, 0o555));
+    GLib.chmod(folder, 0o755);
+    if (!complaint.includes('Could not revert') || !there('config.json') || !there('theme.css'))
+        throw new Error(`Going back failed without a word: ${complaint}`);
+    for (const name of ['config.json', 'theme.css']) GLib.unlink(`${folder}/${name}`);
+    // The link moves while the profile is applied, after the restore point was taken.
+    GLib.file_set_contents(`${root}/a.json`, '{"bars":[]}');
+    GLib.file_set_contents(`${root}/b.json`, '{"bars":[{"id":"theirs"}]}');
+    const point = (to) => {
+        GLib.unlink(`${folder}/config.json`);
+        Gio.File.new_for_path(`${folder}/config.json`).make_symbolic_link(to, null);
+    };
+    point(`${root}/a.json`);
+    if (trialApply({ oops: (m) => { complaint = m; } }, {
+        reason: 'pre-profile', what: 'the profile', apply: () => {
+            const done = replaceConfig(() => ({ version: 1, bars: [] }));
+            point(`${root}/b.json`);
+            return done ? null : 'failed';
+        },
+    })) throw new Error('The trial did not start');
+    complaint = '';
+    Gtk.Window.list_toplevels().find((w) => w.has_css_class('workspace-trial'))._buttons[0].emit('clicked');
+    if (!complaint.includes('points elsewhere') || !new TextDecoder().decode(GLib.file_get_contents(`${root}/b.json`)[1]).includes('theirs'))
+        throw new Error(`A link that moved early was not noticed: ${complaint}`);
+    GLib.unlink(`${folder}/config.json`);
     // A profile is all the files. What another program writes meanwhile stays, and without it the config goes.
     for (const late of [true, false]) {
         const said = trialApply({ oops: (m) => { complaint = m; } }, {
