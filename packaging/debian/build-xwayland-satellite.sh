@@ -61,7 +61,9 @@ mkdir -p "$DOC"
     cargo tree --offline --locked --features systemd --edges normal,no-proc-macro --prefix none --format '{p}' \
         | sed -nE 's/^([^ ]+) v([^ ]+)$/\1-\2/p' | sort -u | while read -r crate; do
             printf '\n\n======== %s\n' "$crate"
-            find "vendor/$crate" -maxdepth 1 -type f -iregex '.*/\(licen[sc]e\|copying\|copyright\|notice\).*' | sort | while read -r file; do
+            # A crate that took parts from others has their texts in a folder or beside those files.
+            find "vendor/$crate" -type f -not -name '*.rs' -not -path '*/tests/*' \
+                \( -ipath '*/licenses/*' -o -iregex '.*/\(licen[sc]e\|copying\|copyright\|notice\)[^/]*' \) | sort | while read -r file; do
                 printf '\n'; cat "$file"
             done
         done
