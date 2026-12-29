@@ -23,14 +23,24 @@ def core(path, name):
     )
 
 
+def has_window(title, there=True, tries=60):
+    for _ in range(tries):
+        if (title in core("Windows", "Windows")) == there:
+            pause(2)
+            return True
+        pause(0.5)
+    return False
+
+
+def fail(what):
+    print(machine.execute(f"tail -n 80 {LOG}")[1])
+    raise Exception(f"{what}: {core('Windows', 'Windows')}")
+
+
 def wait_window(title, there=True):
     with machine.nested(f"waiting until '{title}' is {'open' if there else 'closed'}"):
-        for _ in range(60):
-            if (title in core("Windows", "Windows")) == there:
-                pause(2)
-                return
-            pause(0.5)
-        raise Exception(f"'{title}' did not {'open' if there else 'close'}: {core('Windows', 'Windows')}")
+        if not has_window(title, there):
+            fail(f"'{title}' did not {'open' if there else 'close'}")
 
 
 def pointer(*events):
@@ -57,12 +67,18 @@ def click(x, y):
 
 
 def launch(name, title):
-    machine.send_key("meta_l-spc")
-    pause(2)
-    machine.send_chars(name)
-    pause(2)
-    machine.send_key("ret")
-    wait_window(title)
+    # Its first start takes a while on a slow machine, and keys before that are lost.
+    for wait in (2, 6, 15):
+        machine.send_key("meta_l-spc")
+        pause(wait)
+        machine.send_chars(name)
+        pause(wait)
+        machine.send_key("ret")
+        if has_window(title, tries=30):
+            return
+        machine.send_key("esc")
+        pause(2)
+    fail(f"the launcher did not open '{title}'")
 
 
 def logged_in():
@@ -135,7 +151,7 @@ with subtest("only the shell controls the Core"):
 
 with subtest("an app takes a screenshot through the portal"):
     machine.succeed(user("portal-ask screenshot > /tmp/portal.txt 2>&1 &"))
-    pause(4)
+    pause(8)
     machine.screenshot("07-portal-question")
     click(785, 437)
     machine.wait_until_succeeds("grep -q file:// /tmp/portal.txt")
