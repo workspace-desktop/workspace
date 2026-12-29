@@ -1,6 +1,6 @@
 # Feature status
 
-Checked against the source on 2026-12-22. This is a feature inventory, not a claim
+Checked against the source on 2026-12-29. This is a feature inventory, not a claim
 that every feature has passed a fresh hardware or distribution test.
 
 | Area | Implemented | Limits |
@@ -17,6 +17,7 @@ that every feature has passed a fresh hardware or distribution test.
 | Capture and prompts | Screenshots, screen recording, portal integration, private prompt control | Host portal tools and services must be installed |
 | X11 applications | Optional xwayland-satellite service | Requires xwayland-satellite and Xwayland; see the dated compatibility sweep |
 | DNS | Optional resolver and polkit-gated helper | Requires explicit activation in Settings; system DNS changes need root |
+| Hardware check | Tests drawing, screens, recording, sound, network, input, X11 apps and sleep support, then shows the whole report | It sends the report only when you press Send. It cannot test what needs a person, so it asks |
 | Input devices | Mouse, touchpad with custom gestures, keyboard shortcuts, game controllers | There is no touchscreen input. The controller map was made for the 2026 Steam Controller |
 | Session recovery | Component supervision, compositor relaunch, configuration snapshots | Does not guarantee preservation of application windows or unsaved work |
 | Screen locking | Super+L, Lock action, automatic lock, idle blanking and logind sleep requests | Requires a compatible PAM policy. Test suspend and monitor power management on your hardware. |

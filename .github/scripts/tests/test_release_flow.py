@@ -162,7 +162,10 @@ class WorkflowCommandTests(unittest.TestCase):
                           "with open(os.environ['CALLS'], 'a') as f: "
                           "f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
                           "if sys.argv[1] == 'api':\n"
-                          "    key = 'MAIN_STATUS' if '/compare/' in sys.argv[2] else 'REMOTE_TAG'\n"
+                          "    if '/contents/' in sys.argv[2]:\n"
+                          "        key = 'NOW' if sys.argv[2].endswith('=develop') else 'BUILT'\n"
+                          "    else:\n"
+                          "        key = 'MAIN_STATUS' if '/compare/' in sys.argv[2] else 'REMOTE_TAG'\n"
                           "    print(os.environ[key])\n"
                           "if sys.argv[1:3] == ['release', 'create'] and os.environ.get('EXISTING_RELEASE'):\n"
                           "    sys.exit(1)\n")
@@ -175,7 +178,7 @@ class WorkflowCommandTests(unittest.TestCase):
                     env = {'PATH': f'{root}/bin:{os.defpath}', 'CALLS': str(calls),
                            'GH_REPO': 'example/repo', 'CHANNEL': channel,
                            'TAG': tag,
-                           'VERSION': 'test', 'SHA': 'a' * 40,
+                           'VERSION': 'test', 'SHA': 'a' * 40, 'BUILT': 'd' * 40, 'NOW': 'd' * 40,
                            'TAG_OID': 'b' * 40, 'REMOTE_TAG': 'b' * 40, 'MAIN_STATUS': 'identical'}
                     result = subprocess.run(['bash', '-c', self.publish_script], cwd=root,
                                             env=env, capture_output=True, text=True, check=False)
@@ -183,9 +186,20 @@ class WorkflowCommandTests(unittest.TestCase):
                     commands = [json.loads(line) for line in calls.read_text().splitlines()]
                     create = next(command for command in commands if command[:2] == ['release', 'create'])
                     self.assertEqual('--verify-tag' in create, channel == 'stable')
+                    self.assertEqual('--target' in create, channel != 'stable')
                     self.assertEqual('--prerelease' in create, tag != 'v1.2.3')
                     self.assertEqual('--latest=false' in create, tag != 'v1.2.3')
                     self.assertEqual(create[-2:], ['dist/archive.tar.zst', 'dist/archive.tar.zst.sha256'])
+                    if channel == 'nightly':
+                        for built in ['e' * 40, '']:
+                            with self.subTest(built=built):
+                                calls.write_text('')
+                                result = subprocess.run(['bash', '-c', self.publish_script], cwd=root,
+                                                        env=env | {'BUILT': built}, capture_output=True,
+                                                        text=True, check=False)
+                                self.assertNotEqual(result.returncode, 0)
+                                self.assertFalse(any(json.loads(line)[0] == 'release'
+                                                     for line in calls.read_text().splitlines()))
                     if channel == 'stable':
                         calls.write_text('')
                         env['REMOTE_TAG'] = 'c' * 40
