@@ -13,6 +13,9 @@ The bar loader lives in [`workspace-bar/config.js`](workspace-bar/config.js).
 4. in-tree [`config/config.default.json`](config/config.default.json): the Workspace preset's bars, dock and workspace strip. The first login of a new user copies it to #2, with the Workspace theme as `theme.css`, unless #1 or #3 is set. The compositor reads only #1 to #3.
 5. built-in fallback baked into the bar: if nothing loads, today's single top bar. This recovers the bar configuration; it cannot guarantee session startup.
 
+`config.json` and `theme.css` can be links, as stow and chezmoi make them. Workspace writes the
+file at the end of the links and keeps the links. It writes nothing when they lead nowhere.
+
 ## Reliability rules
 
 - Unknown top-level keys and unknown Bar fields are **ignored**, never fatal, so new
@@ -1156,7 +1159,8 @@ not a one-way door.
 Applying a pre-made workspace, a theme, or the River look that Rio mode offers goes the
 same way: a restore point is saved first, the change is applied, and a small window asks
 whether to keep it. Only Keep keeps it. Go back, Escape, closing that window or Settings,
-or 30 seconds without an answer puts the restore point back.
+or 30 seconds without an answer puts the restore point back. A `config.json` that only the
+trial made goes away again.
 
 ## Workspaces (`workspaces.json`)
 
@@ -1836,7 +1840,9 @@ the next profile without a transparency of its own puts that value back. A
 transparency set on the Appearance page clears the record. A theme that brings an
 accent (Meadow, Olive and Silver) sets `accent` the same way and keeps the record
 in `shell.accentFromTheme`: `value` is the color it set, and `previous` the one you
-had. THEMING.md explains how a theme picks the tint behind the transparency.
+had. A profile you saved with one of these themes before they set `accent` has no
+accent of the theme in it, so your own accent stays when you apply it. THEMING.md
+explains how a theme picks the tint behind the transparency.
 
 ### Styles for other apps
 

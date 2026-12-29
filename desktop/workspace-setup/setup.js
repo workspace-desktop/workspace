@@ -36,6 +36,7 @@ import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
 import { holdClicks } from '../workspace-theme/clicks.js';
 import { changeLook, switchStyle } from '../workspace-theme/style-switch.js';
+import { resolveConfigPath, settingsTarget, userConfigPath, writeNext } from '../workspace-theme/config-path.js';
 import { installUserTheme } from '../workspace-theme/theme.js';
 import { labOn } from '../workspace-settings/lib/labs.js';
 import { segmentedControl } from '../workspace-settings/lib/widgets.js';
@@ -60,7 +61,7 @@ const NON_INTERACTIVE = argv.includes('--non-interactive');
 const stateDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace']);
 const MARKER = GLib.build_filenamev([stateDir, 'first-run-done']);
 const UNDO = GLib.build_filenamev([stateDir, 'setup-undo.json']);
-const configPath = GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace', 'config.json']);
+let configPath = userConfigPath();
 const themePath = GLib.getenv('WORKSPACE_THEME') || GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace', 'theme.css']);
 
 /**
@@ -99,13 +100,19 @@ function readJson(path) {
  * GLib.file_set_contents writes in place, so a full disk or a crash mid-write leaves a
  * truncated config.json, and the next read treats truncation as "no config" and starts
  * over. Write a sibling temp file and rename: rename is atomic on the same filesystem,
- * so a reader sees either the old file or the new one.
+ * so a reader sees either the old file or the new one. A link is written through, and
+ * one that leads nowhere is left alone.
  */
 function writeAtomic(path, contents, expect) {
-    const tmp = `${path}.tmp-${new Date().getTime()}`;
+    const dest = settingsTarget(path);
+    if (dest === null) {
+        printerr(`workspace-setup: the links at ${path} lead nowhere; not writing`);
+        return false;
+    }
+    const tmp = `${dest}.tmp-${new Date().getTime()}`;
     try {
-        GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
-        if (!GLib.file_set_contents(tmp, contents)) return false;
+        GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
+        writeNext(tmp, dest, contents);
         // Re-checked HERE, immediately before the rename, rather than only before
         // composing. It shrinks the window in which another writer's edit can be lost
         // from "everything this wizard did" down to these two calls. It does not close
@@ -114,7 +121,7 @@ function writeAtomic(path, contents, expect) {
             GLib.unlink(tmp);
             return false;
         }
-        if (GLib.rename(tmp, path) !== 0) {
+        if (GLib.rename(tmp, dest) !== 0) {
             GLib.unlink(tmp);
             return false;
         }
@@ -216,6 +223,12 @@ let lastWritten = null;
 let themeBefore = null;
 let themeWritten = null;
 let themeLocked = false;   // it exists and cannot be read, so it is not ours to replace
+
+/** Where both files were behind their links. A link that points elsewhere now leads to a file that is not ours. */
+let configAt = null;
+let themeAt = null;
+const sameConfig = (bytes) => settingsTarget(configPath) === configAt && sameBytes(readBytes(configPath), bytes);
+const sameTheme = (bytes) => settingsTarget(themePath) === themeAt && sameBytes(readBytes(themePath), bytes);
 let corruptKept = false;   // a copy of a config that did not parse is on disk
 
 const to64 = (bytes) => (bytes === null ? null : GLib.base64_encode(bytes));
@@ -232,8 +245,8 @@ function keepUndo(next = {}) {
     } catch (e) { /* the write below says so */ }
     return writeAtomic(UNDO, JSON.stringify({
         pid: new Gio.Credentials().get_unix_pid(),
-        config: { existed: baselineExisted, before: to64(baselineBytes), ours: [to64(lastWritten), to64(next.config ?? null)] },
-        theme: { before: to64(themeBefore), ours: [to64(themeWritten), to64(next.theme ?? null)] },
+        config: { at: configAt, existed: baselineExisted, before: to64(baselineBytes), ours: [to64(lastWritten), to64(next.config ?? null)] },
+        theme: { at: themeAt, before: to64(themeBefore), ours: [to64(themeWritten), to64(next.theme ?? null)] },
         style: styleBefore && { ...styleBefore, ours: styleWritten },
     }));
 }
@@ -248,7 +261,7 @@ function dropUndo() {
  */
 async function undoLeftover() {
     const undo = readJson(UNDO);
-    if (!undo?.config || !undo.theme) {
+    if (!(undo?.config instanceof Object) || !undo.theme) {
         // A note that cannot be read helps nobody, and the session starts the setup as long as there is one.
         dropUndo();
         return true;
@@ -267,6 +280,12 @@ async function undoLeftover() {
         const all = (Array.isArray(list) ? list : []).map(from64).filter((b) => b !== null);
         return all.find((b) => sameBytes(b, now)) ?? all[0] ?? null;
     };
+    // A note of an older version does not say where the files were. That version always
+    // wrote the user's own config.json, also with $WORKSPACE_CONFIG.
+    const old = !('at' in undo.config);
+    if (old) configPath = GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace', 'config.json']);
+    configAt = old ? settingsTarget(configPath) : undo.config.at;
+    themeAt = old ? settingsTarget(themePath) : undo.theme.at;
     baselineExisted = undo.config.existed === true;
     baselineBytes = from64(undo.config.before);
     lastWritten = mine(undo.config.ours, configPath, baselineBytes);
@@ -278,6 +297,7 @@ async function undoLeftover() {
     }
     printerr('workspace-setup: the last run ended before it was finished; putting the settings back');
     const files = restore();
+    configPath = userConfigPath();
     if (!await restoreStyle() || !files) return false;
     dropUndo();
     baselineBytes = lastWritten = themeBefore = themeWritten = styleBefore = styleWritten = null;
@@ -286,6 +306,7 @@ async function undoLeftover() {
 }
 
 function takeTheme() {
+    themeAt = settingsTarget(themePath);
     themeBefore = readBytes(themePath);
     themeWritten = null;
     themeLocked = themeBefore === null && GLib.file_test(themePath, GLib.FileTest.EXISTS);
@@ -309,9 +330,16 @@ function isDefaultConfig() {
 const touched = { theme: false, accent: false, wallpaper: false, onlyPrimary: false,
                   magicCursor: false, agentWorkspaces: false, gamepad: false, runners: false };
 
+/** What the shell runs on without a config.json of the user, as Settings starts from it too. */
+function configInUse() {
+    const path = resolveConfigPath();
+    return path === null ? null : readJson(path) ?? null;
+}
+
 function takeBaseline() {
     if (baselineTaken) return;
     baselineTaken = true;
+    configAt = settingsTarget(configPath);
     baselineExisted = GLib.file_test(configPath, GLib.FileTest.EXISTS);
     baselineBytes = readBytes(configPath);
     takeTheme();
@@ -335,7 +363,7 @@ function takeBaseline() {
         printerr(`workspace-setup: ${configPath} did not parse; it is kept alongside the config `
                  + 'if this wizard writes anything');
     }
-    baseline = cfg === undefined ? null : cfg;
+    baseline = cfg === undefined ? null : cfg ?? configInUse();
 
     // Seed the answers from what is already configured, so the wizard opens showing the
     // truth about this machine. Seeding alone never writes anything: only a question
@@ -368,7 +396,7 @@ const chosenPreset = () => (choice.preset ? presets.find((p) => p.id === choice.
 function applyTheme() {
     const css = chosenPreset()?.data.theme_css;
     if (typeof css !== 'string' && themeWritten === null) return true;
-    if (!sameBytes(readBytes(themePath), themeWritten ?? themeBefore)) {
+    if (!sameTheme(themeWritten ?? themeBefore)) {
         printerr('workspace-setup: theme.css changed while the wizard was open; building on that version');
         takeTheme();
     }
@@ -384,7 +412,7 @@ function writeTheme(want) {
     const now = readBytes(themePath);
     if (!sameBytes(now, want)) {
         if (want === null) {
-            if (GLib.unlink(themePath) !== 0) return false;
+            if (GLib.unlink(themeAt) !== 0) return false;
         } else if (!writeAtomic(themePath, want, now)) return false;
     }
     themeWritten = want;
@@ -403,6 +431,7 @@ function writeTheme(want) {
  * Skip, which now puts back what they wrote rather than what was there before them.
  */
 function rebaseline() {
+    configAt = settingsTarget(configPath);
     baselineBytes = readBytes(configPath);
     baselineExisted = GLib.file_test(configPath, GLib.FileTest.EXISTS);
     // Checked here as well as in takeBaseline: a config can become unreadable WHILE the
@@ -413,7 +442,7 @@ function rebaseline() {
     const cfg = readJson(configPath);
     baselineCorrupt = cfg === undefined;
     corruptKept = false;
-    baseline = cfg === undefined ? null : cfg;
+    baseline = cfg === undefined ? null : cfg ?? configInUse();
     lastWritten = null;   // nothing of OURS is on disk any more
 }
 
@@ -470,7 +499,7 @@ function apply() {
     // wizard that then declines to write anything for the rest of its life fails
     // silently at the one job it has.
     const expected = lastWritten === null ? baselineBytes : lastWritten;
-    if (!sameBytes(readBytes(configPath), expected)) {
+    if (!sameConfig(expected)) {
         printerr('workspace-setup: config.json changed while the wizard was open; building on that version');
         rebaseline();
         if (baselineUnreadable) {
@@ -492,10 +521,16 @@ function apply() {
         printerr('workspace-setup: refusing to replace a config that could not be backed up');
         return false;
     }
+    if (configAt === null) {
+        printerr(`workspace-setup: the links at ${configPath} lead nowhere; not writing`);
+        return false;
+    }
+    const themeWas = readBytes(themePath);
     if (!applyTheme()) return false;
     const bytes = new TextEncoder().encode(`${JSON.stringify(cfg, null, 2)}\n`);
-    if (!keepUndo({ config: bytes })) return false;
-    if (!writeAtomic(configPath, bytes, lastWritten === null ? baselineBytes : lastWritten)) {
+    if (!keepUndo({ config: bytes }) || !writeAtomic(configPath, bytes, lastWritten === null ? baselineBytes : lastWritten)) {
+        // A theme without its layout is half of an answer.
+        if (sameTheme(themeWritten) && !sameBytes(themeWas, themeWritten)) writeTheme(themeWas);
         return false;
     }
     lastWritten = bytes;
@@ -631,12 +666,12 @@ function restore() {
     // would leave the timer armed to write the very choices being discarded.
     cancelPreview();
     if (DRY_RUN) return true;
-    if (lastWritten !== null && !sameBytes(readBytes(configPath), lastWritten)) {
+    if (lastWritten !== null && !sameConfig(lastWritten)) {
         printerr('workspace-setup: config.json changed since the preview; leaving it as it is');
         return true;
     }
     // After that check: the layout and its theme go back together or not at all.
-    if (themeWritten !== null && sameBytes(readBytes(themePath), themeWritten) && !writeTheme(themeBefore)) return false;
+    if (themeWritten !== null && sameTheme(themeWritten) && !writeTheme(themeBefore)) return false;
     if (lastWritten === null) return true;   // nothing of ours is on disk
     if (!baselineExisted) {
         // There was no config before the wizard ran, so "before" means no file. Keyed
@@ -647,8 +682,8 @@ function restore() {
         // a POSIX filesystem, so this narrows the window in which somebody else's new
         // config could be removed instead of ours; it does not close it. See the note
         // on writeAtomic: every writer of this file shares that limitation.
-        if (!sameBytes(readBytes(configPath), lastWritten)) return true;
-        return GLib.unlink(configPath) === 0;
+        if (!sameConfig(lastWritten)) return true;
+        return GLib.unlink(configAt) === 0;
     }
     if (baselineBytes === null) return true;   // nothing to put back; leave it alone
     // Byte for byte, which also puts back a config that never parsed. When it fails

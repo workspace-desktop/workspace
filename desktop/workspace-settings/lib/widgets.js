@@ -12,9 +12,8 @@ import Gsk from 'gi://Gsk?version=4.0';
 import Gio from 'gi://Gio';
 
 import { iconFileUsable } from './icon-file.js';
-import { resolveLink } from './snapshots.js';
 import { mergeShell } from '../../workspace-theme/translucency.js';
-import { configCandidates, userConfigPath } from '../../workspace-theme/config-path.js';
+import { configCandidates, fileIdentity, settingsTarget, userConfigPath, writeSettings } from '../../workspace-theme/config-path.js';
 export { watchBlurActive } from '../../workspace-theme/theme.js';
 
 export const isPlainObject = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
@@ -616,19 +615,30 @@ function parseConfigFile(p) {
     }
 }
 
-// Which file is there at `path` and in what state: inode, mtime and size,
-// or null when it is absent. A rename over it (every atomic save) changes
-// the inode even within one mtime tick.
-const fileIdentity = (path) => {
-    try {
-        const info = Gio.File.new_for_path(path).query_info(
-            'unix::inode,time::modified,time::modified-usec,standard::size', Gio.FileQueryInfoFlags.NONE, null);
-        return [info.get_attribute_uint64('unix::inode'), info.get_attribute_uint64('time::modified'),
-            info.get_attribute_uint32('time::modified-usec'), info.get_size()].join(':');
-    } catch (e) {
-        return null; // absent file
-    }
-};
+// The config.json that mutateConfig made and wrote last, as fileIdentity tells it. Null
+// when there was one before, or when something else wrote to it in between.
+let lastWrite = null;
+
+/**
+ * Call before a trial. `written` is for right after the trial's own writes. `made` tells
+ * whether config.json is there only because of them: there was none before (`had`), and
+ * nothing else wrote to it since. `takeBack` takes such a file away again.
+ */
+export function noteConfig() {
+    const dest = settingsTarget(CONFIG_TARGET);
+    const had = dest === null || fileIdentity(dest) !== null;
+    let own = null;
+    const made = () => own !== null && fileIdentity(dest) === own;
+    lastWrite = null; // what Settings wrote before the trial is not the trial's
+    return {
+        had,
+        made,
+        written: () => { own = had ? null : lastWrite; },
+        takeBack: () => {
+            if (made()) GLib.unlink(dest);
+        },
+    };
+}
 
 // REPLACE the whole config document (profile apply): unlike writeConfigPatch,
 // keys absent from the new document are gone afterwards — a profile IS the
@@ -670,7 +680,14 @@ export function mutateConfig(mutate, { replaceWith = null } = {}) {
         // seeded from. Both are pinned by identity: an edit to either between
         // this read and the write below would be lost, and with a fallback
         // the new target would hide it for good.
-        const targetBefore = fileIdentity(CONFIG_TARGET);
+        // The target is the end of the links: a link to a missing file has no
+        // config either.
+        const dest = settingsTarget(CONFIG_TARGET);
+        if (dest === null) {
+            log(`workspace-settings: the links at ${CONFIG_TARGET} lead nowhere. Not writing.`);
+            return false;
+        }
+        const targetBefore = fileIdentity(dest);
         const source = targetBefore === null ? fallbackSource() : CONFIG_TARGET;
         const sourceBefore = source && source !== CONFIG_TARGET ? fileIdentity(source) : null;
         const existing = targetBefore !== null
@@ -679,16 +696,14 @@ export function mutateConfig(mutate, { replaceWith = null } = {}) {
         if (existing === 'corrupt') return false;
         if (mutate(existing) === false) return false;
         const sourceNow = source && source !== CONFIG_TARGET ? fileIdentity(source) : null;
-        if (fileIdentity(CONFIG_TARGET) !== targetBefore || sourceNow !== sourceBefore
+        if (settingsTarget(CONFIG_TARGET) !== dest || fileIdentity(dest) !== targetBefore || sourceNow !== sourceBefore
             || (targetBefore === null && fallbackSource() !== source)) {
             log('workspace-settings: config.json changed under us. Not overwriting, retrying.');
             return false;
         }
         const doc = replaceWith ? replaceWith() : existing;
-        // Written through a symlinked dotfile, as theme.css is, not over the link.
-        const dest = resolveLink(CONFIG_TARGET);
-        GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
-        GLib.file_set_contents(dest, `${JSON.stringify(doc, null, 2)}\n`);
+        writeSettings(dest, `${JSON.stringify(doc, null, 2)}\n`);
+        lastWrite = targetBefore === null || targetBefore === lastWrite ? fileIdentity(dest) : null;
         return true;
     } catch (e) {
         logError(e, 'workspace-settings: could not write config.json');

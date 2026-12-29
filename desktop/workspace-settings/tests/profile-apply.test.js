@@ -266,6 +266,9 @@ check('empty current, no wallpaper anywhere: none invented', arrangementToApply(
     check('and does not bring the accent of a theme it does not have',
         text(themeless(own, experience.shell).accent) === text(own.shell.accent)
         && !('accentFromTheme' in themeless(own, experience.shell)));
+    // Saved while the theme's color was in its CSS only (#71): nothing in it says that an accent is meant.
+    check('a profile saved before themes set the accent leaves the user\'s', text(arrangementToApply(experience, { bars: [] }, 'Old').shell.accent)
+        === text(own.shell.accent));
     const pickedSince = { ...clone(experience), shell: { ...experience.shell, accent: '#3a944a' } };
     check('an accent picked since stays', apply(pickedSince, 'garden').shell.accent === '#3a944a');
     const after = apply(experience, 'garden');

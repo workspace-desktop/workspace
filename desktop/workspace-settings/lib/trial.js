@@ -11,7 +11,8 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 
 import { questionWindow } from './dialog.js';
-import { applySnapshot, removeSnapshotDir, takeSnapshot } from './snapshots.js';
+import { SNAP_FILES, applySnapshot, removeSnapshotDir, snapEnds, takeSnapshot } from './snapshots.js';
+import { noteConfig } from './widgets.js';
 
 // The Core goes back after the same time when nobody confirms a display change
 // (REVERT_TIMEOUT_SECS in its displays.rs).
@@ -27,22 +28,28 @@ let activeTrial = null;
  * `apply` returns an error string or null, like applyProfile. Returns that error
  * (nothing else happens on failure), or null. On a fresh setup the restore point
  * records that none of the files existed, so a revert takes the created ones
- * away again.
+ * away again. With `files` the undo of config.json is up to `onRevert`. A config.json
+ * that the trial made goes when nothing else wrote to it, and the system's is in use again.
  */
 export function trialApply(ctx, { reason, what, apply, onRevert = null, files = null }) {
     if (activeTrial) return 'Choose Keep or Go back for the current change first.';
+    const ends = snapEnds();
+    if (ends.includes(null)) return 'A settings file is a link that leads nowhere, so nothing was changed.';
     const dir = takeSnapshot(reason, { allowEmpty: true });
     if (!dir) {
         // Applying without a way back is the one thing this must never do.
         return 'Could not save a restore point, so nothing was changed. Check ~/.local/state/workspace.';
     }
+    const config = noteConfig();
     const err = apply();
+    config.written();
     if (err) {
+        config.takeBack();
         // Nothing changed, so the point taken for it would only be clutter.
         removeSnapshotDir(dir);
         return err;
     }
-    showKeepDialog(ctx, { what, dir, onRevert, files });
+    showKeepDialog(ctx, { what, dir, onRevert, files, config, ends });
     return null;
 }
 
@@ -91,7 +98,7 @@ export function askToKeep(parent, { title, text, keep, back, late = back }) {
     return win;
 }
 
-function showKeepDialog(ctx, { what, dir, onRevert, files }) {
+function showKeepDialog(ctx, { what, dir, onRevert, files, config, ends }) {
     const parent = typeof ctx?.getWindow === 'function' ? ctx.getWindow() : null;
     const end = () => {
         if (activeTrial !== win) return false;
@@ -101,7 +108,13 @@ function showKeepDialog(ctx, { what, dir, onRevert, files }) {
     };
     const revert = () => {
         if (!end()) return;
-        const err = applySnapshot({ dir }, files);
+        const restored = (files ?? SNAP_FILES).filter((f) => f !== 'config.json' || config.had);
+        // The restore point lists a config.json that the trial made as absent, so it goes with the rest.
+        if (config.made()) restored.push('config.json');
+        // A link that somebody pointed elsewhere since the point was taken leads to a file of theirs.
+        const now = snapEnds();
+        const moved = SNAP_FILES.some((f, i) => now[i] !== ends[i] && (f === 'config.json' || restored.includes(f)));
+        const err = moved ? 'A settings file is a link that points elsewhere now, so no file was changed.' : applySnapshot({ dir }, restored);
         if (err && typeof ctx?.oops === 'function') ctx.oops(`Could not revert the change. ${err}`);
         // A failed restore leaves the files on the trial, so the rest of the trial
         // stays as well. Undoing only that would mix the trial's files with the old

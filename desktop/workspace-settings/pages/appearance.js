@@ -27,8 +27,8 @@ import { findConflicts } from '../../workspace-theme/app-styles-io.js';
 import { holdClicks } from '../../workspace-theme/clicks.js';
 import { pathTip } from '../../workspace-theme/tooltip.js';
 import { trialApply } from '../lib/trial.js';
+import { writeSettings } from '../../workspace-theme/config-path.js';
 import { modePick, modeTag, themedPair, withPick } from '../lib/mode-pick.js';
-import { resolveLink } from '../lib/snapshots.js';
 
 /**
  * The `wallpaper.folder` value after "Choose Folder" picks `path` for both themes.
@@ -596,17 +596,9 @@ export const setsAccent = (css) => /--workspace-accent\s*:/.test(css ?? '');
 
 export function applyTheme(t) {
     try {
-        // Written through a symlinked dotfile (stow, chezmoi) rather than replacing
-        // the link, as a restore point does.
-        const dest = resolveLink(THEME_TARGET);
-        GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
-        if (t.id === 'stock') {
-            // An empty theme file IS stock: keeps the watch + the user's place.
-            return GLib.file_set_contents(dest, '');
-        }
+        // An empty theme file IS stock: keeps the watch + the user's place.
         const src = themeSource(t);
-        if (src === null) return false;
-        return GLib.file_set_contents(dest, src);
+        return src !== null && writeSettings(THEME_TARGET, src);
     } catch (e) {
         logError(e, 'workspace-settings: could not write theme.css');
         return false;

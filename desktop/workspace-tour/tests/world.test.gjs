@@ -3,7 +3,7 @@
 //   dbus-run-session -- gjs -m desktop/workspace-tour/tests/world.test.gjs
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import { read, runIsolated, write } from '../../workspace-settings/tests/ai-fixture.js';
+import { link, read, runIsolated, write } from '../../workspace-settings/tests/ai-fixture.js';
 import { changedNotes, unnoted } from '../state.js';
 
 function check(value, why) { if (!value) throw Error(why); }
@@ -130,6 +130,20 @@ async function run() {
     check(await world.change('theme', meadow, { accentUndo: pending }) && await world.change('theme', garden)
         && accent() === '#abcdef', 'a new choice supersedes the earlier undo');
     await world.change('accent', null);
+
+    // A linked theme.css stays a link, with the mode of its file. Links that lead nowhere stay as well.
+    const dotfile = `${GLib.get_home_dir()}/dotfiles/theme.css`;
+    const isLink = (path) => GLib.file_test(path, GLib.FileTest.IS_SYMLINK);
+    write(dotfile, garden, 0o600);
+    link(theme, dotfile);
+    const mode = () => Gio.File.new_for_path(dotfile).query_info('unix::mode', 0, null).get_attribute_uint32('unix::mode') & 0o777;
+    check(await world.change('theme', meadow) && isLink(theme) && read(dotfile) === meadow && mode() === 0o600, 'the theme goes through the link');
+    check(await world.change('theme', garden) && read(dotfile) === garden, 'and back');
+    link(theme, theme);
+    failed = false;
+    try { await world.change('theme', meadow); } catch (e) { failed = true; }
+    check(failed && isLink(theme) && !accent(), 'a loop gets neither the theme nor its accent');
+    write(theme, garden);
 
     // "Show me" arranges the practice windows and nobody's own.
     let calls = [];
