@@ -928,16 +928,9 @@ impl WorkspaceCore {
                 let spawned = std::thread::Builder::new()
                     .name("binding-command".into())
                     .spawn(move || {
-                        crate::appsearch::spawn_app(
-                            &argv[0],
-                            &argv,
-                            None,
-                            &socket,
-                            &[],
-                            &mut |pid| {
-                                crate::appsearch::note_launched(&launched, pid);
-                            },
-                        );
+                        crate::appsearch::spawn_command(&argv, &socket, &mut |pid| {
+                            crate::appsearch::note_launched(&launched, pid);
+                        });
                     });
                 if let Err(e) = spawned {
                     tracing::warn!(error = %e, "binding: command not started");

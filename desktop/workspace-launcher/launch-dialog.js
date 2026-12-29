@@ -15,12 +15,14 @@ window.launch-error { background: #26262b; color: #f2f2f5; }
 .launch-error .launch-output textview, .launch-error .launch-output text { background: none; color: inherit; font-size: 0.94em; }
 `;
 
-// On Wayland the app that copied the question serves it to the next app.
-// Closing the last window would otherwise drop it before the user can paste.
-function keepQuestion(app, clipboard, question) {
+// On Wayland the app that copied a text serves it to the next app. Closing the
+// last window would otherwise drop it before the user can paste.
+function copyAndKeep(app, clipboard, text) {
+    const content = Gdk.ContentProvider.new_for_value(text);
+    if (!clipboard.set_content(content) || clipboard.get_content() !== content) return null;
     app.hold();
     let id = clipboard.connect('changed', () => {
-        if (clipboard.get_content() !== question) release();
+        if (clipboard.get_content() !== content) release();
     });
     function release() {
         if (!id) return;
@@ -28,7 +30,7 @@ function keepQuestion(app, clipboard, question) {
         id = 0;
         app.release();
     }
-    return release;
+    return { content, release };
 }
 
 export function showLaunchError(app, text, retry, { helper, openDraft } = troubleshoot) {
@@ -102,11 +104,14 @@ export function showLaunchError(app, text, retry, { helper, openDraft } = troubl
         return b;
     };
     const clipboard = win.get_clipboard();
-    let releaseQuestion = null;
+    let kept = null;
     let resetDraft = null;
     const copy = button('Copy', (b) => {
         const all = [title, text.how, text.command && `Command: ${text.command}`, text.output].filter(Boolean).join('\n');
-        clipboard.set(all);
+        const next = copyAndKeep(app, clipboard, all);
+        if (!next) return;
+        kept?.release();
+        kept = next;
         b.label = 'Copied';
     });
     copy.set_size_request(84, -1);
@@ -118,7 +123,7 @@ export function showLaunchError(app, text, retry, { helper, openDraft } = troubl
     const ask = button('Ask my assistant…', () => showDraft());
     ask.visible = false;
     // The Core waits for this process to exit before it retries the launch.
-    if (text.again) button('Try again', () => { releaseQuestion?.(); retry(); win.close(); });
+    if (text.again) button('Try again', () => { kept?.release(); retry(); win.close(); });
     const close = button('Close', () => win.close(), 'suggested-action');
     const notice = line('Looking for your assistant…', 'launch-how');
     notice.visible = !!text.ask;
@@ -144,7 +149,7 @@ export function showLaunchError(app, text, retry, { helper, openDraft } = troubl
             const edit = new Gtk.TextView({
                 wrap_mode: Gtk.WrapMode.WORD_CHAR, top_margin: 12, bottom_margin: 12, left_margin: 14, right_margin: 14,
             });
-            edit.buffer.text = launchQuestion(text);
+            edit.buffer.text = launchQuestion({ ...text, name: text.full_name ?? text.name });
             edit.update_property([Gtk.AccessibleProperty.LABEL], ['Question for your assistant']);
             draft.append(new Gtk.ScrolledWindow({
                 child: edit, vexpand: true, min_content_height: 150, max_content_height: 260,
@@ -167,11 +172,11 @@ export function showLaunchError(app, text, retry, { helper, openDraft } = troubl
                 try {
                     let question = null;
                     const result = await openDraft(agent, edit.buffer.text, prompt => {
-                        question = Gdk.ContentProvider.new_for_value(prompt);
-                        if (!clipboard.set_content(question) || clipboard.get_content() !== question)
-                            throw Error('Could not copy the question.');
-                        releaseQuestion?.();
-                        releaseQuestion = keepQuestion(app, clipboard, question);
+                        const next = copyAndKeep(app, clipboard, prompt);
+                        if (!next) throw Error('Could not copy the question.');
+                        kept?.release();
+                        kept = next;
+                        question = next.content;
                     }, cancel);
                     if (cancel.is_cancelled()) return;
                     if (!result.ok) status.label = result.error;

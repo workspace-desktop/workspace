@@ -679,7 +679,7 @@ const CSS = `
 .workspace-setup .setup-title { font-size: 1.7em; font-weight: 700; }
 .workspace-setup .setup-label { font-weight: 600; }
 .workspace-setup .setup-tag {
-    background: alpha(@workspace_accent, 0.18); color: @workspace_accent;
+    background: alpha(@workspace_accent, 0.18);
     border-radius: 99px; padding: 1px 8px; font-size: 0.72em; font-weight: 700;
 }
 .workspace-setup .setup-card { background: alpha(currentColor, 0.06); border-radius: 12px; }
@@ -830,11 +830,11 @@ function pageLayout(presets) {
     const fresh = isDefaultConfig();
     const normal = presets.find((p) => p.id === DEFAULT_PRESET);
     const keep = fresh
-        ? { id: null, name: 'Workspace', description: normal?.description ?? '', recommended: true, cfg: baseline ?? normal?.data.config }
+        ? { id: null, name: 'Workspace', description: normal?.description ?? '', recommended: normal?.data.recommended === true, cfg: baseline ?? normal?.data.config }
         : { id: null, name: 'What you have now', description: 'Keeps your bars and docks as they are.', cfg: baseline };
     const offers = [keep, ...presets.filter((p) => !fresh || p !== normal)
         .sort((a, c) => (c === normal) - (a === normal))
-        .map((p) => ({ ...p, recommended: p === normal, cfg: p.data.config }))];
+        .map((p) => ({ ...p, recommended: p.data.recommended === true, cfg: p.data.config }))];
     for (const offer of offers) {
         const tile = new Gtk.Box({ orientation: VERTICAL, spacing: 5 });
         tile.append(layoutTile(offer.cfg));

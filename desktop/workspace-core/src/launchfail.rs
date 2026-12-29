@@ -54,6 +54,10 @@ pub struct Failure {
     pub log: String,
     /// Why there was no process.
     pub message: String,
+    /// A command the user bound, not an app: an error at its end is its answer.
+    pub command: bool,
+    /// Started through systemd-run, which can fail before the command runs.
+    pub scope: bool,
 }
 
 struct Pending {
@@ -232,6 +236,22 @@ fn telling_line(output: &str) -> Option<String> {
     })
 }
 
+/// Whether systemd-run printed the end of `output` and gave up before the command
+/// ran. It becomes the command after that, so nothing follows its message.
+fn never_ran(output: &str) -> bool {
+    const GAVE_UP: [&str; 6] = [
+        "Failed to find executable ",
+        "Failed to execute: ",
+        "Failed to start transient scope unit: ",
+        "Failed to create bus connection: ",
+        "Failed to connect to bus: ",
+        "Failed to connect to user scope bus ",
+    ];
+    let mut lines = output.lines().filter(|l| !l.trim().is_empty());
+    let last = lines.next_back().unwrap_or_default();
+    GAVE_UP.iter().any(|start| last.starts_with(start))
+}
+
 impl Failure {
     /// The file helper checks the file again before exec. A refusal at
     /// that point has the same result as one at the first check.
@@ -244,9 +264,17 @@ impl Failure {
         !(self.argv.is_empty() || refused)
     }
 
+    /// The command as the user knows it, without the Core's own file helper.
+    fn shown_argv(&self) -> &[String] {
+        match self.argv.get(1) {
+            Some(arg) if arg == crate::runfile::RUN_FILE_ARG => &self.argv[2..],
+            _ => &self.argv,
+        }
+    }
+
     /// How it ended, in one sentence.
     fn how(&self) -> String {
-        let program = self.argv.first().map_or("", String::as_str);
+        let program = self.shown_argv().first().map_or("", String::as_str);
         match (self.signal, self.code) {
             _ if self.pid == 0 && !self.message.is_empty() => self.message.clone(),
             _ if self.pid == 0 => "The shell could not start a process for it.".into(),
@@ -262,11 +290,20 @@ impl Failure {
 
     /// Whether this is something to tell. A signal that asks a program to end
     /// came from the user, the session or force close.
-    fn counts(&self) -> bool {
+    fn counts(&self, output: &str) -> bool {
         if matches!(
             self.signal,
             libc::SIGTERM | libc::SIGINT | libc::SIGHUP | libc::SIGKILL
         ) {
+            return false;
+        }
+        // The exec step ends with 126 or 127 when there was nothing to run, and
+        // systemd-run with 1.
+        if self.command
+            && self.pid != 0
+            && !matches!(self.code, 126 | 127)
+            && !(self.code == 1 && self.scope && never_ran(output))
+        {
             return false;
         }
         (self.pid == 0 || self.code != 0 || self.signal != 0) && !showed_window(self.pid)
@@ -288,16 +325,16 @@ pub fn ended(
 }
 
 /// A shortcut can supply an executable path as the name. Drop its folders
-/// before shortening it for the notification and the assistant question.
+/// before shortening it for the notification. Other names keep a slash, as in
+/// "CD/DVD Creator".
 fn display_name(name: &str) -> String {
-    let short: String = name
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
+    let path = ["/", "~/", "./", "../"].iter().any(|p| name.starts_with(p));
+    let name = if path {
+        name.rsplit('/').next().unwrap_or_default()
+    } else {
+        name
+    };
+    let short: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
     if short.trim().is_empty() {
         "The app".into()
     } else {
@@ -308,11 +345,11 @@ fn display_name(name: &str) -> String {
 /// Tell the user about `f`. Blocks while the notification can be answered: call
 /// it on a thread of its own.
 pub fn report(f: Failure, socket: &std::ffi::OsStr) {
-    if !f.counts() {
+    let output = tail(&f.log);
+    if !f.counts(&output) {
         return;
     }
     let name = display_name(&f.name);
-    let output = tail(&f.log);
     let how = f.how();
     tracing::warn!(app = %name, how, "a launch failed");
     if cfg!(test) {
@@ -413,7 +450,8 @@ async fn notify(summary: &str, body: &str, button: bool) -> zbus::Result<Option<
                 body,
                 buttons(button, ask),
                 hints,
-                -1i32,
+                // The history has no buttons, so give the user time to press one.
+                if button { 20_000i32 } else { -1 },
             ),
         )
         .await?;
@@ -463,8 +501,8 @@ fn details(
         "workspace-launcher/run-launch-error.sh",
     );
     let text = serde_json::json!({
-        "name": name, "how": how, "output": output,
-        "command": f.argv.join(" "), "again": f.retryable(),
+        "name": name, "full_name": f.name, "how": how, "output": output,
+        "command": f.shown_argv().join(" "), "again": f.retryable(),
         "ask": action == Action::Ask, "code": f.code, "signal": f.signal,
     })
     .to_string();
@@ -485,7 +523,7 @@ fn details(
     }
     if child.wait().ok().and_then(|s| s.code()) == Some(AGAIN) && f.retryable() {
         let dir = (!f.dir.is_empty()).then_some(f.dir.as_str());
-        crate::appsearch::spawn_app(name, &f.argv, dir, socket, &[], &mut |_| {});
+        crate::appsearch::spawn(&f.name, &f.argv, dir, socket, &[], &mut |_| {}, f.command);
     }
 }
 
@@ -603,8 +641,11 @@ mod tests {
     #[test]
     fn a_long_shortcut_path_never_supplies_a_folder_as_the_app_name() {
         let parent = "/private".repeat(12);
-        assert_eq!(display_name(&format!("{parent}/Draw")), "Draw");
+        for start in ["", "~", ".", ".."] {
+            assert_eq!(display_name(&format!("{start}{parent}/Draw")), "Draw");
+        }
         assert_eq!(display_name("My\nApp"), "MyApp");
+        assert_eq!(display_name("CD/DVD Creator"), "CD/DVD Creator");
         assert_eq!(display_name(&format!("{parent}/")), "The app");
         assert_eq!(display_name(&"é".repeat(75)), "é".repeat(64));
     }
@@ -621,6 +662,9 @@ mod tests {
         f.argv = crate::runfile::run_file_argv(Path::new("/test"), true).unwrap();
         f.code = 127;
         assert!(f.retryable());
+        assert_eq!(f.shown_argv(), ["/test"]);
+        (f.pid, f.code) = (1, 126);
+        assert_eq!(f.how(), "/test can't be run as a program.");
     }
 
     #[test]
@@ -670,15 +714,49 @@ mod tests {
             signal,
             ..Failure::default()
         };
-        assert!(f(0, 0, 0).counts());
-        assert!(f(9_999_991, 1, 0).counts() && f(9_999_991, 0, libc::SIGSEGV).counts());
+        assert!(f(0, 0, 0).counts(""));
+        assert!(f(9_999_991, 1, 0).counts("") && f(9_999_991, 0, libc::SIGSEGV).counts(""));
         assert!(
-            !f(9_999_991, 0, 0).counts(),
+            !f(9_999_991, 0, 0).counts(""),
             "it handed over to a running one"
         );
         assert!(
-            !f(9_999_991, 0, libc::SIGTERM).counts() && !f(9_999_991, 0, libc::SIGKILL).counts()
+            !f(9_999_991, 0, libc::SIGTERM).counts("")
+                && !f(9_999_991, 0, libc::SIGKILL).counts("")
         );
+        let command = |pid, code, signal| Failure {
+            command: true,
+            scope: true,
+            ..f(pid, code, signal)
+        };
+        assert!(
+            !command(9_999_991, 1, 0).counts(""),
+            "a command answered no"
+        );
+        assert!(!command(9_999_991, 0, libc::SIGSEGV).counts(""));
+        assert!(command(9_999_991, 127, 0).counts("") && command(0, 0, 0).counts(""));
+        // What systemd-run says when it could not start the command.
+        let line = "Failed to find executable playrctl: No such file or directory";
+        assert!(command(9_999_991, 1, 0).counts(line));
+        assert!(command(9_999_991, 1, 0).counts("Failed to execute: Permission denied\n"));
+        assert!(
+            !command(9_999_991, 3, 0).counts(line),
+            "the command's own code"
+        );
+        let player = "Failed to connect to player: Connection refused";
+        assert!(!command(9_999_991, 1, 0).counts(player));
+        let warned = format!("ld.so: object 'x.so' cannot be preloaded: ignored.\n{line}\n");
+        assert!(command(9_999_991, 1, 0).counts(&warned));
+        let own = format!("{line}\nTrying the next player.");
+        assert!(
+            !command(9_999_991, 1, 0).counts(&own),
+            "the command's own text"
+        );
+        let direct = Failure {
+            scope: false,
+            ..command(9_999_991, 1, 0)
+        };
+        assert!(!direct.counts(line), "there was no systemd-run");
         assert_eq!(f(1, 3, 0).how(), "It ended right away with exit code 3.");
         assert_eq!(f(1, 0, libc::SIGSEGV).how(), "It crashed (signal 11).");
         // An incompatible library can also produce exit code 127.
@@ -713,7 +791,15 @@ mod tests {
             let exe = dir.join("xwayland-satellite");
             std::fs::copy("/bin/sleep", &exe).unwrap();
             let child = std::process::Command::new(&exe).arg("30").spawn();
-            child.unwrap()
+            let child = child.unwrap();
+            // The kernel gives it its name a moment after spawn() returned.
+            let comm = format!("/proc/{}/comm", child.id());
+            let since = Instant::now();
+            while !std::fs::read(&comm).unwrap().starts_with(b"xwayland") {
+                assert!(since.elapsed() < Duration::from_secs(10), "{comm}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            child
         };
         let dir = std::env::temp_dir().join(format!("launch-x11-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
