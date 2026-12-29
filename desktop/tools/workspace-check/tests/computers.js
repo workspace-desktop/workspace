@@ -4,7 +4,7 @@
 import { CALL_MS } from '../lib/checks.js';
 
 export const PRIVATE = [
-    'marla', 'marla-thinkpad', '/home/marla', 'SN-4711-SECRET', 'a4:c3:f0:12:34:56', 'a4c3f0123456', '192.168.7.23', 'fe80::1c2d',
+    'marla', 'marla-thinkpad', '/home/marla', 'SN-4711-SECRET', 'a4:c3:f0:12:34:56', 'a4c3f0123456', '192.168.7.23', '192.168.7.1', 'fe80::1c2d',
     'MarlasWifi', 'Marlas Headphones', 'DELL U2720Q', 'GSM', 'firefox', 'deadbeefcafe4711deadbeefcafe4711', 'wlxa4c3f0123456',
 ];
 
@@ -38,7 +38,12 @@ export function computer(spec) {
         '/proc/meminfo': `MemTotal: ${spec.memory * 1024 ** 2} kB\n`, '/etc/hostname': 'marla-thinkpad', '/etc/machine-id': 'deadbeefcafe4711deadbeefcafe4711',
         [{ arch: '/var/lib/pacman/sync/core.db', fedora: '/usr/lib/sysimage/rpm/rpmdb.sqlite' }[spec.os[0]] ?? '/var/lib/dpkg/status']: '',
         '/proc/bus/input/devices': spec.laptop ? 'N: Name="Lid Switch"\n' : '',
-        [`${spec.root}/BUILD-INFO`]: 'version=9-alpha.2\ncommit=abc\n',
+        [`${spec.root}/BUILD-INFO`]: 'version=9-alpha.2\ncommit=abc\nbuilt=2026-12-28T13:37:24Z\n',
+        // The way into the internet through 192.168.7.1, a more expensive one, and the way into the home network.
+        '/proc/net/route': spec.gateway === false ? 'Iface\tDestination\tGateway\n' : 'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\nwlp2s0\t00000000\t0207A8C0\t0003\t0\t0\t600\t00000000\n'
+            + 'enp5s0\t00000000\t0107A8C0\t0003\t0\t0\t100\t00000000\nenp5s0\t0007A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\n',
+        '/proc/net/arp': `IP address       HW type     Flags       HW address            Mask     Device\n192.168.7.1      0x1         ${spec.quiet ? '0x2' : '0x0'}         a4:c3:f0:12:34:56     *        enp5s0\n`,
+        '/etc/resolv.conf': '# from Marla\nsearch marla.example\nnameserver 127.0.0.53\n', '/run/systemd/resolve/resolv.conf': 'nameserver 192.168.7.1\nnameserver fe80::1c2d\n',
         '/proc/sys/kernel/random/boot_id': `${BOOT}-1234-4abc-8def-0123456789ab\n`,
         ...Object.fromEntries(Object.entries(spec.dmi ?? {}).map(([k, v]) => [`/sys/class/dmi/id/${k}`, `${v}\n`])),
         '/sys/class/dmi/id/product_uuid': 'deadbeefcafe4711deadbeefcafe4711', '/sys/class/dmi/id/board_serial': 'SN-4711-SECRET',
@@ -49,6 +54,7 @@ export function computer(spec) {
         const dir = `/sys/class/drm/card${i}/device`;
         Object.assign(files, { [`${dir}/vendor`]: `0x${vendor}\n`, [`${dir}/device`]: `0x${device}\n` });
         if (driver) links[`${dir}/driver`] = `../../bus/pci/drivers/${driver}`;
+        links[`/sys/class/drm/card${i}`] = `../../devices/pci0000:00/0000:00:03.1/0000:0${i + 1}:00.0/0000:0${i + 5}:00.0/drm/card${i}`;
         if (spec.render !== false) files[`/sys/class/drm/renderD${128 + i}/dev`] = '';
     });
     for (const c of spec.connectors ?? []) files[`/sys/class/drm/${c}/status`] = 'connected';
@@ -66,6 +72,7 @@ export function computer(spec) {
     if (spec.mesa) files[`${spec.lib ?? '/usr/lib'}/libgallium-${spec.mesa}.so`] = '';
     if (spec.laptop) Object.assign(files, {
         '/sys/class/power_supply/BAT0/type': 'Battery\n', '/sys/class/power_supply/BAT0/serial_number': 'SN-4711-SECRET\n',
+        '/sys/class/power_supply/BAT0/capacity': '78\n', '/sys/class/power_supply/BAT0/energy_full': '42000000\n', '/sys/class/power_supply/BAT0/energy_full_design': '50000000\n', '/sys/class/power_supply/BAT0/cycle_count': '1\n',
         '/sys/class/backlight/panel/brightness': '1\n',
     });
     (spec.input ?? []).forEach(({ kinds, phys, uniq }, i) => {
@@ -81,6 +88,7 @@ export function computer(spec) {
     const frames = () => Math.round(1000 + at * (spec.stats?.fps ?? 0) / 1000);
     const spent = { ms: 0 };
     const programs = { 'pw-dump': JSON.stringify(spec.audio), pipewire: 'pipewire\nLinked with libpipewire 1.6.10\n', eglinfo: spec.egl, 'run-recorder.sh': spec.recorder ?? 'vah264enc\n', grep: (spec.log ?? login('fine')).join('\n') };
+    const git = { log: 'b984a9d9 2026-12-29\n', 'rev-list': '2526\n', status: spec.changed ? ' M a\n' : '' };
     return {
         root: spec.root,
         read: (path) => files[path] ?? null,
@@ -95,7 +103,12 @@ export function computer(spec) {
         log: '/home/marla/.local/state/workspace/session.log',
         internet: async (servers) => {
             spent.ms += 2500;
-            return { times: servers.map((_, i) => (spec.online === false ? null : 11.4 + i)), ipv6: spec.online !== false, names: spec.names !== false && spec.online !== false };
+            const names = spec.names !== false && spec.online !== false;
+            return { times: servers.map((_, i) => (spec.online === false ? null : 11.4 + i)), ipv6: spec.online !== false, names, names_ms: names ? 12.6 : null };
+        },
+        answers: async (address) => {
+            spent.ms += 1500;
+            return address === '192.168.7.1' && spec.router !== false ? 0.8 : null;
         },
         spent,
         // `silent` helpers are installed and hang until their limit.
@@ -103,7 +116,7 @@ export function computer(spec) {
         run: async (argv, ms) => {
             spent.ms += ms;
             const name = argv[0].split('/').pop();
-            const stdout = name !== 'systemctl' ? programs[name] : argv.includes('--version') ? 'systemd 262 (262.1-1-marla)\n' : argv.includes('--value') ? `${spec.pipewire ?? 'active'}\n` : spec.units?.join('\n\n');
+            const stdout = name === 'git' ? (spec.git === false ? undefined : git[argv[4]]) : name !== 'systemctl' ? programs[name] : argv.includes('--version') ? 'systemd 262 (262.1-1-marla)\n' : argv.includes('--value') ? `${spec.pipewire ?? 'active'}\n` : spec.units?.join('\n\n');
             return spec.silent || stdout === undefined ? { ok: false, stdout: '', timedOut: !!spec.silent } : { ok: true, stdout };
         },
         sleep: async (ms) => { at += ms; spent.ms += ms; },
@@ -113,6 +126,8 @@ export function computer(spec) {
                 GetStats: spec.stats && JSON.stringify({ frames_total: frames(), window_frames: 240, ...spec.stats }),
                 GetState: spec.outputs && JSON.stringify({ backend: 'drm', outputs: spec.outputs }),
                 CanSuspend: spec.sleep ?? 'yes', CanHibernate: 'na',
+                ListInhibitors: [['sleep', 'UPower', 'Pause device polling', 'delay', 0, 1], ['shutdown', 'Packages', 'An update runs', 'block', 0, 2], ...(spec.blockers ?? [])],
+                GetManagedObjects: { '/org/bluez/hci0': { 'org.bluez.Adapter1': { Powered: true, Address: 'a4:c3:f0:12:34:56' } }, '/org/bluez/hci0/dev_1': { 'org.bluez.Device1': { Name: 'Marlas Headphones', Paired: true, Connected: false } } },
                 Get: args[1] === 'AvailableSourceTypes' ? spec.sources ?? 1 : [{ Profile: 'balanced', Driver: 'multiple' }, { Profile: 'MarlasWifi' }],
                 Introspect: spec.portal ?? PORTAL,
             }[method];

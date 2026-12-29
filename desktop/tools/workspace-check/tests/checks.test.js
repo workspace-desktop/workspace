@@ -2,8 +2,9 @@
 // Run: node desktop/tools/workspace-check/tests/checks.test.js
 import assert from 'node:assert/strict';
 
-import { TILES, wordsOf } from '../lib/tiles.js';
-import { CHECKS, STATES, limitOf, system } from '../lib/checks.js';
+import { TILES, sleepWords, wordsOf } from '../lib/tiles.js';
+import { CHECKS, STATES, blockersOf, limitOf, system } from '../lib/checks.js';
+import { detailsOf } from '../lib/details.js';
 import { NOTE_MAX, QUESTIONS, REPORT_MAX_BYTES, buildReport, cleanNote, questionsFor, reportText } from '../lib/report.js';
 import { COMPUTERS, PRIVATE, login, unit } from './computers.js';
 
@@ -18,6 +19,9 @@ async function look(name, extra) {
         assert.ok(large && large.length < 50, `${name}: ${id} has a short headline`);
         assert.doesNotMatch(`${large} ${small}`, /undefined|NaN|null|false|\[object/, `${name}: the tile of ${id}`);
         if (r.state === 'problem') assert.ok(!small || !small.includes(large), `${name}: ${id} says it once`);
+        const rows = detailsOf(id, r);
+        for (const [k, v] of rows) assert.doesNotMatch(`${k}: ${v}`, /undefined|NaN|null|false|\[object|: $/, `${name}: the details of ${id}`);
+        if (r.state === 'works') assert.ok(rows.length, `${name}: ${id} has details`);
     }
     const states = Object.fromEntries(Object.entries(results).map(([id, r]) => [id, r.state]));
     return { results, states, report: buildReport({ facts: await system(io), results }), asked: questionsFor(results).map((q) => q.id) };
@@ -146,11 +150,57 @@ assert.equal((await draw({ fps: 0, window_frames: 0 }, { moving: false })).state
 
 // The internet. No answer is only a problem when a cable or Wi-Fi is connected.
 assert.deepEqual([desktop.report.checks.network.answered, desktop.report.checks.network.fastest_ms, desktop.report.checks.network.ipv6, desktop.report.checks.network.names], [3, 11, true, true]);
-for (const [extra, state, words] of [[{ online: false }, 'problem', /No connection to the internet/], [{ names: false }, 'problem', /cannot be found by name/], [{ online: false, connected: false }, 'untested', /Not connected/],
+for (const [extra, state, words] of [[{ online: false }, 'untested', /^No internet behind the router\. The router answers after 1 ms, so the network of this computer works/],
+    [{ online: false, router: false, quiet: true }, 'untested', /^No internet behind the router\. The router answers, so/], [{ online: false, router: false }, 'problem', /^The router does not answer/],
+    [{ online: false, gateway: false }, 'problem', /^No connection to the internet/], [{ names: false }, 'problem', /cannot be found by name/], [{ online: false, connected: false }, 'untested', /Not connected/],
     [{ net: [], online: false }, 'missing', /No network adapter/], [{ net: [] }, 'works', /^3 of 3 servers answered/]]) {
     const found = await only('network', COMPUTERS.desktop(extra));
     assert.equal(found.state, state, found.detail);
     assert.match(found.detail, words);
+}
+
+assert.deepEqual([desktop.report.checks.network.router, desktop.report.checks.network.router_ms], [true, 1]);
+
+// The details behind a tile, and who gets to see them.
+const details = (id, from) => Object.fromEntries(detailsOf(id, from.results[id]));
+const net = details('network', desktop);
+assert.deepEqual([net.Router, net['Cloudflare, 1.1.1.1'], net['DNS server 1'], net['DNS server 2'], net['Asked through'], net['Looking up a name']],
+    ['192.168.7.1, answers in 0.8 ms', '11 ms', '192.168.7.1', 'fe80::1c2d', '127.0.0.53', '13 ms']);
+assert.deepEqual([details('sound', desktop).Output, details('input', laptop).Keyboard, details('screens', desktop)['DP-1, DELL U2720Q']], ['Marlas Headphones', 'Marlas Headphones', '2560 × 1440, 144 Hz']);
+assert.equal(details('power', laptop).Battery, '78 % full, holds 84 % of what it held when it was new, 1 charge');
+assert.deepEqual([details('bluetooth', desktop)['Turned on'], details('bluetooth', desktop)['Devices that are paired'], details('bluetooth', desktop)['Devices that are connected']], ['Yes', '1', '0']);
+assert.equal(details('shell', desktop).Bar, 'Running, 1 hour, 1.0 % of one core, at most 100 MB');
+{
+    const [slot, vram] = ['/sys/bus/pci/devices/0000:01:00.0', '/sys/class/drm/card0/device/mem_info_vram'];
+    const io = COMPUTERS.desktop();
+    const { read } = io;
+    const link = { [`${slot}/current_link_speed`]: '2.5 GT/s PCIe', [`${slot}/max_link_speed`]: '16.0 GT/s PCIe', [`${slot}/current_link_width`]: '16', [`${slot}/max_link_width`]: '16', [`${vram}_total`]: `${24 * 1024 ** 3}`, [`${vram}_used`]: `${300 * 1024 ** 2}` };
+    io.read = (path) => link[path] ?? read(path);
+    const rows = Object.fromEntries(detailsOf('graphics', await only('graphics', io)));
+    assert.deepEqual([rows.Slot, rows.Memory, rows['Maker and number']], ['PCIe 1.0 x16 right now, PCIe 4.0 x16 at most', '24 GB, 300 MB in use', 'AMD, 1002:73df'], 'a card that saves power');
+}
+
+// Who keeps the computer awake.
+const agents = ['sleep', 'T3 Code', 'Agents are\u202e working', 'block', 1000, 5];
+const film = ['idle:sleep', 'VLC', '', 'block', 1000, 6];
+for (const [blockers, tile, words] of [
+    [[agents], /^T3 Code holds it off right now$/, 'T3 Code keeps this computer awake: "Agents are working". Close it or let it finish, then try again.'],
+    [[agents, agents, film], /^T3 Code and VLC hold it off right now$/, 'T3 Code and VLC keep this computer awake. Close them or let them finish, then try again.'],
+    [[agents, film, ['sleep', '', 'x', 'block', 0, 7]], /^T3 Code and 2 more hold it off right now$/, 'T3 Code and 2 more keep this computer awake. Close them or let them finish, then try again.']]) {
+    const io = COMPUTERS.desktop({ blockers });
+    const found = await only('power', io);
+    assert.match(wordsOf(TILES.find((t) => t.id === 'power'), found)[1], tile);
+    assert.equal(sleepWords({ result: 'held off', by: await blockersOf(io) }), words);
+    assert.ok(!reportText(buildReport({ results: { power: found }, tests: { sleep: { result: 'held off', by: await blockersOf(io) } } })).includes('T3 Code'), 'the report does not name the app');
+}
+assert.deepEqual(await blockersOf(COMPUTERS.desktop()), [], 'who only wants to know before it sleeps holds nothing off');
+
+// A source folder tells where it is in the history.
+const folder = (extra) => system(COMPUTERS.desktop({ root: '/home/marla/Workspace/desktop', files: { '/home/marla/Workspace/desktop/BUILD-INFO': '' }, ...extra }));
+{
+    const [clean, changed, bare] = await Promise.all([folder(), folder({ changed: true }), folder({ git: false })]);
+    assert.deepEqual([clean.workspace, clean.build], ['b984a9d9', { day: '2026-12-29', number: 2526, changed: false }]);
+    assert.deepEqual([changed.workspace, buildReport({ facts: changed }).workspace, bare.workspace, bare.build], ['b984a9d9-dirty', 'b984a9d9-dirty', null, null]);
 }
 
 // The computer and its BIOS.

@@ -15,7 +15,9 @@ In this repository the command is `desktop/tools/workspace-check/run-check.sh`. 
 is open.
 
 The window has a tile for each check, then one question per page about what only a person can see and hear,
-then the report. The arrows in the title bar, or Alt+Left and Alt+Right, lead to every page and keep the
+then the report. A click on a tile, or Enter, shows its details, such as the slot of the graphics card, the
+addresses of the router and the DNS servers, or the memory of each part of Workspace. These details stay on
+the computer unless a list below names them too. The arrows in the title bar, or Alt+Left and Alt+Right, lead to every page and keep the
 answers.
 
 ## What the checks do
@@ -27,6 +29,7 @@ They only read. They need no root, change nothing and start no service. This is 
 - `BUILD-INFO` of Workspace, and its settings file, only to see if AI workspaces are on
 - the lines about starts, crashes and ends in `~/.local/state/workspace/session.log`
 - services that already run: Workspace, the portal, the login service and the power profiles
+- in a source folder, the last commit, its day and its number, from `git`
 - what `eglinfo`, `pw-dump`, `pipewire --version` and `systemctl` print. systemd counts the processor time
   and the highest memory of each part of Workspace since it started, so nothing has to run for that
 - when the package lists last changed, in `/var/lib/pacman/sync`, `/var/lib/dpkg/status` or
@@ -36,10 +39,12 @@ They only read. They need no root, change nothing and start no service. This is 
 
 One of them uses the internet. "Network" opens a connection to the name servers of Cloudflare (1.1.1.1),
 Quad9 (9.9.9.9) and Google (8.8.8.8), closes it again and sends nothing. It also looks up the name
-`dns.quad9.net` and tries one address with IPv6.
+`dns.quad9.net` and tries one address with IPv6. Before that it asks the router the same way. When the router
+answers and the internet does not, the fault is behind the router, so the check says that and calls it "Not
+tested". Only a router that does not answer is a problem of this computer.
 
-Each check runs in a process of its own and ends after 5 seconds, the recording check after 10 and the
-drawing speed after 13. A check that hangs or crashes says "Not tested", and so does one whose helper is
+Each check runs in a process of its own and ends after 5 seconds, the one for battery and sleep after 7, the
+recording check after 10 and the drawing speed after 13. A check that hangs or crashes says "Not tested", and so does one whose helper is
 missing or gives no answer. "Not there" is for hardware the computer does not have and for optional parts.
 Something that is missing and stops a feature is a problem. Closing the window ends the check that runs and
 every program it started.
@@ -69,7 +74,8 @@ These do something, and only after a click on their page:
 - **Lock.** It locks the screen, on every desktop that listens to the login service.
 - **Sleep.** It puts the computer to sleep. A timer of systemd wakes it after 40 seconds. After that it looks
   whether the screens, the sound and the network are back. Where the timer may not wake the computer, the
-  page says that a key does it.
+  page says that a key does it. An app can hold off sleep, for example while it works. Then the computer does
+  not sleep, the page names the app, and that is not a fault.
 
 Before the sleep the test writes the note `~/.local/state/workspace/check-sleep.json`, and takes it away when
 the computer is back. If the note is still there at the next start of the check, the computer did not wake up.
@@ -103,7 +109,8 @@ it once to the address in that file. `WORKSPACE_CHECK_URL` changes the address f
 
 ## Development
 
-`lib/checks.js`, `lib/report.js` and `lib/tiles.js` are pure code. `tests/computers.js` has five made-up
+`lib/checks.js`, `lib/details.js`, `lib/report.js` and `lib/tiles.js` are pure code. What a check puts under
+`local` is for the page with the details, and `lib/report.js` never reads it. `tests/computers.js` has five made-up
 computers with private facts in them, and the test proves that none gets into a report.
 
 ```sh

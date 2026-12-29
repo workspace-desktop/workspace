@@ -20,8 +20,8 @@ export const QUESTIONS = [
     { id: 'game', title: 'A game', icon: 'input-gaming-symbolic', ask: 'Does a game run well?', no: 'A game does not run well', hint: 'It starts, and it is as fast as you expect.', fits: (d) => d.graphics?.renderer !== 'software' },
     { id: 'x11', title: 'An older app', icon: 'application-x-executable-symbolic', ask: 'Does an older app open and look right?', no: 'An older app does not open or looks wrong', hint: 'Steam or GIMP 2, for example. They still use X11.', fits: (d) => d.x11?.installed === true },
 ];
-/** How a sleep test can end. "no wake": the computer was started again. "closed": only this window was. */
-export const SLEEP_RESULTS = ['woke', 'no sleep', 'no wake', 'closed'];
+/** How a sleep test can end. "held off": an app keeps the computer awake. "no wake": it was started again. "closed": only this window was. */
+export const SLEEP_RESULTS = ['woke', 'held off', 'no sleep', 'no wake', 'closed'];
 export const ANSWERS = ['works', 'problem', 'not tried'];
 
 export const questionsFor = (results) => {
@@ -97,7 +97,7 @@ const CHECK_DATA = {
     },
     recording: { encoder: oneOf(ENCODERS), installed: bool },
     sound: { answers: bool, outputs: few, inputs: few },
-    network: { adapters: list(object({ kind: oneOf(['wifi', 'cable']), driver, up: bool }), 8), undriven: few, answered: few, fastest_ms: number(10000), ipv6: bool, names: bool },
+    network: { adapters: list(object({ kind: oneOf(['wifi', 'cable']), driver, up: bool }), 8), undriven: few, router: bool, router_ms: number(10000), answered: few, fastest_ms: number(10000), ipv6: bool, names: bool },
     bluetooth: { adapters: few, driver },
     power: {
         battery: bool, brightness: bool, lid: bool, sleep, hibernate: sleep,

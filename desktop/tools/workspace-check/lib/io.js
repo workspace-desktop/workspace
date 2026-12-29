@@ -1,5 +1,5 @@
 // The real readers behind lib/checks.js. They only read: files, the names on a bus, what a
-// few programs print and whether three known servers answer. Nothing here starts a service or
+// few programs print and whether the router and three known servers answer. Nothing here starts a service or
 // changes a setting. What a person tries out with a button is in lib/try.js.
 
 import Gio from 'gi://Gio';
@@ -95,6 +95,22 @@ const read = (path) => {
     }
 };
 
+// The answer or null, and null after that time in any case.
+const limited = (ms, start) => Promise.race([new Promise(start), io.sleep(ms).then(() => null)]);
+
+/** Open a connection and close it again. Gives the time it took in milliseconds, or null. With `refusal` a refused one counts too. */
+const reach = (address, port, ms, refusal = false) => limited(ms, (resolve) => {
+    const from = GLib.get_monotonic_time();
+    const time = () => (GLib.get_monotonic_time() - from) / 1000;
+    new Gio.SocketClient({ timeout: 2, enable_proxy: false })
+        .connect_async(new Gio.InetSocketAddress({ address: Gio.InetAddress.new_from_string(address), port }), null, (client, res) => {
+            try {
+                client.connect_finish(res).close(null);
+                resolve(time());
+            } catch (e) { resolve(refusal && e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CONNECTION_REFUSED) ? time() : null); }
+        });
+});
+
 export const io = {
     root: ROOT,
     // Where the session script notes every start and end.
@@ -139,25 +155,20 @@ export const io = {
         return { gtk: [Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version()].join('.'),
             gjs: [Math.floor(System.version / 10000), Math.floor(System.version / 100) % 100, System.version % 100].join('.') };
     },
-    /** Open a connection to each server and close it again. The time each one took in milliseconds, or null. */
+    /** How long the router takes to answer in milliseconds, or null. It is asked for names and for its own page, and "no" is an answer. */
+    answers: (address) => limited(1500, (resolve) => {
+        const ports = [53, 80];
+        let left = ports.length;
+        for (const port of ports) reach(address, port, 1500, true).then((ms) => { if (ms !== null || !--left) resolve(ms); });
+    }),
+    /** The time a connection to each server takes in milliseconds, or null, and whether IPv6 and looking up a name work. */
     internet: async (servers) => {
-        // The answer or null, and null after two and a half seconds in any case.
-        const limited = (start) => Promise.race([new Promise(start), io.sleep(2500).then(() => null)]);
-        const client = new Gio.SocketClient({ timeout: 2, enable_proxy: false });
-        const reach = (address) => limited((resolve) => {
-            const from = GLib.get_monotonic_time();
-            client.connect_async(new Gio.InetSocketAddress({ address: Gio.InetAddress.new_from_string(address), port: 443 }), null, (_c, res) => {
-                try {
-                    client.connect_finish(res).close(null);
-                    resolve((GLib.get_monotonic_time() - from) / 1000);
-                } catch (e) { resolve(null); }
-            });
-        });
-        const found = limited((resolve) => Gio.Resolver.get_default().lookup_by_name_async('dns.quad9.net', null, (r, res) => {
-            try { resolve(r.lookup_by_name_finish(res).length > 0); } catch (e) { resolve(false); }
+        const from = GLib.get_monotonic_time();
+        const found = limited(2500, (resolve) => Gio.Resolver.get_default().lookup_by_name_async('dns.quad9.net', null, (r, res) => {
+            try { resolve(r.lookup_by_name_finish(res).length ? (GLib.get_monotonic_time() - from) / 1000 : null); } catch (e) { resolve(null); }
         }));
-        const [times, ipv6, names] = await Promise.all([Promise.all(servers.map(reach)), reach('2606:4700:4700::1111'), found]);
-        return { times, ipv6: ipv6 !== null, names: names === true };
+        const [times, ipv6, names_ms] = await Promise.all([Promise.all(servers.map((s) => reach(s, 443, 2500))), reach('2606:4700:4700::1111', 443, 2500), found]);
+        return { times, ipv6: ipv6 !== null, names: names_ms !== null, names_ms };
     },
     // Without the windows somebody opened.
     shellMemory: () => scanShellProcesses().filter((p) => !['workspace-check', 'workspace-monitor', 'workspace-settings'].includes(p.name))

@@ -1,5 +1,6 @@
 // The window: start, checks, one question after the other, result. It uses the cards and the
-// style sheet of Settings, so every theme that reaches Settings reaches it too.
+// style sheet of Settings, so every theme that reaches Settings reaches it too. Whatever comes
+// and goes has its place from the start, so nothing on a page moves.
 
 import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
@@ -10,8 +11,9 @@ import System from 'system';
 
 import { clamp, copyText, dim, group, infoRow, openLink, row } from '../../../workspace-settings/lib/widgets.js';
 import { installUserTheme } from '../../../workspace-theme/theme.js';
-import { Bento } from './bento.js';
-import { CHECKS, STATES, system } from './checks.js';
+import { Anchored, Bento } from './bento.js';
+import { CHECKS, STATES, fullName, system } from './checks.js';
+import { detailsOf } from './details.js';
 import { ROOT, io, runAll, stopAll } from './io.js';
 import { NOTE_MAX, buildReport, questionsFor, reportText } from './report.js';
 import { sendReport } from './send.js';
@@ -23,6 +25,10 @@ const MARKS = { works: 'object-select-symbolic', problem: 'dialog-warning-symbol
 const VERTICAL = Gtk.Orientation.VERTICAL;
 const { CROSSFADE, SLIDE_LEFT, SLIDE_RIGHT } = Gtk.StackTransitionType;
 
+/** The checks are the first half of the way, the questions the second. */
+const CHECKED = 0.5;
+
+const long = (day) => new Date(`${day}T12:00:00Z`).toLocaleDateString('en-GB', { dateStyle: 'long' });
 const plural = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
 const label = (text, css = [], props = {}) => new Gtk.Label({ label: text, xalign: 0, wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR, css_classes: css, ...props });
 const box = (children, props = {}) => {
@@ -101,9 +107,26 @@ function tileFor(spec, title) {
         box([Gtk.Image.new_from_icon_name(spec.icon), label(title, [], { hexpand: true, wrap: false, ellipsize: Pango.EllipsizeMode.END }), ring, mark],
             { orientation: Gtk.Orientation.HORIZONTAL, spacing: 8, css_classes: ['check-title'] }), body,
     ], { spacing: 10, css_classes: ['check-tile', 'waiting'] });
-    // The theme draws the card. The color of a problem lies over it.
-    const tile = box([inner], { css_classes: ['settings-card'] });
+    // The theme draws the card. The color of a problem lies over it. It is no Gtk.Button, because
+    // every theme gives those a look of their own.
+    const tile = box([inner], { css_classes: ['settings-card'], accessible_role: Gtk.AccessibleRole.BUTTON });
+    tile.update_property([Gtk.AccessibleProperty.LABEL], [title]);
     tile._span = spec.span;
+    /** From now on a click or Enter opens the details. */
+    tile._opens = (open) => {
+        inner.add_css_class('opens');
+        tile.set({ focusable: true, tooltip_text: 'Show the details' });
+        const click = new Gtk.GestureClick();
+        click.connect('released', (_g, _n, x, y) => { if (tile.contains(x, y)) open(); });
+        tile.add_controller(click);
+        const keys = new Gtk.EventControllerKey();
+        keys.connect('key-pressed', (_k, key) => {
+            if (![Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space].includes(key)) return false;
+            open();
+            return true;
+        });
+        tile.add_controller(keys);
+    };
     tile._busy = () => {
         inner.remove_css_class('waiting');
         words.append(label('Checking', ['check-small']));
@@ -162,12 +185,15 @@ export function checkWindow(app, services = {}) {
     header.pack_start(skip);
     const bar = new Gtk.ProgressBar({ css_classes: ['check-progress'] });
     bar.update_property([Gtk.AccessibleProperty.LABEL], ['Progress']);
-    const status = label('', ['check-status'], { visible: false, accessible_role: Gtk.AccessibleRole.STATUS });
+    // It lies over the page and stays until the next message or page.
+    const status = label('', ['check-toast'], { visible: false, accessible_role: Gtk.AccessibleRole.STATUS, halign: Gtk.Align.CENTER, valign: Gtk.Align.END, justify: Gtk.Justification.CENTER, xalign: 0.5 });
     const say = (words) => status.set({ label: words, visible: !!words });
-    win.set_child(box([stack, status, bar]));
+    const pages = new Gtk.Overlay({ child: stack });
+    pages.add_overlay(status);
+    win.set_child(box([pages, bar]));
     let action = null;
-    /** What the title bar and the bottom show for one page. */
-    const frame = ({ name = 'Hardware check', back = null, forward = null, fraction = null, questions: asking = false, main = null }) => {
+    /** What the title bar and the bottom show for one page. `fraction` is how much of the whole is done. */
+    const frame = ({ name = 'Hardware check', back = null, forward = null, fraction, questions: asking = false, main = null }) => {
         Object.assign(go, { back, forward });
         for (const n of ['back', 'forward']) win.lookup_action(n).set_enabled(!!go[n]);
         for (const a of arrows) a.set_visible(!!(back || forward));
@@ -176,8 +202,9 @@ export function checkWindow(app, services = {}) {
         if (action) header.remove(action);
         action = main;
         if (main) header.pack_end(main);
-        bar.set_visible(fraction !== null);
-        if (fraction !== null) bar.set_fraction(fraction);
+        bar.set_fraction(fraction);
+        // At the start there is nothing to show, but its place stays.
+        bar.set_opacity(fraction ? 1 : 0);
         say('');
     };
     // A page is built when it is shown and goes when the next one stands.
@@ -222,13 +249,15 @@ export function checkWindow(app, services = {}) {
         const full = () => {
             const bad = CHECKS.filter((c) => results[c.id].state === 'problem').length;
             heading.set_label(bad ? `${plural(bad, 'problem')} found` : 'No problems found');
-            below.set_label([questions.length ? 'Next come a few questions about what only you can see and hear.' : 'There is nothing to ask you.', bad && 'You find help at the end.'].filter(Boolean).join(' '));
+            below.set_label(['Click a tile for its details.', questions.length ? 'Next come a few questions about what only you can see and hear.' : 'There is nothing to ask you.', bad && 'You find help at the end.'].filter(Boolean).join(' '));
             next.child.get_last_child().set_label(questions.length ? `Answer ${plural(questions.length, 'question')}` : 'To the report');
             next.set_visible(true);
-            for (const [id, tile] of tiles) tile._urgent = results[id].state === 'problem';
+            for (const [id, tile] of tiles) {
+                tile._urgent = results[id].state === 'problem';
+                tile._opens(() => about(id));
+            }
             grid.queue_resize();
-            // No bar here. A full one would say that all is done.
-            frame({ back: () => home(SLIDE_RIGHT), forward: () => ask(0, SLIDE_LEFT) });
+            frame({ back: () => home(SLIDE_RIGHT), forward: () => ask(0, SLIDE_LEFT), fraction: CHECKED });
         };
         const words = box([heading, below], { spacing: 2 });
         // As wide as the last tile next to it, and below the words in a narrow window.
@@ -240,11 +269,32 @@ export function checkWindow(app, services = {}) {
         return { tiles, next, full, widget: page(clamp(box([top, grid], { spacing: 14 }), 1440)) };
     }
 
-    function showChecks(transition = SLIDE_RIGHT) {
+    function showChecks(transition = SLIDE_RIGHT, from = null) {
         const o = overview();
         for (const [id, tile] of o.tiles) tile._done(results[id]);
         o.full();
         show(o.widget, transition);
+        // Back to the tile somebody came from, which can be further down.
+        o.tiles.get(from)?.grab_focus();
+    }
+
+    /** All that one check found, for people who want to know more. */
+    function about(id) {
+        const check = CHECKS.find((c) => c.id === id);
+        const spec = TILES.find((t) => t.id === id);
+        const { state, next } = results[id];
+        const [large, small] = wordsOf(spec, results[id]);
+        const rows = detailsOf(id, results[id]).map(([name, value]) => infoRow(name, value));
+        frame({ name: check.title, back: () => showChecks(SLIDE_RIGHT, id), fraction: CHECKED });
+        // First, because the page would give the focus to its first value, and that selects the text.
+        arrows[0].grab_focus();
+        show(page(clamp(box([
+            box([bubble(spec.icon, state === 'problem' ? ['problem'] : []), box([
+                label(large, ['settings-page-title']), small && dim(small), next && label(stop(next), ['check-next']),
+            ], { valign: Gtk.Align.CENTER, spacing: 2 })], { orientation: Gtk.Orientation.HORIZONTAL, spacing: 16 }),
+            rows.length ? group(null, rows) : null,
+            dim('This page is only for you. The report holds less, and you see all of it before you send it.'),
+        ], { spacing: 14 }), 820)), SLIDE_LEFT);
     }
 
     async function check() {
@@ -256,7 +306,8 @@ export function checkWindow(app, services = {}) {
         results = await all((c, result) => {
             tiles.get(c.id)._done(result);
             tiles.get(CHECKS[CHECKS.indexOf(c) + 1]?.id)?._busy();
-            bar.set_fraction((CHECKS.indexOf(c) + 1) / CHECKS.length);
+            bar.set_fraction((CHECKS.indexOf(c) + 1) / CHECKS.length * CHECKED);
+            bar.set_opacity(1);
         }, true);
         if (!results) return; // The window closed.
         questions = questionsFor(results);
@@ -268,7 +319,7 @@ export function checkWindow(app, services = {}) {
         next.grab_focus();
     }
 
-    // What a person can try right on the page of a question. `say` changes the line above the button.
+    // What a person can try right on the page of a question. `tell` puts words in the place of the hint.
     const TRY = {
         sound: { text: 'Play', again: 'Play again', icon: 'media-playback-start-symbolic', run: async (tell) => {
             if (!await play()) tell('The sound could not be played.');
@@ -305,18 +356,21 @@ export function checkWindow(app, services = {}) {
             }
             ask(n + 1, SLIDE_LEFT);
         };
-        const hint = label(q.hint, ['dim-label'], { justify: Gtk.Justification.CENTER, xalign: 0.5 });
-        const found = label(q.id === 'sleep' && tests.sleep ? sleepWords(tests.sleep) : '', ['check-found'], { justify: Gtk.Justification.CENTER, xalign: 0.5, accessible_role: Gtk.AccessibleRole.STATUS });
-        found.set_visible(!!found.label);
+        const middle = { justify: Gtk.Justification.CENTER, xalign: 0.5 };
         const trial = TRY[q.id];
         const level = q.id === 'microphone' && new Gtk.ProgressBar({ css_classes: ['check-level'], halign: Gtk.Align.CENTER, width_request: 180, opacity: 0 });
+        const found = label('', ['check-found'], { ...middle, accessible_role: Gtk.AccessibleRole.STATUS });
+        // As high as the longer one of the two, so the buttons below stay where they are.
+        const words = new Gtk.Stack({ transition_type: CROSSFADE });
+        words.add_named(box([q.id === 'sleep' && tests.sleep && label(sleepWords(tests.sleep), ['check-found'], middle), label(q.hint, ['dim-label'], middle)], { spacing: 8, valign: Gtk.Align.CENTER }), 'hint');
+        words.add_named(box([found, level], { spacing: 10, valign: Gtk.Align.CENTER }), 'found');
         const start = trial && button(trial.text, async () => {
             start.set_sensitive(false);
-            await trial.run((words) => found.set({ label: words, visible: true }), level).catch(logError);
+            await trial.run((text) => { found.set_label(text); words.set_visible_child_name('found'); }, level).catch(logError);
             start.set_sensitive(true);
             tried();
         }, ['check-play', 'suggested-action'], trial.icon);
-        start?.set_halign(Gtk.Align.CENTER);
+        start?.set({ halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER, vexpand: true });
         // After the test the answer comes next, not the test once more.
         const tried = () => {
             start.remove_css_class('suggested-action');
@@ -325,14 +379,13 @@ export function checkWindow(app, services = {}) {
         if (tests[q.id]) tried();
         const choices = box([['Yes', 'works', MARKS.works], ['No', 'problem', 'window-close-symbolic'], ['Not tried', 'not tried', MARKS.untested]]
             .map(([text, value, icon]) => button(text, () => choose(value), ['check-answer', ...(answers[q.id] === value && value !== 'not tried' ? ['chosen'] : [])], icon)),
-        { orientation: Gtk.Orientation.HORIZONTAL, spacing: 10, homogeneous: true, margin_top: trial ? 0 : 10 });
-        show(single([
-            bubble(q.icon),
-            label(q.ask, ['settings-page-title'], { justify: Gtk.Justification.CENTER, xalign: 0.5 }), hint,
-            level, start, found, choices,
-        ]), transition);
+        { orientation: Gtk.Orientation.HORIZONTAL, spacing: 10, homogeneous: true });
+        // The button gets a line around it after the test. The place for it is high enough for that.
+        const question = box([box([bubble(q.icon), label(q.ask, ['settings-page-title'], middle), words, start && box([start], { height_request: 44 })], { spacing: 14, margin_bottom: 20 }), choices]);
+        question.set_layout_manager(new Anchored());
+        show(page(clamp(question, 520)), transition);
         frame({
-            name: `Question ${n + 1} of ${questions.length}`, fraction: (n + 1) / questions.length, questions: true,
+            name: `Question ${n + 1} of ${questions.length}`, fraction: CHECKED + (1 - CHECKED) * (n + 1) / (questions.length + 1), questions: true,
             back: () => (n ? ask(n - 1, SLIDE_RIGHT) : showChecks()), forward: () => ask(n + 1, SLIDE_LEFT),
         });
     }
@@ -381,13 +434,14 @@ export function checkWindow(app, services = {}) {
             const { system: s, checks: c, workspace } = report();
             const list = (...parts) => parts.filter(Boolean).join(', ') || 'Not known';
             return box([group(null, [
-                infoRow('Computer', list([c.firmware.model ? c.firmware.maker : c.firmware.board_maker, c.firmware.model ?? c.firmware.board].filter(Boolean).join(' '), c.firmware.bios && `BIOS ${c.firmware.bios}`)),
+                infoRow('Computer', list(c.firmware.model ? fullName(c.firmware.maker, c.firmware.model) : fullName(c.firmware.board_maker, c.firmware.board), c.firmware.bios && `BIOS ${c.firmware.bios}`)),
                 infoRow('Processor', list(s.processor, s.cores && plural(s.cores, 'core'))),
                 infoRow('Memory', `${s.memory_gb} GB`),
                 infoRow('Graphics', list(c.graphics.name ?? c.graphics.cards.map((g) => g.driver).join(' and '), c.graphics.mesa && `Mesa ${c.graphics.mesa}`)),
                 infoRow('System', list(s.distribution && top.name, s.kernel && `kernel ${s.kernel}`)),
-                infoRow('Packages last updated', s.packages ? new Date(`${s.packages}T12:00:00Z`).toLocaleDateString('en-GB', { dateStyle: 'long' }) : 'Not known'),
-                infoRow('Workspace', workspace ?? 'No version, started from a source folder'),
+                infoRow('Packages last updated', s.packages ? long(s.packages) : 'Not known'),
+                infoRow('Workspace', s.install === 'source' ? (workspace ? `Source folder at commit ${list(workspace.replace('-dirty', ' with changes'), top.build?.day && `from ${long(top.build.day)}`, top.build?.number && `number ${top.build.number}`)}` : 'Source folder, version not known')
+                    : list(workspace, top.build?.day && `built on ${long(top.build.day)}`)),
             ])]);
         };
         const views = new Gtk.Stack({ vhomogeneous: false, vexpand: false, transition_type: CROSSFADE });
@@ -476,7 +530,7 @@ export function checkWindow(app, services = {}) {
                 : 'The report could not be sent. Try again, or copy or save it.');
         }, ['suggested-action']);
         show(page(clamp(halves, 1180)), transition);
-        frame({ name: 'Report', back: () => (questions.length ? ask(questions.length - 1, SLIDE_RIGHT) : showChecks()), main: sendButton });
+        frame({ name: 'Report', back: () => (questions.length ? ask(questions.length - 1, SLIDE_RIGHT) : showChecks()), main: sendButton, fraction: 1 });
     }
 
     function home(transition) {
@@ -490,9 +544,9 @@ export function checkWindow(app, services = {}) {
             asleep && tests.sleep?.result === asleep.result && label(`${sleepWords(tests.sleep)} It began on ${new Date(asleep.at).toLocaleString('en-GB', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}. The report will say so.`, ['check-notice'], middle),
             elsewhere && label('This is another desktop. The check can tell why Workspace did not start, but not how fast it draws.', ['check-notice'], middle),
             start,
-            label('To test the network, it asks whether servers of Cloudflare, Quad9 and Google answer. No report is sent until you press "Send report" at the end.', ['dim-label'], middle),
+            label('To test the network, it asks whether your router and servers of Cloudflare, Quad9 and Google answer. No report is sent until you press "Send report" at the end.', ['dim-label'], middle),
         ]), transition);
-        frame({ forward: results && (() => showChecks(SLIDE_LEFT)) });
+        frame({ forward: results && (() => showChecks(SLIDE_LEFT)), fraction: 0 });
         start.grab_focus();
     }
     home();

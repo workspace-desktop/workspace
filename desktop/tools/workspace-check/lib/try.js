@@ -4,7 +4,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-import { CHECKS, SERVERS } from './checks.js';
+import { CHECKS, SERVERS, blockersOf } from './checks.js';
 import { ROOT, STATE, io, run, running } from './io.js';
 
 /** Plays a short sound. False when nothing on this computer can. */
@@ -126,6 +126,8 @@ export function lastSleep() {
  * `byHand` is called when the computer cannot do that, a few seconds before it sleeps.
  */
 export async function sleepTest(byHand = () => {}) {
+    const by = await blockersOf(io);
+    if (by.length) return { result: 'held off', by, by_itself: null, seconds: null, lost: [] };
     const before = await look();
     const start = { up: uptime(), awake: io.monotonic() };
     const awake = () => (io.monotonic() - start.awake) / 1e6;

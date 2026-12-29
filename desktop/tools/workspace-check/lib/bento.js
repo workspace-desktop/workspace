@@ -2,6 +2,8 @@
 // many columns and rows it takes in `_span`. Each one goes to the first free place. In a
 // narrow window the ones with `_urgent` come first, because not all of them are in view.
 // `_widest` is the most a tile takes when there is something beside it.
+//
+// Below that, the layout of a question page.
 
 import Gdk from 'gi://Gdk?version=4.0';
 import GObject from 'gi://GObject';
@@ -75,5 +77,26 @@ export const Bento = GObject.registerClass(class WorkspaceBento extends Gtk.Layo
                 x: t.x * (across(1) + this._gap) + across(t.w) - w, y: t.y ? down(0, t.y) + this._gap : 0, width: w, height: down(t.y, t.h),
             }), -1);
         }
+    }
+});
+
+/**
+ * Two children on top of each other. The lower one begins at the same height on every page,
+ * and the upper one grows upwards from there. It only moves down when there is no room.
+ */
+export const Anchored = GObject.registerClass(class WorkspaceAnchored extends Gtk.LayoutManager {
+    vfunc_get_request_mode() { return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH; }
+
+    vfunc_measure(box, orientation, size) {
+        const [a, b] = [box.get_first_child(), box.get_last_child()].map((c) => c.measure(orientation, size));
+        return orientation === Gtk.Orientation.VERTICAL ? [a[1] + b[1], a[1] + b[1], -1, -1] : [Math.max(a[0], b[0]), Math.max(a[1], b[1]), -1, -1];
+    }
+
+    vfunc_allocate(box, width, height) {
+        const [upper, lower] = [box.get_first_child(), box.get_last_child()];
+        const [above, below] = [upper, lower].map((c) => c.measure(Gtk.Orientation.VERTICAL, width)[1]);
+        const y = Math.max(above, Math.min(height - below, Math.round(height * 0.6)));
+        upper.size_allocate(new Gdk.Rectangle({ x: 0, y: y - above, width, height: above }), -1);
+        lower.size_allocate(new Gdk.Rectangle({ x: 0, y, width, height: below }), -1);
     }
 });

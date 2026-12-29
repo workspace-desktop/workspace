@@ -6,7 +6,8 @@
 // and `next` what the person can do about it. Only `detail` has the `figures`.
 // "Not there" is for hardware this computer does not have and for parts that are optional.
 // Something that is missing and stops a feature is a problem. Only `data` can reach the
-// report, and lib/report.js picks what does.
+// report, and lib/report.js picks what does. `data.local` never does: it holds names and
+// addresses for the page that a click on a tile opens (lib/details.js).
 
 export const STATES = { works: 'Works', problem: 'Problem', missing: 'Not there', untested: 'Not tested' };
 
@@ -25,7 +26,12 @@ const unique = (list) => [...new Set(list)];
 const base = (path) => path?.split('/').pop() || null;
 const CORE = 'org.workspacedesktop.Core';
 
-const VENDORS = {
+/** Text that a program or a device gives about itself, as one short line. */
+const clean = (text) => String(text ?? '').replace(/[\p{C}\s]+/gu, ' ').trim().slice(0, 80);
+/** A maker and a name that may already start with it. */
+export const fullName = (maker, name) => (maker && !name?.toLowerCase().startsWith(maker.toLowerCase()) ? [maker, name].filter(Boolean).join(' ') : name);
+
+export const VENDORS = {
     '1002': 'AMD', '8086': 'Intel', '10de': 'NVIDIA', '1af4': 'Virtual', '15ad': 'VMware',
     '80ee': 'VirtualBox', '1234': 'QEMU', '1b36': 'QEMU',
 };
@@ -36,6 +42,19 @@ const DRAWING_MS = 8500;
 export const CALL_MS = 1200;
 const SOFTWARE = /llvmpipe|softpipe|swrast|swiftshader|software/i;
 
+const PCIE = { 2.5: '1.0', 5: '2.0', 8: '3.0', 16: '4.0', 32: '5.0', 64: '6.0' };
+
+/** How a card is connected, or null for one that is part of the processor. */
+function slot(io, card) {
+    // The first device behind the processor. Some cards have a bridge of their own, and the link behind that says nothing.
+    const first = io.link(`/sys/class/drm/${card}`)?.match(/[\da-f]{4}:[\da-f]{2}:[\da-f]{2}\.\d/gi)?.[1];
+    const link = (which) => {
+        const [speed, width] = ['speed', 'width'].map((f) => parseFloat(io.read(`/sys/bus/pci/devices/${first}/${which}_link_${f}`)));
+        return first && PCIE[speed] && width ? `PCIe ${PCIE[speed]} x${width}` : null;
+    };
+    return link('current') && { now: link('current'), most: link('max') };
+}
+
 async function graphics(io) {
     const names = io.list('/sys/class/drm');
     const cards = names.filter((n) => /^card\d+$/.test(n)).map((n) => {
@@ -43,6 +62,10 @@ async function graphics(io) {
         const id = (file) => io.read(`${dir}/${file}`)?.trim().replace(/^0x/, '') ?? null;
         return { vendor: id('vendor'), device: id('device'), driver: base(io.link(`${dir}/driver`)) };
     });
+    const local = { opengl: null, cards: names.filter((n) => /^card\d+$/.test(n)).map((n) => {
+        const mb = (file) => Math.round(Number(io.read(`/sys/class/drm/${n}/device/mem_info_vram_${file}`) ?? 0) / 1024 ** 2) || null;
+        return { memory_mb: mb('total'), used_mb: mb('used'), slot: slot(io, n) };
+    }) };
     // Mesa puts its version into the name of its main library.
     const mesa = ['/usr/lib', '/usr/lib64', '/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu']
         .flatMap((dir) => io.list(dir)).map((f) => /^libgallium-(\d[\d.]*\d)/.exec(f)?.[1]).find(Boolean) ?? null;
@@ -55,10 +78,11 @@ async function graphics(io) {
         const egl = await io.run(['eglinfo', '-B', '-p', 'gbm'], 3000);
         const drawn = egl.ok && /^GBM platform:\n(?:.+\n)*?.*renderer: *(.+)$/m.exec(egl.stdout)?.[1];
         if (drawn) renderer = SOFTWARE.test(drawn) ? 'software' : 'hardware';
-        if (renderer === 'hardware') name = drawn.replace(/\((R|TM)\)/gi, '').replace(/^Mesa /, '').replace(/(\/PCIe|\/SSE2| \().*$/, '').trim();
+        if (renderer === 'hardware') name = drawn.replace(/\((R|TM)\)/gi, '').replace(/^Mesa /, '').replace(/(\/PCIe|\/SSE2| \(|;).*$/, '').trim();
+        local.opengl = /^GBM platform:\n(?:.+\n)*?OpenGL core profile version: *(\d+\.\d+)/m.exec(egl.stdout)?.[1] ?? null;
     }
 
-    const data = { cards, name, mesa, nvidia, renderer };
+    const data = { cards, name, mesa, nvidia, renderer, local };
     if (!cards.length) return problem('No graphics card found', '', REPORT, data);
     const version = (c) => (c.driver === 'nvidia' ? `NVIDIA ${nvidia ?? '(version unknown)'}` : mesa && `Mesa ${mesa}`);
     const text = cards.map((c) => [`${VENDORS[c.vendor] ?? 'Unknown'} card`, `graphics driver ${c.driver ?? 'missing'}`, version(c)]
@@ -126,7 +150,7 @@ async function screens(io) {
         hz: Math.round((o.current_mode?.refresh_mhz ?? 0) / 100) / 10,
         scale: o.scale, rotation: o.orientation,
     }));
-    const data = { connectors, screens: list };
+    const data = { connectors, screens: list, local: on.map((o) => ({ name: clean(o.name), model: clean(o.model), cm: o.mm_width && o.mm_height ? [o.mm_width, o.mm_height].map((mm) => Math.round(mm / 10)) : null })) };
     if (!list.length) return problem('No screen is on', '', REPORT, data);
     return works(list.map((s) => `${s.width} × ${s.height} at ${Math.round(s.hz)} Hz, ${Math.round(s.scale * 100)} %`
         + (s.rotation === 'normal' ? '' : ', rotated')).join('. '), data);
@@ -156,8 +180,9 @@ async function sound(io) {
     let nodes;
     try { nodes = JSON.parse(dump.stdout); } catch (e) { return untested('The sound devices could not be listed, because pw-dump gave no answer', { answers: false }); }
     const props = nodes.map((n) => n.info?.props ?? {}).filter((p) => p['node.name'] !== 'auto_null');
-    const number = (kind) => props.filter((p) => [`Audio/${kind}`, 'Audio/Duplex'].includes(p['media.class'])).length;
-    const data = { answers: true, outputs: number('Sink'), inputs: number('Source') };
+    const [sinks, sources] = ['Sink', 'Source'].map((kind) => props.filter((p) => [`Audio/${kind}`, 'Audio/Duplex'].includes(p['media.class'])));
+    const names = (list) => list.map((p) => clean(p['node.description'] ?? p['node.name']));
+    const data = { answers: true, outputs: sinks.length, inputs: sources.length, local: { outputs: names(sinks), inputs: names(sources) } };
     const text = `${count(data.outputs, 'output')}, ${count(data.inputs, 'input')}`;
     return data.outputs ? works(text, data) : problem('No speakers or headphones found', `The sound service found ${text}`, 'Plug in speakers or headphones and check again', data);
 }
@@ -166,23 +191,51 @@ async function sound(io) {
 export const SERVERS = { Cloudflare: '1.1.1.1', Quad9: '9.9.9.9', Google: '8.8.8.8' };
 const NAMES = Object.keys(SERVERS).join(', ').replace(/, (\w+)$/, ' and $1');
 
+/** The address of the router, from the way into the internet with the lowest cost. */
+function routerOf(io) {
+    const [best] = (io.read('/proc/net/route') ?? '').split('\n').slice(1).map((l) => l.trim().split(/\s+/))
+        .filter(([, to, via, flags]) => to === '00000000' && parseInt(flags, 16) & 2 && /^[\dA-F]{8}$/i.test(via)).sort((a, b) => a[6] - b[6]);
+    // The bytes stand the other way around.
+    return best ? best[2].match(/../g).reverse().map((b) => parseInt(b, 16)).join('.') : null;
+}
+
+/** The servers that look up names. A program on this computer can pass the questions on to them. */
+function nameServers(io) {
+    const of = (path) => [...(io.read(path) ?? '').matchAll(/^nameserver\s+(\S{1,60})/gm)].map((m) => m[1]);
+    const asked = of('/etc/resolv.conf');
+    const behind = asked.length && asked.every((a) => /^(127\.|::1$)/.test(a)) ? of('/run/systemd/resolve/resolv.conf') : [];
+    return behind.length ? { servers: behind, through: asked[0] } : { servers: asked, through: null };
+}
+
 async function network(io) {
-    const adapters = io.list('/sys/class/net').map((n) => `/sys/class/net/${n}`)
-        .map((dir) => ({ dir, driver: base(io.link(`${dir}/device/driver`)) })).filter((a) => a.driver)
-        .map(({ dir, driver }) => ({ kind: io.list(dir).some((f) => f === 'wireless' || f === 'phy80211') ? 'wifi' : 'cable', driver, up: io.read(`${dir}/operstate`)?.trim() === 'up' }));
+    const found = io.list('/sys/class/net').map((n) => ({ name: n, dir: `/sys/class/net/${n}` }))
+        .map((a) => ({ ...a, driver: base(io.link(`${a.dir}/device/driver`)) })).filter((a) => a.driver)
+        .map(({ name, dir, driver }) => ({ name, kind: io.list(dir).some((f) => f === 'wireless' || f === 'phy80211') ? 'wifi' : 'cable', driver, up: io.read(`${dir}/operstate`)?.trim() === 'up',
+            mbits: Math.max(0, Number(io.read(`${dir}/speed`) ?? 0)) || null }));
+    const adapters = found.map(({ kind, driver, up }) => ({ kind, driver, up }));
     // A network card that no driver took. PCI class 02 is network.
     const undriven = io.list('/sys/bus/pci/devices').map((n) => `/sys/bus/pci/devices/${n}`)
         .filter((dir) => io.read(`${dir}/class`)?.startsWith('0x02') && !io.link(`${dir}/driver`)).length;
+    const address = routerOf(io);
     // The time until each server answers in milliseconds, or null.
-    const { times, ipv6, names } = await io.internet(Object.values(SERVERS));
+    const [{ times, ipv6, names, names_ms = null }, router_ms] = await Promise.all([io.internet(Object.values(SERVERS)), address && io.answers(address)]);
     const answered = times.filter((t) => t !== null);
-    const data = { adapters, undriven, answered: answered.length, fastest_ms: answered.length ? Math.min(...answered) : null, ipv6, names };
+    // A router can keep quiet and still be there. Then the computer knows its hardware address.
+    const there = router_ms !== null || (io.read('/proc/net/arp') ?? '').split('\n').some((l) => { const [ip, , flags] = l.split(/\s+/); return ip === address && flags === '0x2'; });
+    const data = { adapters, undriven, router: address ? there : null, router_ms, answered: answered.length, fastest_ms: answered.length ? Math.min(...answered) : null, ipv6, names,
+        local: { adapters: found, router: address, dns: nameServers(io), names_ms, servers: Object.fromEntries(Object.keys(SERVERS).map((n, i) => [n, times[i]])) } };
     const text = adapters.map((a) => `${a.kind === 'wifi' ? 'Wi-Fi' : 'Cable'}, driver ${a.driver}`).join('. ');
     if (undriven) return problem(`${count(undriven, 'network card')} without a driver`, text, 'Look for its driver in the packages of your distribution', data);
     if (!answered.length) {
         if (!adapters.length) return missing('No network adapter', data);
         if (!adapters.some((a) => a.up)) return untested(`${text}. Not connected, so the internet could not be tested`, data);
-        return problem('No connection to the internet', `The computer is connected to a network, but ${NAMES} do not answer`, 'Look at the router and the network settings, then check again', data);
+        // This computer does its part. The router, the provider or a firewall does not.
+        if (data.router) {
+            const why = `The router answers${router_ms === null ? '' : ` after ${Math.max(1, Math.round(router_ms))} ms`}, so the network of this computer works. ${NAMES} do not answer`;
+            return { ...untested(`No internet behind the router. ${why}`, data), headline: 'No internet behind the router', more: why };
+        }
+        if (address) return problem('The router does not answer', `The computer is connected to a network, but neither the router nor ${NAMES} answer`, 'Look at the router and the network settings, then check again', data);
+        return problem('No connection to the internet', `The computer is connected to a network without a router, and ${NAMES} do not answer`, 'Look at the network settings, then check again', data);
     }
     if (!names) return problem('Websites cannot be found by name', 'The internet answers, but the service that looks up names (DNS) does not', 'Restart the router, or enter another DNS server in the network settings', data);
     return works(`${text && `${text}. `}${answered.length} of ${times.length} servers answered (${NAMES}), the first after ${Math.round(data.fastest_ms)} ms. IPv6 ${ipv6 ? 'works' : 'gives no answer'}`, data);
@@ -193,29 +246,47 @@ async function bluetooth(io) {
         .map((n) => base(io.link(`/sys/class/bluetooth/${n}/device/driver`)) ?? 'unknown');
     const data = { adapters: drivers.length, driver: drivers[0] ?? null };
     if (!drivers.length) return missing('No Bluetooth adapter', data);
+    const things = Object.values(await io.call('system', 'org.bluez', '/', 'org.freedesktop.DBus.ObjectManager', 'GetManagedObjects').catch(() => ({})));
+    const devices = things.map((t) => t['org.bluez.Device1']).filter(Boolean);
+    data.local = { on: things.map((t) => t['org.bluez.Adapter1']?.Powered).find((p) => p !== undefined) ?? null,
+        paired: things.length ? devices.filter((d) => d.Paired).length : null, connected: things.length ? devices.filter((d) => d.Connected).length : null };
     return works(`${count(drivers.length, 'adapter')}, driver ${drivers[0]}`, data);
 }
 
+const login = (io, method) => io.call('system', 'org.freedesktop.login1', '/org/freedesktop/login1', 'org.freedesktop.login1.Manager', method).catch(() => null);
+
+/** The apps that keep the computer awake right now, as [{ who, why }]. Others only want to know before it sleeps. */
+export const blockersOf = async (io) => (await login(io, 'ListInhibitors') ?? []).filter(([what, , , mode]) => what.split(':').includes('sleep') && mode === 'block')
+    .map(([, who, why]) => ({ who: clean(who) || 'An app', why: clean(why) })).filter((b, i, all) => all.findIndex((o) => o.who === b.who) === i);
+
+/** "T3 Code", "T3 Code and VLC" or "T3 Code and 2 more", with the verb. */
+export const holding = (blockers, one, many) => `${blockers.length > 2 ? `${blockers[0].who} and ${blockers.length - 1} more` : blockers.map((b) => b.who).join(' and ')} ${blockers.length === 1 ? one : many}`;
+
 async function power(io) {
-    const login = (method) => io.call('system', 'org.freedesktop.login1', '/org/freedesktop/login1', 'org.freedesktop.login1.Manager', method).catch(() => null);
     // Newer versions of the service use the first name, older ones only the second.
     const profiles = (name) => io.call('system', name, `/${name.replaceAll('.', '/')}`, 'org.freedesktop.DBus.Properties', 'Get', [name, 'Profiles']);
     const known = await profiles('org.freedesktop.UPower.PowerProfiles').catch(() => profiles('net.hadess.PowerProfiles')).catch(() => []);
     const supply = (n, file) => io.read(`/sys/class/power_supply/${n}/${file}`)?.trim();
+    // A wireless mouse has a battery too, with the scope Device.
+    const batteries = io.list('/sys/class/power_supply').filter((n) => supply(n, 'type') === 'Battery' && supply(n, 'scope') !== 'Device');
+    const [sleep, hibernate, blockers] = await Promise.all([login(io, 'CanSuspend'), login(io, 'CanHibernate'), blockersOf(io)]);
     const data = {
-        // A wireless mouse has a battery too, with the scope Device.
-        battery: io.list('/sys/class/power_supply').some((n) => supply(n, 'type') === 'Battery' && supply(n, 'scope') !== 'Device'),
+        battery: batteries.length > 0,
         brightness: io.list('/sys/class/backlight').length > 0,
         lid: /Name="Lid Switch"/.test(io.read('/proc/bus/input/devices') ?? ''),
         profiles: known.map((p) => p.Profile),
-        sleep: await login('CanSuspend'),
-        hibernate: await login('CanHibernate'),
+        sleep, hibernate,
+        local: { blockers, batteries: batteries.map((n) => {
+            const number = (file) => Number(supply(n, file)) || null;
+            const [full, design] = ['full', 'full_design'].map((f) => number(`energy_${f}`) ?? number(`charge_${f}`));
+            return { charge: number('capacity'), health: full && design ? Math.min(100, Math.round(full / design * 100)) : null, cycles: number('cycle_count') };
+        }) },
     };
     const sleeps = !['no', 'na', null].includes(data.sleep);
     const parts = [[data.battery, 'battery'], [data.lid, 'lid'], [data.brightness, 'screen brightness'], [data.profiles.length, 'power profiles']]
         .filter(([there]) => there).map(([, name]) => name).join(', ');
     const found = parts ? `Found: ${parts}` : 'No battery';
-    const text = `${found}. Sleep is ${sleeps ? 'available' : 'not available'}${/inhibit/.test(data.sleep) ? ', but an app holds it off right now' : ''}`;
+    const text = `${found}. Sleep is ${sleeps ? 'available' : 'not available'}${blockers.length ? `, but ${holding(blockers, 'holds', 'hold')} it off right now` : ''}`;
     if (data.sleep === null) return untested('The login service does not answer', data);
     if (data.battery && !data.brightness) return problem('The brightness cannot be changed', text, REPORT, data);
     return sleeps ? works(text, data) : problem('This computer cannot sleep', found, 'Look for a sleep setting in the BIOS. If there is none, the computer does not support it', data);
@@ -227,6 +298,7 @@ const INPUTS = {
 
 async function input(io) {
     const found = Object.fromEntries(Object.keys(INPUTS).map((k) => [k, new Set()]));
+    const called = {};
     let unknown = 0;
     for (const n of io.list('/sys/class/input').filter((e) => /^event\d+$/.test(e))) {
         const dir = `/sys/class/input/${n}`;
@@ -237,16 +309,19 @@ async function input(io) {
         if (!kinds) unknown++;
         // One device often has several entries. They share this key, which stays in here.
         const key = `${(io.read(`${dir}/device/phys`)?.trim() || n).replace(/\/input\d+$/, '')} ${io.read(`${dir}/device/uniq`) ?? ''}`;
+        called[key] ??= clean(io.read(`${dir}/device/name`));
         for (const [kind, name] of Object.entries(INPUTS)) if (kinds.includes(`E:ID_INPUT_${name}=1`)) found[kind].add(key);
     }
     // Many mice also call themselves a keyboard, and many touchpads a mouse.
     const without = (set, other) => new Set([...set].filter((k) => !other.has(k)));
     const mice = without(found.mice, found.touchpads);
     const keyboards = without(found.keyboards, found.mice);
-    const data = { ...Object.fromEntries(Object.entries(found).map(([k, set]) => [k, set.size])),
+    const numbers = { ...Object.fromEntries(Object.entries(found).map(([k, set]) => [k, set.size])),
         mice: mice.size, keyboards: keyboards.size || Math.min(1, found.keyboards.size) };
+    const local = Object.fromEntries(Object.entries({ ...found, mice, keyboards: keyboards.size ? keyboards : found.keyboards }).map(([k, set]) => [k, [...set].map((key) => called[key])]));
+    const data = { ...numbers, local };
     const ONE = { mice: 'mouse', touchscreens: 'touchscreen' };
-    const text = Object.entries(data).filter(([, n]) => n).map(([k, n]) => count(n, ONE[k] ?? k.slice(0, -1), k)).join(', ');
+    const text = Object.entries(numbers).filter(([, n]) => n).map(([k, n]) => count(n, ONE[k] ?? k.slice(0, -1), k)).join(', ');
     if (!data.keyboards && !data.touchscreens && unknown) return untested(`${count(unknown, 'device')} of an unknown kind, because udev has no notes about ${unknown === 1 ? 'it' : 'them'}`, data);
     if (!data.keyboards && !data.touchscreens) return problem(text ? 'No keyboard' : 'No keyboard or mouse', text && `Found: ${text}`, 'Plug one in and check again', data);
     return works(text, data);
@@ -257,7 +332,7 @@ export const UNITS = ['compositor', 'bar', 'wallpaper', 'widgets', 'notification
 
 // These run all the time. The others wait for something, or can be turned off.
 const ALWAYS = ['bar', 'wallpaper', 'notifications'];
-const PART = { compositor: 'the window manager', bar: 'the bar', wallpaper: 'the wallpaper', widgets: 'the widgets', notifications: 'the notifications',
+export const PART = { compositor: 'the window manager', bar: 'the bar', wallpaper: 'the wallpaper', widgets: 'the widgets', notifications: 'the notifications',
     xsettings: 'the look of older apps', recover: 'the repair after a crash', 'trash-cleanup': 'the cleaning of the trash' };
 // "X11 apps" says when their bridge stopped.
 const BRIDGE = ['xwayland', 'x11-hold'];
@@ -350,7 +425,7 @@ async function shell(io) {
         failed.length ? `${off.length ? upper(names(failed)) : many ? 'They' : 'It'} stopped with an error` : '', LOG_IN, data, text);
 }
 
-const when = (at) => new Date(at).toLocaleString('en-GB', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
+export const when = (at) => new Date(at).toLocaleString('en-GB', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
 
 /** The sessions in the log, the oldest first. The session script writes one line at a start, a crash and an end. */
 function sessions(log) {
@@ -384,7 +459,8 @@ async function starts(io) {
     const of = (...kinds) => last.filter((s) => kinds.includes(kind(s)));
     const crashes = last.flatMap((s) => s.crashes);
     const data = { sessions: last.length, failed: of('failed').length, stopped: of('stopped').length, killed: of('killed').length,
-        crashes: crashes.length, result: crashes.at(-1)?.result ?? null, status: crashes.at(-1)?.status ?? null };
+        crashes: crashes.length, result: crashes.at(-1)?.result ?? null, status: crashes.at(-1)?.status ?? null,
+        local: last.map((s) => ({ at: s.at, kind: kind(s), crashes: s.crashes.length, runs: s.end === null })).reverse() };
     const day = (list) => when(list.at(-1).at);
     const span = last.length === 1 ? 'last login' : `last ${last.length} logins`;
     const seen = `This is from the ${span}`;
@@ -434,7 +510,7 @@ async function firmware(io) {
         threads: setting('/sys/devices/system/cpu/smt/control'),
         sleep: /\[(\w+)\]/.exec(setting('/sys/power/mem_sleep') ?? '')?.[1] ?? null, largest_bar_mb: windows.length ? Math.max(...windows) : null,
     };
-    const name = [data.model ? data.maker : boards.maker, data.model ?? boards.name].filter(Boolean).join(' ');
+    const name = data.model ? fullName(data.maker, data.model) : fullName(boards.maker, boards.name) ?? boards.maker;
     if (!name && !data.bios) return missing('This computer does not tell its model', data);
     const flag = (words, on) => (on === null ? null : `${words} ${on ? 'on' : 'off'}`);
     return works([name, data.bios && `BIOS ${data.bios}${data.bios_date ? ` from ${data.bios_date}` : ''}`, uefi ? 'UEFI' : 'started the old way, without UEFI',
@@ -452,7 +528,7 @@ export const CHECKS = [
     { id: 'sound', title: 'Sound', run: sound },
     { id: 'network', title: 'Network', run: network },
     { id: 'bluetooth', title: 'Bluetooth', run: bluetooth },
-    { id: 'power', title: 'Battery and sleep', run: power },
+    { id: 'power', title: 'Battery and sleep', run: power, ms: 7000 },
     { id: 'input', title: 'Keyboard and mouse', run: input },
     { id: 'x11', title: 'X11 apps', run: x11 },
     { id: 'portals', title: 'Access for apps', run: portals },
@@ -478,6 +554,14 @@ function packagesDay(io, version) {
     return times.length ? new Date(times[0] * 1000).toISOString().slice(0, 10) : null;
 }
 
+/** Where the source folder is in the history: its last commit, and { day, number, changed }. Without git both are null. */
+async function sourceOf(io) {
+    const git = async (...args) => { const out = await io.run(['git', '--no-optional-locks', '-C', io.root, ...args], 1500); return out.ok ? out.stdout.trim() : null; };
+    const [last, number, changed] = await Promise.all([git('log', '-1', '--format=%h %cs'), git('rev-list', '--count', 'HEAD'), git('status', '--porcelain', '--untracked-files=no', '.')]);
+    const [commit, day] = last?.split(' ') ?? [];
+    return commit ? { commit: `${commit}${changed ? '-dirty' : ''}`, build: { day, number: Number(number) || null, changed: !!changed } } : { commit: null, build: null };
+}
+
 /** Version, system and processor, for the top of the report. */
 export async function system(io) {
     const pairs = (text) => Object.fromEntries((text ?? '').split('\n').map((l) => /^(\w+)=(.*)$/.exec(l)).filter(Boolean)
@@ -487,9 +571,14 @@ export async function system(io) {
     const values = (key) => [...cpu.matchAll(new RegExp(`^${key}\\s*: *(.*)$`, 'gm'))].map((m) => m[1]);
     const cores = unique(values('physical id').map((p, i) => `${p} ${values('core id')[i]}`)).length;
     const threads = values('processor').length;
+    const install = io.root.startsWith('/usr/') ? 'package' : io.root.endsWith('/.local/lib/workspace') ? 'home' : 'source';
+    const info = pairs(io.read(`${io.root}/BUILD-INFO`));
+    const source = !info.version && install === 'source' ? await sourceOf(io) : null;
     return {
-        workspace: pairs(io.read(`${io.root}/BUILD-INFO`)).version ?? null,
-        install: io.root.startsWith('/usr/') ? 'package' : io.root.endsWith('/.local/lib/workspace') ? 'home' : 'source',
+        workspace: info.version ?? source?.commit ?? null,
+        install,
+        // For the window alone, like the name.
+        build: source?.build ?? (/^20\d\d-\d\d-\d\d/.test(info.built) ? { day: info.built.slice(0, 10) } : null),
         // The name is for the window. The report takes only the ID.
         name: os.PRETTY_NAME ?? os.NAME ?? null,
         distribution: os.ID ?? null,

@@ -2,6 +2,10 @@
 .check-tile { padding: 14px 16px; border-radius: inherit; transition: opacity 200ms ease-out, background-color 200ms ease-out; }
 .check-tile.waiting { opacity: 0.6; }
 .check-tile.problem { background-color: alpha(#f66151, 0.19); }
+/* A tile that opens. The color of a problem stays below. */
+.check-tile.opens:hover { background-color: alpha(currentColor, 0.05); }
+.check-tile.opens.problem:hover { background-color: alpha(#f66151, 0.29); }
+.workspace-check .settings-card:focus-visible { outline: 2px solid @workspace_accent; outline-offset: 2px; }
 .check-tile.help { background-color: alpha(@workspace_accent, 0.13); }
 .check-warning { color: mix(@workspace_panel_fg, #e03c3c, 0.6); }
 .check-title > label, .check-title > image:first-child { color: alpha(currentColor, 0.75); }
@@ -14,7 +18,8 @@
 .works .check-mark, .check-bubble.works { background: alpha(#2ec27e, 0.22); color: mix(@workspace_panel_fg, #33b249, 0.45); }
 .problem .check-mark, .check-bubble.problem { background: alpha(#f66151, 0.26); color: mix(@workspace_panel_fg, #e03c3c, 0.45); }
 .check-bubble { border-radius: 99px; padding: 20px; background: alpha(currentColor, 0.09); }
-.check-status { padding: 10px 24px; border-top: 1px solid alpha(currentColor, 0.08); }
+/* Dark on a light theme and light on a dark one, so it stands out from the page below. */
+.check-toast { margin: 0 24px 14px; padding: 10px 18px; border-radius: 12px; background: @workspace_panel_fg; color: @workspace_panel_tint; box-shadow: 0 2px 8px alpha(#000000, 0.3); }
 .check-progress { margin: 10px 24px 16px; }
 .check-progress > trough, .check-progress > trough > progress { min-height: 8px; border-radius: 99px; }
 window.workspace-check .check-start { padding: 10px 44px; margin-top: 6px; }
@@ -26,7 +31,6 @@ window.workspace-check headerbar button.check-skip { margin: 6px 0; }
 .check-button { min-height: 24px; padding: 6px 16px; }
 .check-answer { padding: 14px 12px; }
 window.workspace-check .check-answer.chosen { background: alpha(@workspace_accent, 0.35); }
-.check-play { margin: 6px 0 10px; }
 .check-found, .check-notice { font-weight: 700; }
 .check-next { margin-top: 3px; font-weight: 500; }
 .check-level > trough, .check-level > trough > progress { min-height: 6px; border-radius: 99px; }

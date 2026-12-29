@@ -136,17 +136,35 @@ const narrow = (name) => { const need = [win.titlebar, win.child].map((w) => w.m
 const bar = now().find((w) => w instanceof Gtk.ProgressBar);
 
 narrow('The start');
-check(!button('Back') && !button('Forward') && !bar.visible, 'The start leads only to the checks');
+check(!button('Back') && !button('Forward') && bar.visible && bar.opacity === 0, 'The start leads only to the checks');
 const first = stack.visible_child;
 press('Start');
 check(!first.can_target, 'A second press while the page fades starts nothing');
 await until(() => says('5 problems found'), 'The checks run by themselves');
 check(says('Intel UHD Graphics 620') && says('Older apps cannot open') && says('Lenovo ThinkPad T480') && says('No crash'), 'Each check has its tile and its state');
 narrow('The tiles');
-check(button('Back').sensitive && button('Forward').sensitive && !button('Skip all') && !bar.visible, 'The title bar leads on and back');
+check(button('Back').sensitive && button('Forward').sensitive && !button('Skip all') && bar.fraction === 0.5, 'The title bar leads on and back');
 press('Back');
 check(says('What works on this computer?') && button('Check again') && !button('Back').sensitive, 'Back to the start');
 press('Forward');
+
+// Behind each tile are its details.
+const tile = (title) => now().find((w) => w.accessible_role === Gtk.AccessibleRole.BUTTON && !(w instanceof Gtk.Button) && [...walk(w)].some((l) => l instanceof Gtk.Label && l.label === title));
+const enter = (w) => {
+    const all = w.observe_controllers();
+    return Array.from({ length: all.get_n_items() }, (_, i) => all.get_item(i)).find((c) => c instanceof Gtk.EventControllerKey).emit('key-pressed', Gdk.KEY_Return, 0, 0);
+};
+for (const c of CHECKS) {
+    check(tile(c.title)?.focusable && enter(tile(c.title)), `${c.title} opens`);
+    check(says('This page is only for you.') && win.titlebar.title_widget.label === c.title && bar.fraction === 0.5, 'and shows its details');
+    narrow(c.title);
+    press('Back');
+}
+enter(tile('Network'));
+check(says('192.168.7.1') && says('Quad9, 9.9.9.9'), 'The details of the network have the router and the servers');
+check(now().every((w) => !(w instanceof Gtk.Label) || !w.get_selection_bounds()[0]), 'and none of it is selected');
+press('Back');
+check(win.focus_widget === tile('Network'), 'Back leads to the same tile');
 
 // The grid folds up, and no tile lies on another one.
 const grid = now().find((w) => w.layout_manager?.constructor.name.includes('Bento') && w.observe_children().get_n_items() === CHECKS.length);
@@ -165,19 +183,33 @@ check(says('Do you hear the sound?') && says('Question 1 of 10'), 'One question 
 narrow('A question');
 press('Play');
 check(played === 1, 'The button plays the sound');
+// Nothing on a page may move, whatever the test has to say. The answers are at the same height on every page.
+const places = () => {
+    const content = stack.visible_child.child.child;
+    return [1080, 420].map((width) => {
+        content.measure(Gtk.Orientation.VERTICAL, width);
+        content.size_allocate(new Gdk.Rectangle({ width, height: Math.max(700, content.measure(Gtk.Orientation.VERTICAL, width)[1]) }), -1);
+        return ['Yes', 'No'].map((name) => Math.round(find(name).compute_bounds(content)[1].get_y()));
+    }).join(' ');
+};
+const sound = places();
 press('Yes');
 check(says('Does the microphone work?'), 'An answer leads to the next question');
+let still = places();
+check(still.split(' ')[0] === sound.split(' ')[0], `with the answers in the same place (${sound}, ${still})`);
 press('Record');
 await until(() => says('Did you hear yourself?'), 'It records and plays back');
+check(places() === still, `and nothing moves (${still}, ${places()})`);
 check(!button('Record again').has_css_class('suggested-action'), 'and the test is not the next step any more');
 heard = { sound: new Uint8Array(4), loudest: 0 };
 press('Record again');
 await until(() => says('only silence'), 'It tells when a microphone is muted');
+check(places() === still, 'and nothing moves');
 press('Back');
 press('Back');
 check(says('5 problems found') && says('Intel UHD Graphics 620'), 'Back leads to the tiles again');
 press('Forward');
-check(button('Yes').has_css_class('chosen') && Math.abs(bar.fraction - 0.1) < 1e-6, 'and the answer is still there');
+check(button('Yes').has_css_class('chosen') && Math.abs(bar.fraction - (0.5 + 0.5 / 11)) < 1e-6, 'and the answer is still there');
 press('Forward');
 press('Back');
 check(button('Yes').has_css_class('chosen'), 'The arrows change no answer');
@@ -185,7 +217,7 @@ press('Yes');
 press('No');
 press('Skip all');
 await until(() => says('6 problems found'), 'The result');
-check(!button('Forward').sensitive && !button('Skip all') && !bar.visible, 'The result is the end');
+check(!button('Forward').sensitive && !button('Skip all') && bar.fraction === 1, 'The result is the end');
 narrow('The result');
 check(says('The microphone does not work') && says('This was your answer.') && says('Tell us more under "What went wrong?".') && says('it does not run.') && says('When you are done here, log out and in again.') && says('5 checks and 1 answer show a problem. 9 checks are fine. You answered 2 of 10 questions.'), 'It names the problems');
 check(says('What went wrong?') && button('Get help on GitHub'), 'It offers help');
@@ -262,8 +294,13 @@ press('Lock the screen');
 await until(() => locked === 1, 'locks it');
 press('Yes');
 await until(() => says('Does it wake up well after sleep?') && says('had to be started again'), 'The question about sleep knows what happened');
+still = places();
 press('Try it again');
 await until(() => says('It slept for 38 seconds. The screens, the sound and the network are back.'), 'It can be tried again');
+slept = { result: 'held off', by: [{ who: 'T3 Code', why: 'Agents are working' }], by_itself: null, seconds: null, lost: [] };
+press('Try it again');
+await until(() => says('T3 Code keeps this computer awake: "Agents are working".'), 'It names the app that keeps the computer awake');
+check(places() === still, 'and nothing moves');
 slept = { result: 'woke', by_itself: false, seconds: 95, lost: ['network', 'screens'] };
 press('Try it again');
 await until(() => says('It slept for 95 seconds, until somebody woke it. Not back yet: the network and a screen.'), 'It tells what is not back');

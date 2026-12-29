@@ -1,9 +1,10 @@
 // How the window shows a check: its icon, its size in the grid, and for a check that is fine
 // a few words in large letters with a line below. Pure code, see tests/checks.test.js.
 
+import { fullName, holding } from './checks.js';
+
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const join = (...parts) => parts.filter(Boolean).join(', ');
-const together = (...parts) => parts.filter(Boolean).join(' ');
 const month = (day) => new Date(`${day}T12:00:00Z`).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
 const upper = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 
@@ -23,10 +24,14 @@ export const stop = (text) => text && text.replace(/\.?$/, '.');
 export const listed = (names) => names.join(', ').replace(/, ([^,]+)$/, ' and $1');
 
 /** What the sleep test found, in words. */
-export function sleepWords({ result, by_itself, seconds, lost }) {
+export function sleepWords({ result, by = [], by_itself, seconds, lost }) {
+    if (result === 'held off') {
+        const [first, second] = by;
+        return `${first ? holding(by, 'keeps', 'keep') : 'An app keeps'} this computer awake${first?.why && !second ? `: "${first.why}"` : ''}. ${second ? 'Close them or let them finish' : 'Close it or let it finish'}, then try again.`;
+    }
     if (result === 'no wake') return 'The last sleep test did not end. The computer had to be started again.';
     if (result === 'closed') return 'The last sleep test did not end, because this window closed before it was over.';
-    if (result === 'no sleep') return 'The computer did not fall asleep. An app can hold that off, for example one that plays a video.';
+    if (result === 'no sleep') return 'The computer did not fall asleep, and no app holds it off.';
     const names = { network: 'the network', sound: 'the sound', screens: 'a screen' };
     return `It slept for ${plural(seconds, 'second')}${by_itself ? '' : ', until somebody woke it'}. ${lost.length ? `Not back yet: ${listed(lost.map((l) => names[l]))}.` : 'The screens, the sound and the network are back.'}`;
 }
@@ -44,14 +49,14 @@ export const TILES = [
     { id: 'recording', icon: 'media-record-symbolic', span: [1, 1],
         words: (d) => ['Ready', `The ${d.encoder === 'vah264enc' ? 'graphics card' : 'processor'} makes the video`] },
     { id: 'network', icon: 'network-wireless-symbolic', span: [1, 1],
-        words: (d) => ['Online', upper(join([...new Set(d.adapters.filter((a) => a.up).map((a) => (a.kind === 'wifi' ? 'Wi-Fi' : 'cable')))].join(' and '), `answers in ${Math.round(d.fastest_ms)} ms`))] },
+        words: (d) => ['Online', upper(join([...new Set(d.adapters.filter((a) => a.up).map((a) => (a.kind === 'wifi' ? 'Wi-Fi' : 'cable')))].join(' and '), `the internet answers in ${Math.round(d.fastest_ms)} ms`))] },
     { id: 'firmware', icon: 'computer-symbolic', span: [1, 1],
-        words: (d) => [d.model ? together(d.maker, d.model) : together(d.board_maker, d.board),
+        words: (d) => [(d.model ? fullName(d.maker, d.model) : fullName(d.board_maker, d.board)) ?? 'Name not known',
             join(d.bios_date ? `BIOS from ${month(d.bios_date)}` : d.bios && `BIOS ${d.bios}`, d.secure_boot === null ? null : `Secure Boot ${d.secure_boot ? 'on' : 'off'}`)] },
     { id: 'bluetooth', icon: 'bluetooth-active-symbolic', span: [1, 1],
         words: (d) => [plural(d.adapters, 'adapter'), d.driver] },
     { id: 'power', icon: 'battery-full-symbolic', span: [1, 1],
-        words: (d) => ['Can sleep', upper(join(d.battery ? 'battery' : 'no battery', d.lid && 'lid', d.brightness && 'brightness', d.profiles.length && plural(d.profiles.length, 'power profile')))] },
+        words: (d) => ['Can sleep', d.local?.blockers.length ? `${holding(d.local.blockers, 'holds', 'hold')} it off right now` : upper(join(d.battery ? 'battery' : 'no battery', d.lid && 'lid', d.brightness && 'brightness', d.profiles.length && plural(d.profiles.length, 'power profile')))] },
     { id: 'input', icon: 'input-keyboard-symbolic', span: [1, 1],
         words: (d, detail) => [detail.split(', ').slice(0, 2).join(', '), upper(detail.split(', ').slice(2).join(', '))] },
     { id: 'x11', icon: 'application-x-executable-symbolic', span: [1, 1], words: () => ['Ready', 'Steam and other older apps can open'] },
