@@ -1617,9 +1617,12 @@ impl Layout for Tiled {
             self.gutters.clear();
             self.tabs.clear();
         }
+        // In a stack every tile fills the work area too: the one in front stays there,
+        // whichever of them got a new size.
+        let keeps_order = covered_by_fullscreen || self.strategy == TilingStrategy::Monocle;
         // The whole stacking order before the arrange, every screen's windows,
         // restored below if a tile gets re-mapped.
-        let order_before: Vec<Window> = if covered_by_fullscreen {
+        let order_before: Vec<Window> = if keeps_order {
             space.elements().cloned().collect()
         } else {
             Vec::new()
@@ -1808,7 +1811,7 @@ impl Layout for Tiled {
                 _ => None,
             })
             .collect();
-        if !covered_by_fullscreen {
+        if !keeps_order {
             for (_, active) in &lift {
                 if let Some(window) = by_id.get(active) {
                     space.raise_element(window, false);
@@ -1817,9 +1820,9 @@ impl Layout for Tiled {
             return;
         }
         // The re-mapped tiles went to the top of the stack, over the fullscreen
-        // window. Put the stacking from before the arrange back: the fullscreen
-        // window stays in front of the tiles it covered, a tile raised over it
-        // (focused from the overview, a new window) stays in front, and other
+        // window or the one in front. Put the stacking from before the arrange back:
+        // the fullscreen window stays in front of the tiles it covered, a tile raised
+        // over it (focused from the overview, a new window) stays in front, and other
         // screens' windows keep their place, so `space.elements().last()` still
         // names the window that was on top. A lifted active tab goes just above
         // its stack's top member.

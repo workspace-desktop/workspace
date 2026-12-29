@@ -962,6 +962,20 @@ impl Tiles {
         stacks
     }
 
+    /// The user goes to window `i`, which comes to the front.
+    fn to_front(&mut self, i: usize) {
+        let window = self.windows[i].clone();
+        self.desk.focus(&window);
+        self.desk.state().space.raise_element(&window, true);
+        self.settle();
+    }
+
+    /// The window that a click at `at` goes to.
+    fn under(&self, at: (f64, f64)) -> Option<WinId> {
+        let (window, _) = self.desk.data.state.window_under(at.into())?;
+        window_state(window).map(|s| s.id)
+    }
+
     /// The monitor that went is back. `hidden`: the user looks at another workspace meanwhile.
     fn back(&mut self, gone: &Output, hidden: bool) {
         if hidden {
@@ -1026,6 +1040,74 @@ fn the_tab_in_front_is_there_again_when_its_monitor_is_back() {
             }
         }
     }
+}
+
+/// Every window fills the screen, and an older one is in front. It has the keyboard and is under
+/// the pointer when its monitor is back, when a bar comes or goes, and when the layout changes.
+#[test]
+fn the_window_in_front_of_a_full_screen_stays_there() {
+    let on = |name: &'static str, x: f64, mode: &str, front: usize| {
+        let mut tiles = Tiles::on(name, (x + 640.0, 400.0), mode, 3);
+        tiles.to_front(front);
+        tiles
+    };
+    let stack = LayoutKind::from_mode("stack").unwrap();
+    let mut wrong = Vec::new();
+    let mut look = |tiles: &Tiles, x: f64, front: usize, case: String| {
+        let seen = tiles.under((x + 640.0, 400.0));
+        if [seen, tiles.desk.focused()] != [Some(tiles.id(front)); 2] {
+            wrong.push(case);
+        }
+    };
+    for (name, other, x) in [("DP-1", "DP-2", 0.0), ("DP-2", "DP-1", 1280.0)] {
+        for (front, gone_to) in [(0, None), (1, None), (2, None), (2, Some(0)), (0, Some(1))] {
+            for hidden in [false, true] {
+                let mut tiles = on(name, x, "stack", front);
+                let gone = tiles.desk.screen_goes(name, Some(other));
+                tiles.settle();
+                if let Some(i) = gone_to {
+                    tiles.to_front(i);
+                }
+                tiles.back(&gone, hidden);
+                let case = format!("{name}, {front}, {gone_to:?}, hidden {hidden}");
+                look(&tiles, x, gone_to.unwrap_or(front), case);
+            }
+        }
+    }
+    for front in 0..3 {
+        let mut tiles = on("DP-1", 0.0, "stack", front);
+        let bar = tiles.desk.bar(40);
+        tiles.settle();
+        look(&tiles, 0.0, front, format!("a bar comes, {front}"));
+        tiles.to_front(front);
+        tiles.bar_goes(bar);
+        tiles.settle();
+        look(&tiles, 0.0, front, format!("a bar goes, {front}"));
+
+        let mut tiles = on("DP-1", 0.0, "rows", front);
+        tiles.desk.state().set_workspace_layout(0, stack);
+        tiles.desk.pump();
+        tiles.settle();
+        look(&tiles, 0.0, front, format!("another layout, {front}"));
+
+        // Only the main screen has workspaces from now on, so the windows of the other
+        // workspace on the second one come to this one.
+        crate::state::with_test_layout(serde_json::json!({}), || {
+            let mut tiles = on("DP-2", 1280.0, "stack", front);
+            tiles.desk.state().set_workspace_layout(1, stack);
+            tiles.desk.state().activate_workspace(1);
+            tiles.settle();
+            let config = serde_json::json!({ "workspacesOnlyOnPrimary": true });
+            crate::state::change_test_layout(config);
+            tiles.desk.state().arrange_all();
+            tiles.settle();
+            // The user was in no window.
+            let window = tiles.windows[front].clone();
+            tiles.desk.focus(&window);
+            look(&tiles, 1280.0, front, format!("reclaimed, {front}"));
+        });
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The user goes to another lane while the monitor of the strip sleeps. That one is in view.
