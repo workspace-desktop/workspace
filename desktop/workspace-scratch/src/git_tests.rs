@@ -1020,11 +1020,13 @@ fn worktrees_of_borrowing_repositories() {
             ("reference", &["--reference", origin, &from], ""),
             ("include", &[origin], "include.path"),
             ("include-if", &[origin], "includeIf.gitdir:/home/.path"),
+            ("include-home", &[origin], "include.path"),
         ] {
             git(&f.home, &[&["clone", "-q"], args, &[name]].concat());
             let repo = f.home.join(name);
             if !key.is_empty() {
-                git(&repo, &["config", key, more]);
+                let home = name == "include-home";
+                git(&repo, &["config", key, if home { "~/more" } else { more }]);
             }
             for (part, text) in [("clean", "two"), ("changed", "mine")] {
                 let path = f.folder.join(format!("{name}-{part}"));

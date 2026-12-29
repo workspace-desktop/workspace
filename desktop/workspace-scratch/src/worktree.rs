@@ -138,6 +138,8 @@ pub fn git(dir: &Path, end: Instant) -> Command {
     let mut cmd = Command::new("/usr/bin/timeout");
     cmd.env_clear()
         .env("PATH", "/usr/bin")
+        // Git stops at an include in `~/` without it. The settings of the user stay out.
+        .env("HOME", settings::home())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -155,6 +157,10 @@ pub fn git(dir: &Path, end: Instant) -> Command {
             "core.hooksPath=/dev/null",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "-c",
+            "core.attributesFile=/dev/null",
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
