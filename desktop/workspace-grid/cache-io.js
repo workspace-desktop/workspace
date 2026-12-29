@@ -31,12 +31,13 @@ function watchedDirs() {
     return [...new Set([...dirs, ...appImageDirs()])];
 }
 
-// `sec.usec` of a folder's mtime, or null when it is missing or unreadable.
+// `inode.sec.usec` of a folder, or null when it is missing or unreadable. On NixOS every
+// folder has the same time, and a changed one is another folder.
 function dirStamp(path) {
     try {
         const info = Gio.File.new_for_path(path).query_info(
-            'time::modified,time::modified-usec', Gio.FileQueryInfoFlags.NONE, null);
-        return `${info.get_attribute_uint64('time::modified')}.${info.get_attribute_uint32('time::modified-usec')}`;
+            'unix::inode,time::modified,time::modified-usec', Gio.FileQueryInfoFlags.NONE, null);
+        return `${info.get_attribute_uint64('unix::inode')}.${info.get_attribute_uint64('time::modified')}.${info.get_attribute_uint32('time::modified-usec')}`;
     } catch (e) {
         return null;
     }
