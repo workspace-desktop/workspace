@@ -615,7 +615,8 @@ function parseConfigFile(p) {
     }
 }
 
-// The config.json that mutateConfig wrote last, as fileIdentity tells it.
+// The config.json that mutateConfig made and wrote last, as fileIdentity tells it. Null
+// when there was one before, or when something else wrote to it in between.
 let lastWrite = null;
 
 /**
@@ -627,6 +628,7 @@ export function noteConfig() {
     const dest = settingsTarget(CONFIG_TARGET);
     const had = dest === null || fileIdentity(dest) !== null;
     let made = null;
+    lastWrite = null; // what Settings wrote before the trial is not the trial's
     return {
         written: () => { made = had ? null : lastWrite; },
         takeBack: () => {
@@ -698,7 +700,7 @@ export function mutateConfig(mutate, { replaceWith = null } = {}) {
         }
         const doc = replaceWith ? replaceWith() : existing;
         writeSettings(dest, `${JSON.stringify(doc, null, 2)}\n`);
-        lastWrite = fileIdentity(dest);
+        lastWrite = targetBefore === null || targetBefore === lastWrite ? fileIdentity(dest) : null;
         return true;
     } catch (e) {
         logError(e, 'workspace-settings: could not write config.json');

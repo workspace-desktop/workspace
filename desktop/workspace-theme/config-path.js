@@ -39,7 +39,8 @@ export function resolveConfigPath(inTree = IN_TREE_DEFAULT) {
     return null;
 }
 
-const partsOf = (p) => p.split('/').filter((name) => name && name !== '.');
+// A `/` at the end says the same as `/.`: what is in front of it has to be a folder.
+const partsOf = (p) => p.replace(/\/+$/, '/.').split('/').filter(Boolean);
 
 // Resolve every component of `path` (stow and chezmoi link config files and
 // whole directories, ~/.config included, into place). Returns the real path
@@ -47,7 +48,8 @@ const partsOf = (p) => p.split('/').filter((name) => name && name !== '.');
 // repointed with an event in its parent directory only, so the caller
 // watches those too. Bounded like the kernel, at most 40 links, so a loop
 // cannot hang. `ends` is false when the kernel would not get to `real`: a loop,
-// more links than that, one that cannot be read, or a `..` out of a missing folder.
+// more links than that, one that cannot be read, or a `..` or `.` in something that is
+// no folder.
 function resolvePath(path) {
     const links = [];
     let parts = partsOf(GLib.path_is_absolute(path) ? path : GLib.build_filenamev([GLib.get_current_dir(), path]));
@@ -55,9 +57,9 @@ function resolvePath(path) {
     let ends = true;
     while (parts.length) {
         const name = parts.shift();
-        if (name === '..') {
+        if (name === '..' || name === '.') {
             if (!GLib.file_test(cur, GLib.FileTest.IS_DIR)) ends = false;
-            cur = GLib.path_get_dirname(cur);
+            if (name === '..') cur = GLib.path_get_dirname(cur);
             continue;
         }
         const next = cur === '/' ? `/${name}` : `${cur}/${name}`;
@@ -89,12 +91,13 @@ export function settingsTarget(path) {
     return ends ? real : null;
 }
 
-const modeOf = (path) => {
+/** The permission bits of the file at `path`, or null when there is none. */
+export const modeOf = (path) => {
     try {
         return Gio.File.new_for_path(path).query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null)
             .get_attribute_uint32('unix::mode') & 0o7777;
     } catch (e) {
-        return null; // absent file
+        return null;
     }
 };
 

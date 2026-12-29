@@ -42,4 +42,39 @@ ln -sfn "$last" "$LIVE/config.json"
 restore "$point" || true
 [ "$(cat "$DOTS/config.json")" = 'config 3' ] && [ -L "$LIVE/config.json" ] || fail "a file that the desktop cannot reach was written"
 
+rm -f "$DOTS/config.json"
+restore "$point" || true
+[ ! -e "$DOTS/config.json" ] && [ -L "$LIVE/config.json" ] || fail "a file was made that the desktop cannot reach"
+for to in later/../new none/; do
+    ln -sfn "../../dotfiles/$to" "$LIVE/config.json"
+    restore "$point" || true
+    [ ! -e "$DOTS/new" ] && [ ! -e "$DOTS/none" ] && [ -L "$LIVE/config.json" ] || fail "a link to $to was followed"
+done
+ln -sfn ../../dotfiles/deep/er/config.json "$LIVE/config.json"
+restore "$point" || fail "the restore failed: $(cat "$T/log")"
+[ -L "$LIVE/config.json" ] && [ "$(cat "$LIVE/config.json")" = 'config 1' ] || fail "the missing file behind the link was not made"
+
+# What is behind a loop may be a file, so a point taken then does not call it absent.
+printf 'theme 2' > "$DOTS/theme.css"
+ln -sfn theme.css "$LIVE/theme.css"
+bash "$HERE/workspace-restore.sh" --snapshot > /dev/null
+looped="$(ls "$XDG_STATE_HOME/workspace/snapshots" | grep manual | tail -1)"
+ln -sfn ../../dotfiles/theme.css "$LIVE/theme.css"
+[ "$looped" != "$point" ] && restore "$looped" || fail "the restore failed: $(cat "$T/log")"
+[ "$(cat "$LIVE/theme.css")" = 'theme 2' ] || fail "a file was removed that the point did not know"
+
+# A chmod that cannot copy the mode, and a point that could not be saved first.
+mkdir "$T/bin"
+printf '#!/bin/sh\nexit 1\n' > "$T/bin/chmod"
+chmod 755 "$T/bin/chmod"
+printf 'config 4' > "$DOTS/deep/er/config.json"
+PATH="$T/bin:$PATH" restore "$point" || true
+[ "$(cat "$LIVE/config.json")" = 'config 4' ] && [ ! -e "$DOTS/deep/er/config.json.restore-tmp" ] || fail "a file was written without the mode it had"
+printf 'theme 3' > "$DOTS/theme.css"
+rm "$T/bin/chmod"
+printf '#!/bin/sh\ncase "$*" in *pre-restore*) exit 1 ;; esac\nexec %s "$@"\n' "$(command -v mkdir)" > "$T/bin/mkdir"
+chmod 755 "$T/bin/mkdir"
+PATH="$T/bin:$PATH" restore "$point" || true
+[ "$(cat "$LIVE/theme.css")" = 'theme 3' ] || fail "a file was removed without a copy"
+
 echo "snapshot: all checks passed"

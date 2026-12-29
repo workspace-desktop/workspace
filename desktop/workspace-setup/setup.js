@@ -36,7 +36,7 @@ import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
 import { holdClicks } from '../workspace-theme/clicks.js';
 import { changeLook, switchStyle } from '../workspace-theme/style-switch.js';
-import { settingsTarget, writeNext } from '../workspace-theme/config-path.js';
+import { resolveConfigPath, settingsTarget, writeNext } from '../workspace-theme/config-path.js';
 import { installUserTheme } from '../workspace-theme/theme.js';
 import { labOn } from '../workspace-settings/lib/labs.js';
 import { segmentedControl } from '../workspace-settings/lib/widgets.js';
@@ -316,6 +316,12 @@ function isDefaultConfig() {
 const touched = { theme: false, accent: false, wallpaper: false, onlyPrimary: false,
                   magicCursor: false, agentWorkspaces: false, gamepad: false, runners: false };
 
+/** What the shell runs on without a config.json of the user, as Settings starts from it too. */
+function configInUse() {
+    const path = resolveConfigPath();
+    return path === null ? null : readJson(path) ?? null;
+}
+
 function takeBaseline() {
     if (baselineTaken) return;
     baselineTaken = true;
@@ -342,7 +348,7 @@ function takeBaseline() {
         printerr(`workspace-setup: ${configPath} did not parse; it is kept alongside the config `
                  + 'if this wizard writes anything');
     }
-    baseline = cfg === undefined ? null : cfg;
+    baseline = cfg === undefined ? null : cfg ?? configInUse();
 
     // Seed the answers from what is already configured, so the wizard opens showing the
     // truth about this machine. Seeding alone never writes anything: only a question
@@ -420,7 +426,7 @@ function rebaseline() {
     const cfg = readJson(configPath);
     baselineCorrupt = cfg === undefined;
     corruptKept = false;
-    baseline = cfg === undefined ? null : cfg;
+    baseline = cfg === undefined ? null : cfg ?? configInUse();
     lastWritten = null;   // nothing of OURS is on disk any more
 }
 

@@ -122,6 +122,11 @@ start
 start --non-interactive --accent '#9141ac'
 [ -L "$CFG" ] && grep -q '9141ac' "$DOTS/config.json" || fail "the accent did not go through the link"
 
+# Without the file behind the link, the answers go on top of what the desktop runs on.
+rm -f "$DOTS/config.json"
+start --non-interactive --accent '#9141ac'
+[ -L "$CFG" ] && grep -q '9141ac' "$DOTS/config.json" && grep -q '"bars"' "$DOTS/config.json" || fail "the layout in use was lost"
+
 # A loop stays as it is.
 ln -sfn "$CFG" "$CFG"
 gjs -m "$HERE/setup.js" --non-interactive --accent '#9141ac' > "$T/log" 2>&1 || true

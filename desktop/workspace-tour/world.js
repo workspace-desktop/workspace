@@ -7,7 +7,7 @@ import GLib from 'gi://GLib';
 
 import { ACCENT_MARK, accentIsThemes, shellForTheme } from '../workspace-theme/accent.js';
 import { bundledThemeFile, THEME_ACCENTS } from '../workspace-theme/bundled.js';
-import { resolveConfigPath, settingsTarget, watchConfig, watchPaths, writeNext } from '../workspace-theme/config-path.js';
+import { modeOf, resolveConfigPath, settingsTarget, watchConfig, watchPaths } from '../workspace-theme/config-path.js';
 import { patchNightLight } from '../workspace-theme/night-light-io.js';
 import { parseState as parseNightLight } from '../workspace-theme/night-light.js';
 import { noted, owed } from './state.js';
@@ -98,8 +98,9 @@ function get(name, prop) {
  */
 export function writeText(path, text, mode = null) {
     const next = `${path}.tour-next`;
-    if (mode === null) writeNext(next, path, text);
-    else GLib.file_set_contents_full(next, text, GLib.FileSetContentsFlags.NONE, mode);
+    const keep = mode ?? modeOf(path);
+    GLib.file_set_contents_full(next, text, GLib.FileSetContentsFlags.NONE, keep ?? 0o644);
+    if (keep !== null) GLib.chmod(next, keep); // the umask may have taken bits off
     if (GLib.rename(next, path) !== 0) throw new Error(`${path} could not be replaced`);
     return true;
 }

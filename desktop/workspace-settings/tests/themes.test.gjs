@@ -54,9 +54,10 @@ for (const t of THEMES) {
     const there = (name) => GLib.file_test(`${folder}/${name}`, GLib.FileTest.EXISTS);
     if (there('config.json')) throw new Error('Expected no config.json yet');
     GLib.unlink(`${folder}/theme.css`);
-    const trial = (answer) => {
+    let complaint = '';
+    const trial = (answer, meanwhile = null) => {
         let undo = null;
-        const said = trialApply({ oops: (m) => { throw new Error(m); } }, {
+        const said = trialApply({ oops: (m) => { complaint = m; } }, {
             reason: 'pre-theme', what: 'the Meadow theme', files: ['theme.css'],
             apply: () => {
                 undo = applyThemeAccent(theme('meadow'));
@@ -66,12 +67,24 @@ for (const t of THEMES) {
         });
         if (said || shellConfig().accent !== '#386bd4' || !there('config.json')) throw new Error(`The trial did not start: ${said}`);
         const asks = Gtk.Window.list_toplevels().find((w) => w.has_css_class('workspace-trial'));
+        complaint = '';
+        meanwhile?.();
         asks._buttons[answer].emit('clicked');
     };
     trial(0);
+    if (complaint) throw new Error(complaint);
     if (there('config.json') || there('theme.css')) throw new Error('Going back left a file behind');
     trial(1);
     if (!there('config.json') || !there('theme.css')) throw new Error('Keep lost a file');
+    for (const name of ['config.json', 'theme.css']) GLib.unlink(`${folder}/${name}`);
+    // The theme becomes a link to another file while the question is open. That file stays.
+    GLib.file_set_contents(`${root}/mine.css`, '/* mine */');
+    trial(0, () => {
+        GLib.unlink(`${folder}/theme.css`);
+        Gio.File.new_for_path(`${folder}/theme.css`).make_symbolic_link(`${root}/mine.css`, null);
+    });
+    if (!complaint.includes('points elsewhere') || !there('theme.css') || !GLib.file_test(`${root}/mine.css`, GLib.FileTest.EXISTS))
+        throw new Error(`Going back took a file of somebody else: ${complaint}`);
     for (const name of ['config.json', 'theme.css']) GLib.unlink(`${folder}/${name}`);
 }
 

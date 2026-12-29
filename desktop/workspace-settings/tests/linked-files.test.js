@@ -63,6 +63,11 @@ const profile = { name: 'Work', data: { config: { version: 1, bars }, theme_css:
     check('a missing end is where the file will be', settingsTarget(`${files}/missing`) === `${files}/later/file`);
     link(`${files}/out`, 'later/../end');
     check('a way out of a missing folder does not resolve', settingsTarget(`${files}/out`) === null);
+    for (const [name, to] of [['slash', 'end/'], ['dot', 'end/.'], ['new', 'none/']]) {
+        link(`${files}/${name}`, to);
+        check(`a link to ${to} asks for a folder that is not there`, settingsTarget(`${files}/${name}`) === null && read(`${files}/${name}`) === null);
+    }
+    check('a folder may have one', settingsTarget(`${files}//./end`) === `${files}/end` && settingsTarget(`${files}/`) === files);
     GLib.mkdir_with_parents(`${dir}/deep/er`, 0o755);
     link(`${files}/folder`, `${dir}/deep/er`);
     check('.. goes up from where a linked folder is', settingsTarget(`${files}/folder/../x`) === `${dir}/deep/x`);
@@ -160,11 +165,26 @@ for (const [what, set] of [['a link to a missing file', dangling], ['no file', (
     patchNightLight({ enabled: true });
     trial.takeBack();
     check(`${what}: it stays when something else wrote to it`, exists(config) && json(config).nightLight.enabled === true);
+    GLib.unlink(settingsTarget(config));
+    trial = noteConfig();
+    mutateConfig((cfg) => { cfg.x = 1; });
+    patchNightLight({ enabled: true });
+    mutateConfig((cfg) => { cfg.x = 2; });
+    trial.written();
+    trial.takeBack();
+    check(`${what}: also when the trial wrote once more after that`, exists(config) && json(config).nightLight.enabled === true);
     trial = noteConfig();
     mutateConfig((cfg) => { cfg.x = 2; });
     trial.written();
     trial.takeBack();
     check(`${what}: and when it was there before`, exists(config));
+    const real = settingsTarget(config);
+    GLib.rename(real, `${files}/aside`);
+    trial = noteConfig();
+    trial.written();
+    GLib.rename(`${files}/aside`, real);
+    trial.takeBack();
+    check(`${what}: and when the trial wrote no config, and the old one came back`, exists(config));
     GLib.unlink(settingsTarget(config));
 }
 

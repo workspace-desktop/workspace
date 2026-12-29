@@ -28,13 +28,41 @@ snap_target() {
     esac
 }
 # Where a restore writes: the end of the links, so a linked dotfile (stow, chezmoi) stays
-# a link. Fails when the links lead nowhere: a loop, or more of them than the kernel follows.
+# a link. The file does not have to exist yet. Fails when the links lead nowhere, and then
+# nothing may be written: a loop, more than the 40 links that the kernel follows, or a
+# folder on the way that is none. resolvePath() in workspace-theme/config-path.js is the same.
 snap_dest() {
-    local at end
-    at="$(snap_target "$1")"
-    end="$(readlink -m -- "$at")" && [ ! -L "$end" ] || return 1
-    if [ -e "$end" ] && [ ! -e "$at" ]; then return 1; fi
-    printf '%s\n' "$end"
+    local rest cur name n to
+    rest="$(snap_target "$1")"
+    case "$rest" in /*) ;; *) rest="$PWD/$rest" ;; esac
+    cur=/
+    n=0
+    while [ -n "$rest" ]; do
+        case "$rest" in */) rest="$rest." ;; esac
+        name="${rest%%/*}"
+        rest="${rest#"$name"}"
+        rest="${rest#/}"
+        case "$name" in
+            '') ;;
+            .|..)
+                [ -d "$cur" ] || return 1
+                [ "$name" = . ] || cur="$(dirname "$cur")"
+                ;;
+            *)
+                if [ -L "${cur%/}/$name" ]; then
+                    n=$((n + 1))
+                    [ "$n" -le 40 ] || return 1
+                    to="$(readlink "${cur%/}/$name")" || return 1
+                    case "$to" in /*) cur=/ ;; esac
+                    case "$to" in */) to="$to." ;; esac
+                    rest="$to${rest:+/$rest}"
+                else
+                    cur="${cur%/}/$name"
+                fi
+                ;;
+        esac
+    done
+    printf '%s\n' "$cur"
 }
 SNAP_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/workspace/snapshots"
 # The four files that ARE the arrangement. Anything else under the config dir is either
@@ -74,9 +102,10 @@ snapshot_take() {
         src="$(snap_target "$f")"
         if [ -f "$src" ]; then
             cp -p "$src" "$dir/$f" 2>/dev/null && copied=$((copied + 1))
-        else
+        elif [ ! -e "$src" ] && snap_dest "$f" >/dev/null; then
             # A file that did not exist is part of the arrangement too (a stock
             # theme is no theme.css): a restore takes a created one away again.
+            # Behind links that lead nowhere there may be a file, so that is not one.
             printf '%s\n' "$f" >> "$dir/.absent" 2>/dev/null || true
         fi
     done <<EOF
@@ -142,25 +171,35 @@ EOF
 
 # snapshot_restore <dir> — put a snapshot back, keeping a copy of what it replaced.
 snapshot_restore() {
-    local dir restored f dest
+    local dir restored f dest kept
     dir="$1"
     [ -d "$dir" ] || return 1
     # The state being replaced is itself worth keeping: restoring the wrong snapshot
     # should not be the thing there is no way back from.
-    snapshot_take "pre-restore" "$dir" >/dev/null 2>&1 || true
-    mkdir -p "$SNAP_CONFIG_DIR" 2>/dev/null || return 1
+    kept="$(snapshot_take "pre-restore" "$dir" 2>/dev/null)" || kept=""
     restored=0
     while IFS= read -r f; do
         if [ -f "$dir/$f" ]; then
             dest="$(snap_dest "$f")" || { echo "the links at $(snap_target "$f") lead nowhere; not restored" >&2; continue; }
             mkdir -p "$(dirname "$dest")" 2>/dev/null || true
-            cp -p "$dir/$f" "$dest.restore-tmp" 2>/dev/null || continue
-            [ ! -e "$dest" ] || chmod --reference="$dest" "$dest.restore-tmp" 2>/dev/null || true
+            rm -f "$dest.restore-tmp" 2>/dev/null || true
+            if [ -e "$dest" ]; then
+                # Closed to others until it has the mode of the file it replaces.
+                (umask 077 && cp "$dir/$f" "$dest.restore-tmp" && chmod --reference="$dest" "$dest.restore-tmp") 2>/dev/null
+            else
+                cp -p "$dir/$f" "$dest.restore-tmp" 2>/dev/null
+            fi || { rm -f "$dest.restore-tmp"; echo "$dest could not be written; not restored" >&2; continue; }
             mv -f "$dest.restore-tmp" "$dest" 2>/dev/null && restored=$((restored + 1))
         elif [ -f "$dir/.absent" ] && grep -qx "$f" "$dir/.absent" 2>/dev/null; then
-            # Absent when the point was taken: remove what was created since.
-            dest="$(snap_dest "$f")" || continue
-            if [ ! -e "$dest" ] || rm -f "$dest" 2>/dev/null; then restored=$((restored + 1)); fi
+            # Absent when the point was taken: remove what was created since, once the
+            # point taken just now has a copy of it.
+            dest="$(snap_target "$f")"
+            if [ -e "$dest" ]; then
+                dest="$(snap_dest "$f")" || continue
+                cmp -s "$dest" "$kept/$f" || { echo "$dest could not be saved first; not removed" >&2; continue; }
+                rm -f "$dest" 2>/dev/null || continue
+            fi
+            restored=$((restored + 1))
         fi
     done <<EOF
 $(snap_files)

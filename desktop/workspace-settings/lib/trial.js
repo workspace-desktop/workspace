@@ -11,7 +11,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 
 import { questionWindow } from './dialog.js';
-import { applySnapshot, removeSnapshotDir, takeSnapshot } from './snapshots.js';
+import { applySnapshot, removeSnapshotDir, snapEnds, takeSnapshot } from './snapshots.js';
 import { noteConfig } from './widgets.js';
 
 // The Core goes back after the same time when nobody confirms a display change
@@ -33,6 +33,8 @@ let activeTrial = null;
  */
 export function trialApply(ctx, { reason, what, apply, onRevert = null, files = null }) {
     if (activeTrial) return 'Choose Keep or Go back for the current change first.';
+    const ends = snapEnds();
+    if (ends.includes(null)) return 'A settings file is a link that leads nowhere, so nothing was changed.';
     const dir = takeSnapshot(reason, { allowEmpty: true });
     if (!dir) {
         // Applying without a way back is the one thing this must never do.
@@ -47,7 +49,7 @@ export function trialApply(ctx, { reason, what, apply, onRevert = null, files = 
         removeSnapshotDir(dir);
         return err;
     }
-    showKeepDialog(ctx, { what, dir, onRevert, files, config });
+    showKeepDialog(ctx, { what, dir, onRevert, files, config, ends });
     return null;
 }
 
@@ -96,7 +98,7 @@ export function askToKeep(parent, { title, text, keep, back, late = back }) {
     return win;
 }
 
-function showKeepDialog(ctx, { what, dir, onRevert, files, config }) {
+function showKeepDialog(ctx, { what, dir, onRevert, files, config, ends }) {
     const parent = typeof ctx?.getWindow === 'function' ? ctx.getWindow() : null;
     const end = () => {
         if (activeTrial !== win) return false;
@@ -106,7 +108,9 @@ function showKeepDialog(ctx, { what, dir, onRevert, files, config }) {
     };
     const revert = () => {
         if (!end()) return;
-        const err = applySnapshot({ dir }, files);
+        // A link that somebody pointed elsewhere meanwhile leads to a file of theirs.
+        const moved = snapEnds().some((end, i) => end !== ends[i]);
+        const err = moved ? 'A settings file is a link that points elsewhere now, so no file was changed.' : applySnapshot({ dir }, files);
         if (err && typeof ctx?.oops === 'function') ctx.oops(`Could not revert the change. ${err}`);
         // A failed restore leaves the files on the trial, so the rest of the trial
         // stays as well. Undoing only that would mix the trial's files with the old

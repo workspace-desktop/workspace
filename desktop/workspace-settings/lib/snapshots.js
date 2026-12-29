@@ -34,6 +34,9 @@ export const SNAP_ROOT = GLib.build_filenamev([
 /** The four files that ARE the arrangement, the same set session/lib/snapshot.sh keeps. */
 const SNAP_FILES = ['config.json', 'displays.json', 'theme.css', 'workspaces.json'];
 
+/** Where the four files are, behind their links. A link that leads nowhere has null. */
+export const snapEnds = () => SNAP_FILES.map((f) => settingsTarget(snapTarget(f)));
+
 /** Restore points on disk, newest first. */
 export function listSnapshots() {
     const out = [];
