@@ -1202,7 +1202,8 @@ impl Run<'_> {
                         );
                         item.keep(if blocked { Why::Firm } else { Why::Git }, &e.to_string());
                     }
-                    if !first && item.why.is_some() && Instant::now() >= problems.end {
+                    let late = !first && item.why.is_some() && Instant::now() >= problems.end;
+                    if late && self.cursor.as_os_str().is_empty() {
                         // It had less time than the first one gets. Start with it next time.
                         self.cursor = path.clone();
                     }

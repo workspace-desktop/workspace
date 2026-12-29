@@ -1109,6 +1109,29 @@ fn git_that_hangs() {
     });
 }
 
+/// Each item that had too little time gets its turn.
+#[test]
+fn two_late_items() {
+    in_home("sweep::tests::repos::two_late_items", || {
+        let f = Fixture::new();
+        let pipe = f.home.join("pipe");
+        let made = Command::new("/usr/bin/mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        for name in ["a", "b"] {
+            let path = f.clone(name, &[]);
+            git(&path, &["config", "include.path", pipe.to_str().unwrap()]);
+            f.mark(name);
+        }
+        let mut run = f.run();
+        run.start -= Duration::from_secs(limit() - 24);
+        let report = run.finish(&directory(&f.folder).unwrap()).unwrap();
+        assert!(!report.incomplete && report.kept == 2);
+        let position = settings::state().join(format!("position-{}", f.cfg.identity));
+        let position = fs::read_to_string(position).unwrap();
+        assert_eq!(position, format!("\0{}", report.items[0].0));
+    });
+}
+
 /// The repository of a worktree can borrow objects and settings.
 #[test]
 fn worktrees_of_borrowing_repositories() {
