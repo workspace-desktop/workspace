@@ -20,7 +20,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 # A PATH with only these tools, so whether xwayland-satellite is installed is ours
 # to decide (the host may have one in /usr/bin).
 mkdir -p "$T/bin"
-for tool in bash env date stat mv mkdir chmod sed tr seq sleep id basename rm cat timeout grep cp; do
+for tool in bash env date stat mv mkdir chmod sed tr seq sleep id basename rm cat timeout grep cp touch; do
     ln -s "$(command -v "$tool")" "$T/bin/$tool"
 done
 cat > "$T/bin/systemctl" <<'FAKE'
@@ -32,19 +32,24 @@ esac
 case "$*" in
     "--user import-environment"*QT_QPA_PLATFORMTHEME*) echo "qt-theme ${QT_QPA_PLATFORMTHEME:-unset}" >> "$CALLS" ;;
 esac
-case "$*" in
-    "--user import-environment"*XKB_DEFAULT_*)
-        line=keys
-        for v in LAYOUT VARIANT OPTIONS; do
-            case "$*" in *"XKB_DEFAULT_$v"*) n=XKB_DEFAULT_$v; line="$line $v=${!n:-}" ;; esac
-        done
-        echo "$line" >> "$CALLS" ;;
-esac
+# The keyboard: MANAGER_XKB_* are values from environment.d. What a login adds stays in
+# $CALLS.manager, over several logins.
+kept="$CALLS.manager"; touch "$kept"
+for n in XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XKB_DEFAULT_OPTIONS WORKSPACE_SYSTEM_KEYBOARD; do
+    case "$* " in
+        "--user import-environment "*" $n "*) sed -i "/^$n=/d" "$kept"; echo "$n=${!n}" >> "$kept" ;;
+        "--user unset-environment "*" $n "* | "--user unset-environment $n "*) sed -i "/^$n=/d" "$kept" ;;
+        "--user show-environment ")
+            own=MANAGER_${n/_DEFAULT/}
+            v=$(sed -n "s/^$n=//p" "$kept"); v=${v:-${!own:-}}
+            case "$v" in *'('*) v="\$'$v'" ;; esac
+            [ -z "$v" ] || echo "$n=$v" ;;
+    esac
+done
 case "$*" in
     "--user show-environment")
         [ -n "${MANAGER_DATA_DIRS:-}" ] && echo "XDG_DATA_DIRS=$MANAGER_DATA_DIRS"
         [ -n "${MANAGER_QT_THEME:-}" ] && echo "QT_QPA_PLATFORMTHEME=$MANAGER_QT_THEME"
-        [ -n "${MANAGER_XKB_OPTIONS:-}" ] && echo "XKB_DEFAULT_OPTIONS=$MANAGER_XKB_OPTIONS"
         exit 0 ;;
     "--user import-environment"*XDG_DATA_DIRS*) echo "data-dirs ${XDG_DATA_DIRS:-unset}" >> "$CALLS"; exit 0 ;;
     "--user is-active --quiet workspace-x11.socket") [ "${X11_ACTIVE:-$X11_UP}" = 1 ] && exit 0; exit 3 ;;
@@ -154,10 +159,14 @@ sr-cy		rs	pc105	-		terminate:ctrl_alt_bksp	sr
 sr-latin	rs	pc105	latin		terminate:ctrl_alt_bksp	sr-Latn
 MAP
 keys() { # $1 = localectl's output, $2 = what has to reach the compositor, then assignments
+    [ -n "${LASTING:-}" ] || rm -f "$T/calls.manager"
     local out="$1" want="$2"; shift 2
     printf '#!%s/bash\ncat <<"OUT"\n%s\nOUT\n' "$T/bin" "$out" > "$T/bin/localectl"
     cursor_run WORKSPACE_KBD_MODEL_MAP="$T/kbd-model-map" "$@"
-    [ "$(sed -n 's/^keys //p' "$T/calls")" = "$want" ] || fail "keyboard: want '$want', got: $(grep '^keys ' "$T/calls")"
+    local got v
+    got=$(env PATH="$T/bin" CALLS="$T/calls" "$@" bash "$T/bin/systemctl" --user show-environment \
+        | sed -n "s/^XKB_DEFAULT_//p" | sed "s/\\$'\(.*\)'/\1/" | tr '\n' ' ')
+    [ "${got% }" = "$want" ] || fail "keyboard: want '$want', got: $got"
 }
 console() { printf 'System Locale: LANG=C\n    VC Keymap: %s\n   X11 Layout: %s' "$1" "$2"; }
 keys "$(console us 'fr')
@@ -168,14 +177,45 @@ keys "$(console de-nodead 'n/a')" 'LAYOUT=de VARIANT=nodeadkeys'
 keys "$(console cz-us-qwertz '(unset)')" 'LAYOUT=cz,us OPTIONS=grp:shifts_toggle,grp_led:scroll'
 keys "$(console sr-latin '(unset)')" 'LAYOUT=rs VARIANT=latin'
 # Without Latin letters nobody could type a Latin password on the lock screen.
-for layout in ru:ru ge:ge tj_alt-UTF8:tj sr-cy:rs; do
+keys "$(console ru '(unset)')" 'LAYOUT=us,ru OPTIONS=grp:shifts_toggle,grp_led:scroll'
+for layout in ge:ge tj_alt-UTF8:tj sr-cy:rs; do
     keys "$(console "${layout%:*}" '(unset)')" "LAYOUT=us,${layout#*:} OPTIONS=grp:shifts_toggle"
 done
+# The same for a layout of the system, as "localectl set-keymap ge" writes it. One with a
+# key that switches stays as it is.
+keys "$(console ge ge,us)" 'LAYOUT=us,ge OPTIONS=grp:shifts_toggle'
+keys "$(console ru ru)
+  X11 Options: grp:caps_toggle" 'LAYOUT=us,ru OPTIONS=grp:caps_toggle,grp:shifts_toggle'
+keys "$(console ru ru,us)
+  X11 Options: terminate:ctrl_alt_bksp,grp:alt_shift_toggle" 'LAYOUT=ru,us OPTIONS=grp:alt_shift_toggle'
+keys "$(console ru ru,us)" 'LAYOUT=ru,us OPTIONS=grp:caps_toggle' XKB_DEFAULT_OPTIONS=grp:caps_toggle
 # Options from the environment stay, and the keys that switch are still there.
-keys "$(console ru '(unset)')" 'LAYOUT=us,ru OPTIONS=caps:escape,grp:shifts_toggle' XKB_DEFAULT_OPTIONS=caps:escape
+keys "$(console ge '(unset)')" 'LAYOUT=us,ge OPTIONS=caps:escape,grp:shifts_toggle' XKB_DEFAULT_OPTIONS=caps:escape
 keys "$(console de '(unset)')" 'LAYOUT=de OPTIONS=caps:escape' XKB_DEFAULT_OPTIONS=caps:escape
-keys "$(console ru '(unset)')" 'LAYOUT=us,ru OPTIONS=grp:shifts_toggle,caps:escape' MANAGER_XKB_OPTIONS=grp:shifts_toggle,caps:escape
+keys "$(console ru '(unset)')" 'LAYOUT=us,ru OPTIONS=grp:shifts_toggle,caps:escape,grp_led:scroll' MANAGER_XKB_OPTIONS=grp:shifts_toggle,caps:escape
 keys "$(console us 'us(intl)')" 'LAYOUT=us(intl)'
+# environment.d, which only the user manager reads, wins like the login's environment.
+keys "$(console de-nodead '(unset)')" 'LAYOUT=us VARIANT=colemak' MANAGER_XKB_LAYOUT=us MANAGER_XKB_VARIANT=colemak
+keys "$(console de de)" 'LAYOUT=us(intl)' "MANAGER_XKB_LAYOUT=us(intl)"
+grep '^dbus ' "$T/calls" | grep -q XKB_DEFAULT && fail "keyboard values reached D-Bus"
+# Several logins with a user manager that stays. GDM hands its environment to the session.
+again() { local v=(); mapfile -t v < "$T/calls.manager"; LASTING=1 keys "$1" "$2" "${v[@]}" "${@:3}"; }
+keys "$(console de-nodead '(unset)')" 'LAYOUT=de VARIANT=nodeadkeys'
+again "$(console de-nodead '(unset)')" 'LAYOUT=de VARIANT=nodeadkeys'
+again "$(console de '(unset)')" 'LAYOUT=de'
+again "$(console ge '(unset)')" 'LAYOUT=us,ge OPTIONS=grp:shifts_toggle'
+again "$(console de '(unset)')" 'LAYOUT=de OPTIONS=caps:escape' MANAGER_XKB_OPTIONS=caps:escape
+again "$(console ge '(unset)')" 'LAYOUT=us,ge OPTIONS=caps:escape,grp:shifts_toggle' MANAGER_XKB_OPTIONS=caps:escape
+again "$(console de '(unset)')" 'LAYOUT=de OPTIONS=caps:escape' MANAGER_XKB_OPTIONS=caps:escape
+again "$(console '(unset)' '(unset)')" ''
+# A layout from ~/.profile stays the user's, however often they log in.
+again "$(console de '(unset)')" 'LAYOUT=us' XKB_DEFAULT_LAYOUT=us
+again "$(console de '(unset)')" 'LAYOUT=us' XKB_DEFAULT_LAYOUT=us
+# An older version published "(unset)" as a layout.
+for map in de:LAYOUT=de klingon:; do
+    printf 'XKB_DEFAULT_LAYOUT=(unset)\n' > "$T/calls.manager"
+    again "$(console "${map%%:*}" '(unset)')" "${map#*:}"
+done
 # Nothing known, a layout that is not in the table, or odd characters: no layout at all.
 keys "$(console '(unset)' '(unset)')" ''
 keys "$(console klingon '(unset)')" ''

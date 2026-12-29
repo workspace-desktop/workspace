@@ -256,6 +256,21 @@ installed session (the nested winit backend ignores it), for example `120:3` in 
 After that many seconds workspace-core treats its context as lost and fails the given
 number of rebuilds before it recovers. Remove the line afterwards.
 
+## Keyboard layout
+
+The session takes the layout that `localectl status` shows, and the one of the text
+console when there is no other. Layouts without Latin letters get US in front of them,
+unless the system already has a key that switches. Press both Shift keys to switch.
+
+To use another layout, for example with a variant, set it in a file under
+`~/.config/environment.d/` and restart the computer:
+
+```sh
+XKB_DEFAULT_LAYOUT=us
+XKB_DEFAULT_VARIANT=colemak
+XKB_DEFAULT_OPTIONS=caps:escape
+```
+
 ## Removal
 
 There is no automated uninstaller. To return to your previous desktop, log out and

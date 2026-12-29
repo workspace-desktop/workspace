@@ -254,7 +254,7 @@ payload_abort() {
             rm -rf "$old"
         fi
         # Older installations may have neither build metadata nor optional helpers.
-        case "$name" in BUILD-INFO|LICENSES.md|workspace-voice|workspace-storage|workspace-scratch|workspace-usage) continue ;; esac
+        case "$name" in BUILD-INFO|LICENSES.md|workspace-voice|workspace-storage|workspace-scratch|workspace-usage|keyboard-env.sh) continue ;; esac
         if [ ! -e "$PREFIX/$name" ] && [ ! -L "$PREFIX/$name" ]; then
             missing+=("$name")
         fi

@@ -160,12 +160,30 @@ fi
 if [ -r "$_lib/cursor-env.sh" ]; then
     . "$_lib/cursor-env.sh"
 fi
-# Options from environment.d are only in the user manager.
-if [ -z "${XKB_DEFAULT_OPTIONS:-}" ]; then
-    _kb_own=$(systemctl --user show-environment 2>/dev/null | sed -n 's/^XKB_DEFAULT_OPTIONS=//p')
-    [ -z "$_kb_own" ] || export XKB_DEFAULT_OPTIONS="$_kb_own"
-    unset _kb_own
-fi
+# The keyboard. A value the user set wins, from the login's environment or from
+# environment.d, which only the user manager reads. The manager also keeps what an
+# earlier login took from the system, and GDM hands all of that to this script.
+# WORKSPACE_SYSTEM_KEYBOARD names those values, and they are looked up again. The logout
+# leaves them alone: a login screen that restarts can start this session before the last
+# one has ended, and its clean-up would take the keyboard away again.
+_kb_vars="XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XKB_DEFAULT_OPTIONS"
+_kb_manager() { # $1 = name: its value in the user manager
+    local value
+    value="$(systemctl --user show-environment 2>/dev/null | sed -n "s/^$1=//p")"
+    # A value with brackets is printed as $'us(intl)'.
+    case "$value" in "\$'"*"'") value="${value#??}"; value="${value%?}" ;; esac
+    printf '%s' "$value"
+}
+_kb_system=",$(_kb_manager WORKSPACE_SYSTEM_KEYBOARD),"
+for _kb_n in $_kb_vars; do
+    case "$_kb_system" in
+        *",$_kb_n,"*)
+            [ "${!_kb_n:-}" != "$(_kb_manager "$_kb_n")" ] || unset "$_kb_n"
+            systemctl --user unset-environment "$_kb_n" 2>/dev/null || true ;;
+    esac
+    [ -n "${!_kb_n:-}" ] || export "$_kb_n=$(_kb_manager "$_kb_n")"
+done
+_kb_own="$(for _kb_n in $_kb_vars; do echo "$_kb_n=${!_kb_n}"; done)"
 # An older install in the home folder does not have this file, a package next to it may.
 for _kb_file in "$_lib/keyboard-env.sh" /usr/lib/workspace/keyboard-env.sh; do
     # shellcheck source=lib/keyboard-env.sh
@@ -174,10 +192,20 @@ for _kb_file in "$_lib/keyboard-env.sh" /usr/lib/workspace/keyboard-env.sh; do
         break
     fi
 done
-unset _kb_file
-[ -n "${XKB_DEFAULT_LAYOUT:-}" ] && vars="$vars XKB_DEFAULT_LAYOUT"
-[ -n "${XKB_DEFAULT_VARIANT:-}" ] && vars="$vars XKB_DEFAULT_VARIANT"
-[ -n "${XKB_DEFAULT_OPTIONS:-}" ] && vars="$vars XKB_DEFAULT_OPTIONS"
+_kb_set=WORKSPACE_SYSTEM_KEYBOARD
+_kb_system=""
+for _kb_n in $_kb_vars; do
+    if [ -n "${!_kb_n:-}" ]; then
+        [ "${!_kb_n}" = "$(_kb_manager "$_kb_n")" ] || _kb_set="$_kb_set $_kb_n"
+        grep -qxF "$_kb_n=${!_kb_n}" <<< "$_kb_own" || _kb_system="$_kb_system,$_kb_n"
+    else
+        unset "$_kb_n"
+        systemctl --user unset-environment "$_kb_n" 2>/dev/null || true
+    fi
+done
+export WORKSPACE_SYSTEM_KEYBOARD="${_kb_system#,}"
+unset -f _kb_manager
+unset _kb_vars _kb_n _kb_file _kb_own _kb_system
 [ -n "${XCURSOR_THEME:-}" ] && vars="$vars XCURSOR_THEME"
 [ -n "${XCURSOR_SIZE:-}" ] && vars="$vars XCURSOR_SIZE"
 [ -n "${XCURSOR_PATH:-}" ] && vars="$vars XCURSOR_PATH"
@@ -198,7 +226,7 @@ fi
 # published separately, once the display is reserved (X11 bridge, part 2).
 [ -n "${WORKSPACE_XWS_BIN:-}" ] && vars="$vars WORKSPACE_XWS_BIN"
 # shellcheck disable=SC2086  # word-splitting $vars into args is intentional
-systemctl --user import-environment $vars ORIGINAL_XDG_CURRENT_DESKTOP 2>/dev/null || true
+systemctl --user import-environment $vars $_kb_set ORIGINAL_XDG_CURRENT_DESKTOP 2>/dev/null || true
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     # A bus that does not answer must not hang the login, but a bus that is only
     # slow should still get the new values: 20 s covers a loaded login, and a
