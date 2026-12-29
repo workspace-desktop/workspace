@@ -14,6 +14,19 @@ export const ROOT = GLib.path_get_dirname(GLib.path_get_dirname(TOOL));
 const running = new Set();
 let stopped = false;
 
+/** End every process of session `sid`, whatever process group it is in. Any sh can do this, pkill is not on every computer. */
+function endSession(sid) {
+    // One of them can start another in between, so look twice.
+    for (let i = 0; i < 2; i++) {
+        const pids = io.list('/proc').filter((n) => /^\d+$/.test(n)
+            && /^ \S \d+ \d+ (\d+) /.exec(read(`/proc/${n}/stat`)?.split(')').pop() ?? '')?.[1] === sid);
+        if (!pids.length) return;
+        try {
+            Gio.Subprocess.new(['sh', '-c', 'kill -KILL "$@"', 'sh', ...pids], Gio.SubprocessFlags.STDERR_SILENCE).wait(null);
+        } catch (e) { return; /* no sh */ }
+    }
+}
+
 /**
  * Run a program with a limit. Resolves to { ok, stdout, timedOut } and never rejects.
  * With `all`, the programs it started itself end with it.
@@ -25,10 +38,7 @@ export const run = (argv, ms, all = false) => new Promise((resolve) => {
     const end = () => {
         proc.force_exit();
         // They can be in process groups of their own, `timeout` makes one. The session holds them all.
-        if (!all) return;
-        try {
-            Gio.Subprocess.new(['pkill', '-KILL', '-s', pid], Gio.SubprocessFlags.STDERR_SILENCE);
-        } catch (e) { /* no pkill: the helpers end by themselves */ }
+        if (all) endSession(pid);
     };
     const done = (ok, stdout = '', timedOut = false) => {
         if (timer) GLib.source_remove(timer);

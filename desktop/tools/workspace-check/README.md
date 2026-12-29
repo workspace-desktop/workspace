@@ -38,9 +38,10 @@ The exit code is 0 when the check itself ran, also when it found problems.
 
 ## The report
 
-`lib/report.js` names every field and the shape it may have. Anything else is left out, or null. The
-processor and the version of Workspace have to look like known ones, because a virtual machine or a tag
-in git can give them any name. The report holds the version of Workspace and how it was installed, the
+`lib/report.js` names every field and the shape it may have. Anything else is left out, or null. A
+virtual machine, a home-made system or a tag in git can give a processor, a distribution and a version any
+name. So only the maker, the series and the model number of the processor are read, a distribution that is
+not in the list is "other", and the version has to look like one of ours. The report holds the version of Workspace and how it was installed, the
 distribution, the kernel's version number, the processor, the memory, the results, the answers and the
 note. It holds no user or host name, no paths, addresses, serial numbers or network names, no names of
 devices or running apps, and no number that identifies the computer. It is at most 16 KB.

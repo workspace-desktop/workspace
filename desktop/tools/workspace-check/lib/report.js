@@ -41,22 +41,25 @@ const few = number(99);
 const sleep = oneOf(['yes', 'no', 'na', 'challenge', 'inhibited', 'inhibitor-blocked', 'challenge-inhibitor-blocked']);
 
 // A virtual machine can give its processor any name, and a home install takes its version
-// from the nearest tag in git. So both have to look like one of ours, down to each word.
-const CPU_WORDS = new Set(`Intel Intel(R) Core Core(TM) Core(TM)2 Xeon Xeon(R) Pentium Pentium(R) Celeron(R) Atom(TM) Ultra Gen Gold Silver
-    Bronze Platinum Max Duo Quad Extreme AMD Ryzen Threadripper PRO EPYC Athlon Athlon(tm) Phenom(tm) Opteron(tm) FX(tm) AI X2 X4 X6 II HX HS U
-    APU w/ with Radeon Radeon(TM) Vega R2 R3 R4 R5 R6 R7 Graphics Mobile Gfx Six-Core Eight-Core Quad-Core Dual-Core
-    MAX+ Custom Apple VirtualApple Qualcomm Qualcomm(R) Snapdragon(R) Snapdragon(TM) Elite ARM Cortex-A53 Cortex-A72 Cortex-A76
-    processor Processor CPU @`.split(/\s+/));
-const CPU_NUMBER = /^((FX\(tm\)-|[A-Za-z]\d{0,2}-)?(S[LPU]|[A-Z])?\d{1,5}([A-Z]{1,2}\d{0,2}[A-Z]?)?|\d{1,2}(st|nd|rd|th)|\d{1,3}-Cores?|\d\.\d{1,2}GHz|v\d)$/;
-const VIRTUAL_CPU = /^(QEMU Virtual CPU version \d\.\d\+|QEMU Virtual CPU|Common( 32-bit)? KVM processor)$/;
-const processor = (v) => (text(VIRTUAL_CPU)(v) ?? text(/./)(v)?.split(/\s+/).every((w) => CPU_WORDS.has(w) || CPU_NUMBER.test(w)) ? v : null);
+// from the nearest tag in git. So only a maker, its series and one model number are read out
+// of the name. What comes after the number (cores, graphics, clock speed) is left out.
+const SERIES = `Core2 Core M Ultra Xeon Pentium Celeron Atom Gold Silver Bronze Platinum Max Duo Quad Extreme Processor i3 i5 i7 i9 3 5 7 9 X7 X9
+    Ryzen RYZEN Threadripper EPYC EPYC-Milan EPYC-Rome EPYC-Genoa Athlon Phenom Opteron Embedded Custom APU AI MAX\\+ MAX PRO HX II X2 X3 X4 X6 Z1 Z2`
+    .split(/\s+/).join('|');
+const MODEL = '(?:(?:i[3579]|m[357]?|M|x[357]|w[3579]|[EWD]\\d?|FX|A\\d{1,2}|E[12]|Z[12])-)?(?:S[LPU]|QX|[A-Z])?\\d{1,5}(?:[A-Z]{1,3}\\d{0,2}[A-Z]?)?';
+const CPU = new RegExp(`^(?:\\d{1,2}(?:st|nd|rd|th) Gen )?(?:Intel|AMD)(?: (?:${SERIES}))*(?: ${MODEL}(?: v\\d)?)?(?= |$)`);
+const VIRTUAL_CPU = /^(QEMU Virtual CPU|Common( 32-bit)? KVM processor|VirtualApple)(?= |$)/;
+const processor = (v) => {
+    const name = typeof v === 'string' ? v.slice(0, 120).replace(/\((R|TM)\)/gi, '').replace(/ CPU(?= )(?! version)/g, ' ').replace(/\s+/g, ' ').trim() : '';
+    return (CPU.exec(name) ?? VIRTUAL_CPU.exec(name))?.[0] ?? null;
+};
 // Somebody who builds a system of their own can give it their own name.
 const DISTRIBUTIONS = `almalinux alpine arch archarm artix aurora bazzite bluefin cachyos centos chimera debian deepin elementary endeavouros
     fedora garuda gentoo kali kubuntu linuxmint manjaro mageia neon nixos nobara opensuse-leap opensuse-slowroll opensuse-tumbleweed
     pika pop raspbian rhel rocky slackware solus steamos ubuntu ultramarine void zorin`.split(/\s+/);
 const distribution = (v) => (DISTRIBUTIONS.includes(v) ? v : typeof v === 'string' ? 'other' : null);
-// A release, a nightly build, or a commit, maybe after a release.
-const ourVersion = text(/^(v?\d+\.\d+\.\d+(-(alpha|beta|rc)(\.\d+)?)?(\.r\d+\.g[0-9a-f]{7,10})?|nightly(-\d{8}-[0-9a-f]{6,10})?|(?=[0-9a-f]{7,10}(-dirty)?$)[0-9a-f]+)(-\d+-g[0-9a-f]{7,10})?(-dirty)?$/);
+// A release, a nightly or preview build, or a commit, maybe after a release.
+const ourVersion = text(/^(v?\d+\.\d+\.\d+(-(alpha|beta|rc)(\.\d+)?)?(\.r\d+\.g[0-9a-f]{7,10})?|(nightly|preview)(-\d{8}-[0-9a-f]{6,10})?|(?=[0-9a-f]{7,10}(-dirty)?$)[0-9a-f]+)(-\d+-g[0-9a-f]{7,10})?(-dirty)?$/);
 
 const SYSTEM = {
     install: oneOf(['package', 'home', 'source']),

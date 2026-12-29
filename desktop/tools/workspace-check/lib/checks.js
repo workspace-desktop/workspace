@@ -59,7 +59,7 @@ async function graphics(io) {
 }
 
 const outputs = async (io) => JSON.parse(await io.call('session', CORE, '/org/workspacedesktop/Outputs', 'org.workspacedesktop.Outputs1', 'GetState'))
-    .outputs.filter((o) => o.enabled);
+    .outputs.filter((o) => o.enabled && o.current_mode);
 
 // Workspace gives the pictures a second over the last two seconds, all screens together, and
 // the time over the last `window_frames` pictures, which can be old ones.
@@ -74,7 +74,7 @@ async function drawing(io) {
     }
     let after = before;
     let waited = 0;
-    const frames = () => after.frames_total - before.frames_total;
+    const frames = () => Math.max(0, after.frames_total - before.frames_total); // the counter starts again with Workspace
     do {
         await io.sleep(waited ? 500 : 2500);
         waited += waited ? 500 : 2500;
@@ -219,6 +219,9 @@ async function input(io) {
 // The parts Workspace installs. Other units carry numbers of their own in the name.
 export const UNITS = ['compositor', 'bar', 'wallpaper', 'widgets', 'notifications', 'xwayland', 'xsettings', 'x11-hold', 'recover', 'trash-cleanup'];
 
+// These run all the time. The others wait for something, or can be turned off.
+const ALWAYS = ['bar', 'wallpaper', 'notifications'];
+
 /** The parts that are installed, or null when systemd gives no answer. */
 async function units(io) {
     const show = await io.run(['systemctl', '--user', 'show', '-p', 'Id,LoadState,ActiveState,NRestarts', ...UNITS.map((u) => `workspace-${u}.service`)], 4000);
@@ -274,13 +277,16 @@ async function shell(io) {
     const memory = io.shellMemory();
     const mb = (field) => Math.round(memory.reduce((kb, m) => kb + (m?.[field] ?? 0), 0) / 1024);
     const data = { parts, memory_mb: mb('pssKb') || null, swapped_mb: mb('swapPssKb'), unread: memory.filter((m) => !m).length };
+    const names = (list) => list.map((u) => u.name).join(', ');
     const failed = parts.filter((u) => u.state === 'failed');
+    const off = parts.filter((u) => ALWAYS.includes(u.name) && !['active', 'failed'].includes(u.state));
     const restarts = parts.reduce((n, u) => n + u.restarts, 0);
     const text = `${count(parts.filter((u) => u.state === 'active').length, 'part')} running`
         + (data.memory_mb ? `, ${data.unread ? 'at least ' : ''}${data.memory_mb} MB of memory` : '')
         + (data.swapped_mb ? ` and ${data.swapped_mb} MB in swap` : '')
         + (restarts ? `, ${count(restarts, 'restart')}` : '');
-    return failed.length ? problem(`${text}. Stopped with an error: ${failed.map((u) => u.name).join(', ')}`, data) : works(text, data);
+    if (!failed.length && !off.length) return works(text, data);
+    return problem([text, failed.length && `Stopped with an error: ${names(failed)}`, off.length && `Not running: ${names(off)}`].filter(Boolean).join('. '), data);
 }
 
 async function agents(io) {

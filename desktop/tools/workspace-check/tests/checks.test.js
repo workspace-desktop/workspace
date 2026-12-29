@@ -24,7 +24,7 @@ assert.deepEqual(desktop.states, {
 });
 assert.deepEqual(desktop.report.system, {
     install: 'package', distribution: 'fedora', distribution_version: '44', kernel: '7.2.4',
-    processor: 'AMD Ryzen 5 5600X 6-Core Processor', cores: 6, threads: 12, memory_gb: 31,
+    processor: 'AMD Ryzen 5 5600X', cores: 6, threads: 12, memory_gb: 31,
 });
 assert.equal(desktop.report.workspace, '0.9.0-alpha.1');
 assert.deepEqual(desktop.report.checks.graphics, {
@@ -48,7 +48,7 @@ assert.equal(laptop.report.system.install, 'home');
 assert.deepEqual(laptop.report.checks.power.profiles, ['balanced', null], 'only the known profiles have a name');
 assert.deepEqual(laptop.report.checks.portals.missing, ['ScreenCast']);
 assert.equal(laptop.report.checks.recording.encoder, null);
-assert.equal(laptop.report.system.processor, 'Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz');
+assert.equal(laptop.report.system.processor, 'Intel Core i5-8250U');
 assert.deepEqual([laptop.report.checks.input.keyboards, laptop.report.checks.input.mice, laptop.report.checks.input.touchpads], [1, 0, 1]);
 assert.deepEqual([laptop.report.checks.shell.swapped_mb, laptop.report.checks.shell.unread], [50, 1]);
 assert.ok(laptop.asked.includes('gestures'));
@@ -82,6 +82,11 @@ for (const id of ['drawing', 'screens']) assert.equal((await only(id, elsewhere)
 const other = COMPUTERS.desktop({ units: ['compositor', 'bar', 'xwayland'].map((n) => unit(n, 'inactive')) });
 for (const id of ['x11', 'shell']) assert.match((await only(id, other)).detail, /does not run as a session/, id);
 assert.equal((await only('x11', COMPUTERS.desktop({ units: [unit('compositor'), unit('xwayland', 'inactive')] }))).state, 'problem');
+for (const name of ['bar', 'wallpaper', 'notifications']) {
+    const io = COMPUTERS.desktop({ units: ['compositor', 'bar', 'wallpaper', 'notifications', 'recover'].map((n) => unit(n, [name, 'recover'].includes(n) ? 'inactive' : 'active')) });
+    const { state, detail } = await only('shell', io);
+    assert.deepEqual([state, detail.endsWith(`. Not running: ${name}`)], ['problem', true], detail);
+}
 const portal = CHECKS.find((c) => c.id === 'portals');
 assert.equal((await portal.run(elsewhere)).state, 'problem');
 elsewhere.call = async (...a) => { if (a[4] !== 'ListActivatableNames') throw new Error('not running'); return ['org.freedesktop.portal.Desktop']; };
@@ -178,23 +183,31 @@ for (const secret of PRIVATE) {
 // The processor and the version, which others can name.
 const facts = (f) => { const r = buildReport({ facts: f }); return { processor: r.system.processor, workspace: r.workspace, distribution: r.system.distribution }; };
 for (const secret of PRIVATE) {
-    for (const processor of [secret, `AMD Ryzen ${secret}`, `QEMU Virtual CPU version ${secret}`, `Intel(R) Core(TM) i5-8250U CPU @ ${secret}`,
-        'QEMU Virtual CPU version 2.5+ SN4711', 'QEMU Virtual CPU version 2.5+ 4711', 'AMD Ryzen SN4711']) {
-        assert.equal(facts({ processor }).processor, null, processor);
+    for (const [processor, shown] of [[secret, null], [`AMD Ryzen ${secret}`, 'AMD Ryzen'], [`Intel ${secret}`, 'Intel'], [`QEMU Virtual CPU version ${secret}`, 'QEMU Virtual CPU'],
+        [`Intel(R) Core(TM) i5-8250U CPU @ ${secret}`, 'Intel Core i5-8250U'], [`AMD Ryzen 5 5600X 6-Core Processor ${secret}`, 'AMD Ryzen 5 5600X']]) {
+        assert.equal(facts({ processor }).processor, shown, processor);
     }
-    for (const workspace of [secret, `${secret}-3-g1234567`, `local/${secret}`, `0.9.0-${secret}`, `0.9.0-alpha.1-${secret}`, `nightly-${secret}`]) {
+    for (const workspace of [secret, `${secret}-3-g1234567`, `local/${secret}`, `0.9.0-${secret}`, `0.9.0-alpha.1-${secret}`, `nightly-${secret}`, `preview-${secret}`]) {
         assert.equal(facts({ workspace }).workspace, null, workspace);
     }
     assert.equal(facts({ distribution: secret }).distribution, 'other', 'a system somebody built and named');
 }
-for (const processor of ['Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz', '13th Gen Intel(R) Core(TM) i7-1360P', 'Intel(R) Core(TM) Ultra 7 155H', '11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz',
-    'Intel(R) Xeon(R) CPU E5-2670 v3 @ 2.30GHz', 'Intel(R) Xeon(R) Gold 6248R CPU @ 3.00GHz', 'Intel(R) N100', 'Intel(R) Celeron(R) N4020 CPU @ 1.10GHz', 'Intel(R) Core(TM) m3-7Y30 CPU @ 1.00GHz',
-    'Intel(R) Atom(TM) x5-Z8350 CPU @ 1.44GHz', 'Intel(R) Core(TM)2 Duo CPU T7500 @ 2.20GHz', 'Intel(R) Core(TM) i9-14900K', 'Intel(R) Core(TM) 5 210H', 'AMD Ryzen 7 7800X3D 8-Core Processor', 'AMD Ryzen 9 3900X 12-Core Processor',
-    'AMD Ryzen AI 9 HX 370 w/ Radeon 890M', 'AMD Ryzen 5 PRO 4650U with Radeon Graphics', 'AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx', 'AMD Ryzen Threadripper PRO 5995WX 64-Cores', 'AMD EPYC 7763 64-Core Processor',
-    'AMD FX(tm)-8350 Eight-Core Processor', 'AMD A10-7850K APU with Radeon(TM) R7 Graphics', 'AMD Athlon(tm) II X4 640 Processor', 'AMD Ryzen Z1 Extreme', 'AMD Custom APU 0405', 'AMD Ryzen AI MAX+ 395 w/ Radeon 8060S', 'Intel(R) Core(TM)2 Duo CPU L9400 @ 1.86GHz', 'QEMU Virtual CPU version 2.5+', 'Common KVM processor']) {
-    assert.equal(facts({ processor }).processor, processor);
+for (const [processor, shown] of [
+    // A maker, a series and one number. The rest of the name can be anything, on a virtual machine.
+    ['AMD Ryzen 5 5600X 6-Core Processor S-4711', 'AMD Ryzen 5 5600X'], ['QEMU Virtual CPU version 2.5+ SN4711', 'QEMU Virtual CPU'], ['AMD Ryzen SN4711', 'AMD Ryzen'], ['AMD Ryzen S-4711', 'AMD Ryzen'],
+    ['Intel Xeon Processor (Skylake, IBRS)', 'Intel Xeon Processor'], ['AMD EPYC-Rome Processor', 'AMD EPYC-Rome Processor'], ['Common KVM processor', 'Common KVM processor'],
+    ['13th Gen Intel(R) Core(TM) i7-1360P', '13th Gen Intel Core i7-1360P'], ['Intel(R) Core(TM) Ultra 7 155H', 'Intel Core Ultra 7 155H'], ['11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz', '11th Gen Intel Core i7-1165G7'],
+    ['Intel(R) Xeon(R) CPU E5-2670 v3 @ 2.30GHz', 'Intel Xeon E5-2670 v3'], ['Intel(R) Xeon(R) Gold 6248R CPU @ 3.00GHz', 'Intel Xeon Gold 6248R'], ['Intel(R) N100', 'Intel N100'],
+    ['Intel(R) Celeron(R) N4020 CPU @ 1.10GHz', 'Intel Celeron N4020'], ['Intel(R) Core(TM) m3-7Y30 CPU @ 1.00GHz', 'Intel Core m3-7Y30'], ['Intel(R) Atom(TM) x5-Z8350 CPU @ 1.44GHz', 'Intel Atom x5-Z8350'],
+    ['Intel(R) Core(TM)2 Duo CPU     T7500  @ 2.20GHz', 'Intel Core2 Duo T7500'], ['Intel(R) Core(TM) i7 CPU       M 620  @ 2.67GHz', 'Intel Core i7 M 620'], ['Intel(R) Core(TM) i9-14900K', 'Intel Core i9-14900K'],
+    ['Intel(R) Core(TM) 5 210H', 'Intel Core 5 210H'], ['AMD Ryzen 7 7800X3D 8-Core Processor', 'AMD Ryzen 7 7800X3D'], ['AMD Ryzen AI 9 HX 370 w/ Radeon 890M', 'AMD Ryzen AI 9 HX 370'],
+    ['AMD Ryzen 5 PRO 4650U with Radeon Graphics', 'AMD Ryzen 5 PRO 4650U'], ['AMD Ryzen Threadripper PRO 5995WX 64-Cores', 'AMD Ryzen Threadripper PRO 5995WX'], ['AMD EPYC 7763 64-Core Processor', 'AMD EPYC 7763'],
+    ['AMD FX(tm)-8350 Eight-Core Processor', 'AMD FX-8350'], ['AMD A10-7850K APU with Radeon(TM) R7 Graphics', 'AMD A10-7850K'], ['AMD Athlon(tm) II X4 640 Processor', 'AMD Athlon II X4 640'],
+    ['AMD Ryzen Z1 Extreme', 'AMD Ryzen Z1 Extreme'], ['AMD Custom APU 0405', 'AMD Custom APU 0405'], ['AMD RYZEN AI MAX+ 395 w/ Radeon 8060S', 'AMD RYZEN AI MAX+ 395']]) {
+    assert.equal(facts({ processor }).processor, shown, processor);
+    assert.equal(facts({ processor: shown }).processor, shown, 'the site reads the report the same way');
 }
-for (const workspace of ['0.1.0', 'v0.1.0', '0.9.0-alpha.1', '0.9.0-alpha.1-12-gb984a9d9', '0.1.0.r2411.gb984a9d', 'nightly-20260910-abc1234', 'nightly-7-gb984a9d9', 'b984a9d9', 'b984a9d9-dirty', 'v0.1.0-3-g1234567-dirty']) {
+for (const workspace of ['0.1.0', 'v0.1.0', '0.9.0-alpha.1', '0.9.0-alpha.1-12-gb984a9d9', '0.1.0.r2411.gb984a9d', 'nightly-20260910-abc1234', 'preview-20261229-8d23d46ab3', 'nightly-7-gb984a9d9', 'b984a9d9', 'b984a9d9-dirty', 'v0.1.0-3-g1234567-dirty']) {
     assert.equal(facts({ workspace }).workspace, workspace);
 }
 // The same facts alone, where the shape of a field could let a single word through.
@@ -216,6 +229,6 @@ const big = buildReport({
 assert.ok(Buffer.byteLength(reportText(big)) <= REPORT_MAX_BYTES, `${Buffer.byteLength(reportText(big))} bytes`);
 assert.equal([...big.note].length, NOTE_MAX);
 assert.equal(cleanNote(' one\u0000\u202e\ntwo\ud800 '), 'one\ntwo');
-assert.equal(facts({ processor: `${'CPU '.repeat(30)}CPU` }).processor, null, 'no text over 120 characters');
+assert.equal(facts({ processor: `Intel ${'Core '.repeat(300)}` }).processor.length <= 120, true, 'no text over 120 characters');
 assert.doesNotThrow(() => reportText(buildReport({})));
 console.log('workspace-check: all passed');
