@@ -68,6 +68,13 @@ installed:
 packaging/debian/build-deb.sh 0.1.0-alpha.1 dist --bin target/release
 ```
 
+Neither has `xwayland-satellite`, the bridge for X11 apps. `build-xwayland-satellite.sh`
+makes its package. Add it to the same release or repository:
+
+```sh
+packaging/debian/build-xwayland-satellite.sh dist
+```
+
 Fedora or openSUSE. The first command makes a source archive that holds every
 crate, so the second one needs no network. COPR and the openSUSE Build Service can
 use the same two files.
