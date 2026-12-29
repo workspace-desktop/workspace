@@ -164,7 +164,7 @@ enum Node {
 }
 
 /// Where a window has its tile, for [`Tree::put_back`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TileSpot {
     /// The other tabs of its tile.
     tabs: Beside<WinId>,
@@ -173,14 +173,14 @@ pub struct TileSpot {
 }
 
 /// The place of a window in a split, on its own or with others in a part.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct SplitSpot {
     orientation: Orientation,
     parts: Beside<Part>,
 }
 
 /// Another part of the split of a [`SplitSpot`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Part {
     wins: HashSet<WinId>,
     /// The size of the window's own part, as a multiple of the size of this one.
@@ -1524,6 +1524,11 @@ impl Layout for Tiled {
             }
         }
         tree.spot(win).map(Spot::Tile)
+    }
+
+    fn tile_spot(&self, win: WinId) -> Option<Spot> {
+        let few = self.tree.len() <= crate::layout::MAX_SPOTS;
+        few.then(|| self.tree.spot(win).map(Spot::Tile)).flatten()
     }
 
     fn put_back(&mut self, win: WinId, spot: &Spot, _view: bool) -> bool {

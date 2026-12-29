@@ -593,7 +593,7 @@ impl WorkspaceCore {
     }
 
     /// Whether `window` is a tile of a layout on the open workspace.
-    fn is_tile(&self, window: &Window) -> bool {
+    pub(crate) fn is_tile(&self, window: &Window) -> bool {
         let mut layouts = self.workspaces[self.active_workspace].layouts.values();
         layout::window_state(window)
             .is_some_and(|s| layouts.any(|l| l.tracks(s.id) && !l.floats(s.id)))
@@ -781,8 +781,16 @@ impl WorkspaceCore {
 
     /// `window` of a hidden workspace is back on screen `name`: the layout of that screen
     /// has it, and no other. The workspace has none for the screen if it was open while that
-    /// was gone. It gets a new one, from the places and the marks of the windows in it.
-    pub(crate) fn file_hidden(&mut self, window: &Window, name: &str) {
+    /// was gone. It gets a new one, from the places and the marks of the windows in it. A tile
+    /// goes to the `spot` it had there. Without `decided` the mark of the window is only that
+    /// of a layout that floats every window, and does not count.
+    pub(crate) fn file_hidden(
+        &mut self,
+        window: &Window,
+        name: &str,
+        spot: Option<&layout::Spot>,
+        decided: bool,
+    ) {
         let Some(id) = layout::window_state(window).map(|s| s.id) else {
             return;
         };
@@ -800,6 +808,19 @@ impl WorkspaceCore {
         if has(id) || !kind.tracks_windows() {
             return;
         }
+        let floats = layout::window_state(window)
+            .is_some_and(|st| matches!(st.placement, layout::Placement::Floating));
+        let layout = self.workspaces[idx].layout_mut_with(name, kind);
+        let filed = match spot {
+            Some(spot) => !floats && layout.put_back(id, spot, true),
+            None => decided && floats && layout.keep_float(id),
+        };
+        if filed {
+            self.workspaces[idx].renewed = true;
+            return;
+        }
+        let ws = &self.workspaces[idx];
+        let has = |id| ws.layout(name).is_some_and(|l| l.tracks(id));
         let items = ws.stashed.iter().filter_map(|(w, loc)| {
             let st = layout::window_state(w)?;
             let geo = Rectangle::new(*loc, w.geometry().size);
@@ -813,6 +834,17 @@ impl WorkspaceCore {
             _ => 0,
         };
         items.sort_by_key(|(_, geo, mark)| (lane(*mark), geo.loc.x, geo.loc.y));
+        if !decided {
+            let items_of = items.into_iter();
+            let own = items_of.map(|item| (item, item.0 == id)).collect();
+            let parked = self.fullscreen_origins.contains_key(&id);
+            items =
+                layout::redecide_snapshot(own, |_| layout::undecided_floats(parked, Some(window)));
+            let mark = items.iter().find(|item| item.0 == id).map(|item| item.2);
+            if let Some(mark) = mark.filter(|_| !parked) {
+                layout::set_placement(window, mark);
+            }
+        }
         let area = self.work_area_for(name);
         let layout = layout::build(kind, LayoutSnapshot { items }, area);
         self.workspaces[idx].install_layout(name, kind, layout);

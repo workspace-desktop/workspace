@@ -5,12 +5,12 @@ use crate::layout::PointerAction;
 use crate::snap::SnapZone;
 use smithay::input::pointer::{Focus, PointerGrab};
 
-fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+pub(super) fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
     Rectangle::new((x, y).into(), (w, h).into())
 }
 
 /// The slot of a window's app side, and the window.
-type Opened = (usize, Window);
+pub(super) type Opened = (usize, Window);
 
 /// Screens get this scale and place.
 fn set(state: &mut WorkspaceCore, screens: &[(&str, f64, (i32, i32))]) {
@@ -47,7 +47,7 @@ impl Desk {
     }
 
     /// One change that turns the first screen on at this scale or off, too.
-    fn apply(&mut self, first: &Output, on: Option<f64>, second: (f64, (i32, i32))) {
+    pub(super) fn apply(&mut self, first: &Output, on: Option<f64>, second: (f64, (i32, i32))) {
         crate::udev::with_windows(self.state(), |state| {
             let was_on = state.space.outputs().any(|o| o == first);
             set(state, &[("DP-2", second.0, second.1)]);
@@ -64,14 +64,14 @@ impl Desk {
         self.pump();
     }
 
-    fn tile(&mut self) -> Opened {
+    pub(super) fn tile(&mut self) -> Opened {
         let it = self.open();
         self.draw(it.0);
         it
     }
 
     /// A window of this size at `at`. In a layout with tiles it floats.
-    fn float(&mut self, size: (i32, i32), at: (i32, i32)) -> Opened {
+    pub(super) fn float(&mut self, size: (i32, i32), at: (i32, i32)) -> Opened {
         let (slot, window) = self.open();
         self.focus(&window);
         if !self.state().window_floats(&window) {
@@ -94,7 +94,7 @@ impl Desk {
     }
 
     /// Where it is, and its size once the app has drawn what it was last asked for.
-    fn rect(&self, (slot, window): &Opened) -> Rectangle<i32, Logical> {
+    pub(super) fn rect(&self, (slot, window): &Opened) -> Rectangle<i32, Logical> {
         let asked = self.app.sizes[slot];
         let own = asked == (0, 0);
         let size = if own {
@@ -105,7 +105,7 @@ impl Desk {
         Rectangle::new(self.at(window).unwrap(), size)
     }
 
-    fn id(&self, (_, window): &Opened) -> crate::layout::WinId {
+    pub(super) fn id(&self, (_, window): &Opened) -> crate::layout::WinId {
         window_state(window).unwrap().id
     }
 }

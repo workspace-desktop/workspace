@@ -359,6 +359,10 @@ impl Layout for Mixed {
         self.tiled.spot(space, win, away)
     }
 
+    fn tile_spot(&self, win: WinId) -> Option<Spot> {
+        self.tiled.tile_spot(win)
+    }
+
     fn put_back(&mut self, win: WinId, spot: &Spot, view: bool) -> bool {
         let back = self.tiled.put_back(win, spot, view);
         if back {

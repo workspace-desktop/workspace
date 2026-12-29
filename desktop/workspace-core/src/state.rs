@@ -3270,6 +3270,18 @@ impl WorkspaceCore {
         output_name: &str,
         floats_hint: Option<bool>,
     ) -> bool {
+        self.hand_window_to_spot(window, output_name, floats_hint, None)
+    }
+
+    /// [`Self::hand_window_to_output_as`] for a window that had its tile there at `spot`. The
+    /// next arrange places it.
+    pub(crate) fn hand_window_to_spot(
+        &mut self,
+        window: &Window,
+        output_name: &str,
+        floats_hint: Option<bool>,
+        spot: Option<&crate::layout::Spot>,
+    ) -> bool {
         let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
             return false;
         };
@@ -3309,7 +3321,10 @@ impl WorkspaceCore {
         }
         let w = window.clone();
         self.with_layout_on(output_name, |layout, space, area| {
-            layout.adopt(space, area, w, was_floating)
+            let spot = spot.filter(|_| !was_floating);
+            if !spot.is_some_and(|spot| layout.put_back(id, spot, true)) {
+                layout.adopt(space, area, w, was_floating)
+            }
         });
         // A screen without workspaces has no home for it. One whose own screen is gone
         // for now keeps it, for when that screen is back.
@@ -3356,7 +3371,7 @@ impl WorkspaceCore {
             return;
         }
         let active = self.active_workspace;
-        let mut back: Vec<(Window, Point<i32, Logical>)> = Vec::new();
+        let mut back = Vec::new();
         for i in 0..self.workspaces.len() {
             if i == active {
                 continue;
@@ -3364,7 +3379,11 @@ impl WorkspaceCore {
             let mut keep = Vec::new();
             for (w, loc) in std::mem::take(&mut self.workspaces[i].stashed) {
                 if w.alive() && !self.lives_on_main_at(&w, loc) {
-                    back.push((w, loc));
+                    // Its place among the tiles there, before the first of them leaves.
+                    let id = crate::layout::window_state(&w).map(|s| s.id);
+                    let mut layouts = self.workspaces[i].layouts.values();
+                    let spot = id.and_then(|id| layouts.find_map(|l| l.tile_spot(id)));
+                    back.push((w, loc, spot));
                 } else {
                     keep.push((w, loc));
                 }
@@ -3379,7 +3398,7 @@ impl WorkspaceCore {
         // topmost — a reclaimed side-screen window would take the keyboard from the
         // window the user is typing in.
         let top = self.space.elements().last().cloned();
-        for (w, loc) in back {
+        for (w, loc, spot) in back {
             let id = crate::layout::window_state(&w).map(|s| s.id);
             // What it was doing where it came from — read BEFORE any layout forgets
             // it: the inactive workspace's side layout is the only one that knows,
@@ -3404,7 +3423,10 @@ impl WorkspaceCore {
             self.space.map_element(w.clone(), loc, false);
             let adopted = w.clone();
             self.with_layout_on(&name, |layout, space, area| {
-                layout.adopt(space, area, adopted, was_floating)
+                let spot = id.zip(spot.as_ref());
+                if !spot.is_some_and(|(id, spot)| layout.put_back(id, spot, true)) {
+                    layout.adopt(space, area, adopted, was_floating)
+                }
             });
             self.snap_keep_origin(&w, &name, loc);
             tracing::info!(
@@ -6723,11 +6745,17 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The user changes the config inside of [`with_test_layout`].
+#[cfg(test)]
+pub(crate) fn change_test_layout(layout: serde_json::Value) {
+    let cfg = parse_layout_cfg(Some(&serde_json::json!({ "layout": layout })));
+    TEST_LAYOUT.with(|t| *t.borrow_mut() = Some(cfg));
+}
+
 /// Run `f` with `layout` as that section of the config, on this thread only.
 #[cfg(test)]
 pub(crate) fn with_test_layout<R>(layout: serde_json::Value, f: impl FnOnce() -> R) -> R {
-    let cfg = parse_layout_cfg(Some(&serde_json::json!({ "layout": layout })));
-    TEST_LAYOUT.with(|t| *t.borrow_mut() = Some(cfg));
+    change_test_layout(layout);
     let out = f();
     TEST_LAYOUT.with(|t| *t.borrow_mut() = None);
     out

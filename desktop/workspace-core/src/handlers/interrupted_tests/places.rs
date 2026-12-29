@@ -653,3 +653,123 @@ fn a_floating_group_stays_as_the_user_left_it() {
     tiles.settle();
     assert_eq!(at(&tiles), before);
 }
+
+/// A monitor sleeps and is back. The tiles on it have the sizes and the order that the user gave
+/// them, and so do those on the other one. `hidden`: the user looks at them meanwhile, and at
+/// another workspace when the monitor is back.
+#[test]
+fn tiles_have_their_places_when_their_monitor_is_back() {
+    let screens = [("DP-1", 0.0), ("DP-2", 1280.0)];
+    let play = |mode: &str, at: usize, hidden: bool, main_only: bool| {
+        let case = format!("{mode}, {}, hidden {hidden}, {main_only}", screens[at].0);
+        let ((name, x), (other, next)) = (screens[at], screens[1 - at]);
+        let mut tiles = Tiles::on(name, (x + 640.0, 400.0), mode, 4);
+        for _ in 0..2 {
+            tiles.desk.point((next + 640.0, 400.0));
+            let window = tiles.desk.open().1;
+            tiles.windows.push(window);
+        }
+        // The other workspace has the same layout. The windows of the screen that stays go
+        // through it when that has workspaces for a while.
+        let kind = LayoutKind::from_mode(mode).unwrap();
+        tiles.desk.state().set_workspace_layout(1, kind);
+        tiles.settle();
+        // The second one goes below the first, which gets wider.
+        let second = tiles.windows[1].clone();
+        tiles.desk.drag(&second, (x + 200.0, 700.0));
+        tiles.desk.button(ButtonState::Released);
+        tiles.settle();
+        tiles.widen((x + 640.0, 400.0));
+        tiles.screen = other;
+        tiles.widen((next + 640.0, 400.0));
+        let beside = tiles.places();
+        tiles.screen = name;
+        tiles.show(0);
+        let before = tiles.places();
+        for round in 0..2 {
+            let gone = tiles.desk.screen_goes(name, Some(other));
+            tiles.settle();
+            if hidden {
+                tiles.desk.state().activate_workspace(1);
+                tiles.settle();
+            }
+            let state = tiles.desk.state();
+            state.displays.primary = Some("DP-1".into());
+            state.space.map_output(&gone, gone.current_location());
+            state.return_away();
+            state.arrange_all();
+            tiles.desk.pump();
+            tiles.desk.state().activate_workspace(0);
+            tiles.settle();
+            let after = tiles.places();
+            let case = format!("{case}, round {round}");
+            assert_eq!(after.order, before.order, "{case}");
+            // A strip can have scrolled to a window that came back.
+            assert_eq!(beside_tiles(&after), beside_tiles(&before), "{case}");
+            tiles.screen = other;
+            let now = tiles.places();
+            assert_eq!(now.order, beside.order, "{case}");
+            // A strip there has scrolled to the windows that came.
+            assert_eq!(beside_tiles(&now), beside_tiles(&beside), "{case}");
+            tiles.screen = name;
+        }
+    };
+    for main_only in [false, true] {
+        let config = serde_json::json!({ "workspacesOnlyOnPrimary": main_only });
+        crate::state::with_test_layout(config, || {
+            for mode in TILING {
+                for (at, hidden) in [(0, false), (0, true), (1, false), (1, true)] {
+                    play(mode, at, hidden, main_only);
+                }
+            }
+        });
+    }
+}
+
+fn beside_tiles(places: &Places) -> Vec<(WinId, Rectangle<i32, Logical>)> {
+    let start = places.tiles[0].1.loc;
+    let tiles = places.tiles.iter();
+    tiles
+        .map(|(id, rect)| (*id, Rectangle::new(rect.loc - start, rect.size)))
+        .collect()
+}
+
+/// The same for windows that float, in the group of Chill too: they are where they were.
+#[test]
+fn a_group_has_its_places_when_its_monitor_is_back() {
+    for (mode, full) in [("chill", false), ("chill", true), ("floating", false)] {
+        for (name, other, x) in [("DP-1", "DP-2", 0.0), ("DP-2", "DP-1", 1280.0)] {
+            for hidden in [false, true] {
+                let case = format!("{mode}, full {full}, {name}, hidden {hidden}");
+                let mut tiles = Tiles::on(name, (x + 640.0, 400.0), mode, 4);
+                let sizes = [(300, 200), (400, 300), (250, 350), (350, 250)];
+                for (slot, size) in sizes.into_iter().enumerate() {
+                    let grow = if full { 300 } else { 0 };
+                    let window = tiles.windows[slot].clone();
+                    tiles.desk.ask(&window, (size.0 + grow, size.1 + grow));
+                    tiles.desk.draw(slot);
+                }
+                tiles.desk.state().arrange_all();
+                let last = tiles.windows[3].clone();
+                tiles.desk.drag(&last, (x + 100.0, 200.0));
+                tiles.desk.button(ButtonState::Released);
+                tiles.settle();
+                let before = tiles.places().windows;
+                let gone = tiles.desk.screen_goes(name, Some(other));
+                tiles.settle();
+                if hidden {
+                    tiles.desk.state().activate_workspace(1);
+                }
+                let state = tiles.desk.state();
+                state.displays.primary = Some("DP-1".into());
+                state.space.map_output(&gone, gone.current_location());
+                state.return_away();
+                state.arrange_all();
+                tiles.desk.pump();
+                tiles.desk.state().activate_workspace(0);
+                tiles.settle();
+                assert_eq!(tiles.places().windows, before, "{case}");
+            }
+        }
+    }
+}

@@ -348,7 +348,7 @@ pub struct WindowState {
 
 /// Where a window has its place, told by the windows around it: the ids of the nodes and the
 /// numbers of the lanes change while it is away ([`Layout::spot`], [`Layout::put_back`]).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Spot {
     Tile(tiled::TileSpot),
     Lane(smeary::LaneSpot),
@@ -839,6 +839,10 @@ pub fn tracked_floats<'a>(
 /// grab slop so the shape appears exactly where a press would take hold.
 pub const GUTTER_HOVER_SLOP: i32 = 6;
 
+/// The most tiles that keep their places while their screen is gone. Each place names all the
+/// windows around it, so they take the square of the number of tiles.
+pub const MAX_SPOTS: usize = 64;
+
 pub trait Layout {
     /// Stable human-readable mode name (`"floating"`, `"tiled"`, …).
     #[cfg(test)]
@@ -885,6 +889,12 @@ pub trait Layout {
         _win: WinId,
         _away: &[(WinId, &Spot)],
     ) -> Option<Spot> {
+        None
+    }
+
+    /// The tile of `win` as in [`Self::spot`], for when the whole screen goes and comes back.
+    /// None without a tile, and with more than [`MAX_SPOTS`] of them.
+    fn tile_spot(&self, _win: WinId) -> Option<Spot> {
         None
     }
 

@@ -35,7 +35,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle};
 
 use crate::displays::DisplayState;
-use crate::layout::{Held, Placement, PreFullscreen, WinId, Workspace};
+use crate::layout::{Held, Placement, PreFullscreen, Spot, WinId, Workspace};
 use crate::screenfit::Fill;
 use crate::snap::SnapRecord;
 use crate::state::WorkspaceCore;
@@ -66,6 +66,10 @@ pub struct Away<W = Window> {
     pub snap: Option<SnapRecord>,
     /// Its placement mark, if a layout kept track of it.
     pub mark: Option<Placement>,
+    /// Its place among the other tiles, if it was one.
+    pub spot: Option<Spot>,
+    /// The layout it was in floated every window, so its mark says nothing about it.
+    pub undecided: bool,
 }
 
 impl<W> Away<W> {
@@ -162,6 +166,8 @@ pub fn entry<W>(
         compositor_fullscreen,
         snap: snap.map(|r| snap_moved(r, Point::from((-corner.x, -corner.y)))),
         mark: None,
+        spot: None,
+        undecided: false,
     }
 }
 
@@ -347,11 +353,15 @@ pub fn remember_away(
             if workspace.layouts.values().any(|l| l.tracks(id)) {
                 away.mark = crate::layout::window_state(window).map(|s| s.placement);
             }
+            let kind = workspace.kinds.get(&output.name());
+            away.undecided = kind.unwrap_or(&workspace.kind).floats_everything();
             if away.floats() == Some(false) {
                 // A tile gets back the size its layout asked for, also when its app has
                 // not drawn it yet or drew another one: the layout does not ask twice.
                 let asked = crate::layout::asked_size(window);
                 away.rect.size = asked.unwrap_or(away.rect.size);
+                let layout = workspace.layout(&output.name());
+                away.spot = layout.and_then(|l| l.tile_spot(id));
             }
             if strip.is_some() {
                 // A lane out of view is far outside of its screen. The user can take the
@@ -774,12 +784,26 @@ impl WorkspaceCore {
             return false;
         }
         let order: Vec<Window> = self.space.elements().cloned().collect();
-        let mut moved = false;
+        let (mut moved, mut put) = (false, Vec::new());
         for (id, name, screen) in back {
             let Some(away) = take(self, id) else {
                 continue;
             };
-            moved |= self.return_one(&away, &name, screen, in_place);
+            if self.return_one(&away, &name, screen, in_place) {
+                moved = true;
+                put.extend(
+                    self.space
+                        .element_location(&away.window)
+                        .zip(Some(away.window)),
+                );
+            }
+        }
+        // Chill makes room for each one that arrives, also with those that are back already.
+        for (at, window) in put {
+            let there = self.space.element_location(&window);
+            if there.is_some_and(|loc| loc != at) && !self.is_tile(&window) {
+                self.space.map_element(window, at, false);
+            }
         }
         if moved {
             // `map_element` raised each window it placed: put the stack back.
@@ -941,7 +965,8 @@ impl WorkspaceCore {
             if !mapped {
                 // No arrange runs for it, and it may not draw its size until it shows.
                 self.hold_on_screen(window, target.size);
-                self.file_hidden(window, name);
+                let decided = tracked || !away.undecided;
+                self.file_hidden(window, name, away.spot.as_ref(), decided);
             } else if resized && !held {
                 let held = Held {
                     drawn: size,
@@ -961,7 +986,7 @@ impl WorkspaceCore {
             };
             let handed = mapped
                 && (held || arrives)
-                && self.hand_window_to_output_as(window, name, away.floats());
+                && self.hand_window_to_spot(window, name, away.floats(), away.spot.as_ref());
             // Beside other tiles its layout has just made it one of them.
             let fills = || crate::screenfit::fill_of(window).is_some();
             if handed && !tile && (away.fill.is_none() || fills()) {

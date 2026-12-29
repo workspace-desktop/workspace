@@ -185,7 +185,7 @@ struct Lane {
 }
 
 /// Where a window has its place in the strip, for [`Layout::put_back`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LaneSpot {
     place: RowPlace,
     size: LaneSize,
@@ -351,6 +351,18 @@ impl Smeary {
 
     fn lane_of(&self, win: WinId) -> Option<(usize, usize)> {
         lane_of(&self.lanes, win)
+    }
+
+    /// The place of `win` in `lanes`, which are the lanes here with those that are away.
+    fn spot_in(&self, lanes: Vec<Lane>, win: WinId) -> Option<Spot> {
+        let (own, _) = self.lane_of(win)?;
+        let (lane, at) = lane_of(&lanes, win)?;
+        Some(Spot::Lane(LaneSpot {
+            size: lanes[lane].size,
+            place: RowPlace::of(lanes.into_iter().map(|lane| lane.wins).collect(), lane, at),
+            cross: self.fixed_cross.get(&win).copied(),
+            view: (own == self.active).then_some(self.view_off),
+        }))
     }
 
     fn remove_tile(&mut self, win: WinId) {
@@ -916,20 +928,19 @@ impl Layout for Smeary {
         win: WinId,
         away: &[(WinId, &Spot)],
     ) -> Option<Spot> {
-        let (own, _) = self.lane_of(win)?;
         let mut lanes = self.lanes.clone();
         for (other, spot) in away {
             if let Spot::Lane(spot) = spot {
                 put_back(&mut lanes, *other, spot);
             }
         }
-        let (lane, at) = lane_of(&lanes, win)?;
-        Some(Spot::Lane(LaneSpot {
-            size: lanes[lane].size,
-            place: RowPlace::of(lanes.into_iter().map(|lane| lane.wins).collect(), lane, at),
-            cross: self.fixed_cross.get(&win).copied(),
-            view: (own == self.active).then_some(self.view_off),
-        }))
+        self.spot_in(lanes, win)
+    }
+
+    fn tile_spot(&self, win: WinId) -> Option<Spot> {
+        let tiles = self.lanes.iter().map(|lane| lane.wins.len());
+        let few = tiles.sum::<usize>() <= crate::layout::MAX_SPOTS;
+        few.then(|| self.spot_in(self.lanes.clone(), win)).flatten()
     }
 
     fn put_back(&mut self, win: WinId, spot: &Spot, view: bool) -> bool {
