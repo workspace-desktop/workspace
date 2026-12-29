@@ -48,7 +48,9 @@ check('words from the title and the keywords fit together', ['battery charge', '
 const pages = PAGES.map((page) => ({ page, rows: index.pages.find((p) => p.id === page.id).rows }));
 const enter = (q) => { const b = bestFit(pages, findRows(pages, q), q); return b && [b.page.id, b.row?.id].filter(Boolean).join('/'); };
 for (const p of PAGES) check(`Enter on "${p.title}" opens that page`, enter(p.title.toLowerCase()) === p.id, enter(p.title.toLowerCase()));
-for (const [q, want] of [['power', 'power'], ['apps', 'apps'], ['audio', 'sound'], ['scale', 'displays/scale'], ['', null], ['qqq', null]])
+for (const [q, want] of [['power', 'power'], ['apps', 'apps'], ['audio', 'sound'], ['scale', 'displays/scale'], ['dark mode', 'appearance/theme'],
+    ['display', 'displays'], ['privacy', 'privacy'], ['model', 'local-models'], ['system', 'system-snapshots'], ['workspaces', 'multitasking/workspaces'], ['mouse', 'mouse'],
+    ['memory', 'power/memory'], ['time', 'datetime'], ['files', 'storage/temporary-files'], ['ask', 'voice/ask-before-every-step'], ['out', 'sound/output-volume'], ['hot', 'multitasking/hot-corners'], ['font', 'fonts'], ['', null], ['qqq', null]])
     check(`Enter on "${q}" opens ${want}`, enter(q) === want, enter(q));
 check('nothing is found without a word, or for one that is nowhere', !findRows(all, '').length && !findRows(all, 'qqq').length);
 const scratch = PAGES.find((p) => p.id === 'scratch');
