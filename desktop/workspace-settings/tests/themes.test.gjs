@@ -12,6 +12,8 @@ import { appPalette, libadwaitaCss } from '../../workspace-theme/app-styles.js';
 import { stylePaths } from '../../workspace-theme/app-styles-io.js';
 import { installUserTheme } from '../../workspace-theme/theme.js';
 import { translateTheme } from '../../workspace-theme/contract.js';
+import { palette } from '../../workspace-tour/palette.js';
+import { css as tourCss } from '../../workspace-tour/style.js';
 
 privateBuses();
 const root = GLib.getenv('WORKSPACE_TEST_ROOT');
@@ -206,6 +208,14 @@ for (const t of THEMES) {
 
 apply('garden');
 const watches = installUserTheme({ Gtk, Gdk, Gio, GLib });
+// The tour's windows to practise with are light in every theme, so their buttons are dark.
+const tour = new Gtk.CssProvider();
+tour.load_from_string(tourCss(palette('#3584e4', true), 16, null));
+Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), tour, Gtk.STYLE_PROVIDER_PRIORITY_USER + 10);
+const glyph = new Gtk.Image();
+const sampleBar = new Gtk.HeaderBar();
+sampleBar.pack_end(new Gtk.Button({ child: glyph, css_classes: ['window-button'] }));
+const sample = new Gtk.Window({ css_classes: ['tour-sample'], titlebar: sampleBar });
 try {
     for (const id of ['garden', 'workspace', 'meadow', 'olive', 'silver']) {
         apply(id);
@@ -234,8 +244,11 @@ try {
                 if (!panel.get_color().equal(foreground))
                     throw new Error(`${cls} does not follow ${id} in ${dark ? 'dark' : 'light'} mode`);
             }
+            if (glyph.get_color().to_string() !== 'rgb(38,39,47)')
+                throw new Error(`The tour's window buttons are ${glyph.get_color().to_string()} in ${id}, ${dark ? 'dark' : 'light'}`);
         }
     }
+    sample.destroy();
     apply('stock');
     await expectColor(null);
     settings.set_string('color-scheme', 'default');

@@ -30,11 +30,12 @@ export function ownLayout(text) {
 
 /** What Settings shows for the key: the place in BUTTON_SETS, or -1 for another mix, and the side. */
 export function layoutChoice(text) {
-    const [left, right] = sides(text);
-    const has = new Set([...left, ...right].filter(isButton));
+    const [left, right] = sides(text).map((side) => new Set(side.filter(isButton)));
+    // Buttons on both sides are no choice Settings has.
+    const has = left.size && right.size ? new Set() : left.size ? left : right;
     return {
         set: BUTTON_SETS.findIndex((set) => set.length === has.size && set.every((w) => has.has(w))),
-        side: left.includes('close') ? 'left' : 'right',
+        side: sides(ownLayout(text))[0].includes('close') ? 'left' : 'right',
     };
 }
 

@@ -22,6 +22,9 @@ for (const [text, set, side] of [
     [':minimize,close', 1, 'right'], ['close,minimize,maximize:', 2, 'left'],
     ['icon:minimize,maximize,close', 2, 'right'],
     [':maximize,close', -1, 'right'], ['', -1, 'right'], ['appmenu:', -1, 'right'],
+    // Without a close button ours goes where the others are.
+    ['minimize:', -1, 'left'], ['minimize,maximize:appmenu', -1, 'left'],
+    ['close:minimize,maximize', -1, 'left'], ['minimize,maximize:close', -1, 'right'],
 ]) assert.deepEqual(layoutChoice(text), { set, side }, text);
 
 // What Settings writes. Words it does not know keep their side.
@@ -33,6 +36,7 @@ for (const [text, what, after] of [
     ['close,icon:spacer,menu', { buttons: BUTTON_SETS[1] }, 'close,minimize,icon:spacer,menu'],
     [':maximize,close', { side: 'left' }, 'close,maximize:'],
     ['', { side: 'left' }, 'close:'],
+    ['minimize:', { buttons: BUTTON_SETS[2] }, 'close,minimize,maximize:'],
 ]) assert.equal(changeLayout(text, what), after, text);
 
 // Each choice reads back as itself.
