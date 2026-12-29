@@ -9,12 +9,14 @@
 //   WAYLAND_DISPLAY=wayland-1 gjs -m settings.js
 
 import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import system from 'system';
 
 import { fileMtime } from './mtime.js';
 import { resolveConfigPath, userConfigPath, writeSettings } from '../workspace-theme/config-path.js';
+import { installUserTheme } from '../workspace-theme/theme.js';
 
 // [display label, config value] pairs.
 const THEMES = [['Automatic', 'auto'], ['Dark', 'dark'], ['Light', 'light']];
@@ -143,7 +145,8 @@ app.connect('activate', () => {
         return;
     }
     const wp = loadWallpaper();
-    const win = new Gtk.ApplicationWindow({ application: app, title: 'Wallpaper', default_width: 460 });
+    const win = new Gtk.ApplicationWindow({ application: app, title: 'Wallpaper', default_width: 460, css_classes: ['background', 'workspace-settings'] });
+    win._theme = installUserTheme({ Gtk, Gdk, Gio, GLib });
     _win = win;
     win.connect('close-request', () => {
         _win = null;

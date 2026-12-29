@@ -202,7 +202,6 @@ export async function main(services) {
     const app = new Gtk.Application({ application_id: 'org.workspacedesktop.Check' });
     app.connect('activate', () => {
         if (app.active_window) { app.active_window.present(); return; }
-        Gtk.Settings.get_default().gtk_decoration_layout = ':close';
         for (const file of [`${ROOT}/workspace-settings/style.css`, `${ROOT}/tools/workspace-check/style.css`]) {
             const provider = new Gtk.CssProvider();
             provider.load_from_path(file);
