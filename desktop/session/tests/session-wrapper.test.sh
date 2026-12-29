@@ -33,6 +33,14 @@ case "$*" in
     "--user import-environment"*QT_QPA_PLATFORMTHEME*) echo "qt-theme ${QT_QPA_PLATFORMTHEME:-unset}" >> "$CALLS" ;;
 esac
 case "$*" in
+    "--user import-environment"*XKB_DEFAULT_*)
+        line=keys
+        for v in LAYOUT VARIANT OPTIONS; do
+            case "$*" in *"XKB_DEFAULT_$v"*) n=XKB_DEFAULT_$v; line="$line $v=${!n:-}" ;; esac
+        done
+        echo "$line" >> "$CALLS" ;;
+esac
+case "$*" in
     "--user show-environment")
         [ -n "${MANAGER_DATA_DIRS:-}" ] && echo "XDG_DATA_DIRS=$MANAGER_DATA_DIRS"
         [ -n "${MANAGER_QT_THEME:-}" ] && echo "QT_QPA_PLATFORMTHEME=$MANAGER_QT_THEME"
@@ -128,6 +136,37 @@ cursor_run
 imports | grep -qw XCURSOR_THEME && fail "XCURSOR_THEME published without gsettings"
 grep -q 'start workspace-session.target' "$T/calls" || fail "a missing gsettings blocked the login"
 mv "$T/gsettings.off" "$T/bin/gsettings"
+
+# --- keyboard layout ------------------------------------------------------------
+# The layout comes from localectl. When only the console has one, systemd's table says
+# which one belongs to it. $1 is what localectl prints, the rest are assignments.
+ln -s "$HERE/../lib/keyboard-env.sh" "$T/home/.local/lib/workspace/keyboard-env.sh"
+cat > "$T/kbd-model-map" <<'MAP'
+# consolelayout	xlayout	xmodel	xvariant	xoptions	bcp47
+de		de	pc105	-		terminate:ctrl_alt_bksp	de-DE
+de-nodead	de	pc105	nodeadkeys	terminate:ctrl_alt_bksp	-
+ru		ru,us	pc105	-		terminate:ctrl_alt_bksp,grp:shifts_toggle,grp_led:scroll	ru
+MAP
+keys() { # $1 = localectl's output, $2 = what has to reach the compositor, then assignments
+    local out="$1" want="$2"; shift 2
+    printf '#!%s/bash\ncat <<"OUT"\n%s\nOUT\n' "$T/bin" "$out" > "$T/bin/localectl"
+    cursor_run WORKSPACE_KBD_MODEL_MAP="$T/kbd-model-map" "$@"
+    [ "$(sed -n 's/^keys //p' "$T/calls")" = "$want" ] || fail "keyboard: want '$want', got: $(grep '^keys ' "$T/calls")"
+}
+console() { printf 'System Locale: LANG=C\n    VC Keymap: %s\n   X11 Layout: %s' "$1" "$2"; }
+keys "$(console us 'fr')
+  X11 Variant: oss
+  X11 Options: compose:menu,terminate:ctrl_alt_bksp" 'LAYOUT=fr VARIANT=oss OPTIONS=compose:menu'
+keys "$(console de '(unset)')" 'LAYOUT=de'
+keys "$(console de-nodead 'n/a')" 'LAYOUT=de VARIANT=nodeadkeys'
+keys "$(console ru '(unset)')" 'LAYOUT=ru,us OPTIONS=grp:shifts_toggle,grp_led:scroll'
+# Nothing known, a layout that is not in the table, or odd characters: no layout at all.
+keys "$(console '(unset)' '(unset)')" ''
+keys "$(console klingon '(unset)')" ''
+keys "$(console de 'de;x')" ''
+# A layout from the environment stays, without the variant of another one.
+keys "$(console de-nodead '(unset)')" 'LAYOUT=us' XKB_DEFAULT_LAYOUT=us
+printf '#!/bin/sh\nexit 1\n' > "$T/bin/localectl"
 
 # --- Qt platform theme ----------------------------------------------------------
 # Qt apps get the portal-reading theme, and logout takes it out of the manager.

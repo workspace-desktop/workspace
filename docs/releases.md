@@ -70,7 +70,8 @@ you make `SHA256SUMS`.
 A failed test or build prevents publication. A failed run can be rerun from Actions.
 
 GitHub does not let the workflow publish a commit when the workflow files on `develop` have
-changed since then. A nightly run fails in that case, and the last nightly stays. A preview
+changed since then. A nightly run fails in that case, and the last nightly stays. Start a
+new run on `develop`, because a rerun builds the same commit again. A preview
 has the same limit: do not merge changes to workflow files into `develop` until its build
 is published.
 

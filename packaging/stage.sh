@@ -58,7 +58,7 @@ for part in workspace-bar workspace-wallpaper workspace-widgets workspace-notifi
         --exclude='workspace-settings/docs' --exclude='workspace-theme/tools' -cf - "$part" \
         | tar -C "$DEST$LIB" --no-same-owner -xf -
 done
-for script in cursor-env.sh snapshot.sh run-gjs.sh crash-marker.sh recover-components.sh x11-bridge.sh; do
+for script in cursor-env.sh keyboard-env.sh snapshot.sh run-gjs.sh crash-marker.sh recover-components.sh x11-bridge.sh; do
     put 755 "$DESKTOP/session/lib/$script" "$LIB/$script"
 done
 put 755 "$DESKTOP/session/workspace-restore.sh" "$LIB/workspace-restore"

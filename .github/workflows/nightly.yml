@@ -222,7 +222,7 @@ jobs:
             built="$(workflows "$SHA")"
             now="$(workflows develop)"
             if [ -z "$built" ] || [ "$built" != "$now" ]; then
-              echo '::error::The workflow files on develop changed during the build. The last nightly stays. Run this workflow again.'
+              echo '::error::The workflow files on develop changed during the build. The last nightly stays. Start a new run on develop, a re-run builds the same commit.'
               exit 1
             fi
             gh release delete nightly --cleanup-tag --yes 2>/dev/null || true

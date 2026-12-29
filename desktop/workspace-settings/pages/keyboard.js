@@ -49,15 +49,14 @@ function build(ctx) {
 
     (async () => {
         const res = await runCmd(['localectl', 'status']);
-        if (res.ok) {
-            const layout = (res.stdout.match(/X11 Layout:\s*(.+)/) || [])[1] || 'default';
-            const model = (res.stdout.match(/X11 Model:\s*(.+)/) || [])[1] || 'pc105';
-            layoutRow._value.set_label(layout.trim());
-            modelRow._value.set_label(model.trim());
-        } else {
-            layoutRow._value.set_label('us (fallback)');
-            modelRow._value.set_label('Unknown');
-        }
+        // Without a value localectl writes "(unset)", in older versions "n/a".
+        const get = (name) => {
+            const value = (res.stdout?.match(new RegExp(`X11 ${name}:\\s*(.+)`)) || [])[1]?.trim();
+            return ['(unset)', 'n/a'].includes(value) ? '' : value;
+        };
+        // The session's own value first: session/lib/keyboard-env.sh found it at the login.
+        layoutRow._value.set_label(GLib.getenv('XKB_DEFAULT_LAYOUT') || get('Layout') || 'us (fallback)');
+        modelRow._value.set_label(res.ok ? get('Model') || 'pc105' : 'Unknown');
     })();
 
     const voice = infoRow('Hold to talk', '');

@@ -114,18 +114,6 @@ if _xws="$(command -v xwayland-satellite 2>/dev/null)" && [ -n "$_xws" ]; then
 fi
 unset _xws
 
-# Seed the keyboard layout from the system config (workspace-core reads XKB_DEFAULT_*),
-# guarding each of layout/variant independently.
-if { [ -z "${XKB_DEFAULT_LAYOUT:-}" ] || [ -z "${XKB_DEFAULT_VARIANT:-}" ]; } \
-    && command -v localectl >/dev/null 2>&1; then
-    _st="$(localectl status 2>/dev/null)"
-    _l="$(printf '%s\n' "$_st" | sed -n 's/.*X11 Layout:\s*//p' | tr -d ' ')"
-    _v="$(printf '%s\n' "$_st" | sed -n 's/.*X11 Variant:\s*//p' | tr -d ' ')"
-    [ -z "${XKB_DEFAULT_LAYOUT:-}" ] && [ -n "$_l" ] && export XKB_DEFAULT_LAYOUT="$_l"
-    [ -z "${XKB_DEFAULT_VARIANT:-}" ] && [ -n "$_v" ] && export XKB_DEFAULT_VARIANT="$_v"
-    unset _st _l _v
-fi
-
 # Snap apps. snapd puts their .desktop files and icons under /var/lib/snapd/desktop
 # and adds that folder to XDG_DATA_DIRS from /etc/profile.d, which only login shells
 # read. The session's units start with the user manager's environment instead, so
@@ -158,7 +146,7 @@ unset _snap_desktop _dirs
 # Publish the session env to the user manager AND the D-Bus activation env, so
 # every unit and D-Bus-activated service (portal, polkit agent) sees it.
 vars="XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
-XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XDG_RUNTIME_DIR WAYLAND_DISPLAY WORKSPACE_APP_SLICE"
+XDG_RUNTIME_DIR WAYLAND_DISPLAY WORKSPACE_APP_SLICE"
 [ "$_publish_data_dirs" = 1 ] && vars="$vars XDG_DATA_DIRS"
 unset _publish_data_dirs
 # Where the shell's files are. Units in the home folder override a package's, so a
@@ -172,6 +160,13 @@ fi
 if [ -r "$_lib/cursor-env.sh" ]; then
     . "$_lib/cursor-env.sh"
 fi
+# shellcheck source=lib/keyboard-env.sh
+if [ -r "$_lib/keyboard-env.sh" ]; then
+    . "$_lib/keyboard-env.sh"
+fi
+[ -n "${XKB_DEFAULT_LAYOUT:-}" ] && vars="$vars XKB_DEFAULT_LAYOUT"
+[ -n "${XKB_DEFAULT_VARIANT:-}" ] && vars="$vars XKB_DEFAULT_VARIANT"
+[ -n "${XKB_DEFAULT_OPTIONS:-}" ] && vars="$vars XKB_DEFAULT_OPTIONS"
 [ -n "${XCURSOR_THEME:-}" ] && vars="$vars XCURSOR_THEME"
 [ -n "${XCURSOR_SIZE:-}" ] && vars="$vars XCURSOR_SIZE"
 [ -n "${XCURSOR_PATH:-}" ] && vars="$vars XCURSOR_PATH"
