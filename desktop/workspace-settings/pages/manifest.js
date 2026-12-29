@@ -755,6 +755,14 @@ export const PAGE_META = [
         ]
       },
       {
+        "title": "Workspaces",
+        "keywords": [
+          "virtual desktops",
+          "dynamic",
+          "fixed"
+        ]
+      },
+      {
         "title": "Window switcher",
         "keywords": [
           "alt tab",

@@ -1167,6 +1167,15 @@
      "label": "Tiling mode"
     },
     {
+     "id": "workspaces",
+     "title": "Workspaces",
+     "keywords": [
+      "virtual desktops",
+      "dynamic",
+      "fixed"
+     ]
+    },
+    {
      "id": "window-switcher",
      "title": "Window switcher",
      "keywords": [
@@ -1205,11 +1214,6 @@
     {
      "id": "workspace-behavior",
      "title": "Workspace behavior",
-     "keywords": []
-    },
-    {
-     "id": "workspaces",
-     "title": "Workspaces",
      "keywords": []
     },
     {
