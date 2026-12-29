@@ -165,9 +165,9 @@ jobs:
         working-directory: desktop/workspace-core
         run: $AS_RUNNER cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Scratch space, storage and usage helpers
+      - name: Scratch space, storage, usage and file picker helpers
         run: |
-          for crate in workspace-scratch workspace-storage workspace-usage; do
+          for crate in workspace-scratch workspace-storage workspace-usage workspace-picker; do
             $AS_RUNNER cargo test --locked --manifest-path "desktop/$crate/Cargo.toml"
             $AS_RUNNER cargo clippy --all-targets --locked --manifest-path "desktop/$crate/Cargo.toml" -- -D warnings
           done
@@ -371,6 +371,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- bash desktop/workspace-settings/tests/profile-apply.test.sh
           $AS_RUNNER dbus-run-session -- bash desktop/tools/workspace-ext/tests/cli.test.sh
           $AS_RUNNER python3 -B desktop/workspace-portal/tests/inhibit.test.py
+          $AS_RUNNER python3 -B desktop/workspace-portal/tests/file-chooser.test.py
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/selection.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/save.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/indicator.test.js
@@ -537,7 +538,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [workspace-core, workspace-resolver, workspace-scratch, workspace-storage, workspace-usage, voice-protocol, live-reflex, live-tree, workspace-chatgpt, workspace-voice]
+        crate: [workspace-core, workspace-resolver, workspace-scratch, workspace-storage, workspace-usage, workspace-picker, voice-protocol, live-reflex, live-tree, workspace-chatgpt, workspace-voice]
     steps:
       - name: Tools rustup and the checkout need
         run: |

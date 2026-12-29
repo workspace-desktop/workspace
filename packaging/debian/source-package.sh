@@ -20,7 +20,7 @@ esac
 OUT="$(mkdir -p "$OUT" && cd "$OUT" && pwd)"
 WORK="$(mktemp -d "$OUT/.$NAME.XXXXXX")"; trap 'rm -rf -- "$WORK"' EXIT
 
-RUST='cargo (>= 1.89), rustc (>= 1.89), clang, libclang-dev, gcc, pkgconf'
+RUST='cargo (>= 1.92), rustc (>= 1.92), clang, libclang-dev, gcc, pkgconf'
 if [ "$NAME" = workspace-desktop ]; then
     ARCHIVE="${ARCHIVE:-$("$HERE/../source.sh" "$VERSION" "$WORK/archive")}"
     # The same order as in build-deb.sh: 0.1.0~alpha.1 is before 0.1.0.
@@ -28,7 +28,7 @@ if [ "$NAME" = workspace-desktop ]; then
     BUILD_DEPENDS="$RUST, zstd, libdrm-dev, libgbm-dev, libinput-dev, libpipewire-0.3-dev, libpixman-1-dev, libseat-dev, libsqlite3-dev, libsystemd-dev, libudev-dev, libwayland-dev, libxkbcommon-dev"
     HOMEPAGE=https://github.com/workspace-desktop/workspace
     SUMMARY='Wayland desktop with a Rust compositor and a GTK shell'
-    BUILD="for crate in workspace-core workspace-voice workspace-scratch workspace-storage workspace-usage workspace-resolver; do CARGO_TARGET_DIR=\$(CURDIR)/target cargo build --release --locked --offline --manifest-path desktop/\$\$crate/Cargo.toml || exit 1; done"
+    BUILD="for crate in workspace-core workspace-voice workspace-scratch workspace-storage workspace-usage workspace-picker workspace-resolver; do CARGO_TARGET_DIR=\$(CURDIR)/target cargo build --release --locked --offline --manifest-path desktop/\$\$crate/Cargo.toml || exit 1; done"
     PACK="packaging/debian/build-deb.sh $VERSION .. --bin target/release"
 else
     ARCHIVE="$("$HERE/build-xwayland-satellite.sh" --source "$WORK/archive")"

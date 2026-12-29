@@ -72,6 +72,14 @@ if [ "$DO_BUILD" = 1 ]; then
     ( cd "$HERE/workspace-usage" && cargo build --release --locked )
 fi
 
+PICKER_TARGET="${CARGO_TARGET_DIR:-$HERE/workspace-picker/target}"
+case "$PICKER_TARGET" in /*) ;; *) PICKER_TARGET="$HERE/workspace-picker/$PICKER_TARGET" ;; esac
+PICKER_BIN="$PICKER_TARGET/release/workspace-picker"
+if [ "$DO_BUILD" = 1 ]; then
+    echo "==> Building workspace-picker (release)"
+    ( cd "$HERE/workspace-picker" && cargo build --release --locked )
+fi
+
 # A source tree without the helper must not pick up a stale shared target.
 VOICE_TARGET="${CARGO_TARGET_DIR:-$HERE/workspace-voice/target}"
 case "$VOICE_TARGET" in /*) ;; *) VOICE_TARGET="$HERE/workspace-voice/$VOICE_TARGET" ;; esac
@@ -157,6 +165,12 @@ if [ -x "$USAGE_BIN" ]; then
     PAYLOAD+=("workspace-usage|$USAGE_BIN|755")
 else
     PAYLOAD+=("workspace-usage||retire")
+fi
+if [ -x "$PICKER_BIN" ]; then
+    PAYLOAD+=("workspace-picker|$PICKER_BIN|755")
+else
+    # Without it, apps get the file picker of GTK.
+    PAYLOAD+=("workspace-picker||retire")
 fi
 # Older compositor-only builds can still install with --no-build.
 if [ -x "$TARGET_DIR/release/workspace-agent" ]; then
@@ -254,7 +268,7 @@ payload_abort() {
             rm -rf "$old"
         fi
         # Older installations may have neither build metadata nor optional helpers.
-        case "$name" in BUILD-INFO|LICENSES.md|workspace-voice|workspace-storage|workspace-scratch|workspace-usage|keyboard-env.sh) continue ;; esac
+        case "$name" in BUILD-INFO|LICENSES.md|workspace-voice|workspace-storage|workspace-scratch|workspace-usage|workspace-picker|keyboard-env.sh) continue ;; esac
         if [ ! -e "$PREFIX/$name" ] && [ ! -L "$PREFIX/$name" ]; then
             missing+=("$name")
         fi

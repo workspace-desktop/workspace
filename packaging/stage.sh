@@ -32,7 +32,7 @@ if [ "${#BIN_DIRS[@]}" = 0 ]; then
     if [ -n "${CARGO_TARGET_DIR:-}" ]; then
         BIN_DIRS=("$CARGO_TARGET_DIR/release")
     else
-        BIN_DIRS=("$DESKTOP"/{workspace-core,workspace-voice,workspace-scratch,workspace-storage,workspace-usage,workspace-resolver}/target/release)
+        BIN_DIRS=("$DESKTOP"/{workspace-core,workspace-voice,workspace-scratch,workspace-storage,workspace-usage,workspace-picker,workspace-resolver}/target/release)
     fi
 fi
 
@@ -40,7 +40,7 @@ put() { install -D -m"$1" "$2" "$DEST$3"; }
 
 # A package ships everything, so one missing program is an error.
 for program in workspace-core workspace-lock workspace-agent workspace-xsettings workspace-voice \
-               workspace-scratch workspace-storage workspace-tmp workspace-usage \
+               workspace-scratch workspace-storage workspace-tmp workspace-usage workspace-picker \
                workspace-resolver workspace-resolver-ctl; do
     found=
     for dir in "${BIN_DIRS[@]}"; do

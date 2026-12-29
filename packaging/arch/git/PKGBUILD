@@ -42,7 +42,7 @@ options=(!debug !lto)
 install=workspace-desktop.install
 source=("workspace::git+$url.git#branch=develop")
 sha256sums=(SKIP)
-_crates=(workspace-core workspace-voice workspace-scratch workspace-storage workspace-usage workspace-resolver)
+_crates=(workspace-core workspace-voice workspace-scratch workspace-storage workspace-usage workspace-picker workspace-resolver)
 
 pkgver() {
     cd workspace

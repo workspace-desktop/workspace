@@ -1,0 +1,338 @@
+//! What an app asks for, as `workspace-portal` hands it over: one line of JSON.
+//!
+//! The app can be sandboxed, so nothing in its call is trusted. Every text is cut to a length
+//! and loses what could break its line or turn the text around, and the window shows it as
+//! plain text. The answer names filters and choices by their number, so what the app gets back
+//! is its own.
+
+use crate::folders;
+use serde_json::{json, Value};
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+
+/// Most characters of a title, of a label, and of the text on the button that accepts.
+const TITLE: usize = 160;
+const LABEL: usize = 80;
+const BUTTON: usize = 32;
+/// Most bytes in a file name on Linux.
+const NAME: usize = 255;
+const FILTERS: usize = 100;
+/// Most patterns in a filter, and characters in one of them.
+const RULES: usize = 1000;
+const PATTERN: usize = 200;
+const CHOICES: usize = 16;
+const OPTIONS: usize = 100;
+const FILES: usize = 1000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum What {
+    #[default]
+    File,
+    Files,
+    Folder,
+    Folders,
+    /// One file to write, under a name that the person can change.
+    Save,
+    /// A folder for files whose names are given.
+    SaveInto,
+    /// Only look at a folder.
+    View,
+}
+
+impl What {
+    pub fn several(self) -> bool {
+        matches!(self, What::Files | What::Folders)
+    }
+
+    pub fn folders(self) -> bool {
+        matches!(self, What::Folder | What::Folders | What::SaveInto)
+    }
+
+    pub fn saves(self) -> bool {
+        matches!(self, What::Save | What::SaveInto)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// `*.png`
+    Glob(String),
+    /// `image/png` or `image/*`
+    Mime(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub label: String,
+    pub rules: Vec<Rule>,
+}
+
+/// Something else the app wants to know: a list, or a checkbox if there is nothing to list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Choice {
+    pub label: String,
+    pub options: Vec<String>,
+    /// The number of the option. A checkbox has 0 and 1.
+    pub chosen: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Ask {
+    pub what: What,
+    /// Which app asks, to remember its last folder. Empty if nobody knows.
+    pub app: String,
+    /// Its name for people.
+    pub app_name: String,
+    /// Its window, as in the portal.
+    pub parent: String,
+    pub title: String,
+    pub accept: String,
+    pub filters: Vec<Filter>,
+    pub filter: usize,
+    pub choices: Vec<Choice>,
+    pub folder: Option<PathBuf>,
+    /// The name to save as.
+    pub name: String,
+    pub files: Vec<OsString>,
+    /// The files to show first.
+    pub chosen: Vec<PathBuf>,
+    pub look: Value,
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap_or("")
+}
+
+fn list(value: &Value, most: usize) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten().take(most)
+}
+
+fn number(value: &Value) -> usize {
+    value.as_u64().unwrap_or(0) as usize
+}
+
+impl Ask {
+    pub fn read(line: &str) -> Option<Self> {
+        let call: Value = serde_json::from_str(line).ok()?;
+        let yes = |name: &str| call[name].as_bool().unwrap_or(false);
+        let what = match (text(&call["what"]), yes("folders"), yes("several")) {
+            ("open", false, false) => What::File,
+            ("open", false, true) => What::Files,
+            ("open", true, false) => What::Folder,
+            ("open", true, true) => What::Folders,
+            ("save", ..) => What::Save,
+            ("save-into", ..) => What::SaveInto,
+            ("view", ..) => What::View,
+            _ => return None,
+        };
+        let filters: Vec<Filter> = list(&call["filters"], FILTERS).map(filter).collect();
+        Some(Self {
+            what,
+            app: plain(text(&call["app"]), 200),
+            app_name: plain(text(&call["app_name"]), LABEL),
+            parent: text(&call["parent"]).to_owned(),
+            title: plain(text(&call["title"]), TITLE),
+            accept: button(text(&call["accept"])),
+            filter: number(&call["filter"]).min(filters.len().saturating_sub(1)),
+            filters,
+            choices: list(&call["choices"], CHOICES).map(choice).collect(),
+            folder: folders::path_of(text(&call["folder"])),
+            name: proposed_name(text(&call["name"])),
+            files: list(&call["files"], FILES)
+                .filter_map(|name| file_name(&OsString::from_vec(folders::decode(text(name)))))
+                .collect(),
+            chosen: list(&call["chosen"], FILES)
+                .filter_map(|uri| folders::path_of(text(uri)))
+                .collect(),
+            look: call["look"].clone(),
+        })
+    }
+
+    /// The line that answers the call.
+    pub fn answer(&self, chosen: &[PathBuf]) -> String {
+        let uris: Vec<String> = chosen
+            .iter()
+            .map(|path| folders::address_of(path))
+            .collect();
+        let choices: Vec<usize> = self.choices.iter().map(|choice| choice.chosen).collect();
+        json!({ "uris": uris, "filter": self.filter, "choices": choices }).to_string()
+    }
+}
+
+fn filter(value: &Value) -> Filter {
+    let rule = |rule: &Value| {
+        let pattern = text(&rule[1]).to_owned();
+        match rule[0].as_u64() {
+            _ if pattern.chars().count() > PATTERN => None,
+            Some(0) => Some(Rule::Glob(pattern)),
+            Some(1) => Some(Rule::Mime(pattern)),
+            _ => None,
+        }
+    };
+    Filter {
+        label: plain(text(&value["label"]), LABEL),
+        rules: list(&value["rules"], RULES).filter_map(rule).collect(),
+    }
+}
+
+fn choice(value: &Value) -> Choice {
+    let options = list(&value["options"], OPTIONS).map(|option| plain(text(option), LABEL));
+    let options: Vec<String> = options.collect();
+    Choice {
+        label: plain(text(&value["label"]), LABEL),
+        chosen: number(&value["chosen"]).min(options.len().max(2) - 1),
+        options,
+    }
+}
+
+/// `text` as it can be shown in one line: without line breaks and other control characters, and
+/// without those that change the direction of the text after them.
+pub fn plain(text: &str, most: usize) -> String {
+    let harmful = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+    };
+    // Looks at no more of a very long text than it can need.
+    let start = text.chars().take(most.saturating_mul(4));
+    let clean: String = start.map(|c| if harmful(c) { ' ' } else { c }).collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= most {
+        return clean;
+    }
+    let cut: String = clean.chars().take(most.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// In "_Open", the line below the O marks a key.
+fn button(text: &str) -> String {
+    let text = text.replace("__", "\u{0}").replace('_', "");
+    plain(&text.replace('\u{0}', "_"), BUTTON)
+}
+
+/// `name` if it can be that of a file. It must not lead into another folder.
+pub fn file_name(name: &OsStr) -> Option<OsString> {
+    let bytes = name.as_bytes();
+    let fits = !bytes.is_empty() && bytes.len() <= NAME && !matches!(bytes, b"." | b"..");
+    let one = !bytes.iter().any(|b| matches!(b, 0 | b'/'));
+    (fits && one).then(|| name.to_owned())
+}
+
+/// The file name to propose for that of an app.
+fn proposed_name(name: &str) -> String {
+    let mut name = plain(&name.replace('/', "_"), NAME);
+    while name.len() > NAME {
+        name.pop();
+    }
+    file_name(OsStr::new(&name))
+        .map(|_| name)
+        .unwrap_or_default()
+}
+
+/// Names in `folder` that no file has yet, for files that must not replace one.
+pub fn free_names(
+    folder: &Path,
+    names: &[OsString],
+    taken: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for name in names {
+        let mut path = folder.join(name);
+        let mut number = 1;
+        while taken(&path) || out.contains(&path) {
+            let whole = Path::new(name);
+            let mut other = whole.file_stem().unwrap_or(name).to_owned();
+            other.push(format!(" ({number})"));
+            if let Some(end) = whole.extension() {
+                other.push(".");
+                other.push(end);
+            }
+            path = folder.join(other);
+            number += 1;
+        }
+        out.push(path);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_cannot_break_out_of_its_line() {
+        assert_eq!(plain("Open\n\tFile  now", 99), "Open File now");
+        // This name ends in ".exe" but would look as if it ended in ".txt".
+        assert_eq!(plain("a\u{202E}txt.exe", 99), "a txt.exe");
+        let long = plain(&"x".repeat(1_000_000), TITLE);
+        assert_eq!(long.chars().count(), TITLE);
+        assert!(long.ends_with('…'));
+        assert_eq!(button("_Open"), "Open");
+        assert_eq!(button("Save __as_"), "Save _as");
+    }
+
+    #[test]
+    fn a_name_never_leads_into_another_folder() {
+        for bad in ["", ".", "..", "a/b", "/etc/passwd", "a\0b"] {
+            assert_eq!(file_name(OsStr::new(bad)), None, "{bad:?}");
+        }
+        assert!(file_name(OsStr::new(&"x".repeat(256))).is_none());
+        assert!(file_name(OsStr::from_bytes(b"\xff.txt")).is_some());
+        assert_eq!(proposed_name("../../.bashrc"), ".._.._.bashrc");
+        assert_eq!(proposed_name(".."), "");
+        assert_eq!(proposed_name("Report.pdf"), "Report.pdf");
+        assert!(proposed_name(&"ä".repeat(400)).len() <= NAME);
+    }
+
+    #[test]
+    fn a_call_is_read_and_answered() {
+        let line = r#"{"what":"open","several":true,"title":"Pick\nme","accept":"_Use","filter":9,
+            "filters":[{"label":"Pictures","rules":[[0,"*.png"],[1,"image/*"],[7,"?"],3]}, 5],
+            "choices":[{"label":"Encoding","options":["A","B"],"chosen":1},{"label":"Read only","chosen":7}],
+            "folder":"file:///a%FFb","files":["a%2Fb","ok%20name"],"chosen":["file:///x","y"]}"#;
+        let mut ask = Ask::read(line).unwrap();
+        assert_eq!(
+            (ask.what, ask.title.as_str(), ask.accept.as_str()),
+            (What::Files, "Pick me", "Use")
+        );
+        assert_eq!(ask.filters[0].rules.len(), 2);
+        assert_eq!(
+            (ask.filter, ask.choices[0].chosen, ask.choices[1].chosen),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            ask.folder.as_deref(),
+            Some(Path::new(OsStr::from_bytes(b"/a\xffb")))
+        );
+        assert_eq!((ask.files.len(), ask.chosen.len()), (1, 1));
+        ask.choices[0].chosen = 0;
+        let answer: Value = serde_json::from_str(&ask.answer(&["/a b".into()])).unwrap();
+        assert_eq!(
+            answer,
+            json!({"uris": ["file:///a%20b"], "filter": 1, "choices": [0, 1]})
+        );
+    }
+
+    #[test]
+    fn nonsense_is_no_call() {
+        for bad in ["", "[]", "{}", r#"{"what":"delete"}"#, r#"{"what":7}"#] {
+            assert!(Ask::read(bad).is_none(), "{bad}");
+        }
+        assert!(
+            Ask::read(r#"{"what":"save","filters":7,"choices":"x","name":[],"look":null}"#)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn several_files_get_names_that_are_free() {
+        let taken =
+            |path: &Path| path == Path::new("/d/a.txt") || path == Path::new("/d/a (1).txt");
+        let names = ["a.txt", "b", "b", ".rc"].map(OsString::from);
+        let found = free_names(Path::new("/d"), &names, taken);
+        assert_eq!(
+            found,
+            ["/d/a (2).txt", "/d/b", "/d/b (1)", "/d/.rc"].map(PathBuf::from)
+        );
+    }
+}

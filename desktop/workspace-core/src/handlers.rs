@@ -1465,6 +1465,15 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for WorkspaceCore {
 }
 smithay::delegate_xdg_activation!(WorkspaceCore);
 
+/// An app hands the name of its window to a portal, and the portal's window names it as its
+/// parent: it floats above the app, on the same screen.
+impl smithay::wayland::xdg_foreign::XdgForeignHandler for WorkspaceCore {
+    fn xdg_foreign_state(&mut self) -> &mut smithay::wayland::xdg_foreign::XdgForeignState {
+        &mut self.xdg_foreign_state
+    }
+}
+smithay::delegate_xdg_foreign!(WorkspaceCore);
+
 impl WorkspaceCore {
     /// The id of the window `surface` belongs to, if the user asked for it, and until
     /// when it may come forward.
@@ -2534,8 +2543,10 @@ impl WorkspaceCore {
                 .is_some_and(|l| l.is_user_decided(s.id))
         });
         if !decided {
-            let force = crate::layout::app_id_of(&window)
-                .is_some_and(|id| self.always_float_apps.contains(&id));
+            // The file picker is a dialog also for an app that does not name its window.
+            let force = crate::layout::app_id_of(&window).is_some_and(|id| {
+                id == "org.workspacedesktop.Picker" || self.always_float_apps.contains(&id)
+            });
             crate::layout::set_force_float(&window, force);
         }
         let out = output;
