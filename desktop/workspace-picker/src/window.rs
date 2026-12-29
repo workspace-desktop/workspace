@@ -71,7 +71,7 @@ impl eframe::App for Picker {
         if let Some(answer) = self.result.take() {
             let size = ctx.content_rect().size();
             self.memory.size = [size.x, size.y];
-            crate::end(&self.memory, answer);
+            crate::end(self, answer);
         }
     }
 }
@@ -133,6 +133,12 @@ impl Picker {
         for action in todo {
             self.act(&ctx, action);
         }
+        // Somebody who clicks somewhere else wants the folders back. The field loses the keyboard
+        // when the button goes down, and "Choose" needs the path when it comes up again.
+        let typing = ctx.memory(|memory| memory.has_focus(Field::Path.id()));
+        if !typing && !ctx.input(|input| input.pointer.any_down()) {
+            self.path = None;
+        }
     }
 
     fn act(&mut self, ctx: &egui::Context, action: Do) {
@@ -149,7 +155,7 @@ impl Picker {
             Do::NewFolder => self.ask_new_folder(ctx),
             Do::Filter(number) => self.set_filter(number),
             Do::Clear => self.search(""),
-            Do::Accept => self.accept(ctx),
+            Do::Accept => self.accept_clicked(ctx),
             Do::Cancel => self.result = Some(None),
         }
     }
@@ -447,10 +453,7 @@ impl Picker {
             if field.changed() {
                 self.path_changed();
             }
-            // Somebody who clicks somewhere else wants the folders back.
-            if !field.lost_focus() {
-                self.path = Some(path);
-            }
+            self.path = Some(path);
             return;
         }
         let area = ui
@@ -667,12 +670,22 @@ impl Picker {
         } else {
             rect.shrink2(vec2(2.0, 0.0))
         };
-        let response = ui.interact(back, Id::new(("file", at)), Sense::CLICK);
+        // Not by its place, because files move while a folder loads.
+        let response = ui.interact(back, Id::new(("file", &file.path)), Sense::CLICK);
         self.back_of_row(ui, back, self.chosen.contains(&file.path), true, &response);
-        if response.double_clicked() {
-            todo.push(Do::Open(at));
-        } else if response.clicked() {
-            todo.push(Do::Choose(at, ui.input(|input| input.modifiers)));
+        if response.clicked() {
+            // egui also calls it a double click if another file was there for the first one.
+            let now = ui.input(|input| input.time);
+            let most = ui
+                .ctx()
+                .options(|options| options.input_options.max_double_click_delay);
+            let before = self.clicked.take();
+            if before.is_some_and(|(path, then)| path == file.path && now - then < most) {
+                todo.push(Do::Open(at));
+            } else {
+                self.clicked = Some((file.path.clone(), now));
+                todo.push(Do::Choose(at, ui.input(|input| input.modifiers)));
+            }
         }
 
         let starred = self.stars.has(&file.path);
@@ -691,7 +704,7 @@ impl Picker {
             self.as_row(ui, &file, rect);
         }
         if starred || response.contains_pointer() {
-            let button = ui.interact(star, Id::new(("star", at)), Sense::CLICK);
+            let button = ui.interact(star, Id::new(("star", &file.path)), Sense::CLICK);
             let (icon, color) = match (starred, button.hovered()) {
                 (true, _) => (Icon::StarFull, self.look.accent_text),
                 (false, true) => (Icon::Star, self.look.text),
@@ -890,7 +903,7 @@ impl Picker {
             accept,
             Id::new("accept"),
             true,
-            self.ready(),
+            self.ready() || self.typed_path().is_some(),
         );
         if accept.clicked() {
             todo.push(Do::Accept);

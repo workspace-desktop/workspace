@@ -101,9 +101,10 @@ fn tell(line: &str) {
 }
 
 /// Answer and leave. Closing the window and its graphics in order would only take time.
-fn end(memory: &folders::Memory, answer: Option<String>) -> ! {
+fn end(picker: &mut picker::Picker, answer: Option<String>) -> ! {
     tell(answer.as_deref().unwrap_or("{}"));
-    let _ = memory.save();
+    let _ = picker.memory.save();
+    picker.wait_for_stars(std::time::Duration::from_millis(300));
     std::process::exit(0);
 }
 

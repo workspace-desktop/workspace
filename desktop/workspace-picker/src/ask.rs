@@ -250,20 +250,27 @@ pub fn free_names<E>(
     taken: impl Fn(&Path) -> Result<bool, E>,
 ) -> Result<Vec<PathBuf>, E> {
     let mut out: Vec<PathBuf> = Vec::new();
-    let mut given: HashSet<PathBuf> = HashSet::new();
+    // On some drives, such as exFAT, `Photo.jpg` and `photo.jpg` are one file.
+    let mut given: HashSet<String> = HashSet::new();
     // Where to go on for a name that comes again.
-    let mut next: HashMap<&OsString, u32> = HashMap::new();
+    let mut next: HashMap<String, u32> = HashMap::new();
     for name in names {
         let mut path = folder.join(name);
-        let number = next.entry(name).or_insert(1);
-        while given.contains(&path) || taken(&path)? {
+        let number = next.entry(same_case(name)).or_insert(1);
+        while given.contains(&same_case(path.as_os_str())) || taken(&path)? {
             path = folder.join(numbered(name, *number));
             *number += 1;
         }
-        given.insert(path.clone());
+        given.insert(same_case(path.as_os_str()));
         out.push(path);
     }
     Ok(out)
+}
+
+/// The same for names that differ only in case. It may also be the same for a few others, which
+/// then only get a number too many. Capitals first, because some letters share only these.
+fn same_case(name: &OsStr) -> String {
+    name.to_string_lossy().to_uppercase().to_lowercase()
 }
 
 /// `a.txt` as `a (1).txt`. A long name gets shorter, so that it stays one that Linux takes.
@@ -370,6 +377,22 @@ mod tests {
             found,
             ["/d/a (2).txt", "/d/b", "/d/b (1)", "/d/.rc"].map(PathBuf::from)
         );
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_get_a_number() {
+        let names = ["Photo.jpg", "photo.jpg", "PHOTO.JPG", "Ä", "ä", "b"].map(OsString::from);
+        let free = |_: &Path| Ok::<_, ()>(false);
+        let found = free_names(Path::new("/d"), &names, free).unwrap();
+        let want = [
+            "Photo.jpg",
+            "photo (1).jpg",
+            "PHOTO (2).JPG",
+            "Ä",
+            "ä (1)",
+            "b",
+        ];
+        assert_eq!(found, want.map(|name| Path::new("/d").join(name)));
     }
 
     #[test]

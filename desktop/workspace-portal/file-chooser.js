@@ -73,6 +73,11 @@ function isFileName(name) {
     return length > 0 && length <= NAME_BYTES && !name.includes('/') && name !== '.' && name !== '..';
 }
 
+/** The start of `text`. Half of an emoji at the end goes too, because the picker takes no line with one. */
+function cut(text, most) {
+    return text?.slice(0, most).replace(/[\uD800-\uDBFF]$/, '');
+}
+
 /** What the picker needs of a call. `call` has options as GLib.Variant. */
 function readCall(method, { appId, parent, title, options }) {
     // An option of the wrong type or size counts as missing.
@@ -83,7 +88,7 @@ function readCall(method, { appId, parent, title, options }) {
     };
     const plain = (name, type) => get(name, type)?.recursiveUnpack();
     // Cut before the line is put together, so that a long text costs nothing more.
-    const short = (text) => text.slice(0, TEXT);
+    const short = (text) => cut(text, TEXT);
     const bytes = (value) => encodeBytes(value.get_data_as_bytes().toArray());
     const path = (name) => {
         const value = get(name, 'ay');
@@ -128,7 +133,7 @@ function readCall(method, { appId, parent, title, options }) {
             chosen: list.length ? Math.max(0, list.findIndex(([id]) => id === chosen)) : Number(chosen === 'true'),
         })),
         folder: path('current_folder') ?? save?.replace(/\/[^/]*$/, '/'),
-        name: plain('current_name', 's')?.slice(0, TEXT),
+        name: cut(plain('current_name', 's'), TEXT),
         // The name of the file that the app has open need not be text, so it goes as it is.
         raw_name: save?.replace(/^.*\//, ''),
         files: names,
@@ -254,7 +259,7 @@ export function exportFileChooser(bus, { trusted, look, useGtk = () => false }) 
     async function choose(method, params, invocation) {
         const [handle, id, parent, title, options] = params;
         const sender = invocation.get_sender();
-        const app = trusted(sender) ? id.slice(0, 255) : '';
+        const app = trusted(sender) ? cut(id, 255) : '';
         const answer = (code, results = {}) => {
             invocation.return_value(new GLib.Variant('(ua{sv})', [code, results]));
         };

@@ -91,7 +91,10 @@ pub struct Picker {
     pub chosen: HashSet<PathBuf>,
     /// The place in the view that the arrow keys start from.
     pub cursor: Option<usize>,
-    anchor: usize,
+    /// The file that Shift chooses from.
+    anchor: Option<PathBuf>,
+    /// The file that was clicked last, and when.
+    pub clicked: Option<(PathBuf, f64)>,
     /// Files to choose as soon as they are there.
     awaited: Vec<PathBuf>,
     /// Scroll to the cursor.
@@ -115,6 +118,8 @@ pub struct Picker {
     stars_on_the_way: usize,
 
     quiet: Option<Instant>,
+    /// Input for the next frame.
+    held: Vec<egui::Event>,
     had_focus: Option<bool>,
     pub grabbed: bool,
     /// Frames that have been drawn, up to two.
@@ -193,7 +198,8 @@ impl Picker {
             letters: BTreeSet::new(),
             chosen: HashSet::new(),
             cursor: None,
-            anchor: 0,
+            anchor: None,
+            clicked: None,
             reveal: false,
             columns: 1,
             page: 10,
@@ -207,6 +213,7 @@ impl Picker {
             star_writer: None,
             stars_on_the_way: 0,
             quiet: None,
+            held: Vec::new(),
             had_focus: None,
             grabbed: false,
             drawn: 0,
@@ -285,6 +292,13 @@ impl Picker {
         }
     }
 
+    /// The path in the field, if it leads to something else than the folder that is shown.
+    pub fn typed_path(&self) -> Option<&str> {
+        let typed = self.path.as_deref()?;
+        let counts = self.ask.what != What::View && !typed.trim().is_empty();
+        (counts && self.folder() != Some(&self.full(typed))).then_some(typed)
+    }
+
     // ---- lists
 
     /// The folder that is shown, once more.
@@ -328,6 +342,7 @@ impl Picker {
         self.chosen.clear();
         self.awaited.clear();
         self.cursor = None;
+        self.anchor = None;
         self.query.clear();
         self.path = None;
         self.note = None;
@@ -466,7 +481,11 @@ impl Picker {
             self.awaited.clear();
         }
         if self.ask.what.several() && keys.shift {
-            let from = self.anchor.min(self.len() - 1);
+            let anchor = self.anchor.as_ref();
+            let from = anchor.map_or(Some(0), |anchor| {
+                (0..self.len()).find(|at| self.file(*at).is_some_and(|f| f.path == *anchor))
+            });
+            let from = from.unwrap_or(at);
             let range = from.min(at)..=from.max(at);
             self.chosen = range
                 .filter_map(|at| self.file(at))
@@ -474,12 +493,12 @@ impl Picker {
                 .collect();
         } else if self.ask.what.several() && keys.command {
             if !self.chosen.remove(&path) {
-                self.chosen.insert(path);
+                self.chosen.insert(path.clone());
             }
-            self.anchor = at;
+            self.anchor = Some(path);
         } else {
-            self.chosen = HashSet::from([path]);
-            self.anchor = at;
+            self.chosen = HashSet::from([path.clone()]);
+            self.anchor = Some(path);
             if self.ask.what == What::Save && !folder {
                 self.name = name;
             }
@@ -528,6 +547,18 @@ impl Picker {
         } else {
             self.choose(at, Modifiers::NONE);
             self.accept(ctx);
+        }
+    }
+
+    /// The button that accepts. A path that was typed comes first, as with Enter. Otherwise the
+    /// app would get the folder that was there before.
+    pub fn accept_clicked(&mut self, ctx: &Context) {
+        match self.typed_path().map(str::to_owned) {
+            Some(typed) => {
+                self.go_to(ctx, &typed);
+                focus(ctx, Field::Path);
+            }
+            None => self.accept(ctx),
         }
     }
 
@@ -629,6 +660,8 @@ impl Picker {
 
     /// The person said no.
     pub fn close_question(&mut self, ctx: &Context) {
+        // A slow drive may still make the new folder. The window then stays where it is.
+        self.drop_check();
         self.question = None;
         self.closed = true;
         ctx.request_repaint();
@@ -873,6 +906,22 @@ impl Picker {
         }
     }
 
+    /// Before the program ends: let the last stars get to their file.
+    pub fn wait_for_stars(&mut self, most: Duration) {
+        let end = Instant::now() + most;
+        while self.stars_on_the_way > 0 {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            match self.rx.recv_timeout(left) {
+                Ok(Message::Stars(stars, written)) => self.starred(stars, written),
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
     fn watch_drives(&self, ctx: &Context) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -905,6 +954,9 @@ impl Picker {
         let now = Instant::now();
         let at = ctx.memory(|memory| memory.focused());
         let names = self.question.is_none() && at == Some(Field::Name.id());
+        let mut events = std::mem::take(&mut self.held);
+        events.append(&mut input.events);
+        input.events = events;
         input.events.retain(|event| {
             let press = match event {
                 Event::Key { pressed, .. } | Event::PointerButton { pressed, .. } => *pressed,
@@ -917,9 +969,8 @@ impl Picker {
             match self.quiet {
                 Some(until) if now >= until => true,
                 _ => {
-                    self.quiet = self.quiet.map(|_| now + QUIET);
                     // A new name can be typed at once, because that alone confirms nothing.
-                    names
+                    let name = names
                         && !matches!(
                             event,
                             Event::PointerButton { .. }
@@ -927,10 +978,17 @@ impl Picker {
                                     key: Key::Enter | Key::Escape | Key::Tab,
                                     ..
                                 }
-                        )
+                        );
+                    if !name {
+                        self.quiet = self.quiet.map(|_| now + QUIET);
+                    }
+                    name
                 }
             }
         });
+        if let Some(from) = next_frame(&input.events, at) {
+            self.held = input.events.split_off(from);
+        }
         if std::mem::take(&mut self.grabbed) {
             // The desktop moves the window from here on, and egui never hears of the release.
             input.events.push(Event::PointerButton {
@@ -989,6 +1047,9 @@ impl Picker {
             focus(ctx, Field::Name);
         }
         self.keys(ctx);
+        if !self.held.is_empty() {
+            ctx.request_repaint();
+        }
     }
 
     fn hear(&mut self, ctx: &Context, news: News) {
@@ -1023,17 +1084,20 @@ impl Picker {
         if awaited.is_empty() {
             return;
         }
-        let is_one = |at: &usize| self.file(*at).is_some_and(|f| awaited.contains(&*f.path));
-        let found: Vec<usize> = (0..self.len()).filter(is_one).collect();
-        if self.loading && found.len() < awaited.len() {
+        let is_one = |file: &Entry| awaited.contains(&*file.path);
+        // Also those that are there but not shown, such as a hidden folder. A link to a drive that
+        // does not answer can keep the list loading for ever.
+        if self.loading && self.files.iter().filter(|f| is_one(f)).count() < awaited.len() {
             return;
         }
+        let found = (0..self.len()).filter(|at| self.file(*at).is_some_and(is_one));
+        let found: Vec<usize> = found.collect();
         let paths = found.iter().filter_map(|at| self.file(*at));
         let paths: Vec<PathBuf> = paths.map(|file| file.path.clone()).collect();
         self.awaited.clear();
         let Some(first) = found.first() else { return };
         self.cursor.get_or_insert(*first);
-        self.anchor = *first;
+        self.anchor = self.file(*first).map(|file| file.path.clone());
         self.reveal = true;
         let folder = self.file(*first).is_some_and(Entry::is_folder);
         // In Save, the folder that somebody came up from is only shown. Enter saves here.
@@ -1050,11 +1114,7 @@ impl Picker {
         if egui::Popup::is_any_open(ctx) {
             return;
         }
-        let at = ctx.memory(|memory| memory.focused());
-        let fields = [Field::Search, Field::Path, Field::Name, Field::NewFolder];
-        let field = fields.into_iter().find(|field| at == Some(field.id()));
-        // A button that Tab went to. Enter and Space are for that.
-        let button = at.is_some() && field.is_none();
+        let (field, button) = field_or_button(ctx.memory(|memory| memory.focused()));
         if let Some(question) = &self.question {
             let (escape, enter) = ctx.input(|input| {
                 let once = |wanted: Key| {
@@ -1185,6 +1245,43 @@ impl Picker {
             _ => {}
         }
     }
+}
+
+/// What has the keyboard: a field, or a button that Tab went to. Enter and Space are for that.
+fn field_or_button(at: Option<egui::Id>) -> (Option<Field>, bool) {
+    let fields = [Field::Search, Field::Path, Field::Name, Field::NewFolder];
+    let field = fields.into_iter().find(|field| at == Some(field.id()));
+    (field, at.is_some() && field.is_none())
+}
+
+/// Where the input for the next frame starts. In each frame, the window takes its keys before the
+/// fields take text and the files take clicks. If Enter came after a letter in the same frame, it
+/// would accept what was there without that letter. The same goes for two clicks at once.
+fn next_frame(events: &[egui::Event], at: Option<egui::Id>) -> Option<usize> {
+    use egui::Event;
+    let (field, button) = field_or_button(at);
+    let mut before = None;
+    let mut clicks = 0;
+    events.iter().position(|event| {
+        let window = match event {
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => ours(*key, *modifiers, field, button),
+            Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Ime(_) => false,
+            Event::PointerButton { pressed: true, .. } => {
+                clicks += 1;
+                false
+            }
+            _ => return false,
+        };
+        clicks > 1
+            || before
+                .replace(window)
+                .is_some_and(|before| before != window)
+    })
 }
 
 /// Whether the window itself takes this key, and not the field or button that has the keyboard.
@@ -1352,6 +1449,7 @@ mod tests {
             });
         }
 
+        #[track_caller]
         fn until(&mut self, done: impl Fn(&Picker) -> bool) {
             let end = Instant::now() + Duration::from_secs(5);
             while !done(&self.picker) {
@@ -1384,6 +1482,7 @@ mod tests {
         }
 
         /// The names that the app gets, once there is an answer.
+        #[track_caller]
         fn answer(&mut self) -> Option<Vec<String>> {
             self.until(|picker| picker.result.is_some());
             let line = self.picker.result.take().unwrap()?;
@@ -1877,5 +1976,267 @@ mod tests {
         desk.picker.sort(By::Name);
         desk.until(|picker| !picker.loading);
         assert_eq!(desk.names(), ["c", "b", "a"]);
+    }
+
+    /// The button that accepts, in the corner of the window.
+    const ACCEPT: egui::Pos2 = egui::pos2(860.0, 575.0);
+
+    fn button(pos: egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn stroke(key: Key) -> [Event; 2] {
+        [true, false].map(|pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        })
+    }
+
+    impl Desk {
+        fn click(&mut self, pos: egui::Pos2) {
+            self.frame(vec![Event::PointerMoved(pos), button(pos, true)]);
+            self.frame(vec![button(pos, false)]);
+        }
+
+        /// The middle of this file, as it was last shown.
+        fn place(&self, name: &str) -> egui::Pos2 {
+            let id = egui::Id::new(("file", &self.folder.join(name)));
+            let row = self.ctx.read_response(id).expect("the file is shown");
+            row.rect.center()
+        }
+
+        /// As if the loader found one more file.
+        fn find(&mut self, name: &str) {
+            let mut files = self.picker.files.clone();
+            files.truncate(1);
+            files[0].path = self.folder.join(name);
+            files[0].name = name.into();
+            let load = self.picker.load;
+            let letters = BTreeSet::new();
+            let news = News::Files {
+                load,
+                files,
+                letters,
+            };
+            self.picker.tx.send(Message::News(news)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_button_goes_to_the_typed_path_first() {
+        let call = json!({"what": "open", "folders": true});
+        let mut desk = Desk::ready("typed", &["sub/"], call);
+        let sub = desk.folder.join("sub");
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.type_in("sub");
+        desk.click(ACCEPT);
+        assert!(desk.picker.result.is_none(), "not the folder from before");
+        desk.until(|picker| picker.folder() == Some(&sub) && !picker.loading);
+        assert!(desk.picker.path.is_none());
+        desk.click(ACCEPT);
+        assert_eq!(desk.answer().unwrap(), ["sub"]);
+        // A path that leads nowhere stays, to be corrected.
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.type_in("nowhere");
+        desk.click(ACCEPT);
+        desk.until(|picker| picker.note.is_some());
+        assert!(desk.picker.result.is_none() && desk.picker.path.is_some());
+        // A click on something else still brings the folders back.
+        desk.click(egui::pos2(600.0, 400.0));
+        assert!(desk.picker.path.is_none());
+        // One that is as it was says nothing new.
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.click(ACCEPT);
+        assert_eq!(desk.answer().unwrap(), ["sub"]);
+
+        let call = json!({"what": "save", "name": "x"});
+        let mut desk = Desk::ready("typed-save", &["sub/"], call);
+        let sub = desk.folder.join("sub");
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.type_in("sub/new");
+        desk.click(ACCEPT);
+        assert!(desk.picker.result.is_none());
+        desk.until(|picker| picker.folder() == Some(&sub) && !picker.loading);
+        assert_eq!(desk.picker.name, "new");
+        desk.click(ACCEPT);
+        assert_eq!(desk.answer().unwrap(), ["sub/new"]);
+    }
+
+    #[test]
+    fn both_clicks_have_to_be_on_the_same_file() {
+        for icons in [false, true] {
+            let mut desk = Desk::ready("twice", &["m"], json!({"what": "open"}));
+            desk.picker.memory.icons = icons;
+            desk.frame(vec![]);
+            desk.frame(vec![]);
+            let pos = desk.place("m");
+            desk.click(pos);
+            assert_eq!(desk.picker.chosen, [desk.folder.join("m")].into());
+            // Now another one is under the pointer.
+            desk.find("a");
+            desk.frame(vec![]);
+            assert_eq!(desk.names(), ["a", "m"]);
+            desk.click(pos);
+            assert!(!desk.asked(), "nobody clicked twice on this file");
+            assert_eq!(desk.picker.chosen, [desk.folder.join("a")].into());
+            desk.click(pos);
+            assert_eq!(desk.answer().unwrap(), ["a"]);
+
+            // The file moves away between the button going down and up.
+            let pos = desk.place("m");
+            desk.frame(vec![Event::PointerMoved(pos), button(pos, true)]);
+            desk.find("b");
+            desk.frame(vec![]);
+            desk.frame(vec![button(pos, false)]);
+            assert_eq!(desk.picker.chosen, [desk.folder.join("m")].into());
+        }
+    }
+
+    #[test]
+    fn two_clicks_in_one_frame_open() {
+        let mut desk = Desk::ready("burst", &["a"], json!({"what": "open"}));
+        let pos = desk.place("a");
+        let mut clicks = vec![Event::PointerMoved(pos)];
+        for pressed in [true, false, true, false] {
+            clicks.push(button(pos, pressed));
+        }
+        desk.frame(clicks);
+        assert_eq!(desk.answer().unwrap(), ["a"]);
+    }
+
+    #[test]
+    fn shift_chooses_from_the_same_file_after_more_came() {
+        let call = json!({"what": "open", "several": true});
+        let mut desk = Desk::ready("range", &["m", "n", "o"], call);
+        desk.picker.choose(1, Modifiers::NONE);
+        desk.find("a");
+        desk.frame(vec![]);
+        desk.picker.choose(3, Modifiers::SHIFT);
+        desk.press(Key::Enter);
+        assert_eq!(desk.answer().unwrap(), ["n", "o"]);
+    }
+
+    #[test]
+    fn enter_counts_after_the_letters_before_it() {
+        let fast = |text: &str| {
+            let mut events = vec![Event::Text(text.into())];
+            events.extend(stroke(Key::Enter));
+            events
+        };
+        // Search, first with the keyboard nowhere, then in the field.
+        let mut desk = Desk::ready("fast", &["aa", "ab"], json!({"what": "open"}));
+        desk.picker.choose(0, Modifiers::NONE);
+        desk.frame(fast("ab"));
+        assert_eq!(desk.answer().unwrap(), ["ab"]);
+        desk.press(Key::Escape);
+        desk.type_in("a");
+        assert_eq!(desk.picker.chosen, [desk.folder.join("aa")].into());
+        desk.frame(fast("b"));
+        assert_eq!(desk.answer().unwrap(), ["ab"]);
+
+        // A name.
+        let mut desk = Desk::ready("fast-name", &[], json!({"what": "save"}));
+        desk.type_in("a");
+        desk.frame(fast("b"));
+        assert_eq!(desk.answer().unwrap(), ["ab"]);
+
+        // A path.
+        let mut desk = Desk::ready("fast-path", &["s/", "sub/"], json!({"what": "open"}));
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.type_in("s");
+        desk.frame(fast("ub"));
+        let sub = desk.folder.join("sub");
+        desk.until(|picker| {
+            picker
+                .folder()
+                .is_some_and(|at| at.ends_with("s") || at == sub)
+        });
+        assert_eq!(desk.picker.folder(), Some(&*sub));
+
+        // A new folder.
+        let mut desk = Desk::ready("fast-new", &[], json!({"what": "save"}));
+        desk.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        desk.type_in("n");
+        desk.frame(fast("ew"));
+        desk.until(|picker| picker.question.is_none());
+        assert!(desk.folder.join("new").is_dir());
+    }
+
+    #[test]
+    fn typing_a_name_does_not_hold_back_enter() {
+        let mut desk = Desk::new("quick", &[], json!({"what": "save"}));
+        let start = Instant::now();
+        while start.elapsed() < QUIET {
+            desk.type_in("a");
+            std::thread::sleep(QUIET / 8);
+        }
+        desk.press(Key::Enter);
+        assert!(desk.answer().unwrap()[0].starts_with("aa"));
+    }
+
+    #[test]
+    fn a_new_folder_that_was_given_up_does_not_open() {
+        let mut desk = Desk::ready("given-up", &[], json!({"what": "save"}));
+        let ctx = desk.ctx.clone();
+        desk.picker.ask_new_folder(&ctx);
+        desk.frame(vec![]);
+        slow_check(&mut desk);
+        desk.press(Key::Escape);
+        assert!(desk.picker.question.is_none());
+        std::thread::sleep(Duration::from_millis(200));
+        desk.frame(vec![]);
+        assert!(!desk.asked());
+    }
+
+    #[test]
+    fn a_star_gets_to_its_file_before_the_end() {
+        let mut desk = Desk::ready("last-star", &["a"], json!({"what": "open"}));
+        let file = desk.folder.join("stars");
+        desk.picker.stars = Stars::at(file.clone());
+        let (ctx, a) = (desk.ctx.clone(), desk.folder.join("a"));
+        // Another program holds the file.
+        let lock = std::fs::File::create(file.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        desk.picker.star(&ctx, &a);
+        let start = Instant::now();
+        desk.picker.wait_for_stars(Duration::from_millis(50));
+        assert!(start.elapsed() < Duration::from_secs(2), "not for ever");
+        assert!(Stars::at(file.clone()).own.is_empty());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(lock);
+        });
+        desk.picker.wait_for_stars(Duration::from_secs(5));
+        assert_eq!(Stars::at(file).own, [a]);
+    }
+
+    #[test]
+    fn up_from_a_hidden_folder_does_not_wait_for_a_slow_drive() {
+        let call = json!({"what": "open", "folders": true});
+        let mut desk = Desk::ready("up", &[".sub/"], call);
+        let sub = desk.folder.join(".sub");
+        let ctx = desk.ctx.clone();
+        desk.picker.go(&ctx, Source::Folder(sub));
+        desk.until(|picker| !picker.loading);
+        desk.picker.up(&ctx);
+        // A link to a drive that does not answer: the list has no end.
+        let load = desk.picker.load;
+        desk.until(|picker| !picker.files.is_empty());
+        desk.picker.awaited = vec![desk.folder.join(".sub")];
+        desk.picker.loading = true;
+        assert_eq!(load, desk.picker.load);
+        desk.find("link");
+        desk.frame(vec![]);
+        assert!(desk.picker.loading && desk.picker.ready());
+        desk.press(Key::Enter);
+        assert_eq!(desk.answer().unwrap(), [""]);
     }
 }

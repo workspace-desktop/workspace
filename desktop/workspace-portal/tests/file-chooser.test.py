@@ -309,6 +309,11 @@ class FileChooserTest(unittest.TestCase):
         ask = self.ask()
         self.assertEqual([len(ask[name]) for name in ('title', 'name', 'accept')], [1000] * 3)
         self.assertNotIn('folder', ask)
+        # Half of an emoji at the end would be a line that the picker can't read.
+        half = 'x' * 999 + '😀'
+        self.assertEqual(self.choose('SaveFile', {'current_name': GLib.Variant('s', half)}, title=half)[0], 0)
+        ask = self.ask()
+        self.assertEqual([ask['title'], ask['name']], ['x' * 999] * 2)
         self.assertEqual(self.choose('OpenFile')[0], 0)
 
     def test_long_lists(self):
@@ -410,6 +415,9 @@ class FileChooserTest(unittest.TestCase):
         self.assertEqual(self.told()[2], folders[:1], 'the bad ones are left out')
         self.show('filespace.desktop', ['file:///'])
         self.assertEqual(self.told()[2], ['file:///'])
+        # A name that is not UTF-8.
+        self.show('filespace.desktop', [f'{top}/a/caf%E9.txt'])
+        self.assertEqual(self.told()[2], folders[:1])
 
     def test_only_files_of_this_computer(self):
         for wrong in ([], ['relative'], ['--help'], ['file:///' + 'x' * 9000], ['smb://server/share'],
