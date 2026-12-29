@@ -4,7 +4,7 @@
 use crate::ask::{plain, Filter, Rule};
 use crate::folders;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -244,8 +244,8 @@ impl Loader {
             };
             let wrong = match source {
                 Source::Folder(path) => to.folder(&path).err().map(|e| reason(&e)),
-                Source::Starred => to.several(stars),
-                Source::Recent => to.several(folders::recent()),
+                Source::Starred => to.several(stars, false),
+                Source::Recent => to.several(folders::recent(), false),
             };
             tell(News::End { load, wrong });
         });
@@ -308,41 +308,50 @@ impl To<'_> {
         }
         self.send(&mut files);
         // Links come last, because they can lead to such a drive too.
-        for path in links {
-            let meta = std::fs::metadata(&path).or_else(|_| path.symlink_metadata());
-            files.push(Entry::new(path, meta.ok().as_ref()));
-        }
-        self.send(&mut files);
+        self.several(links, true);
         Ok(())
     }
 
-    /// Files from anywhere. Each drive has a thread, so one that is gone holds up no other.
-    fn several(&self, paths: Vec<PathBuf>) -> Option<String> {
+    /// Files from anywhere. Each drive has a thread, so one that is gone holds up no other. One
+    /// that is not there is left out, but a link that leads nowhere is a file of its own.
+    fn several(&self, paths: Vec<PathBuf>, links: bool) -> Option<String> {
         let drives = mounts();
-        let mut groups: Vec<(Option<&PathBuf>, Vec<Entry>)> = Vec::new();
+        let mut groups: HashMap<Option<&PathBuf>, Vec<(usize, PathBuf)>> = HashMap::new();
         for (rank, path) in paths.into_iter().enumerate() {
-            let on = drives.iter().filter(|drive| path.starts_with(drive));
-            let drive = on.max_by_key(|drive| drive.as_os_str().len());
-            let entry = Entry {
-                rank,
-                ..Entry::new(path, None)
-            };
-            match groups.iter_mut().find(|group| group.0 == drive) {
-                Some(group) => group.1.push(entry),
-                None => groups.push((drive, vec![entry])),
+            let mut at = path.clone();
+            if let (true, Ok(to)) = (links, std::fs::read_link(&path)) {
+                at.pop();
+                at = folders::tidy(&at.join(to));
             }
+            let on = drives.iter().filter(|drive| at.starts_with(drive));
+            let drive = on.max_by_key(|drive| drive.as_os_str().len());
+            groups.entry(drive).or_default().push((rank, path));
         }
         std::thread::scope(|all| {
-            for (_, group) in groups {
+            for group in groups.into_values() {
                 all.spawn(move || {
-                    let look = |old: Entry| {
-                        let meta = std::fs::metadata(&old.path).ok()?;
-                        Some(Entry {
-                            rank: old.rank,
-                            ..Entry::new(old.path, Some(&meta))
-                        })
-                    };
-                    self.send(&mut group.into_iter().filter_map(look).collect());
+                    let mut files = Vec::new();
+                    let mut due = Instant::now() + FIRST;
+                    for (rank, path) in group {
+                        if self.newest.load(Relaxed) != self.load {
+                            return;
+                        }
+                        let meta = match std::fs::metadata(&path) {
+                            Err(_) if links => path.symlink_metadata(),
+                            meta => meta,
+                        };
+                        if let Ok(meta) = meta {
+                            files.push(Entry {
+                                rank,
+                                ..Entry::new(path, Some(&meta))
+                            });
+                        }
+                        if Instant::now() > due {
+                            self.send(&mut files);
+                            due = Instant::now() + NEXT;
+                        }
+                    }
+                    self.send(&mut files);
                 });
             }
         });

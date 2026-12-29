@@ -517,8 +517,11 @@ impl Picker {
             (Some(wrong), _) => Some(wrong.clone()),
             (None, 0) if self.loading => {
                 // Most folders are there before anybody could read this.
-                ui.ctx().request_repaint_after(Duration::from_millis(500));
-                (self.since.elapsed() > Duration::from_millis(400)).then(|| "Loading".to_owned())
+                let slow = self.since.elapsed() > Duration::from_millis(400);
+                if !slow {
+                    ui.ctx().request_repaint_after(Duration::from_millis(450));
+                }
+                slow.then(|| "Loading".to_owned())
             }
             (None, 0) if !self.query.is_empty() => Some("Nothing here has this name.".into()),
             (None, 0) if self.all_left_out() => {

@@ -30,16 +30,16 @@ const SELECT = {
     'caja-folder-handler': { flag: '--select' },
 };
 
-export const isAddress = (uri) => typeof uri === 'string' && uri.length <= LONGEST && /^[a-z][a-z0-9+.-]*:\/\S*$/i.test(uri);
+const isAddress = (uri) => typeof uri === 'string' && uri.length <= LONGEST && /^[a-z][a-z0-9+.-]*:\/\S*$/i.test(uri);
 
 /** The folders that hold `uris`, each once. The address says it, no drive is asked. */
-export function foldersOf(uris) {
+function foldersOf(uris) {
     const above = (uri) => uri.replace(/[?#].*$/, '').replace(/\/+$/, '').replace(/\/[^/]*$/, '/');
     return [...new Set(uris.map(above))].slice(0, FOLDERS);
 }
 
 /** How `id`, a desktop file, shows files: `{ bus }`, `{ flag }` or null. */
-export const selectorFor = (id) => SELECT[(id ?? '').replace(/\.desktop$/, '').toLowerCase()] ?? null;
+const selectorFor = (id) => SELECT[(id ?? '').replace(/\.desktop$/, '').toLowerCase()] ?? null;
 
 // What the person chose for folders. GIO does not tell it from a guess of its own.
 function chosen() {

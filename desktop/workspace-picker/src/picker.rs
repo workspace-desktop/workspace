@@ -56,12 +56,11 @@ pub enum Question {
 pub struct Picker {
     pub ask: Ask,
     pub look: Look,
-    pub fonts: Fonts,
+    fonts: Fonts,
     pub thumbs: Thumbs,
     pub stars: Stars,
     pub places: Vec<Vec<Place>>,
     pub memory: Memory,
-    pub hidden: bool,
 
     pub source: Source,
     before: Vec<Source>,
@@ -76,6 +75,8 @@ pub struct Picker {
     /// The numbers of the files to show.
     view: Vec<u32>,
     stale: bool,
+    /// Where the cursor was before the list changed.
+    kept: Option<PathBuf>,
     takes: Takes,
     pub order: Order,
     letters: BTreeSet<char>,
@@ -110,11 +111,35 @@ pub struct Picker {
     pub result: Option<Option<String>>,
 }
 
+/// What the window reads before it opens.
+pub struct Known {
+    memory: Memory,
+    places: Vec<Vec<Place>>,
+    stars: Stars,
+    takes: Takes,
+}
+
+impl Known {
+    pub fn read(ask: &Ask, memory: Memory) -> Self {
+        Self {
+            memory,
+            places: folders::places(),
+            stars: Stars::load(),
+            takes: Takes::new(ask.filters.get(ask.filter)),
+        }
+    }
+}
+
 impl Picker {
-    pub fn new(ctx: &Context, ask: Ask, look: Look, fonts: Fonts) -> Self {
+    pub fn new(ctx: &Context, ask: Ask, known: Known, look: Look, fonts: Fonts) -> Self {
         let (tx, rx) = mpsc::channel();
-        let memory = Memory::load();
-        let known = ask
+        let Known {
+            memory,
+            places,
+            stars,
+            takes,
+        } = known;
+        let last = ask
             .folder
             .clone()
             .or_else(|| memory.folder(&ask.app).map(Path::to_owned));
@@ -123,22 +148,21 @@ impl Picker {
             .first()
             .and_then(|path| path.parent())
             .map(Path::to_owned);
-        let source = match beside.or(known) {
+        let source = match beside.or(last) {
             Some(folder) => Source::Folder(folder),
             None if matches!(ask.what, What::File | What::Files) => Source::Recent,
             None => Source::Folder(folders::home()),
         };
         let mut picker = Self {
-            takes: Takes::new(ask.filters.get(ask.filter)),
+            takes,
             thumbs: Thumbs::new(ctx),
-            stars: Stars::load(),
-            places: folders::places(),
+            stars,
+            places,
             name: ask.name.clone(),
             awaited: ask.chosen.clone(),
             ask,
             look,
             fonts,
-            hidden: memory.hidden,
             memory,
             source: source.clone(),
             before: Vec::new(),
@@ -150,6 +174,7 @@ impl Picker {
             files: Vec::new(),
             view: Vec::new(),
             stale: false,
+            kept: None,
             order: Order::default(),
             letters: BTreeSet::new(),
             chosen: HashSet::new(),
@@ -263,7 +288,6 @@ impl Picker {
         self.wrong = None;
         self.files.clear();
         self.view.clear();
-        self.letters.clear();
     }
 
     pub fn go(&mut self, ctx: &Context, source: Source) {
@@ -316,14 +340,25 @@ impl Picker {
             down: self.order.by == by && !self.order.down,
         };
         let order = self.order;
+        self.outdated();
         self.files.sort_by(|a, b| order.compare(a, b));
-        self.stale = true;
     }
 
     pub fn set_filter(&mut self, number: usize) {
         self.ask.filter = number;
         self.takes = Takes::new(self.ask.filters.get(number));
-        self.stale = true;
+        self.outdated();
+    }
+
+    /// Before the list changes: remember the file with the cursor.
+    fn outdated(&mut self) {
+        if !std::mem::replace(&mut self.stale, true) {
+            self.kept = self.at_cursor();
+        }
+    }
+
+    fn at_cursor(&self) -> Option<PathBuf> {
+        Some(self.file(self.cursor?)?.path.clone())
     }
 
     pub fn search(&mut self, query: &str) {
@@ -337,48 +372,42 @@ impl Picker {
         self.reveal = true;
     }
 
-    pub fn refresh(&mut self) {
-        self.stale = false;
+    fn refresh(&mut self) {
+        let before = if std::mem::take(&mut self.stale) {
+            self.kept.take()
+        } else {
+            self.at_cursor()
+        };
         let words: Vec<String> = self
             .query
             .to_lowercase()
             .split_whitespace()
             .map(str::to_owned)
             .collect();
-        let before = self
-            .cursor
-            .and_then(|at| self.file(at))
-            .map(|file| file.path.clone());
         let shown = |file: &Entry| {
-            (self.hidden || !file.is_hidden() || self.folder().is_none())
+            (self.memory.hidden || !file.is_hidden() || self.folder().is_none())
                 && (file.is_folder() || !self.ask.what.folders() && self.takes.takes(file))
                 && file.matches(&words)
         };
-        let shown = self
+        let mut view = Vec::with_capacity(self.files.len());
+        let mut cursor = None;
+        // What is not to be seen is not chosen either.
+        let mut chosen = HashSet::new();
+        for (n, file) in self
             .files
             .iter()
             .enumerate()
-            .filter(|(_, file)| shown(file));
-        self.view = shown.map(|(n, _)| n as u32).collect();
-        self.cursor = before.and_then(|path| self.place_of(&path));
-        // What is not to be seen is not chosen either.
-        if !self.chosen.is_empty() {
-            let seen: HashSet<&Path> = (0..self.len())
-                .filter_map(|at| self.file(at))
-                .map(|f| f.path.as_path())
-                .collect();
-            let chosen = self
-                .chosen
-                .iter()
-                .filter(|path| seen.contains(path.as_path()))
-                .cloned()
-                .collect();
-            self.chosen = chosen;
+            .filter(|(_, file)| shown(file))
+        {
+            if before.as_ref() == Some(&file.path) {
+                cursor = Some(view.len());
+            }
+            if self.chosen.contains(&file.path) {
+                chosen.insert(file.path.clone());
+            }
+            view.push(n as u32);
         }
-    }
-
-    fn place_of(&self, path: &Path) -> Option<usize> {
-        (0..self.len()).find(|at| self.file(*at).is_some_and(|file| file.path == path))
+        (self.view, self.cursor, self.chosen) = (view, cursor, chosen);
     }
 
     // ---- choosing
@@ -387,6 +416,8 @@ impl Picker {
         let Some(file) = self.file(at) else { return };
         let (path, name, folder) = (file.path.clone(), file.name.clone(), file.is_folder());
         self.note = None;
+        // The person was faster than the drive.
+        self.awaited.clear();
         if self.ask.what.several() && keys.shift {
             let from = self.anchor.min(self.len() - 1);
             let range = from.min(at)..=from.max(at);
@@ -491,14 +522,21 @@ impl Picker {
 
     fn save(&mut self, ctx: &Context) {
         let typed = self.name.trim().to_owned();
-        if typed.starts_with(['/', '~']) || typed.contains('/') {
+        // The name that is shown need not be the exact one, for example without a line break.
+        let known = self.single().filter(|file| file.name == typed);
+        let known = known.filter(|file| !file.is_folder());
+        if known.is_none() && (typed == "~" || typed.contains('/')) {
             return self.go_to(ctx, &typed);
         }
-        let (Some(folder), Some(name)) = (self.folder(), ask::file_name(OsStr::new(&typed))) else {
-            self.note = Some("A file can't have this name.".into());
-            return;
+        let name = ask::file_name(OsStr::new(&typed));
+        let path = match (known, self.folder(), name) {
+            (Some(file), ..) => file.path.clone(),
+            (_, Some(folder), Some(name)) => folder.join(name),
+            _ => {
+                self.note = Some("A file can't have this name.".into());
+                return;
+            }
         };
-        let path = folder.join(name);
         self.run(ctx, move || {
             let there = path.symlink_metadata().is_ok();
             if path.is_dir() {
@@ -654,7 +692,7 @@ impl Picker {
             Box::new(move |picker, ctx| {
                 if common.len() > start.len() && picker.path.as_ref() == Some(&typed) {
                     let text = shown + &common;
-                    place_cursor(ctx, Field::Path, 0, text.chars().count());
+                    place_cursor(ctx, Field::Path, text.chars().count(), text.chars().count());
                     picker.path = Some(text);
                 }
             })
@@ -671,7 +709,7 @@ impl Picker {
             }
         });
         let text = start.map(str::to_owned).or(here).unwrap_or_default();
-        place_cursor(ctx, Field::Path, 0, text.chars().count());
+        place_cursor(ctx, Field::Path, text.chars().count(), text.chars().count());
         self.path = Some(text);
         focus(ctx, Field::Path);
     }
@@ -823,12 +861,13 @@ impl Picker {
         }
         if self.stale {
             self.refresh();
+            self.choose_awaited();
         }
-        if !self.letters.is_empty() {
-            self.fonts.need(ctx, &self.letters);
-            if self.fonts.ready(ctx) {
-                ctx.request_repaint();
-            }
+        if self.fonts.ready(ctx) {
+            // egui has the new font from the next frame on.
+            ctx.request_repaint();
+        } else {
+            self.fonts.need(ctx, &mut self.letters);
         }
         self.keys(ctx);
     }
@@ -840,9 +879,9 @@ impl Picker {
                 files,
                 letters,
             } if load == self.load => {
+                self.outdated();
                 merge(&mut self.files, files, self.order);
                 self.letters.extend(letters);
-                self.stale = true;
             }
             News::End { load, wrong } if load == self.load => {
                 self.loading = false;
@@ -851,33 +890,34 @@ impl Picker {
                     // What the app proposed, or the last folder, is gone.
                     return self.enter(ctx, Source::Folder(folders::home()));
                 }
-                self.refresh();
-                let awaited = std::mem::take(&mut self.awaited);
-                let found: Vec<usize> = awaited
-                    .iter()
-                    .filter_map(|path| self.place_of(path))
-                    .collect();
-                if let Some(first) = found.first() {
-                    let again = self.ask.what == What::Save;
-                    let name = self.name.clone();
-                    self.choose(*first, Modifiers::NONE);
-                    if again {
-                        self.name = name;
-                    }
-                    if self.ask.what.several() || self.ask.what == What::View {
-                        self.chosen.extend(
-                            found
-                                .iter()
-                                .filter_map(|at| self.file(*at))
-                                .map(|f| f.path.clone())
-                                .collect::<Vec<_>>(),
-                        );
-                    }
-                    self.reveal = true;
-                }
+                self.outdated();
             }
             _ => {}
         }
+    }
+
+    /// Choose the files that were waited for, as soon as all of them are there.
+    fn choose_awaited(&mut self) {
+        let awaited: HashSet<&Path> = self.awaited.iter().map(PathBuf::as_path).collect();
+        if awaited.is_empty() {
+            return;
+        }
+        let is_one = |at: &usize| self.file(*at).is_some_and(|f| awaited.contains(&*f.path));
+        let found: Vec<usize> = (0..self.len()).filter(is_one).collect();
+        if self.loading && found.len() < awaited.len() {
+            return;
+        }
+        let paths = found.iter().filter_map(|at| self.file(*at));
+        let paths: Vec<PathBuf> = paths.map(|file| file.path.clone()).collect();
+        self.awaited.clear();
+        let Some(first) = found.first() else { return };
+        let name = self.name.clone();
+        self.choose(*first, Modifiers::NONE);
+        self.name = name;
+        if self.ask.what.several() || self.ask.what == What::View {
+            self.chosen.extend(paths);
+        }
+        self.reveal = true;
     }
 
     // ---- the keyboard
@@ -1013,9 +1053,8 @@ impl Picker {
             }
             Key::F => focus(ctx, Field::Search),
             Key::H => {
-                self.hidden = !self.hidden;
-                self.memory.hidden = self.hidden;
-                self.stale = true;
+                self.memory.hidden = !self.memory.hidden;
+                self.outdated();
             }
             Key::L => self.type_path(ctx, None),
             Key::N => self.ask_new_folder(ctx),
@@ -1071,7 +1110,6 @@ fn leave_fields(ctx: &Context) {
 /// Mark the letters from `from` to `to` in a field, or put the cursor there.
 fn place_cursor(ctx: &Context, field: Field, from: usize, to: usize) {
     use egui::text::{CCursor, CCursorRange};
-    let from = if field == Field::Path { to } else { from };
     let mut state = egui::text_edit::TextEditState::default();
     state.cursor.set_char_range(Some(CCursorRange::two(
         CCursor::new(from),
@@ -1119,16 +1157,17 @@ mod tests {
             call["folder"] = json!(crate::folders::address_of(&folder));
             let ask = Ask::read(&call.to_string()).unwrap();
             let ctx = Context::default();
+            let known = Known::read(&ask, Memory::load());
             let look = Look::new(&ask.look);
             look.apply(&ctx);
             let fonts = Fonts::new(&ctx, family("sans").or_else(any).expect("a font"));
             let mut desk = Self {
-                picker: Picker::new(&ctx, ask, look, fonts),
+                picker: Picker::new(&ctx, ask, known, look, fonts),
                 ctx,
                 folder,
             };
             desk.picker.memory.icons = false;
-            desk.picker.hidden = false;
+            desk.picker.memory.hidden = false;
             desk.frame(vec![]);
             desk.until(|picker| !picker.loading);
             desk
@@ -1368,6 +1407,49 @@ mod tests {
         desk.frame(vec![]);
         desk.picker.replace();
         assert_eq!(desk.answer().unwrap(), ["old.txt"]);
+    }
+
+    #[test]
+    fn a_name_is_the_exact_one() {
+        // The window shows one space where this file has two.
+        let mut desk = Desk::ready("exact", &["a  b.txt"], json!({"what": "save"}));
+        desk.picker.choose(0, Modifiers::NONE);
+        assert_eq!(desk.picker.name, "a b.txt");
+        desk.press(Key::Enter);
+        desk.until(|picker| picker.question.is_some());
+        let path = desk.folder.join("a  b.txt");
+        assert_eq!(desk.picker.question, Some(Question::Replace(path)));
+        // Only `~` alone and `~/` are the home folder.
+        let call = json!({"what": "save", "name": "~notes.txt"});
+        let mut desk = Desk::ready("tilde", &[], call);
+        desk.press(Key::Enter);
+        assert_eq!(desk.answer().unwrap(), ["~notes.txt"]);
+    }
+
+    #[test]
+    fn the_choice_and_the_cursor_stay_on_their_files() {
+        let call = json!({"what": "open", "several": true});
+        let mut desk = Desk::ready("stay", &["a", "b", "c", "d"], call);
+        let at = |desk: &Desk| {
+            let picker = &desk.picker;
+            picker.file(picker.cursor.unwrap()).unwrap().name.clone()
+        };
+        desk.picker.choose(1, Modifiers::NONE);
+        desk.picker.choose(3, Modifiers::COMMAND);
+        desk.picker.choose(0, Modifiers::COMMAND);
+        assert_eq!(at(&desk), "a");
+        desk.picker.sort(By::Name);
+        desk.frame(vec![]);
+        assert_eq!((at(&desk), desk.picker.chosen.len()), ("a".into(), 3));
+        assert_eq!(desk.picker.cursor, Some(3));
+        // Another program had the keyboard, and one of the files is gone.
+        std::fs::remove_file(desk.folder.join("d")).unwrap();
+        let ctx = desk.ctx.clone();
+        desk.picker.again(&ctx);
+        desk.until(|picker| !picker.loading);
+        let mut chosen: Vec<_> = desk.picker.chosen.iter().collect();
+        chosen.sort();
+        assert_eq!(chosen, [&desk.folder.join("a"), &desk.folder.join("b")]);
     }
 
     #[test]

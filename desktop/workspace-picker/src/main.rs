@@ -48,14 +48,16 @@ fn main() -> std::process::ExitCode {
     spare_memory();
 
     let look = look::Look::new(&ask.look);
-    // The graphics take most of the time until the window is there. The font comes meanwhile.
+    // The graphics take most of the time until the window is there. The rest comes meanwhile.
     let family = look.family.clone();
     let font = std::thread::spawn(move || look::family(&family).or_else(look::any));
-    let size = folders::Memory::load().size;
+    let memory = folders::Memory::load();
+    let (size, title) = (memory.size, window::title(ask.what, &ask.title).to_owned());
+    let files = std::thread::spawn(move || (picker::Known::read(&ask, memory), ask));
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_app_id("org.workspacedesktop.Picker")
-            .with_title(window::title(ask.what, &ask.title))
+            .with_title(title)
             .with_inner_size(size)
             .with_min_inner_size([560.0, 400.0])
             .with_decorations(false)
@@ -66,6 +68,7 @@ fn main() -> std::process::ExitCode {
         "org.workspacedesktop.Picker",
         options,
         Box::new(move |cc| {
+            let (known, ask) = files.join().map_err(|_| "no files")?;
             tie(cc, &ask.parent);
             look.apply(&cc.egui_ctx);
             cc.egui_ctx
@@ -75,6 +78,7 @@ fn main() -> std::process::ExitCode {
             Ok(Box::new(picker::Picker::new(
                 &cc.egui_ctx,
                 ask,
+                known,
                 look,
                 fonts,
             )))

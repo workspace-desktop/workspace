@@ -19,6 +19,8 @@ const FILE: u64 = 100 << 20;
 const MEMORY: u64 = 300 << 20;
 /// Pictures that stay in memory though nobody sees them now.
 const KEPT: usize = 150;
+/// Pictures that go to the graphics card in one frame.
+const TAKEN: usize = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Job {
@@ -128,7 +130,12 @@ impl Thumbs {
     /// At the start of a frame: take what is ready, a few at a time so that no frame is late.
     pub fn begin(&mut self, ctx: &Context) {
         self.frame += 1;
-        for _ in 0..6 {
+        for n in 0..=TAKEN {
+            if n == TAKEN {
+                // The threads may have nothing more to say, so the rest needs a frame too.
+                ctx.request_repaint();
+                break;
+            }
             let Ok(Made { job, picture }) = self.made.try_recv() else {
                 break;
             };
@@ -245,13 +252,12 @@ fn open(path: &Path, most: u32) -> Option<(RgbaImage, [u32; 2])> {
     }
     let turned = decoder.orientation().ok()?;
     let whole = image::DynamicImage::from_decoder(decoder).ok()?;
-    let mut small = if whole.width().max(whole.height()) > most {
+    let mut real = [whole.width(), whole.height()];
+    let mut small = if real[0].max(real[1]) > most {
         whole.thumbnail(most, most)
     } else {
-        whole.clone()
+        whole
     };
-    let mut real = [whole.width(), whole.height()];
-    drop(whole);
     small.apply_orientation(turned);
     if (small.width() > small.height()) != (real[0] > real[1]) {
         real.reverse();

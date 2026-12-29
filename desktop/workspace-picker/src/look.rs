@@ -166,6 +166,9 @@ pub struct Fonts {
     all: FontDefinitions,
     /// Letters that no font so far has, and which were looked for.
     missed: HashSet<char>,
+    /// How many were looked for, and whether one is being looked for now.
+    asked: usize,
+    busy: bool,
     tx: mpsc::Sender<Option<Font>>,
     rx: mpsc::Receiver<Option<Font>>,
 }
@@ -177,6 +180,8 @@ pub struct Font {
 
 /// Most fonts for letters that the one of the desktop does not have.
 const OTHERS: usize = 12;
+/// Most letters to look for. Each takes a run of fontconfig.
+const LETTERS: usize = 40;
 
 impl Fonts {
     /// `first` comes from [`find`]. Without any font there is nothing to show.
@@ -189,6 +194,8 @@ impl Fonts {
         let mut fonts = Self {
             all,
             missed: HashSet::new(),
+            asked: 0,
+            busy: false,
             tx,
             rx,
         };
@@ -212,17 +219,24 @@ impl Fonts {
         true
     }
 
-    /// Look for a font for those of `letters` that none has yet.
-    pub fn need(&mut self, ctx: &Context, letters: &BTreeSet<char>) {
+    /// Look for a font for those of `letters` that none has yet, one after the other, because
+    /// the font for one often has the rest too. Only those that wait stay in `letters`.
+    pub fn need(&mut self, ctx: &Context, letters: &mut BTreeSet<char>) {
+        if self.busy || letters.is_empty() {
+            return;
+        }
+        if self.asked == LETTERS || self.all.font_data.len() > OTHERS {
+            letters.clear();
+            return;
+        }
         let id = TextStyle::Body.resolve(&ctx.global_style());
-        let new: Vec<char> = letters
-            .iter()
-            .copied()
-            .filter(|c| !self.missed.contains(c))
-            .collect();
-        let missing = ctx.fonts_mut(|fonts| new.into_iter().find(|c| !fonts.has_glyph(&id, *c)));
-        if let Some(letter) = missing {
+        ctx.fonts_mut(|fonts| {
+            letters.retain(|c| !self.missed.contains(c) && !fonts.has_glyph(&id, *c));
+        });
+        if let Some(letter) = letters.pop_first() {
             self.missed.insert(letter);
+            self.asked += 1;
+            self.busy = true;
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
                 let _ = tx.send(find(&format!(
@@ -239,6 +253,7 @@ impl Fonts {
         let Ok(font) = self.rx.try_recv() else {
             return false;
         };
+        self.busy = false;
         if font.is_some_and(|font| self.add(font)) {
             ctx.set_fonts(self.all.clone());
         }
@@ -256,7 +271,7 @@ pub fn family(name: &str) -> Option<Font> {
 }
 
 /// The font file that fontconfig has for this pattern.
-pub fn find(pattern: &str) -> Option<Font> {
+fn find(pattern: &str) -> Option<Font> {
     let mut ask = Command::new("fc-match");
     ask.args(["-f", "%{file}\t%{index}", "--", pattern])
         .stdin(Stdio::null())
@@ -297,14 +312,16 @@ fn font(file: &str, index: u32) -> Option<Font> {
     // SAFETY: a font of the system. Packages put a new file in the place of an old one and never
     // write into it.
     let map = unsafe { memmap2::Mmap::map(&open) }.ok()?;
+    // egui panics at a font that it can't read.
+    if !matches!(map.get(..4)?, [0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf") {
+        return None;
+    }
     // The window needs it until the end.
     let bytes: &'static [u8] = Box::leak(Box::new(map));
     let mut data = FontData::from_static(bytes);
     data.index = index;
     data.tweak = FontTweak::default();
-    // egui panics at a font that it can't read.
-    let known = matches!(bytes.get(..4)?, [0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf");
-    known.then(|| Font {
+    Some(Font {
         file: format!("{file}#{index}"),
         data,
     })

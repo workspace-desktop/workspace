@@ -28,6 +28,10 @@ const OF_ONE = 3;
 // Bytes in one option of a call, and in the line that goes to the picker.
 const OPTION = 1 << 20;
 const LINE = 4 << 20;
+// Entries of a call that the picker takes. It has the same limits.
+const FILTERS = 100;
+const CHOICES = 16;
+const FILES = 1000;
 // The exit code of a picker that could not open its window.
 const NO_WINDOW = 3;
 
@@ -35,7 +39,7 @@ const HERE = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
 const isProgram = (path) => GLib.file_test(path, GLib.FileTest.IS_REGULAR) && GLib.file_test(path, GLib.FileTest.IS_EXECUTABLE);
 
 /** The program of the window, or null. In a checkout, `workspace-picker` is the folder of its source. */
-export function pickerProgram() {
+function pickerProgram() {
     const root = GLib.path_get_dirname(HERE);
     const places = [GLib.getenv('WORKSPACE_PICKER_BIN'), `${root}/workspace-picker`,
         `${root}/workspace-picker/target/release/workspace-picker`];
@@ -44,7 +48,7 @@ export function pickerProgram() {
 
 const SAFE = /[A-Za-z0-9!$&'()*+,\-./:=@_~]/;
 /** Bytes as they stand in an address. Names on Linux need not be text. */
-export function encodeBytes(bytes) {
+function encodeBytes(bytes) {
     let out = '';
     for (const b of bytes) {
         if (b === 0) break; // the portal ends paths with a zero
@@ -55,7 +59,7 @@ export function encodeBytes(bytes) {
 }
 
 /** What the picker needs of a call. `call` has options as GLib.Variant. */
-export function readCall(method, { appId, parent, title, options }) {
+function readCall(method, { appId, parent, title, options }) {
     // An option of the wrong type or size counts as missing.
     const get = (name, type) => {
         const value = options[name];
@@ -71,13 +75,18 @@ export function readCall(method, { appId, parent, title, options }) {
     };
 
     const current = plain('current_filter', '(sa(us))');
-    let filters = plain('filters', 'a(sa(us))') ?? [];
-    const same = (filter) => JSON.stringify(filter) === JSON.stringify(current);
-    // One that is not in the list stands alone, or before the others.
-    if (current && !filters.some(same)) filters = [current, ...filters];
-    const choices = plain('choices', 'a(ssa(ss)s)') ?? [];
+    const filters = (plain('filters', 'a(sa(us))') ?? []).slice(0, FILTERS);
+    const wanted = JSON.stringify(current);
+    let filter = current ? filters.findIndex((one) => JSON.stringify(one) === wanted) : 0;
+    if (filter < 0) {
+        // One that is not in the list stands alone, or before the others.
+        filters.unshift(current);
+        filter = 0;
+    }
+    const choices = (plain('choices', 'a(ssa(ss)s)') ?? []).slice(0, CHOICES);
     const save = path('current_file');
     const files = method === 'SaveFiles' ? get('files', 'aay') : null;
+    if (files?.n_children() > FILES) throw new Error('too many files');
     const ask = {
         what: { OpenFile: 'open', SaveFile: 'save', SaveFiles: 'save-into' }[method],
         several: plain('multiple', 'b') ?? false,
@@ -87,7 +96,7 @@ export function readCall(method, { appId, parent, title, options }) {
         title,
         accept: plain('accept_label', 's') ?? '',
         filters: filters.map(([label, rules]) => ({ label, rules })),
-        filter: Math.max(0, filters.findIndex(same)),
+        filter,
         choices: choices.map(([, label, list, chosen]) => ({
             label,
             options: list.map(([, text]) => text),
@@ -101,7 +110,7 @@ export function readCall(method, { appId, parent, title, options }) {
 }
 
 /** The results for the app, from the line of the picker. Null if the person cancelled. */
-export function readAnswer(line, { ask, filters, choices }) {
+function readAnswer(line, { ask, filters, choices }) {
     const { uris, filter, choices: chosen } = JSON.parse(line);
     if (!Array.isArray(uris) || uris.length === 0) return null;
     if (!uris.every((uri) => typeof uri === 'string' && uri.startsWith('file:///'))) throw new Error('not a file');
@@ -121,7 +130,7 @@ export function readAnswer(line, { ask, filters, choices }) {
 function runPicker(ask, started) {
     const program = pickerProgram();
     if (!program) return Promise.resolve({ line: null, code: NO_WINDOW });
-    const text = JSON.stringify(ask);
+    const text = new TextEncoder().encode(`${JSON.stringify(ask)}\n`);
     if (text.length > LINE) return Promise.reject(new Error('the call is too long'));
     const launcher = new Gio.SubprocessLauncher({ flags: Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE });
     launcher.setenv('WAYLAND_DISPLAY', GLib.getenv('CORE_WAYLAND_DISPLAY') ?? GLib.getenv('WAYLAND_DISPLAY') ?? '', true);
@@ -130,12 +139,20 @@ function runPicker(ask, started) {
     started?.(proc);
     // The input stays open: its end tells the picker that the call is over.
     const input = proc.get_stdin_pipe();
-    input.write_all_async(new TextEncoder().encode(`${text}\n`), GLib.PRIORITY_DEFAULT, null, (pipe, res) => {
+    const output = new Gio.DataInputStream({ base_stream: proc.get_stdout_pipe() });
+    // A pipe can't be closed while it is written to.
+    let busy = 2;
+    const done = () => {
+        busy -= 1;
+        if (busy > 0) return;
+        for (const pipe of [input, output]) pipe.close_async(GLib.PRIORITY_DEFAULT, null, null);
+    };
+    input.write_all_async(text, GLib.PRIORITY_DEFAULT, null, (pipe, res) => {
         try {
             pipe.write_all_finish(res);
         } catch (e) { /* it is gone, which the end of its output tells too */ }
+        done();
     });
-    const output = new Gio.DataInputStream({ base_stream: proc.get_stdout_pipe() });
     return new Promise((resolve, reject) => {
         output.read_line_async(GLib.PRIORITY_DEFAULT, null, (stream, res) => {
             let line = null;
@@ -144,24 +161,39 @@ function runPicker(ask, started) {
             } catch (e) {
                 reject(e);
                 proc.force_exit();
-                return;
             }
             if (line !== null) resolve({ line, code: null });
             // Always, so that no dead process stays behind.
-            proc.wait_async(null, (_p, done) => {
-                input.close_async(GLib.PRIORITY_DEFAULT, null, null);
+            proc.wait_async(null, (_p, ended) => {
                 try {
-                    proc.wait_finish(done);
+                    proc.wait_finish(ended);
                 } catch (e) { /* it has ended anyway */ }
+                done();
                 if (line === null) resolve({ line, code: proc.get_if_exited() ? proc.get_exit_status() : null });
             });
         });
     });
 }
 
+// A call can be large when it is unpacked, and nothing else here makes garbage for a while.
+function collectGarbage() {
+    GLib.idle_add(GLib.PRIORITY_LOW, () => {
+        System.gc();
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
+let viewers = 0;
 /** Show the folder of `uri` with the file chosen, for a system without a file manager. */
 export async function viewFile(uri, look) {
-    await runPicker({ what: 'view', chosen: [uri], look: await look() });
+    if (viewers >= OF_ONE) return;
+    viewers += 1;
+    try {
+        await runPicker({ what: 'view', chosen: [uri], look: await look() });
+    } finally {
+        viewers -= 1;
+        collectGarbage();
+    }
 }
 
 /**
@@ -230,11 +262,7 @@ export function exportFileChooser(bus, { trusted, look, useGtk = () => false }) 
             open.delete(handle);
             if (object) bus.unregister_object(object);
             if (watch) Gio.bus_unwatch_name(watch);
-            // The unpacked call can be large, and nothing else here makes garbage for a while.
-            GLib.idle_add(GLib.PRIORITY_LOW, () => {
-                System.gc();
-                return GLib.SOURCE_REMOVE;
-            });
+            collectGarbage();
         }
     }
 

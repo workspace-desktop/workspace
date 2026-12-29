@@ -284,6 +284,32 @@ class FileChooserTest(unittest.TestCase):
         self.assertEqual(self.choose('OpenFile', title='x' * (5 << 20)), (2, {}))
         self.assertEqual(self.choose('OpenFile')[0], 0)
 
+    def test_long_lists(self):
+        self.plan({'uris': ['file:///a'], 'filter': 0})
+        current = ('Mine', [(0, '*.' + 'x' * 900_000)])
+        start = time.monotonic()
+        code, results = self.choose('OpenFile', {
+            'filters': GLib.Variant('a(sa(us))', [('', [])] * 30_000),
+            'current_filter': GLib.Variant('(sa(us))', current),
+            'choices': GLib.Variant('a(ssa(ss)s)', [(str(n), '', [], '') for n in range(5000)]),
+        })
+        self.assertLess(time.monotonic() - start, 5, 'the other portals wait for this')
+        self.assertEqual((code, results['current_filter']), (0, current))
+        ask = self.ask()
+        self.assertEqual((len(ask['filters']), len(ask['choices']), ask['filter']), (101, 16, 0))
+        names = GLib.Variant('aay', [b'x\0'] * 1001)
+        self.assertEqual(self.choose('SaveFiles', {'files': names}), (2, {}))
+
+    def test_nothing_stays_open(self):
+        def pipes():
+            files = Path(f'/proc/{self.proc.pid}/fd')
+            return sum(os.readlink(file).startswith('pipe:') for file in files.iterdir())
+        before = pipes()
+        for plan in ('{}', 'crash', 'nonsense', '{"uris": ["file:///a"]}'):
+            self.plan(plan)
+            self.choose('OpenFile')
+        self.until(lambda: pipes() == before, 'a pipe stayed open')
+
     def test_nothing_else_is_inherited(self):
         self.plan('{}')
         self.choose('OpenFile')

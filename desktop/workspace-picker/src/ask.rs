@@ -7,6 +7,7 @@
 
 use crate::folders;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -236,9 +237,11 @@ pub fn free_names(
     taken: impl Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
+    // Where to go on for a name that comes again.
+    let mut next: HashMap<&OsString, u32> = HashMap::new();
     for name in names {
         let mut path = folder.join(name);
-        let mut number = 1;
+        let number = next.entry(name).or_insert(1);
         while taken(&path) || out.contains(&path) {
             let whole = Path::new(name);
             let mut other = whole.file_stem().unwrap_or(name).to_owned();
@@ -248,7 +251,7 @@ pub fn free_names(
                 other.push(end);
             }
             path = folder.join(other);
-            number += 1;
+            *number += 1;
         }
         out.push(path);
     }
