@@ -144,6 +144,8 @@ pub fn git(dir: &Path, end: Instant) -> Command {
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_NO_LAZY_FETCH", "1")
+        // Some Git processes ignore the first signal. The alarm of the helper comes later.
+        .arg("--kill-after=5")
         .arg(left.to_string())
         .arg("/usr/bin/git")
         .arg("--git-dir")
@@ -500,10 +502,32 @@ pub fn head(admin: &Path, end: Instant) -> Result<String> {
     Ok(oid.to_owned())
 }
 
+const PRIVATE: &str = "workspace-scratch-git-";
+
+/// Delete the private Git directories of runs that somebody stopped. The name has the
+/// number of the process.
+pub fn leftovers() {
+    let uid = rustix::process::getuid().as_raw();
+    for entry in fs::read_dir(std::env::temp_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name();
+        let rest = name.to_str().and_then(|name| name.strip_prefix(PRIVATE));
+        let process = rest.and_then(|rest| rest.split('-').next()?.parse::<u32>().ok());
+        let ended = process.is_some_and(|id| !Path::new(&format!("/proc/{id}")).exists());
+        if ended && entry.metadata().is_ok_and(|m| m.is_dir() && m.uid() == uid) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// An empty Git directory. With the objects of a repository it answers questions
 /// about its commits and files, and no setting, filter or hook of it can run.
 pub fn private(oid: &str) -> Result<tempfile::TempDir> {
-    let temp = tempfile::tempdir()?;
+    let name = format!("{PRIVATE}{}-", std::process::id());
+    let temp = tempfile::Builder::new().prefix(&name).tempdir()?;
     for dir in ["refs", "objects", "info"] {
         fs::create_dir(temp.path().join(dir))?;
     }

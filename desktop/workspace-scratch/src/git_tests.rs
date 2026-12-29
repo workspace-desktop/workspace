@@ -1,5 +1,6 @@
 //! What happens to the repositories in marked items.
 use super::*;
+use std::os::unix::process::CommandExt;
 
 const URL: &str = "https://example.invalid/x.git";
 const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# A cache.\n";
@@ -971,6 +972,26 @@ fn git_that_hangs() {
         let mut left = std::thread::spawn(start).join().unwrap();
         assert!(!left.wait().unwrap().success());
         assert!(began.elapsed().as_secs() < 30);
+
+        // It also ends when it ignores the first signal.
+        let admin = f.folder.join("delete-me--hangs/.git");
+        let mut deaf = worktree::git(&admin, Instant::now());
+        unsafe {
+            deaf.pre_exec(|| {
+                let mut set = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        let began = Instant::now();
+        let mut left = deaf.arg("status").spawn().unwrap();
+        while left.try_wait().unwrap().is_none() {
+            assert!(began.elapsed().as_secs() < 20);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(began.elapsed().as_secs() >= 5);
     });
 }
 
@@ -1552,5 +1573,24 @@ fn unmarked_items() {
             let reason = &found.unwrap().1;
             assert!(reason.contains(wanted), "{name}: {reason}");
         }
+    });
+}
+
+/// A run that somebody stopped cannot delete its private Git folder.
+#[test]
+fn leftover_git_folders() {
+    in_home("sweep::tests::repos::leftover_git_folders", || {
+        let f = Fixture::new();
+        let mine = worktree::private(&"0".repeat(40)).unwrap().keep();
+        let mut other = Command::new("true").spawn().unwrap();
+        other.wait().unwrap();
+        let name = mine.file_name().unwrap().to_str().unwrap();
+        let id = std::process::id().to_string();
+        let old = name.replacen(&id, &other.id().to_string(), 1);
+        assert_ne!(old, name);
+        let old = mine.with_file_name(old);
+        put(&old.join("info/exclude"), "");
+        scan(&f.cfg, false).unwrap();
+        assert!(mine.exists() && !old.exists());
     });
 }

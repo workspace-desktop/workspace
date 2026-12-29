@@ -1795,6 +1795,7 @@ fn start<'a>(
             ..Report::default()
         },
     };
+    worktree::leftovers();
     run.recall();
     run.open_journal()?;
     Ok(run)
