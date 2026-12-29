@@ -178,7 +178,7 @@ with subtest("Settings changes the accent, and a new login keeps it"):
     machine.succeed(user(f"{LIB}/workspace-settings/run-settings.sh appearance > /tmp/settings.txt 2>&1 &"))
     wait_window("Settings")
     pause(3)
-    machine.screenshot("10-wallpapers")
+    machine.screenshot("10-appearance")
     move(876, 600)
     for _ in range(8):
         press("wheel-down")
@@ -198,6 +198,8 @@ with subtest("a new version waits for the next login"):
     assert machine.succeed("pgrep -x workspace-core").strip() == before, "the update ended the session"
     machine.send_key("meta_l-ctrl-alt-delete")
     machine.wait_until_fails(f"kill -0 {before}")
+    # A portal of the old session would tell the new one nothing about fonts.
+    machine.wait_until_fails("pgrep -u alice -f 'libexec/[x]dg-desktop-portal$'")
     machine.succeed(f"mv {LOG} {LOG}.before")
     machine.succeed("systemctl restart display-manager.service")
     logged_in()
