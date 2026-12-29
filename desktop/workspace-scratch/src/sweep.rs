@@ -446,6 +446,11 @@ fn linked(st: &Stat) -> bool {
     kind(st) == FileType::RegularFile && st.st_nlink > 1
 }
 
+/// A symbolic link can have more names too.
+fn more_names(st: &Stat) -> bool {
+    kind(st) != FileType::Directory && st.st_nlink > 1
+}
+
 impl Item {
     fn hash_entry(st: &Stat, hash: &mut DefaultHasher) {
         let written = (st.st_mtime, st.st_mtime_nsec);
@@ -1559,6 +1564,9 @@ impl Run<'_> {
         )?;
         self.link(before);
         fs::renameat_with(parent, name, parent, &slot, RenameFlags::NOREPLACE)?;
+        if more_names(before) {
+            self.own(&fs::fstat(fd)?);
+        }
         #[cfg(test)]
         if kind(before) == FileType::Directory {
             self.cut.step()?;
@@ -1677,7 +1685,7 @@ impl Run<'_> {
     // Renaming and unlinking one name changes ctime on every hard link.
     // Accept only the exact state observed through the still-open inode.
     fn record_links(&self, fd: &File, st: &Stat) -> Result<()> {
-        if kind(st) != FileType::Directory && st.st_nlink > 1 {
+        if more_names(st) {
             let after = fs::fstat(fd)?;
             check(
                 after.st_nlink == st.st_nlink - 1

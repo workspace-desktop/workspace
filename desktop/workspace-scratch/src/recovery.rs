@@ -3,7 +3,7 @@
 // Only the marked item itself and the `.git` folders in it wait for the disk.
 // Otherwise a power cut can lose the old name of a file that was about to be
 // deleted.
-use super::{child, display, linked, Run, CHANGED};
+use super::{child, display, more_names, Run, CHANGED};
 use crate::{
     check, directory, file_id,
     settings::{self, Settings},
@@ -205,10 +205,11 @@ impl Run<'_> {
     /// was old before this cleanup changed it. Otherwise the change counts as our own only
     /// in the current item.
     pub(super) fn link(&self, before: &fs::Stat) {
-        if linked(before) {
+        if more_names(before) {
             let old = before.st_ctime < self.old || self.own_change(before);
             let id = (before.st_dev, before.st_ino);
-            self.links.borrow_mut().entry(id).or_insert(old);
+            // Somebody can mark another name between two of our changes.
+            *self.links.borrow_mut().entry(id).or_insert(true) &= old;
         }
     }
 
@@ -476,6 +477,7 @@ impl Run<'_> {
             check(entry.identity == file_id(&fd)?, CHANGED)?;
             prefix.push(&hidden);
             let st = fs::fstat(&fd)?;
+            self.link(&st);
             let dir = fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Directory;
             // Cleanup writes the next name down before each step. A later change in here came
             // from somebody else.
@@ -508,13 +510,7 @@ impl Run<'_> {
         }
         self.clear_journal()?;
         for fd in &changed {
-            let st = fs::fstat(fd)?;
-            if linked(&st) {
-                // An earlier run did not write down if it was old.
-                let id = (st.st_dev, st.st_ino);
-                self.links.borrow_mut().entry(id).or_insert(false);
-            }
-            self.own(&st);
+            self.own(&fs::fstat(fd)?);
         }
         if !changed.is_empty() {
             self.remember();

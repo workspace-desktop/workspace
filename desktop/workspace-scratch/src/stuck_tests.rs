@@ -541,6 +541,64 @@ fn new_marks_on_other_names_wait() {
         // They go when their own wait is over.
         assert_eq!(scan_at(&f.cfg, true, now() + 7200).unwrap().ready, 12);
 
+        // The third name of an old file, which the user can mark at any time.
+        for (name, marked, stops) in [
+            ("early", true, false),
+            ("never", false, false),
+            ("back", true, true),
+            ("calm", false, true),
+            ("symlink", true, false),
+        ] {
+            let folder = f.folder.join(format!("delete-me--{name}"));
+            put(&folder.join("one"), "data");
+            if name == "symlink" {
+                fs::remove_file(folder.join("one")).unwrap();
+                std::os::unix::fs::symlink("nowhere", folder.join("one")).unwrap();
+            }
+            let third = f.home.join(name);
+            for other in [&folder.join("two"), &third] {
+                fs::hard_link(folder.join("one"), other).unwrap();
+            }
+            let mark = || {
+                std::thread::sleep(Duration::from_millis(20));
+                let to = third.with_extension("marked");
+                fs::rename(&third, if marked { &to } else { &third }).unwrap();
+                rustix::fs::lstat(if marked { &to } else { &third }).unwrap()
+            };
+            let mut run = f.run();
+            // Only what the cleanup itself changed is old here.
+            run.old = 0;
+            run.own(&rustix::fs::lstat(&third).unwrap());
+            let dir = directory(&folder).unwrap();
+            let claim = |run: &mut Run, file: &str| {
+                let fd = child(&dir, Path::new(file), OFlags::PATH).unwrap();
+                let before = rustix::fs::fstat(&fd).unwrap();
+                let path = Path::new(folder.file_name().unwrap()).join(file);
+                run.claim(&dir, &path, &fd, &before, 0, None).is_ok()
+            };
+            assert!(claim(&mut run, "one"));
+            run.clear_journal().unwrap();
+            if stops {
+                // The file itself is too new to go, so its name goes back.
+                run.cutoff = 1;
+                assert!(!claim(&mut run, "two"));
+                mark();
+                run.restore().map_err(Error::from).unwrap();
+                assert!(folder.join("two").exists());
+            } else {
+                mark();
+                assert!(claim(&mut run, "two"));
+            }
+            run.next_item();
+            let path = if marked {
+                third.with_extension("marked")
+            } else {
+                third.clone()
+            };
+            let st = rustix::fs::lstat(path).unwrap();
+            assert_eq!(run.own_change(&st), !marked, "{name}");
+        }
+
         // A deletion that stops puts the name back, in the same run or in the next one.
         for (name, forced, later) in [
             ("same", false, false),
@@ -564,7 +622,10 @@ fn new_marks_on_other_names_wait() {
             assert!(!folder.join("file").exists());
             if later {
                 drop(run);
-                run = f.run();
+                // The other runs here are two hours ahead, and then the file is old.
+                let config = rustix::fs::stat(settings::config()).unwrap();
+                let root = directory(&f.folder).unwrap();
+                run = start(&f.cfg, true, &Moment::now().unwrap(), config, root, None).unwrap();
             } else if forced {
                 run.remember();
             } else {
