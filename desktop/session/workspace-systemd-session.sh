@@ -114,18 +114,6 @@ if _xws="$(command -v xwayland-satellite 2>/dev/null)" && [ -n "$_xws" ]; then
 fi
 unset _xws
 
-# Seed the keyboard layout from the system config (workspace-core reads XKB_DEFAULT_*),
-# guarding each of layout/variant independently.
-if { [ -z "${XKB_DEFAULT_LAYOUT:-}" ] || [ -z "${XKB_DEFAULT_VARIANT:-}" ]; } \
-    && command -v localectl >/dev/null 2>&1; then
-    _st="$(localectl status 2>/dev/null)"
-    _l="$(printf '%s\n' "$_st" | sed -n 's/.*X11 Layout:\s*//p' | tr -d ' ')"
-    _v="$(printf '%s\n' "$_st" | sed -n 's/.*X11 Variant:\s*//p' | tr -d ' ')"
-    [ -z "${XKB_DEFAULT_LAYOUT:-}" ] && [ -n "$_l" ] && export XKB_DEFAULT_LAYOUT="$_l"
-    [ -z "${XKB_DEFAULT_VARIANT:-}" ] && [ -n "$_v" ] && export XKB_DEFAULT_VARIANT="$_v"
-    unset _st _l _v
-fi
-
 # Snap apps. snapd puts their .desktop files and icons under /var/lib/snapd/desktop
 # and adds that folder to XDG_DATA_DIRS from /etc/profile.d, which only login shells
 # read. The session's units start with the user manager's environment instead, so
@@ -158,7 +146,7 @@ unset _snap_desktop _dirs
 # Publish the session env to the user manager AND the D-Bus activation env, so
 # every unit and D-Bus-activated service (portal, polkit agent) sees it.
 vars="XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
-XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XDG_RUNTIME_DIR WAYLAND_DISPLAY WORKSPACE_APP_SLICE"
+XDG_RUNTIME_DIR WAYLAND_DISPLAY WORKSPACE_APP_SLICE"
 [ "$_publish_data_dirs" = 1 ] && vars="$vars XDG_DATA_DIRS"
 unset _publish_data_dirs
 # Where the shell's files are. Units in the home folder override a package's, so a
@@ -172,6 +160,52 @@ fi
 if [ -r "$_lib/cursor-env.sh" ]; then
     . "$_lib/cursor-env.sh"
 fi
+# The keyboard. A value the user set wins, from the login's environment or from
+# environment.d, which only the user manager reads. The manager also keeps what an
+# earlier login took from the system, and GDM hands all of that to this script.
+# WORKSPACE_SYSTEM_KEYBOARD names those values, and they are looked up again. The logout
+# leaves them alone: a login screen that restarts can start this session before the last
+# one has ended, and its clean-up would take the keyboard away again.
+_kb_vars="XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XKB_DEFAULT_OPTIONS"
+_kb_manager() { # $1 = name: its value in the user manager
+    local value
+    value="$(systemctl --user show-environment 2>/dev/null | sed -n "s/^$1=//p")"
+    # A value with brackets is printed as $'us(intl)'.
+    case "$value" in "\$'"*"'") value="${value#??}"; value="${value%?}" ;; esac
+    printf '%s' "$value"
+}
+_kb_system=",$(_kb_manager WORKSPACE_SYSTEM_KEYBOARD),"
+for _kb_n in $_kb_vars; do
+    case "$_kb_system" in
+        *",$_kb_n,"*)
+            [ "${!_kb_n:-}" != "$(_kb_manager "$_kb_n")" ] || unset "$_kb_n"
+            systemctl --user unset-environment "$_kb_n" 2>/dev/null || true ;;
+    esac
+    [ -n "${!_kb_n:-}" ] || export "$_kb_n=$(_kb_manager "$_kb_n")"
+done
+_kb_own="$(for _kb_n in $_kb_vars; do echo "$_kb_n=${!_kb_n}"; done)"
+# An older install in the home folder does not have this file, a package next to it may.
+for _kb_file in "$_lib/keyboard-env.sh" /usr/lib/workspace/keyboard-env.sh; do
+    # shellcheck source=lib/keyboard-env.sh
+    if [ -r "$_kb_file" ]; then
+        . "$_kb_file"
+        break
+    fi
+done
+_kb_set=WORKSPACE_SYSTEM_KEYBOARD
+_kb_system=""
+for _kb_n in $_kb_vars; do
+    if [ -n "${!_kb_n:-}" ]; then
+        [ "${!_kb_n}" = "$(_kb_manager "$_kb_n")" ] || _kb_set="$_kb_set $_kb_n"
+        grep -qxF "$_kb_n=${!_kb_n}" <<< "$_kb_own" || _kb_system="$_kb_system,$_kb_n"
+    else
+        unset "$_kb_n"
+        systemctl --user unset-environment "$_kb_n" 2>/dev/null || true
+    fi
+done
+export WORKSPACE_SYSTEM_KEYBOARD="${_kb_system#,}"
+unset -f _kb_manager
+unset _kb_vars _kb_n _kb_file _kb_own _kb_system
 [ -n "${XCURSOR_THEME:-}" ] && vars="$vars XCURSOR_THEME"
 [ -n "${XCURSOR_SIZE:-}" ] && vars="$vars XCURSOR_SIZE"
 [ -n "${XCURSOR_PATH:-}" ] && vars="$vars XCURSOR_PATH"
@@ -192,7 +226,7 @@ fi
 # published separately, once the display is reserved (X11 bridge, part 2).
 [ -n "${WORKSPACE_XWS_BIN:-}" ] && vars="$vars WORKSPACE_XWS_BIN"
 # shellcheck disable=SC2086  # word-splitting $vars into args is intentional
-systemctl --user import-environment $vars ORIGINAL_XDG_CURRENT_DESKTOP 2>/dev/null || true
+systemctl --user import-environment $vars $_kb_set ORIGINAL_XDG_CURRENT_DESKTOP 2>/dev/null || true
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     # A bus that does not answer must not hang the login, but a bus that is only
     # slow should still get the new values: 20 s covers a loaded login, and a

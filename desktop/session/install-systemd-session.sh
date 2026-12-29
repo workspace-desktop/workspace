@@ -126,6 +126,7 @@ BUILD_INFO="$PREFIX/.BUILD-INFO.src.$RUN_ID"
 PAYLOAD=(
     "workspace-core|$CORE_BIN|755"
     "cursor-env.sh|$HERE/session/lib/cursor-env.sh|644"
+    "keyboard-env.sh|$HERE/session/lib/keyboard-env.sh|644"
     "workspace-lock|$LOCK_BIN|755"
     "run-gjs.sh|$HERE/session/lib/run-gjs.sh|755"
     "crash-marker.sh|$HERE/session/lib/crash-marker.sh|755"
@@ -253,7 +254,7 @@ payload_abort() {
             rm -rf "$old"
         fi
         # Older installations may have neither build metadata nor optional helpers.
-        case "$name" in BUILD-INFO|LICENSES.md|workspace-voice|workspace-storage|workspace-scratch|workspace-usage) continue ;; esac
+        case "$name" in BUILD-INFO|LICENSES.md|workspace-voice|workspace-storage|workspace-scratch|workspace-usage|keyboard-env.sh) continue ;; esac
         if [ ! -e "$PREFIX/$name" ] && [ ! -L "$PREFIX/$name" ]; then
             missing+=("$name")
         fi

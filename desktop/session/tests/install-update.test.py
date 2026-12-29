@@ -638,6 +638,7 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertIn('After=workspace-x11.socket', compositor)
         self.assertIn('Wants=workspace-x11.socket', compositor)
         self.assertTrue((self.home / '.local/lib/workspace/cursor-env.sh').is_file())
+        self.assertTrue((self.home / '.local/lib/workspace/keyboard-env.sh').is_file())
         self.assertTrue((self.home / '.local/bin/workspace-agent').is_file())
         self.assertTrue((self.home / '.local/lib/workspace/workspace-xsettings').is_file())
         self.assertIn('Wants=workspace-xsettings.service', (units / 'workspace-xwayland.service').read_text())

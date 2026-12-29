@@ -1284,6 +1284,7 @@ impl Manager {
                     .current_dir(directory.cwd())
                     .stdin(OwnedFd::from(peer))
                     .env_remove("XKB_DEFAULT_VARIANT")
+                    .env_remove("XKB_DEFAULT_OPTIONS")
                     .env_remove("WAYLAND_SOCKET")
                     .env_remove("WAYLAND_DISPLAY")
                     .env_remove("DISPLAY")
