@@ -107,6 +107,8 @@ window.tour scrollbar { background: none; }
 window.tour scrollbar slider { background-color: alpha(${pal.ink}, .35); border-radius: 99px; min-width: ${r(0.4)}; min-height: ${r(2)}; margin: ${r(0.2)}; }
 
 window.tour-sample { background-color: #fbfbfd; color: #26272f; }
+window.tour-sample .titlebar button image { color: #26272f; }
+window.tour-sample .titlebar button.close:hover image, window.tour-sample .titlebar button.close:active image { color: #ffffff; }
 window.tour-sample .s-notes { background-color: #fdf0b8; padding: ${r(1.4)} ${r(1.6)}; }
 window.tour-sample .s-notes label { color: #3c3410; }
 window.tour-sample .s-music { padding: ${r(1.4)}; }
