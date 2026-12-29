@@ -1350,10 +1350,6 @@ impl Run<'_> {
         }
         if result.is_err() && *self.changed.borrow() != known {
             self.remember();
-            // The next preview can offer this again only for files with an older timestamp.
-            if cfg!(not(test)) {
-                std::thread::sleep(Duration::from_millis(2100));
-            }
         }
         result
     }
@@ -1686,6 +1682,7 @@ pub fn scan(cfg: &Settings, delete: bool) -> Result<Report> {
 /// Keep the output bounded even when a space has thousands of marked items.
 pub fn preview(cfg: &Settings, page: u64) -> Result<Report> {
     let (original, root, drive) = ready(cfg)?;
+    recovery::settle(cfg);
     let mut run = start(
         cfg,
         false,

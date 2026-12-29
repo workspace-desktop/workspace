@@ -20,6 +20,7 @@ use std::os::unix::{
     fs::{FileExt, MetadataExt},
 };
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const BLOCK: u64 = 2048;
 const FIRST: u64 = 16384;
@@ -183,6 +184,18 @@ fn list_of(cfg: &Settings) -> PathBuf {
 fn own_changes(cfg: &Settings) -> Vec<(FileId, Times)> {
     let list = crate::read_small(&list_of(cfg), 8 << 20).unwrap_or_default();
     serde_json::from_slice(&list).unwrap_or_default()
+}
+
+/// A preview offers nothing with a file from the last two seconds, see `Run::inspect`.
+/// Wait that long after a cleanup that had to put files back.
+pub(super) fn settle(cfg: &Settings) {
+    let wait = own_changes(cfg)
+        .iter()
+        .filter_map(|(_, at)| UNIX_EPOCH.checked_add(Duration::from_secs(at.2 as u64 + 2)))
+        .filter_map(|old| old.duration_since(SystemTime::now()).ok())
+        .filter(|left| left.as_secs() <= 2)
+        .max();
+    std::thread::sleep(wait.unwrap_or_default());
 }
 
 impl Run<'_> {
