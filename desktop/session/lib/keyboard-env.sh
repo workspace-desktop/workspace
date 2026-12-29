@@ -42,12 +42,15 @@ if [ -z "${XKB_DEFAULT_LAYOUT:-}" ] && command -v localectl >/dev/null 2>&1; the
     # that already has a key for this stays as it is, and so do variants with Latin letters.
     _kb_name=${_kb_layout%%,*} _kb_v=${_kb_variant%%,*}
     case "$_kb_switch$_kb_name/$_kb_v" in
-        */*latin*|*/ku|*/ku_alt|*/ku_f|*/crh|*/crh_*|in/eng|*/mara|lk/us|ma/french|ma/rif|ru/ruchey_en) ;;
+        */*latin*|*/ku|*/ku_alt|*/ku_f|*/crh|*/crh_*|in/eng|*/mara|lk/us|ma/french|ma/rif|\
+        ru/ruchey_en|ru/ruintl_en|ua/sun_type6) ;;
         af/*|am/*|ara/*|bd/*|bg/*|brai/*|bt/*|by/*|eg/*|et/*|ge/*|gn/*|gr/*|il/*|in/*|iq/*|\
         ir/*|kg/*|kh/*|kz/*|la/*|lk/*|ma/*|mk/*|mm/*|mn/*|mv/*|my/*|np/*|pk/*|rs/*|ru/*|sy/*|\
         th/*|tj/*|tz/*|ua/*|uz/*)
             _kb_layout=us,$_kb_name
+            # A single comma takes the place of a variant list that the user set.
             _kb_variant=${_kb_v:+,$_kb_v}
+            [ -z "${XKB_DEFAULT_VARIANT:-}" ] || _kb_variant=,$_kb_v
             _kb_options=${_kb_options:+$_kb_options,}grp:shifts_toggle ;;
     esac
     case "$_kb_layout$_kb_variant$_kb_options" in *[!A-Za-z0-9_,:.\(\)+-]*) _kb_layout= ;; esac

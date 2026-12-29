@@ -189,6 +189,9 @@ keys "$(console ru ru)
 keys "$(console ru ru)
   X11 Variant: tt" 'LAYOUT=us,ru VARIANT=,tt OPTIONS=grp:shifts_toggle'
 keys "$(console ru ru)" 'LAYOUT=us,ru VARIANT=,tt OPTIONS=grp:shifts_toggle' MANAGER_XKB_VARIANT=tt
+# The user's variant list was for other layouts. environment.d cannot be unset, so a comma replaces it.
+keys "$(console ge ge,us)" 'LAYOUT=us,ge VARIANT=, OPTIONS=grp:shifts_toggle' MANAGER_XKB_VARIANT=,intl
+keys "$(console ge ge,us)" 'LAYOUT=us,ge VARIANT=, OPTIONS=grp:shifts_toggle' XKB_DEFAULT_VARIANT=,intl
 keys "$(console ua ua)
   X11 Variant: crh" 'LAYOUT=ua VARIANT=crh'
 keys "$(console ru ru,us)
