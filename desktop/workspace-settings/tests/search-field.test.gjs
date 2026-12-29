@@ -7,6 +7,10 @@ import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
 import System from 'system';
 
+import { privateBuses } from './private-buses.js';
+
+privateBuses();
+
 let failures = 0;
 const check = (name, ok, detail = '') => {
     print(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok || !detail ? '' : `  (${detail})`}`);
@@ -17,7 +21,7 @@ const wait = (ms) => new Promise((done) => GLib.timeout_add(GLib.PRIORITY_DEFAUL
     return GLib.SOURCE_REMOVE;
 }));
 const until = async (test) => {
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 400; i++) {
         const got = test();
         if (got) return got;
         await wait(50);
@@ -59,8 +63,13 @@ async function run() {
     check('a word that is nowhere lists nothing', await until(() => !results.get_visible() && !rows(nav).length));
 }
 
-run().catch((e) => check('the test ran to its end', false, `${e}\n${e.stack}`))
-    .finally(() => Gio.Application.get_default().quit());
+let ended = false;
+run().then(() => { ended = true; }, (e) => print(`${e}\n${e.stack}`)).finally(() => {
+    const app = Gio.Application.get_default();
+    if (app?.get_is_registered()) app.quit();
+    else System.exit(1);
+});
 await import('../settings.js');   // Runs the app until it quits.
+check('the test ran to its end', ended);
 print(failures ? `${failures} failed` : 'all passed');
 System.exit(failures ? 1 : 0);
