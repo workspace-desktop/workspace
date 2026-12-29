@@ -248,6 +248,9 @@ pub struct AgentWorkspacesCfg {
     pub gpu: u8,
     /// Lock AI workspaces while a game is open.
     pub lock_for_games: bool,
+    /// Runs go on while the screens are dark or locked, unless the user
+    /// changed it for one run (`agentWorkspaces.workWhileScreenOff`).
+    pub work_while_dark: bool,
 }
 
 impl Default for AgentWorkspacesCfg {
@@ -260,6 +263,7 @@ impl Default for AgentWorkspacesCfg {
             unwatched_fps: AgentUnwatchedFps::Full,
             gpu: 1,
             lock_for_games: true,
+            work_while_dark: true,
         }
     }
 }
@@ -334,6 +338,10 @@ fn parse_agent_workspaces_update(
         None => d.lock_for_games,
         Some(v) => v.as_bool().unwrap_or(previous.lock_for_games),
     };
+    let work_while_dark = match s.get("workWhileScreenOff") {
+        None => d.work_while_dark,
+        Some(v) => v.as_bool().unwrap_or(previous.work_while_dark),
+    };
     AgentWorkspacesCfg {
         enabled,
         count,
@@ -342,6 +350,7 @@ fn parse_agent_workspaces_update(
         unwatched_fps,
         gpu,
         lock_for_games,
+        work_while_dark,
     }
 }
 
@@ -1519,6 +1528,7 @@ mod tests {
         assert_eq!(def.unwatched_fps, AgentUnwatchedFps::Full);
         assert_eq!(def.gpu, 1);
         assert!(def.lock_for_games);
+        assert!(def.work_while_dark);
 
         assert_eq!(parse_agent_workspaces_cfg(None), def);
         assert_eq!(
@@ -1542,7 +1552,8 @@ mod tests {
                 "height": 1440,
                 "unwatchedFps": 30,
                 "gpu": [2, 8, 2],
-                "lockForGames": false
+                "lockForGames": false,
+                "workWhileScreenOff": false
             }
         });
         assert_eq!(
@@ -1555,6 +1566,7 @@ mod tests {
                 unwatched_fps: AgentUnwatchedFps::Cap(30),
                 gpu: 0b1000_0010,
                 lock_for_games: false,
+                work_while_dark: false,
             }
         );
 
@@ -1572,6 +1584,7 @@ mod tests {
                 unwatched_fps: AgentUnwatchedFps::Cap(5),
                 gpu: 0,
                 lock_for_games: true,
+                work_while_dark: true,
             }
         );
         let edge_hi = serde_json::json!({
@@ -1587,6 +1600,7 @@ mod tests {
                 unwatched_fps: AgentUnwatchedFps::Full,
                 gpu: 1,
                 lock_for_games: true,
+                work_while_dark: true,
             }
         );
 

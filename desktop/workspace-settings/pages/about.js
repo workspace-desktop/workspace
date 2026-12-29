@@ -8,7 +8,7 @@ import Gio from 'gi://Gio';
 
 import { page, group, buttonRow, infoRow, setRowVisible, dim, readFile, runCmd, activeConfig, ROOT } from '../lib/widgets.js';
 import { labOn } from '../lib/labs.js';
-import { openSetup, openTour, tourScript } from '../lib/tour.js';
+import { openCheck, openSetup, openTour, tourScript } from '../lib/tour.js';
 
 const gb = (bytes) => `${(bytes / (1024 ** 3)).toFixed(1)} GB`;
 
@@ -101,6 +101,8 @@ function build(ctx) {
         const free = fs.get_attribute_uint64('filesystem::free');
         if (size) rows.push(infoRow('Disk (/)', `${gb(size - free)} used of ${gb(size)}`));
     } catch (e) { /* no disk row */ }
+    rows.push(buttonRow('Hardware check', 'See which parts of this computer work with Workspace.', 'Open',
+        () => openCheck().catch((e) => logError(e, 'settings: could not open the hardware check'))));
     box.append(group('System', rows));
 
     box.append(group('Licence', [
@@ -130,6 +132,7 @@ export default {
         { title: "Processor", keywords: ["cpu"] },
         { title: "Memory", keywords: ["ram"] },
         { title: "Disk", label: "Disk (/)", keywords: ["storage", "space"] },
+        { title: "Hardware check", keywords: ["test", "report", "compatibility", "problem"] },
     ],
     build,
 };

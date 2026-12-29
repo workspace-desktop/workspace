@@ -16,6 +16,7 @@ import Gio from 'gi://Gio';
 import { confirmDialog } from '../lib/dialog.js';
 import { page, group, row, dim, readFile, activeConfig, replaceConfig, addRow, clearCard, ROOT } from '../lib/widgets.js';
 import { PERSONAL_KEYS, arrangementToApply, workspaceModes } from '../../workspace-theme/profile-layout.js';
+import { settingsTarget, writeSettings } from '../../workspace-theme/config-path.js';
 import { listSnapshots, applySnapshot, takeSnapshot } from '../lib/snapshots.js';
 import { burstText, burstWhen, clockText, foldBursts, pointTime, reasonText, sentenceWhen } from '../lib/restore-points.js';
 import { trialApply } from '../lib/trial.js';
@@ -174,7 +175,8 @@ function applyProfileOnTrial(ctx, p) {
     });
 }
 
-function applyProfile(profile) {
+/** Write the files of `profile`. Returns an error string, or null. Exported for the tests. */
+export function applyProfile(profile) {
     // Validate BEFORE touching any file: a hand-edited profile must not be
     // able to corrupt config.json or wipe the theme.
     const cfg = profile.data?.config;
@@ -188,10 +190,10 @@ function applyProfile(profile) {
     // rollback keeps apply all-or-nothing.
     const previousTheme = readFile(THEME_TARGET);
     const changeTheme = hasTheme && previousTheme !== profile.data.theme_css;
+    const themeAt = settingsTarget(THEME_TARGET);
     if (changeTheme) {
         try {
-            GLib.mkdir_with_parents(GLib.path_get_dirname(THEME_TARGET), 0o755);
-            GLib.file_set_contents(THEME_TARGET, profile.data.theme_css);
+            writeSettings(THEME_TARGET, profile.data.theme_css);
         } catch (e) {
             return `Could not write the theme: ${e.message}`;
         }
@@ -200,10 +202,11 @@ function applyProfile(profile) {
     // concurrent edit (such as setInputOption) cannot be dropped.
     const { name, shipped } = profile;
     if (!replaceConfig((current) => arrangementToApply(current, cfg, name, { shipped, keepsTheme: !hasTheme }))) {
-        if (changeTheme) {
+        // Only the file that this wrote. The link can lead to another one by now.
+        if (changeTheme && settingsTarget(THEME_TARGET) === themeAt && readFile(themeAt) === profile.data.theme_css) {
             try {
-                if (previousTheme !== null) GLib.file_set_contents(THEME_TARGET, previousTheme);
-                else GLib.unlink(THEME_TARGET);
+                if (previousTheme !== null) writeSettings(themeAt, previousTheme);
+                else GLib.unlink(themeAt);
             } catch (e) { /* best effort */ }
         }
         return 'Could not save. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.';

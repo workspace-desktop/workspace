@@ -1,8 +1,8 @@
 # Install Workspace
 
-The package adds an entry to the login screen, and Workspace Settings and Workspace Monitor
-to the app menu. It starts nothing by itself. After installing, log out and choose
-Workspace. The [README](README.md#install) says which settings it shares with GNOME.
+The package adds an entry to the login screen, and Workspace Settings, Workspace Monitor and
+Hardware check to the app menu. It starts nothing by itself. After installing, log out and
+choose Workspace. The [README](README.md#install) says which settings it shares with GNOME.
 
 Download the file for your system from the
 [releases page](https://github.com/workspace-desktop/workspace/releases). `SHA256SUMS`
@@ -56,6 +56,7 @@ Workspace starts without these. Without one, only the part in the table is missi
 | Python 3 | emptying old trash, passwords and account pictures, GitHub runners |
 | `openssl` | adding a user in Settings |
 | `ddcutil` | brightness of external screens |
+| `eglinfo` | whether the graphics card or the processor draws, in the Hardware check |
 
 dnf, zypper and apt install them with Workspace, except `ddcutil`. Ubuntu has no
 `xwayland-satellite`, so X11 apps do not start there yet. pacman does not install them. It

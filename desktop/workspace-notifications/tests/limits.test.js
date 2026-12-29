@@ -27,6 +27,7 @@ check('no lone high surrogate at the end', !(hi >= 0xd800 && hi <= 0xdbff));
 
 // ---- stripTags
 check('tags are removed', stripTags('<b>bold</b> and <i>it</i>') === 'bold and it');
+check('entities become characters, once', stripTags('a &lt;b&gt; &amp;amp; &quot;c&quot; &nbsp;') === 'a <b> &amp; "c" &nbsp;');
 check('an unterminated < is kept as text', stripTags('a < b') === 'a < b');
 check('text after a lone < is kept', stripTags('<b>x</b> 1 < 2 and more') === 'x 1 < 2 and more');
 check('the result is capped', stripTags('x'.repeat(5000)).length === MAX_BODY);

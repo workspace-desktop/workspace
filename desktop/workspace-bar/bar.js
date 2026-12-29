@@ -34,7 +34,7 @@ import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
 import { ExtensionHost, initFaultLedger, inspectQuarantined } from './extensions.js';
-import { buildBarInspection, exportBarInspector } from './inspect.js';
+import { buildBarInspection, exportBarInspector, inspectBar } from './inspect.js';
 import { startWatchdog } from './faults.js';
 import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit, deleteBar, resolveBar } from './config.js';
 import { applyLayerShell, updateLayerShell, namespaceFor } from './surface.js';
@@ -1078,22 +1078,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             connector: home.connector,
             orphanOf: home.orphanOf,
             /// Read-only live snapshot for Bar1.Inspect.
-            inspect() {
-                return {
-                    key,
-                    id: liveCfg.id,
-                    connector: home.connector,
-                    orphanOf: home.orphanOf,
-                    edge: liveCfg.edge,
-                    mode: liveCfg.mode,
-                    length: liveCfg.length,
-                    reveal: liveCfg.reveal,
-                    size: Number.isFinite(liveCfg.size) ? liveCfg.size : 0,
-                    margin: liveCfg.margin,
-                    visible: win.get_visible(),
-                    ...host.inspectState(),
-                };
-            },
+            inspect: () => inspectBar({ key, cfg: liveCfg, home, win, host }),
         };
         return instance;
     }
@@ -1393,7 +1378,7 @@ function installHandleCss() {
             '.bar-surface button.media-bar-btn { padding: 2px 10px 2px 4px; border-radius: 12px; }' +
             '.bar-surface button.media-bar-btn.media-bar-compact { padding: 2px 8px 2px 3px; border-radius: 10px; }' +
             '.bar-surface button.media-bar-btn.media-bar-tall { padding: 4px 12px 4px 6px; border-radius: 14px; }' +
-            '.bar-surface button.media-bar-btn.media-bar-vertical { padding: 4px 3px; border-radius: 10px; }' +
+            '.bar-surface button.media-bar-btn.media-bar-vertical { min-width: 0; padding: 4px 3px; border-radius: 10px; }' +
             '.bar-surface .media-bar-art { border-radius: 7px; }' +
             '.bar-surface .media-bar-compact .media-bar-art { border-radius: 5px; }' +
             '.bar-surface .media-bar-tall .media-bar-art { border-radius: 9px; }' +

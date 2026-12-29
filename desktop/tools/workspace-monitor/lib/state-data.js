@@ -93,6 +93,12 @@ export function isWidgetHostRunning(procs = []) {
     return procs.some(isWidgetHostProcess);
 }
 
+/** Text that is the same for the same data. D-Bus dictionaries come with their keys in any order. */
+export function sameText(data) {
+    return JSON.stringify(data, (_key, v) => (v && typeof v === 'object' && !Array.isArray(v)
+        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v));
+}
+
 /**
  * Merge live sampled processes with owned session D-Bus names into a complete
  * shell component inventory. Uses live Grid1 phase when available so an opened
@@ -102,7 +108,9 @@ export function buildComponentInventory(procs = [], busNames = [], { gridData = 
     const busSet = new Set(busNames);
     const byName = new Map();
     for (const p of procs) {
-        if (!p || p.isShared) continue;
+        // The Core's helpers live for a moment. They are no components, and a row
+        // that comes and goes would rebuild the card each time.
+        if (!p || p.isShared || p.helper) continue;
         const list = byName.get(p.name) ?? [];
         list.push(p);
         byName.set(p.name, list);
@@ -396,6 +404,32 @@ export function formatIdleStatus(idle) {
     if (idle[0]) parts.push(`Screen awake (${String(idle[0])})`);
     if (idle[2]) parts.push(String(idle[2]));
     return parts.length ? parts.join(' · ') : 'No wake blocker';
+}
+
+/** Extension strikes in words: '1 crash, 2 slow', or '' without any. */
+export function formatStrikes(crashes, slow) {
+    const parts = [];
+    if (crashes > 0) parts.push(`${crashes} ${crashes === 1 ? 'crash' : 'crashes'}`);
+    if (slow > 0) parts.push(`${slow} slow`);
+    return parts.join(', ');
+}
+
+/**
+ * The frame rate for the State page. The Core publishes its figures only while it
+ * draws, so on a still screen the last rate would stay forever. 'idle' when no frame
+ * came between two looks at least a second apart. A signal can cause a look sooner,
+ * and the Core publishes four times a second at most.
+ */
+export function createFrameRate(now = () => GLib.get_monotonic_time() / 1e6) {
+    let frames = null;
+    let since = 0;
+    return (stats) => {
+        if (stats.frames_total !== frames) {
+            frames = stats.frames_total;
+            since = now();
+        }
+        return now() - since >= 1 ? 'idle' : `${Number(stats.fps ?? 0).toFixed(1)} fps`;
+    };
 }
 
 /**

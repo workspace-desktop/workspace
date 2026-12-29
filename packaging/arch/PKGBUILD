@@ -1,6 +1,8 @@
 # The release build of Workspace, from the archive that .github/workflows/nightly.yml makes.
 pkgname=workspace-desktop-bin
-pkgver=0.1.0
+# pacman allows no hyphen, and sorts 0.1.0alpha.1 before 0.1.0.
+_version=0.1.0-alpha.1
+pkgver=${_version/-/}
 pkgrel=1
 pkgdesc='Wayland desktop with a Rust compositor and a GTK shell'
 arch=(x86_64)
@@ -18,6 +20,7 @@ optdepends=(
     'bluez-utils: Bluetooth settings'
     'bubblewrap: desktop widgets, and the apps Voice opens for itself'
     'ddcutil: brightness of external monitors'
+    'mesa-utils: graphics details in the hardware check'
     'gst-plugin-va: screen recording on the graphics card'
     'gst-plugins-bad: screen recording'
     'gst-plugins-good: screen recording and sounds in the welcome tour'
@@ -37,13 +40,13 @@ conflicts=(workspace-desktop)
 backup=(etc/pam.d/workspace-lock etc/xdg/xdg-desktop-portal-wlr/Workspace)
 options=(!debug)
 install=workspace-desktop.install
-source=("$url/releases/download/v$pkgver/workspace-v$pkgver-$CARCH.tar.zst")
+source=("$url/releases/download/v$_version/workspace-v$_version-$CARCH.tar.zst")
 # Zeros match no file, so makepkg refuses until `updpkgsums` has put in the sum of
 # a published release.
 sha256sums=(0000000000000000000000000000000000000000000000000000000000000000)
 
 package() {
-    cd "workspace-v$pkgver"
+    cd "workspace-v$_version"
     # The programs of the archive, not those of a target folder in the environment.
     env -u CARGO_TARGET_DIR packaging/stage.sh "$pkgdir" --pam arch
 }

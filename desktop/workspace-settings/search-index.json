@@ -2611,6 +2611,17 @@
      ]
     },
     {
+     "id": "keep-working-while-the-screen-is-off",
+     "title": "Keep working while the screen is off",
+     "keywords": [
+      "sleep",
+      "blank",
+      "lock screen",
+      "pause",
+      "overnight"
+     ]
+    },
+    {
      "id": "graphics-card",
      "title": "Graphics card",
      "keywords": [
@@ -3749,6 +3760,16 @@
       "space"
      ],
      "label": "Disk (/)"
+    },
+    {
+     "id": "hardware-check",
+     "title": "Hardware check",
+     "keywords": [
+      "test",
+      "report",
+      "compatibility",
+      "problem"
+     ]
     },
     {
      "id": "welcome-tour",

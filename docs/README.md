@@ -13,6 +13,7 @@ start at the repository root unless a section specifies another directory.
 - [DNS resolver](../desktop/RESOLVER.md)
 - [Application compatibility observations](../desktop/APP-COMPATIBILITY.md)
 - [Workspace Monitor](../desktop/tools/workspace-monitor/README.md)
+- [Hardware check](../desktop/tools/workspace-check/README.md)
 
 ## Developing Workspace
 

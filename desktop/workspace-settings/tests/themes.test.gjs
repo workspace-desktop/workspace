@@ -5,7 +5,9 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import { privateBuses } from './private-buses.js';
 import { THEMES, applyTheme, applyThemeAccent, currentThemeId, otherAppsGroup } from '../pages/appearance.js';
-import { patchShell, shellConfig } from '../lib/widgets.js';
+import { patchShell, replaceConfig, shellConfig } from '../lib/widgets.js';
+import { patchNightLight } from '../../workspace-theme/night-light-io.js';
+import { trialApply } from '../lib/trial.js';
 import { appPalette, libadwaitaCss } from '../../workspace-theme/app-styles.js';
 import { stylePaths } from '../../workspace-theme/app-styles-io.js';
 import { installUserTheme } from '../../workspace-theme/theme.js';
@@ -45,6 +47,84 @@ for (const t of THEMES) {
     const both = new TextDecoder().decode(bytes).includes('light-dark(');
     if (both !== Boolean(t.dark) || both === ['light', 'dark'].includes(t.always))
         throw new Error(`${t.id} is described wrong`);
+}
+
+// A trial of a theme makes a config.json for somebody who has none. Going back takes it away.
+{
+    const folder = `${root}/xdg_config_home/workspace`;
+    const there = (name) => GLib.file_test(`${folder}/${name}`, GLib.FileTest.EXISTS);
+    if (there('config.json')) throw new Error('Expected no config.json yet');
+    GLib.unlink(`${folder}/theme.css`);
+    let complaint = '';
+    const trial = (answer, meanwhile = null) => {
+        let undo = null;
+        const said = trialApply({ oops: (m) => { complaint = m; } }, {
+            reason: 'pre-theme', what: 'the Meadow theme', files: ['theme.css'],
+            apply: () => {
+                undo = applyThemeAccent(theme('meadow'));
+                return applyTheme(theme('meadow')) ? null : 'failed';
+            },
+            onRevert: () => { if (!undo()) throw new Error('The accent stays'); },
+        });
+        if (said || shellConfig().accent !== '#386bd4' || !there('config.json')) throw new Error(`The trial did not start: ${said}`);
+        const asks = Gtk.Window.list_toplevels().find((w) => w.has_css_class('workspace-trial'));
+        complaint = '';
+        meanwhile?.();
+        asks._buttons[answer].emit('clicked');
+    };
+    trial(0);
+    if (complaint) throw new Error(complaint);
+    if (there('config.json') || there('theme.css')) throw new Error('Going back left a file behind');
+    trial(1);
+    if (!there('config.json') || !there('theme.css')) throw new Error('Keep lost a file');
+    for (const name of ['config.json', 'theme.css']) GLib.unlink(`${folder}/${name}`);
+    // The theme becomes a link to another file while the question is open. That file stays.
+    GLib.file_set_contents(`${root}/mine.css`, '/* mine */');
+    trial(0, () => {
+        GLib.unlink(`${folder}/theme.css`);
+        Gio.File.new_for_path(`${folder}/theme.css`).make_symbolic_link(`${root}/mine.css`, null);
+    });
+    if (!complaint.includes('points elsewhere') || !there('theme.css') || !GLib.file_test(`${root}/mine.css`, GLib.FileTest.EXISTS))
+        throw new Error(`Going back took a file of somebody else: ${complaint}`);
+    for (const name of ['config.json', 'theme.css']) GLib.unlink(`${folder}/${name}`);
+    // The folder can not be written when the answer comes. Then the trial stays whole, and says so.
+    trial(0, () => GLib.chmod(folder, 0o555));
+    GLib.chmod(folder, 0o755);
+    if (!complaint.includes('Could not revert') || !there('config.json') || !there('theme.css'))
+        throw new Error(`Going back failed without a word: ${complaint}`);
+    for (const name of ['config.json', 'theme.css']) GLib.unlink(`${folder}/${name}`);
+    // The link moves while the profile is applied, after the restore point was taken.
+    GLib.file_set_contents(`${root}/a.json`, '{"bars":[]}');
+    GLib.file_set_contents(`${root}/b.json`, '{"bars":[{"id":"theirs"}]}');
+    const point = (to) => {
+        GLib.unlink(`${folder}/config.json`);
+        Gio.File.new_for_path(`${folder}/config.json`).make_symbolic_link(to, null);
+    };
+    point(`${root}/a.json`);
+    if (trialApply({ oops: (m) => { complaint = m; } }, {
+        reason: 'pre-profile', what: 'the profile', apply: () => {
+            const done = replaceConfig(() => ({ version: 1, bars: [] }));
+            point(`${root}/b.json`);
+            return done ? null : 'failed';
+        },
+    })) throw new Error('The trial did not start');
+    complaint = '';
+    Gtk.Window.list_toplevels().find((w) => w.has_css_class('workspace-trial'))._buttons[0].emit('clicked');
+    if (!complaint.includes('points elsewhere') || !new TextDecoder().decode(GLib.file_get_contents(`${root}/b.json`)[1]).includes('theirs'))
+        throw new Error(`A link that moved early was not noticed: ${complaint}`);
+    GLib.unlink(`${folder}/config.json`);
+    // A profile is all the files. What another program writes meanwhile stays, and without it the config goes.
+    for (const late of [true, false]) {
+        const said = trialApply({ oops: (m) => { complaint = m; } }, {
+            reason: 'pre-profile', what: 'the profile', apply: () => (replaceConfig(() => ({ version: 1, bars: [] })) ? null : 'failed'),
+        });
+        if (said) throw new Error(said);
+        complaint = '';
+        if (late && !patchNightLight({ enabled: true })) throw new Error('Night light was not saved');
+        Gtk.Window.list_toplevels().find((w) => w.has_css_class('workspace-trial'))._buttons[0].emit('clicked');
+        if (complaint || there('config.json') !== late) throw new Error(`Going back from a profile, ${late}: ${complaint}`);
+        GLib.unlink(`${folder}/config.json`);
+    }
 }
 
 // A theme with a color of its own puts it in the config. Going back and the next theme return the user's.

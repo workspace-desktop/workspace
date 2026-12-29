@@ -21,6 +21,12 @@ export const read = (path) => {
 export const exists = (path) => GLib.file_test(path, GLib.FileTest.EXISTS);
 export const sleep = (ms) => new Promise((resolve) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => { resolve(); return GLib.SOURCE_REMOVE; }));
 
+/** The scratch folder of runIsolated(), or null outside of it. A FIXTURE from somewhere else does not count. */
+export const fixtureFolder = () => {
+    const dir = GLib.getenv('FIXTURE') ?? '';
+    return GLib.path_get_basename(dir).startsWith('ws-ai-') && GLib.get_user_config_dir() === `${dir}/home/.config` ? dir : null;
+};
+
 /** Run `file` again with its HOME and all XDG folders in a scratch folder. Removes the folder afterwards. */
 export function runIsolated(file, { broadway = false } = {}) {
     // Broadway's socket path must be short.

@@ -34,6 +34,7 @@ import {
 } from '../../../workspace-theme/night-light.js';
 import { TILING_MODES, tilingModeFor } from '../../../workspace-search/actions.js';
 import { Lru as LruCache } from '../../dash-model.js';
+import { buildMedia, section, sectionHeading } from '../../media-core.js';
 
 export {
     TILING_MODES, tilingModeFor, LruCache,
@@ -605,16 +606,6 @@ function sliderRow(ctx, iconName) {
     row.append(icon);
     row.append(scale);
     return { row, scale, icon };
-}
-
-function sectionHeading(ctx, text) {
-    const l = new ctx.Gtk.Label({ label: text, xalign: 0 });
-    l.add_css_class('dim-label');
-    return l;
-}
-
-function section(ctx) {
-    return new ctx.Gtk.Box({ orientation: ctx.Gtk.Orientation.VERTICAL, spacing: 6, visible: false });
 }
 
 // A row in a drop-down under a pill or slider: a device, a connection, a mode.
@@ -1221,23 +1212,6 @@ function buildBrightness(ctx, life) {
     return box;
 }
 
-// --- media: MPRIS2 players (shared in ../../media-core.js) ----------------------
-import {
-    MAX_PLAYERS, ART_MAX_BYTES, ART_MAX_PIXELS, DESKTOP_INFO_CACHE_ENTRIES,
-    fmtMediaTime, artUrlScheme, artRedirect, artAddressClass, artUrlHostIsLocal,
-    cgroupIsSnap, cgroupIsFlatpak, webArtAllowed, mediaArtUrl, orderPlayers,
-    playerHasContent, extrapolatePosition, sniffImageSize, artDecodeSize,
-    watchMpris, artLoader, playerAppInfo, buildMedia,
-} from '../../media-core.js';
-
-export {
-    MAX_PLAYERS, ART_MAX_BYTES, ART_MAX_PIXELS, DESKTOP_INFO_CACHE_ENTRIES,
-    fmtMediaTime, artUrlScheme, artRedirect, artAddressClass, artUrlHostIsLocal,
-    cgroupIsSnap, cgroupIsFlatpak, webArtAllowed, mediaArtUrl, orderPlayers,
-    playerHasContent, extrapolatePosition, sniffImageSize, artDecodeSize,
-    watchMpris, artLoader, playerAppInfo, buildMedia,
-};
-
 // --- assembly -------------------------------------------------------------------
 
 
@@ -1719,7 +1693,9 @@ function buildToggleGrid(ctx, life) {
 // and publishes its state as Core1.NightLight. Pure config/status rules come from
 // workspace-theme/night-light.js.
 
-const NIGHT_DECODER = new TextDecoder();
+// The shared writer. It loads with the card, because the Node tests import this file
+// and it needs gi. Until it is there nothing is saved, and the switch goes back.
+let patchNightLight = () => false;
 
 /** The times beside the drop-down's schedule rows, and a line for what they cannot say. */
 export function nightScheduleMenu(state) {
@@ -1736,66 +1712,14 @@ export function nightScheduleMenu(state) {
     };
 }
 
-// Merge `patch` into `nightLight` of the user's config.json and write it
-// atomically. Until the user file exists it starts from the config the shell
-// runs on. Refuses on a file that does not parse, and when another writer
-// changed it between the read and the write.
-function writeNightLight(ctx, patch) {
-    const { GLib, Gio } = ctx;
-    const target = GLib.getenv('WORKSPACE_CONFIG')
-        || GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace', 'config.json']);
-    const stamp = (path) => {
-        try {
-            const info = Gio.File.new_for_path(path).query_info(
-                'unix::inode,time::modified,time::modified-usec,standard::size', Gio.FileQueryInfoFlags.NONE, null);
-            return [info.get_attribute_uint64('unix::inode'), info.get_attribute_uint64('time::modified'),
-                info.get_attribute_uint32('time::modified-usec'), info.get_size()].join(':');
-        } catch (e) {
-            return null;
-        }
-    };
-    const parse = (path) => {
-        try {
-            const [ok, bytes] = GLib.file_get_contents(path);
-            const doc = ok ? JSON.parse(NIGHT_DECODER.decode(bytes)) : null;
-            return doc && typeof doc === 'object' && !Array.isArray(doc) ? doc : null;
-        } catch (e) {
-            return null;
-        }
-    };
-    const before = stamp(target);
-    let doc;
-    if (before !== null) {
-        doc = parse(target);
-    } else {
-        const root = GLib.getenv('WORKSPACE_ROOT');
-        const seeds = [GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace', 'config.json']),
-            '/etc/xdg/workspace/config.json',
-            root ? GLib.build_filenamev([root, 'config', 'config.default.json']) : null]
-            .filter((p) => p && p !== target && GLib.file_test(p, GLib.FileTest.EXISTS));
-        doc = seeds.length ? parse(seeds[0]) : {};
-    }
-    if (!doc) {
-        log('[system-control] config.json does not parse; night light not saved');
-        return false;
-    }
-    doc.nightLight = mergeNightLight(doc.nightLight, patch);
-    if (stamp(target) !== before) return false;
-    try {
-        GLib.mkdir_with_parents(GLib.path_get_dirname(target), 0o755);
-        return GLib.file_set_contents(target, `${JSON.stringify(doc, null, 2)}\n`);
-    } catch (e) {
-        ctx.logError(e, 'qs: could not save night light');
-        return false;
-    }
-}
-
 // The pill, its subtitle and its drop-down: warmth (a live preview while it
 // moves), the schedule, and a link to Displays in Settings. The drop-down
 // widgets build lazily on first chevron expand, and the D-Bus signal watch
 // stays active only while the quick settings panel is open.
 export function buildNightLight(ctx, life, pill, place) {
     const { Gtk, Gio, GLib } = ctx;
+    void import('../../../workspace-theme/night-light-io.js').then((io) => { patchNightLight = io.patchNightLight; })
+        .catch((e) => ctx.logError(e, 'qs: night light cannot be saved'));
     const CORE = ['org.workspacedesktop.Core', '/org/workspacedesktop/Core', 'org.workspacedesktop.Core1'];
     let state = null;
     let syncing = false;
@@ -1828,7 +1752,7 @@ export function buildNightLight(ctx, life, pill, place) {
         if (pendingSaveK === null) return;
         const k = pendingSaveK;
         cancelSave();
-        writeNightLight(ctx, { temperature: k });
+        patchNightLight({ temperature: k });
     };
     const scheduleSave = (k) => {
         pendingSaveK = k;
@@ -1838,7 +1762,7 @@ export function buildNightLight(ctx, life, pill, place) {
             if (life.alive() && pendingSaveK !== null) {
                 const v = pendingSaveK;
                 pendingSaveK = null;
-                writeNightLight(ctx, { temperature: v });
+                patchNightLight({ temperature: v });
             }
             return GLib.SOURCE_REMOVE;
         });
@@ -1956,7 +1880,7 @@ export function buildNightLight(ctx, life, pill, place) {
             const row = subRow(ctx, label);
             ctx.connect(row.btn, 'clicked', () => {
                 if (!life.alive()) return;
-                writeNightLight(ctx, { schedule: value });
+                patchNightLight({ schedule: value });
             });
             detail.append(row.btn);
             scheduleRows.set(value, row);
@@ -2047,7 +1971,7 @@ export function buildNightLight(ctx, life, pill, place) {
 
     ctx.connect(b, 'toggled', () => {
         if (syncing || !state) return;
-        if (!writeNightLight(ctx, { enabled: b.get_active() })) refresh();
+        if (!patchNightLight({ enabled: b.get_active() })) refresh();
     });
 
     life.onOpen(() => {

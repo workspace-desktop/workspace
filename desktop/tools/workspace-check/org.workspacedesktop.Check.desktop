@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Hardware check
+Comment=See which parts of this computer work with Workspace
+# Exec is rewritten by the installers to the absolute run-check.sh path.
+Exec=run-check.sh
+Icon=computer
+Terminal=false
+Categories=System;
+Keywords=hardware;test;check;report;graphics;sound;workspace;
+StartupNotify=false

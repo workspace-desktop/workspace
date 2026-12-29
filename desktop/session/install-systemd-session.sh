@@ -437,6 +437,10 @@ EXEC_LINE="Exec=\"$EXEC_Q\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } 
 EXEC_M=$(printf '%s' "$PREFIX/tools/workspace-monitor/run-monitor.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
 EXEC_LINE="Exec=\"$EXEC_M\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
     "$HERE/tools/workspace-monitor/org.workspacedesktop.Monitor.desktop" > "$APPS_DIR/org.workspacedesktop.Monitor.desktop"
+# The hardware check, the same way.
+EXEC_C=$(printf '%s' "$PREFIX/tools/workspace-check/run-check.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
+EXEC_LINE="Exec=\"$EXEC_C\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
+    "$HERE/tools/workspace-check/org.workspacedesktop.Check.desktop" > "$APPS_DIR/org.workspacedesktop.Check.desktop"
 # The tour, so its windows have a name and an icon. The icon lives beside it.
 EXEC_T=$(printf '%s' "$PREFIX/workspace-tour/run-tour.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
 EXEC_LINE="Exec=\"$EXEC_T\"" ICON_LINE="Icon=$PREFIX/workspace-tour/org.workspacedesktop.Tour.svg" \

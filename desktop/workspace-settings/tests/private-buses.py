@@ -118,7 +118,8 @@ def main(argv):
             path = root / key.lower()
             path.mkdir(mode=0o700)
             env[key] = str(path)
-        for key in ("DISPLAY", "WORKSPACE_CONFIG", "GDK_BACKEND", "DBUS_SESSION_BUS_ADDRESS"):
+        for key in ("DISPLAY", "WORKSPACE_CONFIG", "WORKSPACE_THEME", "WORKSPACE_DISPLAYS", "WORKSPACE_WORKSPACES",
+                    "GDK_BACKEND", "DBUS_SESSION_BUS_ADDRESS"):
             env.pop(key, None)
         env.update(GTK_A11Y="none", WAYLAND_DISPLAY="wayland-nonexistent", GIO_USE_VFS="local",
                    GSETTINGS_BACKEND="memory", GDK_DEBUG="no-portals")

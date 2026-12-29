@@ -29,7 +29,7 @@ def select(event, ref, force=False):
         tag = f'preview-{sha}'
         version = f'preview-{date}-{sha[:10]}'
         build = True
-    elif event == 'push' and re.fullmatch(r'refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', ref):
+    elif event == 'push' and re.fullmatch(r'refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[1-9][0-9]*)?', ref):
         if subprocess.run(['git', 'merge-base', '--is-ancestor', sha, 'refs/remotes/origin/main'], check=False).returncode != 0:
             raise ValueError('Stable release tags must point to a commit on main')
         if git('rev-parse', f'{ref}^{{commit}}') != sha:
@@ -40,7 +40,7 @@ def select(event, ref, force=False):
         version = tag
         build = True
     else:
-        raise ValueError('Use develop for manual nightlies, preview pushes, or vMAJOR.MINOR.PATCH tags on main')
+        raise ValueError('Use develop for manual nightlies, preview pushes, or vMAJOR.MINOR.PATCH tags on main, maybe with -alpha.N, -beta.N or -rc.N')
     return {'sha': sha, 'channel': channel, 'tag': tag, 'version': version, 'build': str(build).lower(), 'tag_oid': tag_oid}
 
 

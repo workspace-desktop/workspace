@@ -14,7 +14,7 @@ import Gio from 'gi://Gio';
 import system from 'system';
 
 import { fileMtime } from './mtime.js';
-import { resolveConfigPath, userConfigPath } from '../workspace-theme/config-path.js';
+import { resolveConfigPath, userConfigPath, writeSettings } from '../workspace-theme/config-path.js';
 
 // [display label, config value] pairs.
 const THEMES = [['Automatic', 'auto'], ['Dark', 'dark'], ['Light', 'light']];
@@ -30,14 +30,14 @@ function ensureUserConfig() {
     const target = userConfigPath();
     if (GLib.file_test(target, GLib.FileTest.EXISTS)) return target;
     try {
-        GLib.mkdir_with_parents(GLib.path_get_dirname(target), 0o755);
         const src = resolveConfigPath();
         let json = '{\n  "version": 1\n}\n';
         if (src && src !== target) {
             const [ok, bytes] = GLib.file_get_contents(src);
             if (ok) json = new TextDecoder().decode(bytes);
         }
-        return GLib.file_set_contents(target, json) ? target : null;
+        writeSettings(target, json);
+        return target;
     } catch (e) {
         logError(e, 'wallpaper-settings: could not seed the user config');
         return null;
@@ -92,12 +92,7 @@ function update(mutator) {
             _status?.set_label('Could not save. Another program changed the config file. Try again.');
             return false;
         }
-        // file_set_contents reports a refused write as false, not as a throw.
-        if (!GLib.file_set_contents(target, `${JSON.stringify(raw, null, 2)}\n`)) {
-            log(`wallpaper-settings: could not write ${target}`);
-            _status?.set_label('Could not save. Could not write the config file.');
-            return false;
-        }
+        writeSettings(target, `${JSON.stringify(raw, null, 2)}\n`);
         _status?.set_label(STATUS_OK);
         return true;
     } catch (e) {

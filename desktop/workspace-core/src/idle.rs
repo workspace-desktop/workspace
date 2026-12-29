@@ -150,6 +150,8 @@ pub(crate) struct Idle {
     owner: Option<WlSurface>,
     portal: u64,
     holds: PortalHolds,
+    /// An AI workspace works while the screens are dark.
+    agents: bool,
     power: crate::login::Power,
     retry_on_input: bool,
     sleep_refused: bool,
@@ -181,6 +183,7 @@ impl Idle {
             owner: None,
             portal: 0,
             holds: PortalHolds::default(),
+            agents: false,
             power: Default::default(),
             retry_on_input: false,
             sleep_refused: false,
@@ -221,6 +224,7 @@ impl Idle {
     fn sleep_deadline(&self) -> Option<Instant> {
         if self.pending_sleep.is_some()
             || self.holds.sleep
+            || self.agents
             || self.paused
             || self.power.failed
             || !self.power.can_suspend
@@ -385,6 +389,23 @@ impl WorkspaceCore {
         }
     }
 
+    /// An AI workspace that works while the screens are dark holds automatic
+    /// sleep off, like an app's sleep inhibitor. Suspending by hand still works.
+    /// After the last one the time until sleep starts again: its agent still
+    /// has to save what it did, or opens the next one.
+    pub(crate) fn idle_agents(&mut self, working: bool) {
+        if self.idle.agents == working {
+            return;
+        }
+        self.idle.agents = working;
+        if self.idle.inactive.is_some() {
+            self.idle.inactive = Some(Instant::now());
+        }
+        self.idle.cancel_sleep();
+        self.publish_idle();
+        self.arm_idle();
+    }
+
     pub(crate) fn idle_portal(&mut self, portal: u64) {
         self.idle.portal = portal;
         self.idle_owners(portal, PortalHolds::default());
@@ -454,6 +475,8 @@ impl WorkspaceCore {
             &self.idle.power.blocker
         } else if self.idle.holds.sleep {
             "An app is keeping the computer awake."
+        } else if self.idle.agents {
+            "An AI workspace is working."
         } else if self.idle.sleep_refused {
             "The system refused to sleep."
         } else {
@@ -955,6 +978,20 @@ mod tests {
         state.idle.power.requests = Some(tx);
         let start = state.idle.inactive.unwrap();
         assert_eq!(state.sleep_deadline(), Some(start + D::from_secs(120)));
+        // An AI workspace that works in the dark holds automatic sleep off.
+        state.idle_agents(true);
+        assert!(state.sleep_deadline().is_none());
+        assert_eq!(
+            state.shared.idle_status.lock().unwrap().2,
+            "An AI workspace is working."
+        );
+        // Its agent gets the whole time again, also after a long night.
+        state.idle.inactive = Some(start - D::from_secs(9000));
+        state.idle_agents(false);
+        assert!(state.sleep_deadline().unwrap() >= start + D::from_secs(120));
+        state.evaluate_idle();
+        assert!(rx.is_empty() && !state.locked());
+        assert!(state.shared.idle_status.lock().unwrap().2.is_empty());
         state.idle.power.blocker = "Agent working".into();
         state.idle.inactive = Some(start - D::from_secs(121));
         state.evaluate_idle();

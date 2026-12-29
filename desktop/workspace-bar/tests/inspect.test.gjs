@@ -99,8 +99,9 @@ const hostExts = collectHostExtensionInspect({
         ['tray@workspace', 'Tray'],
     ]),
     optIn: new Set(['media@workspace']),
-    loading: new Set(),
     autoMount: true,
+}, {
+    loading: new Set(),
     ledger: null,
     roots,
 });

@@ -7,6 +7,8 @@ set -euo pipefail
 umask 022
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 VERSION="${1:?version}"; OUT="$(mkdir -p "${2:?output folder}" && cd "$2" && pwd)"; shift 2
+# dpkg sorts 0.1.0~alpha.1 before 0.1.0, and would take what follows a hyphen for a revision.
+VERSION="$(printf '%s' "$VERSION" | sed -E 's/-(alpha|beta|rc)/~\1/')"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 PKG="$WORK/pkg"; ARCH="$(dpkg --print-architecture)"
 
@@ -34,7 +36,7 @@ Priority: optional
 Homepage: https://github.com/workspace-desktop/workspace
 Installed-Size: $(du -ks "$PKG" | cut -f1)
 Depends: $LIBS, curl, dbus-user-session, gir1.2-gtk-4.0, gir1.2-gtk4layershell-1.0, gir1.2-polkit-1.0, gir1.2-rsvg-2.0, gir1.2-secret-1, gir1.2-soup-3.0, gjs, libegl1, libgles2, libgtk4-layer-shell0, libpam-systemd, librsvg2-common, procps, systemd, xdg-desktop-portal, xdg-desktop-portal-gtk, xdg-utils, xkb-data
-Recommends: adwaita-icon-theme, bluez, bubblewrap, fonts-inter, gir1.2-gstreamer-1.0, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-pulseaudio, gstreamer1.0-tools, libarchive-tools | unzip, network-manager, openssl, pipewire, pipewire-bin, pipewire-pulse, pkexec, pulseaudio-utils, python3, wireplumber, xdg-desktop-portal-wlr, xwayland
+Recommends: adwaita-icon-theme, bluez, bubblewrap, fonts-inter, gir1.2-gstreamer-1.0, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-pulseaudio, gstreamer1.0-tools, libarchive-tools | unzip, mesa-utils, network-manager, openssl, pipewire, pipewire-bin, pipewire-pulse, pkexec, pulseaudio-utils, python3, wireplumber, xdg-desktop-portal-wlr, xwayland
 Suggests: ddcutil, xwayland-satellite
 Description: Wayland desktop with a Rust compositor and a GTK shell
  Workspace manages windows, workspaces, screens and input in a compositor built on

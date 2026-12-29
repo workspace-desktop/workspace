@@ -8,12 +8,13 @@ is the default branch and contains work accepted for integration.
 | --- | --- | --- |
 | `develop` | Integrate reviewed changes | Nightly at 03:30 UTC when the source commit has changed |
 | `preview` | Test a selected release candidate | A separate prerelease for each passing preview push |
-| `main` | Record accepted releases | A versioned release when a maintainer pushes `vMAJOR.MINOR.PATCH` |
+| `main` | Record accepted releases | A versioned release when a maintainer pushes `vMAJOR.MINOR.PATCH`, or a prerelease for `v0.1.0-alpha.1`, `-beta.1` and `-rc.1` |
 
 Nightly is a build channel, not a branch. Its rolling `nightly` tag is replaced
 on each successful publication. Preview tags include the full source commit and
 remain available for testers to identify their build. Stable tags use versions
-such as `v0.1.0`. The workflow rejects stable tags whose commits are not on `main`.
+such as `v0.1.0`, or `v0.1.0-alpha.1` before that. The workflow rejects both kinds when
+the commit is not on `main`.
 
 All three branches run CI on pushes. Pull requests run CI against their proposed
 merge commit. Release builds run the same CI workflow against the exact source
@@ -63,6 +64,8 @@ The workflow does not build packages yet. For a versioned release, a maintainer 
 them with the [recipes](../packaging/README.md), each on its own system, and tries each
 one in a virtual machine. Then they attach the files to the release, together with a
 `SHA256SUMS` that lists all of them. The [install page](../INSTALL.md) uses these names.
+GitHub writes a dot for the `~` in `0.1.0~alpha.1`, so rename the files that way before
+you make `SHA256SUMS`.
 
 A failed test or build prevents publication. A failed run can be rerun from
 Actions. The rolling nightly uses separate delete and create operations. If publication

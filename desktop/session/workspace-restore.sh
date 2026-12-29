@@ -22,6 +22,18 @@ if ! command -v snapshot_latest >/dev/null 2>&1; then
     exit 1
 fi
 
+put_back() {
+    local rc=0
+    snapshot_restore "$1" || rc=$?
+    case "$rc" in
+        0) echo "restored $(basename "$1")" ;;
+        2) echo "restored only some of the files of $(basename "$1")" >&2 ;;
+        *) echo "restore failed" >&2; exit 1 ;;
+    esac
+    echo "Log out and back in for it to take effect."
+    exit "$rc"
+}
+
 case "${1:-list}" in
     --snapshot|-s)
         d="$(snapshot_take manual)" || { echo "nothing to snapshot" >&2; exit 1; }
@@ -49,15 +61,11 @@ EOF
         [ "$want" = latest ] && want=""
         target="$(snapshot_latest "$want")"
         [ -n "$target" ] || { echo "no snapshot matching '${1}'" >&2; exit 1; }
-        snapshot_restore "$target" || { echo "restore failed" >&2; exit 1; }
-        echo "restored $(basename "$target")"
-        echo "Log out and back in for it to take effect."
+        put_back "$target"
         ;;
     *)
         target="$SNAP_ROOT/$1"
         [ -d "$target" ] || { echo "no such snapshot: $1" >&2; exit 1; }
-        snapshot_restore "$target" || { echo "restore failed" >&2; exit 1; }
-        echo "restored $1"
-        echo "Log out and back in for it to take effect."
+        put_back "$target"
         ;;
 esac
