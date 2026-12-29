@@ -11,9 +11,9 @@
 //! and slides out again on the way back. A workspace switch brings them in as the
 //! fullscreen workspace moves off screen. A surface anchored to no single edge fades
 //! instead. Hidden bars take no pointer input; nothing reveals them at the screen
-//! edge.
+//! edge. They get no frame callbacks either, and their commits start no frame.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use smithay::desktop::{layer_map_for_output, LayerSurface, Window, WindowSurfaceType};
 use smithay::output::Output;
@@ -104,6 +104,33 @@ pub fn hidden(state: &WorkspaceCore, output: &Output) -> f64 {
         0.0
     };
     (cover * (1.0 - shown.clamp(0.0, 1.0))).clamp(0.0, 1.0)
+}
+
+/// Does nothing of `layer` show, so that a frame for it would be work for nothing?
+/// `hidden` is [`hidden`] for its screen, taken before its layer map was locked.
+/// The system modal is drawn above everything, whatever its layer.
+pub fn out_of_sight(state: &WorkspaceCore, layer: &LayerSurface, hidden: f64) -> bool {
+    state.reveal.suppress_frame(layer)
+        || (hidden >= 1.0
+            && layer.layer() == WlrLayer::Top
+            && !crate::overview::is_live_modal(state, layer.wl_surface()))
+}
+
+/// Tell the layer surfaces on `output` to draw their next frame. One that is out
+/// of sight keeps its callback until it shows again: [`note_change`] and a reveal
+/// both queue the frame that answers it.
+pub fn send_frames(
+    state: &WorkspaceCore,
+    output: &Output,
+    now: Duration,
+    throttle: Option<Duration>,
+) {
+    let hidden = hidden(state, output);
+    for layer in layer_map_for_output(output).layers() {
+        if !out_of_sight(state, layer, hidden) {
+            layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
+        }
+    }
 }
 
 /// How much of `output` a fullscreen window fills, overview aside: 1 when its

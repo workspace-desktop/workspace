@@ -575,11 +575,13 @@ impl WorkspaceCore {
         }
 
         // Layer surface (bar, wallpaper, toast): redraw only its own output.
-        // Skip hidden reveal bars that are not drawn in the scene.
+        // Skip bars that are out of sight and not drawn in the scene. A commit
+        // that moves the work area has queued its own redraw by now.
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
+            let bars_hidden = crate::barhide::hidden(self, &output);
             let suppressed = layer_map_for_output(&output)
                 .layer_for_surface(&root, WindowSurfaceType::ALL)
-                .map(|l| self.reveal.suppress_frame(l));
+                .map(|l| crate::barhide::out_of_sight(self, l, bars_hidden));
             if let Some(skip) = suppressed {
                 if !skip {
                     self.queue_redraw_output(&output);
