@@ -575,11 +575,13 @@ impl WorkspaceCore {
         }
 
         // Layer surface (bar, wallpaper, toast): redraw only its own output.
-        // Skip hidden reveal bars that are not drawn in the scene.
+        // Skip bars that are out of sight and not drawn in the scene. A commit
+        // that moves a layer or the work area has queued its own redraw by now.
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
+            let bars_hidden = crate::barhide::hidden(self, &output);
             let suppressed = layer_map_for_output(&output)
                 .layer_for_surface(&root, WindowSurfaceType::ALL)
-                .map(|l| self.reveal.suppress_frame(l));
+                .map(|l| crate::barhide::out_of_sight(self, l, bars_hidden));
             if let Some(skip) = suppressed {
                 if !skip {
                     self.queue_redraw_output(&output);
@@ -2618,6 +2620,7 @@ impl WorkspaceCore {
         };
 
         let mut map = layer_map_for_output(&output);
+        let free = map.non_exclusive_zone();
         // Re-establish the canonical arrange order when it drifted (a surface mapped,
         // or an edge/exclusivity edit changed its rank). Stable within a rank, so
         // same-rank surfaces keep their mapping order. unmap/map each re-arrange
@@ -2628,7 +2631,8 @@ impl WorkspaceCore {
         // only configures surfaces whose size actually changed.
         let layers: Vec<LayerSurface> = map.layers().cloned().collect();
         let ranks: Vec<u8> = layers.iter().map(layer_arrange_rank).collect();
-        if ranks.windows(2).any(|w| w[0] > w[1]) {
+        let reordered = ranks.windows(2).any(|w| w[0] > w[1]);
+        if reordered {
             let mut order: Vec<(u8, LayerSurface)> = ranks.into_iter().zip(layers).collect();
             order.sort_by_key(|(rank, _)| *rank); // sort_by_key is stable
             let keep = map
@@ -2648,10 +2652,15 @@ impl WorkspaceCore {
         // Arrange before the initial configure so the client's requested size is
         // respected and the exclusive zone is accounted for. `arrange()` returns true
         // when the layer layout (and thus the exclusive/non-exclusive zones) actually
-        // changed — e.g. a bar mapped, resized, or moved to another edge.
-        let free = map.non_exclusive_zone();
-        let zones_changed = map.arrange();
+        // changed — e.g. a bar mapped, resized, or moved to another edge. A reorder
+        // has arranged the map already, so `arrange()` cannot tell what that moved.
+        let zones_changed = map.arrange() || reordered;
         let free_changed = map.non_exclusive_zone() != free;
+        // A bar that goes behind a fullscreen window is out of sight from now on,
+        // but what it drew in front still has to go.
+        let layer_changed = map
+            .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+            .is_some_and(crate::barhide::layer_changed);
         self.reveal.layers_changed |= zones_changed
             || map
                 .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
@@ -2689,10 +2698,13 @@ impl WorkspaceCore {
         // non-exclusive zone the tiling layout uses). Smithay's `arrange()` repositions
         // the LAYER surfaces but does NOT reflow app windows, so re-run the layout here —
         // otherwise already-tiled windows keep their old geometry and overlap or leave a
-        // gap under the bar until the next unrelated window event.
-        if zones_changed {
+        // gap under the bar until the next unrelated window event. A bar that only
+        // reserves more or less space changes no layer, but does change the area.
+        if zones_changed || free_changed {
             self.arrange_all();
             self.queue_redraw();
+        } else if layer_changed {
+            self.queue_redraw_output(&output);
         }
         if free_changed {
             self.publish_free_areas();

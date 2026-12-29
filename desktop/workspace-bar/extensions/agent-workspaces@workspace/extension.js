@@ -134,8 +134,18 @@ export function enable(ctx) {
     info.append(details);
     row.append(info);
     row.append(stop);
+    // The user's choice for this run while the screen is dark or locked.
+    const darkRow = new Gtk.Box({ spacing: 10 });
+    const darkLabel = new Gtk.Label({ label: 'Keep working while the screen is off',
+        xalign: 0, hexpand: true, wrap: true, max_width_chars: 30 });
+    const darkSwitch = new Gtk.Switch({ valign: Gtk.Align.CENTER });
+    darkSwitch.update_property([Gtk.AccessibleProperty.LABEL], ['Keep working while the screen is off']);
+    darkRow.append(darkLabel);
+    darkRow.append(darkSwitch);
+    let showingDark = false;
     panel.append(large.box);
     panel.append(row);
+    panel.append(darkRow);
     pop.set_child(panel);
 
     function clearTimers() {
@@ -162,6 +172,11 @@ export function enable(ctx) {
         const state = lockState?.locked && active.state !== 'finished' ? 'frozen' : active.state;
         details.set_label([active.app, state, age].filter(Boolean).join(' · '));
         large.image.set_paintable(active.image.get_paintable());
+        showingDark = true;
+        darkSwitch.set_active(active.dark !== false);
+        showingDark = false;
+        darkRow.set_visible(typeof active.dark === 'boolean');
+        darkRow.set_sensitive(!['finished', 'failed'].includes(active.state));
     }
     function show(run) {
         clearTimers();
@@ -201,6 +216,16 @@ export function enable(ctx) {
         const id = active.id;
         close();
         request('stop', id, '');
+    });
+    ctx.connect(darkSwitch, 'notify::active', () => {
+        if (showingDark || !active) return;
+        const run = active;
+        const on = darkSwitch.get_active();
+        run.dark = on;
+        request(on ? 'work-dark' : 'pause-dark', run.id, '', null, (e) => {
+            ctx.logError(e, 'Keep working while the screen is off');
+            refresh();
+        });
     });
 
     function showDot(run) {
@@ -356,7 +381,11 @@ export function enable(ctx) {
 
     function apply(rows) {
         for (const [id, run] of runs) {
-            if (rows.some(row => row.id === id && row.state === run.phase && row.epoch === run.epoch)) continue;
+            const row = rows.find(r => r.id === id && r.state === run.phase && r.epoch === run.epoch);
+            if (row) {
+                run.dark = row.dark;
+                continue;
+            }
             disconnect(run);
             root.remove(run.button);
             runs.delete(id);
@@ -371,6 +400,8 @@ export function enable(ctx) {
         root.reorder_child_after(lockButton, previous);
         layout();
         root.set_visible(runs.size > 0);
+        if (active && runs.get(active.id) !== active) close();
+        else describe();
     }
     function refresh() {
         const version = ++generation;

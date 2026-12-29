@@ -42,14 +42,6 @@ function fmtSize(bytes) {
     return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
 
-/**
- * Format a JSON string cleanly while returning validation status.
- */
-export function formatJsonText(raw) {
-    const doc = prepareConfigDocument(raw, 'json');
-    return { ok: doc.ok, text: doc.displayText, error: doc.error };
-}
-
 export const ConfigView = GObject.registerClass(
     class ConfigView extends Gtk.Box {
         _init() {

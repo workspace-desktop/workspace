@@ -12,7 +12,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import { barTranslucency } from '../workspace-theme/translucency.js';
-import { resolveConfigPath as resolveShared, userConfigPath } from '../workspace-theme/config-path.js';
+import { resolveConfigPath as resolveShared, userConfigPath, writeSettings } from '../workspace-theme/config-path.js';
 
 const CONFIG_VERSION = 1;
 
@@ -222,7 +222,6 @@ export function ensureUserConfig(selfDir) {
     const target = userConfigPath();
     if (GLib.file_test(target, GLib.FileTest.EXISTS)) return target;
     try {
-        GLib.mkdir_with_parents(GLib.path_get_dirname(target), 0o755);
         // Seed from the config the bar is actually using (the resolved path: system or
         // in-tree default), NOT a hardcoded file — so the seeded copy contains the same
         // bars the user sees, and an edit targets a bar that exists in it.
@@ -233,7 +232,8 @@ export function ensureUserConfig(selfDir) {
             if (ok) json = new TextDecoder().decode(bytes);
         }
         if (json === null) json = `${JSON.stringify(builtinFallback(), null, 2)}\n`;
-        return GLib.file_set_contents(target, json) ? target : null;
+        writeSettings(target, json);
+        return target;
     } catch (e) {
         logError(e, '[config] could not seed the user config for editing');
         return null;
@@ -270,7 +270,7 @@ function mutateBars(path, label, mutate) {
             log(`[config] ${label}: ${path} changed under us; not overwriting`);
             return false;
         }
-        return GLib.file_set_contents(path, `${JSON.stringify(raw, null, 2)}\n`);
+        return writeSettings(path, `${JSON.stringify(raw, null, 2)}\n`);
     } catch (e) {
         logError(e, `[config] ${label} failed`);
         return false;

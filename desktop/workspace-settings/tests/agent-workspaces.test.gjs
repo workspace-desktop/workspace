@@ -135,7 +135,10 @@ async function runChild() {
     check('missing config uses defaults',
         def.enabled === false && def.count === 2 && def.width === 1920
         && def.height === 1080 && def.unwatchedFps === 'full'
-        && def.gpu.join() === '1' && def.lockForGames === true);
+        && def.gpu.join() === '1' && def.lockForGames === true && def.workWhileScreenOff === true);
+    check('working while the screen is off is read as a boolean',
+        agentWorkspacesConfig({ agentWorkspaces: { workWhileScreenOff: false } }).workWhileScreenOff === false
+        && agentWorkspacesConfig({ agentWorkspaces: { workWhileScreenOff: 0 } }).workWhileScreenOff === true);
     check('graphics card and game lock are validated', (() => {
         const read = (gpu, lockForGames) => agentWorkspacesConfig({ agentWorkspaces: { gpu, lockForGames } });
         return read([3, 1, 3], false).gpu.join() === '1,3' && read([3], false).lockForGames === false
@@ -301,6 +304,7 @@ async function runChild() {
     // --- 3. Graphics card, game lock and the lock without a Core ---
     const gpuRow = (n) => rowByTitle(pageWidget, `AI workspace ${n}`);
     const gamesSw = rowByTitle(pageWidget, 'Lock while a game is open')._switch;
+    const darkSw = rowByTitle(pageWidget, 'Keep working while the screen is off')._switch;
     const lockRow = rowByTitle(pageWidget, 'Lock AI workspaces');
     check('one graphics card switch for each hidden screen, only the first on',
         [1, 2, 3, 4, 5, 6, 7, 8].every((n) => gpuRow(n).get_visible() === (n <= 5)
@@ -309,10 +313,11 @@ async function runChild() {
     gpuRow(1)._switch.set_active(false);
     gpuRow(2)._switch.set_active(true);
     gamesSw.set_active(false);
+    darkSw.set_active(false);
     drain();
     check('graphics card and game lock are saved', (() => {
         const c = readCfg().agentWorkspaces;
-        return JSON.stringify(c.gpu) === '[2,3]' && c.lockForGames === false;
+        return JSON.stringify(c.gpu) === '[2,3]' && c.lockForGames === false && c.workWhileScreenOff === false;
     })(), readCfgText());
     check('the lock waits for the Core', lockRow.get_sensitive() === false);
 

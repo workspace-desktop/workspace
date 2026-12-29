@@ -67,6 +67,18 @@ class ReleaseSourceTests(unittest.TestCase):
         self.assertEqual(result['version'], 'v1.2.3')
         self.assertEqual(result['channel'], 'stable')
 
+    def test_versions_before_a_release_follow_the_same_rules(self):
+        for tag in ('v1.2.3-alpha.1', 'v1.2.3-beta.2', 'v1.2.3-rc.10'):
+            with self.subTest(tag=tag):
+                self.git('tag', tag, self.main)
+                result = release_source.select('push', f'refs/tags/{tag}')
+                self.assertEqual((result['tag'], result['version'], result['channel']), (tag, tag, 'stable'))
+        self.git('checkout', '-qb', 'feature/test')
+        self.git('commit', '-qm', 'unreviewed', '--allow-empty')
+        self.git('tag', 'v1.2.4-alpha.1')
+        with self.assertRaisesRegex(ValueError, 'commit on main'):
+            release_source.select('push', 'refs/tags/v1.2.4-alpha.1')
+
     def test_stable_accepts_older_main_commit(self):
         self.git('tag', 'v1.2.3')
         self.git('commit', '-qm', 'next', '--allow-empty')
@@ -90,6 +102,8 @@ class ReleaseSourceTests(unittest.TestCase):
     def test_rejects_other_events_and_malformed_versions(self):
         for event, ref in [('pull_request', 'refs/heads/develop'), ('push', 'refs/heads/develop'),
                            ('push', 'refs/tags/v1.2.3-rc1'), ('push', 'refs/tags/v1.2'),
+                           ('push', 'refs/tags/v1.2.3-alpha'), ('push', 'refs/tags/v1.2.3-alpha.0'),
+                           ('push', 'refs/tags/v1.2.3-gamma.1'), ('push', 'refs/tags/v1.2.3-alpha.1\n'),
                            ('push', 'refs/tags/v01.2.3'), ('push', 'refs/tags/v1.2.3\n')]:
             with self.subTest(event=event, ref=ref), self.assertRaises(ValueError):
                 release_source.select(event, ref)
@@ -153,13 +167,14 @@ class WorkflowCommandTests(unittest.TestCase):
                           "if sys.argv[1:3] == ['release', 'create'] and os.environ.get('EXISTING_RELEASE'):\n"
                           "    sys.exit(1)\n")
             gh.chmod(0o755)
-            for channel in ['nightly', 'preview', 'stable']:
-                with self.subTest(channel=channel):
+            for channel, tag in [('nightly', 'nightly'), ('preview', 'preview'),
+                                 ('stable', 'v1.2.3'), ('stable', 'v1.2.3-alpha.1')]:
+                with self.subTest(channel=channel, tag=tag):
                     calls = root / 'calls'
                     calls.write_text('')
                     env = {'PATH': f'{root}/bin:{os.defpath}', 'CALLS': str(calls),
                            'GH_REPO': 'example/repo', 'CHANNEL': channel,
-                           'TAG': 'v1.2.3' if channel == 'stable' else channel,
+                           'TAG': tag,
                            'VERSION': 'test', 'SHA': 'a' * 40,
                            'TAG_OID': 'b' * 40, 'REMOTE_TAG': 'b' * 40, 'MAIN_STATUS': 'identical'}
                     result = subprocess.run(['bash', '-c', self.publish_script], cwd=root,
@@ -168,7 +183,8 @@ class WorkflowCommandTests(unittest.TestCase):
                     commands = [json.loads(line) for line in calls.read_text().splitlines()]
                     create = next(command for command in commands if command[:2] == ['release', 'create'])
                     self.assertEqual('--verify-tag' in create, channel == 'stable')
-                    self.assertEqual('--prerelease' in create, channel != 'stable')
+                    self.assertEqual('--prerelease' in create, tag != 'v1.2.3')
+                    self.assertEqual('--latest=false' in create, tag != 'v1.2.3')
                     self.assertEqual(create[-2:], ['dist/archive.tar.zst', 'dist/archive.tar.zst.sha256'])
                     if channel == 'stable':
                         calls.write_text('')

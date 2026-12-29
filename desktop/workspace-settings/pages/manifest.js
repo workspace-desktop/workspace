@@ -1640,6 +1640,16 @@ export const PAGE_META = [
         ]
       },
       {
+        "title": "Keep working while the screen is off",
+        "keywords": [
+          "sleep",
+          "blank",
+          "lock screen",
+          "pause",
+          "overnight"
+        ]
+      },
+      {
         "title": "Graphics card",
         "keywords": [
           "gpu",
@@ -2426,6 +2436,15 @@ export const PAGE_META = [
         "keywords": [
           "storage",
           "space"
+        ]
+      },
+      {
+        "title": "Hardware check",
+        "keywords": [
+          "test",
+          "report",
+          "compatibility",
+          "problem"
         ]
       }
     ]

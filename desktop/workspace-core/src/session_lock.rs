@@ -1109,25 +1109,29 @@ mod tests {
     }
 
     #[test]
-    fn agent_runs_stay_suspended_until_the_vt_is_active_and_the_session_is_unlocked() {
+    fn agent_runs_go_on_behind_the_lock_but_not_on_another_vt() {
         use crate::agent::Suspension;
 
         let mut world = World::new();
         let state = &mut world.1.state;
         let agents = state.shared.agents.clone();
-        assert_eq!(agents.check_list(), Ok(()));
+        // Agents ask for the list, the bar for what it may show of the runs.
+        let list = || agents.check_list();
+        let shown = || agents.check_shown();
+        assert_eq!((list(), shown()), (Ok(()), Ok(())));
 
         state.cover_session();
-        assert_eq!(agents.check_list(), Err("Suspended"));
+        assert_eq!((list(), shown()), (Ok(()), Err("Suspended")));
         agents.suspend(Suspension::VT, true);
+        assert_eq!((list(), shown()), (Err("Suspended"), Err("Suspended")));
         agents.suspend(Suspension::VT, false);
-        assert_eq!(agents.check_list(), Err("Suspended"));
+        assert_eq!((list(), shown()), (Ok(()), Err("Suspended")));
 
         agents.suspend(Suspension::VT, true);
         state.logind_unlock();
-        assert_eq!(agents.check_list(), Err("Suspended"));
+        assert_eq!((list(), shown()), (Err("Suspended"), Err("Suspended")));
         agents.suspend(Suspension::VT, false);
-        assert_eq!(agents.check_list(), Ok(()));
+        assert_eq!((list(), shown()), (Ok(()), Ok(())));
     }
 
     #[test]

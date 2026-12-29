@@ -81,50 +81,64 @@ export function classifyExtensionSource(dir, { builtinDir = '', systemDirs = [],
 }
 
 /**
- * Collect read-only extension inspection records from an ExtensionHost without
- * inventing default placements for unmounted extensions that omit overrides.
+ * Every extension a bar knows: mounted, on disk but hidden, or only placed in the
+ * config. `slot` and `order` say where it is, else where the config or its manifest
+ * wants it, else null. The bar's editor (listExtensions) and Bar1.Inspect both use this.
  */
-export function collectHostExtensionInspect({
-    exts,
-    knownDirs,
-    placement,
-    names,
-    optIn,
-    loading,
-    autoMount,
-    ledger,
-    roots,
-}) {
-    const uuids = new Set([...exts.keys(), ...knownDirs.keys(), ...placement.keys()]);
-    const out = [];
-    for (const uuid of uuids) {
+export function hostExtensions({ exts, knownDirs, placement, names, optIn, autoMount }) {
+    return [...new Set([...exts.keys(), ...knownDirs.keys(), ...placement.keys()])].map((uuid) => {
         const e = exts.get(uuid);
         const p = placement.get(uuid);
-        const dir = e?.dir ?? knownDirs.get(uuid) ?? '';
-        const st = ledger ? ledger.strikes(uuid) : { hard: 0, soft: 0, quarantined: false, reason: '' };
-        const mounted = exts.has(uuid);
-        const enabled = p ? p.enabled : (autoMount && !optIn.has(uuid)) || mounted;
-        const rawSlot = (e && e.mountedSlot) || (p && p.slot) || (e && e.manifest?.position) || null;
-        const slot = typeof rawSlot === 'string' && VALID_SLOTS.has(rawSlot) ? rawSlot : null;
-        const order = (e && Number.isFinite(e.widget?._barOrder) ? e.widget._barOrder : null)
-            ?? (p && Number.isFinite(p.order) ? p.order : null)
-            ?? (e && Number.isFinite(e.manifest?.order) ? e.manifest.order : null);
-        out.push({
+        return {
             uuid,
-            name: (e && e.manifest?.name) || names.get(uuid) || uuid,
-            slot,
-            order,
-            mounted,
-            enabled,
+            name: e?.manifest.name || names.get(uuid) || uuid,
+            mounted: !!e,
+            // An unlisted extension that doesn't auto-mount here (opt-in bar, or
+            // opt-in manifest) reads as NOT on the bar, so the "+ Add extension"
+            // palette offers it.
+            enabled: p ? p.enabled : (autoMount && !optIn.has(uuid)) || !!e,
+            slot: e?.mountedSlot || p?.slot || e?.manifest.position || null,
+            order: e?.widget._barOrder ?? p?.order ?? e?.manifest.order ?? null,
+        };
+    });
+}
+
+/**
+ * Read-only records for Bar1.Inspect. An extension without a place keeps null
+ * there instead of a made-up default.
+ */
+export function collectHostExtensionInspect(host, { loading, ledger, roots }) {
+    return hostExtensions(host).map((ext) => {
+        const { uuid } = ext;
+        const st = ledger ? ledger.strikes(uuid) : { hard: 0, soft: 0, quarantined: false, reason: '' };
+        return {
+            ...ext,
             loading: loading.has(uuid),
-            source: classifyExtensionSource(dir, roots),
+            source: classifyExtensionSource(host.exts.get(uuid)?.dir ?? host.knownDirs.get(uuid) ?? '', roots),
             quarantined: st.quarantined,
             quarantineCode: st.quarantined ? classifyQuarantineCode(st.reason) : '',
             hardStrikes: st.hard,
             softStrikes: st.soft,
-        });
-    }
-    return out;
+        };
+    });
+}
+
+/** One live bar for buildBarInspection. */
+export function inspectBar({ key, cfg, home, win, host }) {
+    return {
+        key,
+        id: cfg.id,
+        connector: home.connector,
+        orphanOf: home.orphanOf,
+        edge: cfg.edge,
+        mode: cfg.mode,
+        length: cfg.length,
+        reveal: cfg.reveal,
+        size: Number.isFinite(cfg.size) ? cfg.size : 0,
+        margin: cfg.margin,
+        visible: win.get_visible(),
+        ...host.inspectState(),
+    };
 }
 
 /**

@@ -37,11 +37,14 @@ export function clampText(s, max) {
     return s.slice(0, end);
 }
 
-// The body without `<...>` tags, at most `max` code units. A linear scan in
-// place of a regex: `/<[^>]*>/g` over a body full of `<` with no `>` rescans to
-// the end from every `<`, which is quadratic in the body length. A `<` with no
-// closing `>` after it is kept as text, which is what the old regex did. The
-// input is cut to MAX_BODY_WORK first, so the work per call is bounded too.
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'" };
+
+// The body without `<...>` tags and with its entities as characters, at most
+// `max` code units. A linear scan for the tags in place of a regex:
+// `/<[^>]*>/g` over a body full of `<` with no `>` rescans to the end from every
+// `<`, which is quadratic in the body length. A `<` with no closing `>` after it
+// is kept as text, which is what the old regex did. The input is cut to
+// MAX_BODY_WORK first, so the work per call is bounded too.
 // When that cut happened, an unclosed `<` is most likely a tag the cut went
 // through, so the text from it on is dropped instead of shown as markup.
 export function stripTags(body, max = MAX_BODY) {
@@ -61,6 +64,7 @@ export function stripTags(body, max = MAX_BODY) {
         }
         i = gt + 1;
     }
+    out = out.replace(/&(amp|lt|gt|quot|apos|#39);/g, (_, name) => ENTITIES[name]);
     return clampText(out, max);
 }
 

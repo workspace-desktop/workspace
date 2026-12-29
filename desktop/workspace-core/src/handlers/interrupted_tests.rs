@@ -25,8 +25,13 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Duration;
 use wayland_client::protocol::{
-    wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry, wl_shm,
-    wl_shm_pool::WlShmPool, wl_surface::WlSurface,
+    wl_buffer::WlBuffer,
+    wl_callback::{self, WlCallback},
+    wl_compositor::WlCompositor,
+    wl_region::WlRegion,
+    wl_registry, wl_shm,
+    wl_shm_pool::WlShmPool,
+    wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 
@@ -38,6 +43,7 @@ use crate::state::{ClientState, WorkspaceCore};
 use crate::workspace::WorkspacePolicy;
 
 mod active;
+mod bars;
 mod belongs;
 mod dialogs;
 mod group;
@@ -62,6 +68,8 @@ struct App {
     late: Option<Vec<u32>>,
     /// Where in its window the last menu was put.
     menu: Option<Rectangle<i32, Logical>>,
+    /// How many frame callbacks came back.
+    frames: usize,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
@@ -153,6 +161,21 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for App {
     ) {
         if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
             layer.ack_configure(serial);
+        }
+    }
+}
+
+impl Dispatch<WlCallback, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            app.frames += 1;
         }
     }
 }

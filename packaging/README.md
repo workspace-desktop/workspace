@@ -17,7 +17,7 @@ All recipes call `stage.sh`, which puts the same files in the same places:
 | `/usr/lib/workspace` | programs and shell code |
 | `/usr/lib/systemd/user` | the session's units |
 | `/usr/bin/workspace-session` | started by the login screen |
-| `/usr/share/applications` | Settings, Workspace Monitor and the tour |
+| `/usr/share/applications` | Settings, Workspace Monitor, the hardware check and the tour |
 | `/usr/share/wayland-sessions/workspace.desktop` | the entry on the login screen |
 | `/etc/pam.d/workspace-lock` | who may unlock the screen, from `pam/` |
 
@@ -56,13 +56,16 @@ for crate in workspace-core workspace-voice workspace-scratch workspace-storage 
 done
 ```
 
-Then make the package for your system.
+Then make the package for your system. A version is `0.1.0`, or `0.1.0-alpha.1` before
+that. In the package it becomes `0.1.0alpha.1` for pacman and `0.1.0~alpha.1` for RPM and
+dpkg, which sort them before `0.1.0`. The RPM recipe has it in `upstream`, the one for
+Arch in `_version`.
 
 Debian or Ubuntu, with `dpkg-dev`, `binutils`, and the libraries the programs use
 installed:
 
 ```sh
-packaging/debian/build-deb.sh 0.1.0 dist --bin target/release
+packaging/debian/build-deb.sh 0.1.0-alpha.1 dist --bin target/release
 ```
 
 Fedora or openSUSE. The first command makes a source archive that holds every
@@ -70,7 +73,7 @@ crate, so the second one needs no network. COPR and the openSUSE Build Service c
 use the same two files.
 
 ```sh
-packaging/source.sh 0.1.0 "$(rpm --eval %_sourcedir)"
+packaging/source.sh 0.1.0-alpha.1 "$(rpm --eval %_sourcedir)"
 rpmbuild -bb packaging/fedora/workspace-desktop.spec
 ```
 
@@ -80,7 +83,7 @@ the files have different names.
 
 `rpmbuild --with prebuilt` builds nothing and takes the programs from the archive. The
 one from `source.sh` has none, so use the archive of a release for this. Save
-`workspace-v0.1.0-x86_64.tar.zst` as `workspace-v0.1.0.tar.zst` in the same folder.
+`workspace-v0.1.0-alpha.1-x86_64.tar.zst` as `workspace-v0.1.0-alpha.1.tar.zst` in the same folder.
 
 openSUSE Leap has no `gtk4-layer-shell`. The source package from Tumbleweed builds
 there without changes. Add its `libgtk4-layer-shell0` and
@@ -92,7 +95,7 @@ Arch:
 cd packaging/arch/git && makepkg -si
 ```
 
-`arch/PKGBUILD` takes the archive of a release. Set `pkgver` to that release and run
+`arch/PKGBUILD` takes the archive of a release. Set `_version` to that release and run
 `updpkgsums`, which puts the checksum in. Until then `makepkg` refuses the download.
 
 A package runs only on systems whose C library is at least as new as the one it was

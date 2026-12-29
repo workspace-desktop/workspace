@@ -619,7 +619,11 @@ fn list_starting() {
     }
     let manager = Arc::new(single_run());
     let (reply, _rx) = async_channel::bounded(1);
-    let id = manager.reserve_run(0, reply, false, false).unwrap();
+    let id = manager.reserve_run((0, 0), reply, false, false).unwrap();
+    assert!(
+        manager.keeps_awake(),
+        "the next run of an agent is on its way"
+    );
     assert_eq!(
         call(&manager, "list", "", "").unwrap(),
         format!("{id}\t1920x1080\tstarting\n").as_bytes()
@@ -645,6 +649,8 @@ fn list_busy_and_failed_runs() {
     let (wake, _reader) = UnixStream::pair().unwrap();
     wake.set_nonblocking(true).unwrap();
     let run = |phase| Run {
+        epoch: 0,
+        dark: None,
         feed: frames::Feed::new(1),
         phase,
         gpu: false,
@@ -2832,6 +2838,20 @@ fn deliver(
     )
 }
 
+/// Takes the next job in place of a worker.
+fn next_job(manager: &Manager, id: &str) -> Job {
+    let end = Instant::now() + DEADLINE;
+    loop {
+        let mut slot = manager.slot.lock().unwrap();
+        if let Some(job) = slot.runs.get_mut(id).unwrap().pending.pop_front() {
+            return job;
+        }
+        drop(slot);
+        assert!(Instant::now() < end, "nobody asked");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// The user's window stays, so the worker goes on after a stop.
 #[test]
 fn stop_ends_what_the_agent_waits_for() {
@@ -2847,19 +2867,7 @@ fn stop_ends_what_the_agent_waits_for() {
         let (manager, id) = (manager.clone(), id.clone());
         std::thread::spawn(move || call(&manager, "windows", &id, ""))
     };
-    let next = || {
-        let end = Instant::now() + DEADLINE;
-        loop {
-            let mut slot = manager.slot.lock().unwrap();
-            let run = slot.runs.get_mut(&id).unwrap();
-            if let Some(job) = run.pending.pop_front() {
-                return job;
-            }
-            drop(slot);
-            assert!(Instant::now() < end, "nobody asked");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    };
+    let next = || next_job(&manager, &id);
     let text = input::Gesture::Type("text".into());
     let (_caller, input) =
         input_request(&manager, &id, &format!("{id}-1"), 1, text, false).unwrap();
@@ -2933,9 +2941,9 @@ fn input_cancellation() {
     drop(caller);
     assert_eq!(deliver(&manager, &id, job), Err("Cancelled"));
     let (_caller, job) = request(Key("Enter".into()), false);
-    manager.suspend(Suspension::LOCK, true);
+    manager.suspend(Suspension::VT, true);
     assert_eq!(deliver(&manager, &id, job.clone()), Err("Suspended"));
-    manager.suspend(Suspension::LOCK, false);
+    manager.suspend(Suspension::VT, false);
     assert_eq!(deliver(&manager, &id, job), Err("Cancelled"));
     marker.queue.roundtrip(&mut marker.app).unwrap();
     assert!(marker.app.keys.is_empty());
@@ -2961,10 +2969,10 @@ fn input_cancellation() {
             assert!(!task.is_finished());
             marker.queue.roundtrip(&mut marker.app).unwrap();
         }
-        manager.suspend(Suspension::LOCK, true);
+        manager.suspend(Suspension::VT, true);
         assert_eq!(task.join().unwrap(), Err("PartialInput"));
     });
-    manager.suspend(Suspension::LOCK, false);
+    manager.suspend(Suspension::VT, false);
     marker.queue.roundtrip(&mut marker.app).unwrap();
     assert!(marker.app.keys.len() < 2048 * 4);
     assert_eq!(marker.app.keys.len() % 4, 0);
@@ -3112,6 +3120,206 @@ fn resize_while_typing() {
     .unwrap();
     assert_eq!(deliver(&manager, &id, job), Err("StaleGeometry"));
     call(&manager, "stop", &id, "").unwrap();
+}
+
+/// A dark or locked screen ends Watch and the previews of every run, but only
+/// the runs set to wait stop answering. Another console stops every run.
+#[test]
+fn dark_screens() {
+    if !isolated("dark_screens") {
+        return;
+    }
+    let manager = Arc::new(Manager::default());
+    manager.configure(AgentWorkspacesCfg {
+        enabled: true,
+        count: 2,
+        ..Default::default()
+    });
+    let (works, works_path) = start(&manager);
+    let (waits, waits_path) = start(&manager);
+    manager.set_dark(&waits, false).unwrap();
+    let mut works_app = Marker::map(&works_path, "editor", (1920, 1080), 0xff0000ff);
+    let mut waits_app = Marker::map(&waits_path, "editor", (1920, 1080), 0xff00ff00);
+    // Two pictures a second are allowed, so most checks ask for the windows.
+    let window = |id: &str| {
+        let windows: serde_json::Value =
+            serde_json::from_slice(&call(&manager, "windows", id, "").unwrap()).unwrap();
+        let handle = windows[0]["handle"].as_str().unwrap().to_owned();
+        (handle, windows[0]["revision"].as_u64().unwrap())
+    };
+    let (works_window, works_rev) = window(&works);
+    let (waits_window, waits_rev) = window(&waits);
+    let press = |id: &str, handle: &str, rev| {
+        input_request(
+            &manager,
+            id,
+            handle,
+            rev,
+            input::Gesture::Key("a".into()),
+            false,
+        )
+        .map(|(caller, job)| (caller, deliver(&manager, id, job)))
+    };
+    assert!(manager.keeps_awake());
+    for reason in [Suspension::BLANK, Suspension::LOCK] {
+        manager.watch(Some(&works));
+        manager.suspend(reason, true);
+        assert!(manager.slot.lock().unwrap().watch.is_none());
+        assert!(manager.screens().is_empty());
+        assert_eq!(manager.preview(&works).unwrap_err(), "Suspended");
+        // The run set to work goes on.
+        assert!(!call(&manager, "screenshot", &works, "").unwrap().is_empty());
+        let (_caller, sent) = press(&works, &works_window, works_rev).unwrap();
+        assert_eq!(sent.map(|_| ()), Ok(()));
+        works_app.queue.roundtrip(&mut works_app.app).unwrap();
+        assert!(!works_app.app.keys.is_empty());
+        works_app.app.keys.clear();
+        // The other one waits.
+        assert_eq!(call(&manager, "screenshot", &waits, ""), Err("Suspended"));
+        assert_eq!(call(&manager, "windows", &waits, ""), Err("Suspended"));
+        let (_caller, sent) = press(&waits, &waits_window, waits_rev).unwrap();
+        assert_eq!(sent, Err("Suspended"));
+        // Both stay listed.
+        let list = call(&manager, "list", "", "").unwrap();
+        assert_eq!(list.iter().filter(|b| **b == b'\n').count(), 2);
+        assert!(manager.keeps_awake());
+        manager.suspend(reason, false);
+        window(&waits);
+        // Its display answers no app while it waits, so look for the key now.
+        waits_app.queue.roundtrip(&mut waits_app.app).unwrap();
+        assert!(waits_app.app.keys.is_empty());
+    }
+    // The user changes both runs while the screen is dark.
+    manager.suspend(Suspension::BLANK, true);
+    manager.set_dark(&works, false).unwrap();
+    assert_eq!(call(&manager, "windows", &works, ""), Err("Suspended"));
+    assert!(!manager.keeps_awake());
+    manager.set_dark(&waits, true).unwrap();
+    assert!(!call(&manager, "screenshot", &waits, "").unwrap().is_empty());
+    assert!(manager.keeps_awake());
+    // A run the user locked does nothing, so it keeps nobody awake.
+    manager.set_lock(true);
+    assert!(!manager.keeps_awake());
+    manager.set_lock(false);
+    // Another console stops every run.
+    manager.suspend(Suspension::VT, true);
+    assert_eq!(call(&manager, "screenshot", &waits, ""), Err("Suspended"));
+    assert_eq!(call(&manager, "list", "", ""), Err("Suspended"));
+    manager.suspend(Suspension::VT, false);
+    window(&waits);
+    call(&manager, "stop", &works, "").unwrap();
+    // A new run starts in the dark by default, and waits when set to.
+    let (third, _) = start(&manager);
+    assert!(!call(&manager, "screenshot", &third, "").unwrap().is_empty());
+    call(&manager, "stop", &third, "").unwrap();
+    manager.configure(AgentWorkspacesCfg {
+        enabled: true,
+        count: 2,
+        work_while_dark: false,
+        ..Default::default()
+    });
+    // A run the user changed keeps their choice. New runs follow the setting.
+    window(&waits);
+    assert_eq!(call(&manager, "start", "", ""), Err("Suspended"));
+    manager.suspend(Suspension::BLANK, false);
+    call(&manager, "stop", &waits, "").unwrap();
+    assert!(!manager.keeps_awake());
+}
+
+/// Asked for before a pause and carried out after it: nothing starts and no
+/// list goes out, unless the pause was one that agents work through.
+#[test]
+fn a_short_pause_ends_requests_on_their_way() {
+    let manager = Arc::new(Manager::default());
+    let asked = || manager.slot.lock().unwrap().pauses();
+    // Only a refused run is asked for, so this test starts no program.
+    let refused = |asked, private| {
+        let refused = manager.slot.lock().unwrap().paused_since(asked, private);
+        if refused {
+            let (reply, _rx) = async_channel::bounded(1);
+            let run = manager.reserve_run(asked, reply, private, false);
+            assert_eq!(run, Err("Suspended"));
+        }
+        refused
+    };
+    let short = |reason| {
+        manager.suspend(reason, true);
+        manager.suspend(reason, false);
+    };
+    let works = |work_while_dark| {
+        manager.configure(AgentWorkspacesCfg {
+            enabled: true,
+            work_while_dark,
+            ..Default::default()
+        });
+    };
+    works(true);
+    for (reason, agents_go_on) in [
+        (Suspension::BLANK, true),
+        (Suspension::LOCK, true),
+        (Suspension::VT, false),
+    ] {
+        let before = asked();
+        let listed = manager.list(|_| {
+            short(reason);
+            Ok(())
+        });
+        assert_eq!(listed.is_ok(), agents_go_on);
+        assert!(refused(before, true));
+        assert_eq!(refused(before, false), !agents_go_on);
+    }
+    // Also when the screen was dark before the console changed.
+    manager.suspend(Suspension::BLANK, true);
+    let before = asked();
+    short(Suspension::VT);
+    assert!(refused(before, false));
+    manager.suspend(Suspension::BLANK, false);
+    // An agent set to wait is like Voice.
+    works(false);
+    let before = asked();
+    short(Suspension::LOCK);
+    assert!(refused(before, false));
+    // The setting that counts is the one when the run starts.
+    let before = asked();
+    works(true);
+    assert!(!refused(before, false));
+    works(false);
+    let before = asked();
+    short(Suspension::VT);
+    works(true);
+    assert!(refused(before, false));
+    let before = asked();
+    short(Suspension::BLANK);
+    works(false);
+    assert!(refused(before, false));
+}
+
+/// The app got the input, and the run began to wait before the answer came.
+#[test]
+fn input_before_a_pause_is_not_sent_again() {
+    let manager = Arc::new(single_run());
+    let id = "a".repeat(32);
+    manager.test_live_run(&id, 1);
+    for (answer, told) in [
+        (Ok(Payload::Bytes(vec![1])), "InputSentButSuspended"),
+        (Err("InputSentButWindowClosed"), "InputSentButSuspended"),
+        (Err("InputSentButPictureTooLarge"), "InputSentButSuspended"),
+        (Err("PartialInput"), "PartialInput"),
+        (Err("InvalidWindow"), "Suspended"),
+    ] {
+        let enter = input::Gesture::Key("Enter".into());
+        let window = format!("{id}-1");
+        let (_caller, input) = input_request(&manager, &id, &window, 1, enter, false).unwrap();
+        let sent = std::thread::spawn({
+            let (manager, id) = (manager.clone(), id.clone());
+            move || deliver(&manager, &id, input)
+        });
+        let job = next_job(&manager, &id);
+        manager.suspend(Suspension::VT, true);
+        manager.suspend(Suspension::VT, false);
+        let _ = job.reply.try_send(answer);
+        assert_eq!(sent.join().unwrap(), Err(told));
+    }
 }
 
 mod taken;

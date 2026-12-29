@@ -1,26 +1,14 @@
 // Night light's config writes and the Core's night light state over the
-// session bus, for the search actions and the Settings app. Quick settings
-// keeps its own synchronous writer so its module stays free of top-level gi imports.
+// session bus, for the search actions, the tour, quick settings and the Settings app.
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { configCandidates, userConfigPath } from './config-path.js';
+import { configCandidates, fileIdentity, settingsTarget, userConfigPath, writeSettings } from './config-path.js';
 import { mergeNightLight, parseState } from './night-light.js';
 
 const CORE = ['org.workspacedesktop.Core', '/org/workspacedesktop/Core', 'org.workspacedesktop.Core1'];
 const DECODER = new TextDecoder();
-
-function mtime(path) {
-    try {
-        const info = Gio.File.new_for_path(path).query_info(
-            'unix::inode,time::modified,time::modified-usec,standard::size', Gio.FileQueryInfoFlags.NONE, null);
-        return [info.get_attribute_uint64('unix::inode'), info.get_attribute_uint64('time::modified'),
-            info.get_attribute_uint32('time::modified-usec'), info.get_size()].join(':');
-    } catch (e) {
-        return null;
-    }
-}
 
 function readJson(path) {
     try {
@@ -40,8 +28,10 @@ function readJson(path) {
  * between the read and the write.
  */
 export function patchNightLight(patch) {
-    const target = userConfigPath();
-    const before = mtime(target);
+    // A link to a missing file has no config yet, and one that leads nowhere gets none.
+    const target = settingsTarget(userConfigPath());
+    if (target === null) return false;
+    const before = fileIdentity(target);
     let doc;
     if (before !== null) {
         doc = readJson(target);
@@ -51,10 +41,9 @@ export function patchNightLight(patch) {
     }
     if (doc === 'corrupt') return false;
     doc.nightLight = mergeNightLight(doc.nightLight, patch);
-    if (mtime(target) !== before) return false;
+    if (settingsTarget(userConfigPath()) !== target || fileIdentity(target) !== before) return false;
     try {
-        GLib.mkdir_with_parents(GLib.path_get_dirname(target), 0o755);
-        return GLib.file_set_contents(target, `${JSON.stringify(doc, null, 2)}\n`);
+        return writeSettings(target, `${JSON.stringify(doc, null, 2)}\n`);
     } catch (e) {
         logError(e, 'night light: could not write config.json');
         return false;

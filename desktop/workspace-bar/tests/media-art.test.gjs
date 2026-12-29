@@ -8,7 +8,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GdkPixbuf from 'gi://GdkPixbuf?version=2.0';
 import Soup from 'gi://Soup?version=3.0';
 import system from 'system';
-import { artLoader, artRedirect, ART_MAX_BYTES, ART_MAX_PIXELS } from '../extensions/system-control@workspace/extension.js';
+import { artLoader, artRedirect, playerCover, sharedArt, ART_MAX_BYTES, ART_MAX_PIXELS } from '../media-core.js';
 
 const check = (c, m) => {
     if (!c) {
@@ -74,6 +74,20 @@ const reply = (msg, status, bytes, type = 'image/png') => {
     if (bytes) msg.get_response_body().append_bytes(new GLib.Bytes(bytes));
 };
 serve('/a.png', (m) => reply(m, 200, pngBytes));
+let heldReply = null; // the first request, answered after the second
+serve('/race.png', (m) => {
+    reply(m, 200, pngBytes);
+    if (heldReply) return;
+    heldReply = m;
+    m.pause();
+});
+const held = []; // requests the test answers itself
+for (const p of ['/first.png', '/second.png', '/slow-small.png', '/slow-sharp.png']) {
+    serve(p, (m) => {
+        held.push(m);
+        m.pause();
+    });
+}
 serve('/missing.png', (m) => reply(m, 404, null));
 serve('/auth.png', (m) => {
     m.get_response_headers().append('WWW-Authenticate', 'Basic realm="x"');
@@ -173,6 +187,77 @@ check(art.cache.size <= 6, `the cache stays small (${art.cache.size})`);
 }
 
 ok(http('/a.png'), 112, 'http png');
+// A small load that ends after a larger one of the same cover.
+{
+    const widths = [];
+    art.load(http('/race.png'), 32, 'race', (t) => widths.push(t?.get_width()));
+    check(until(() => heldReply), 'the small one waits for its answer');
+    art.load(http('/race.png'), 112, 'race', (t) => widths.push(t?.get_width()));
+    check(until(() => widths.length === 1) && widths[0] === 112, 'the large one is done first');
+    heldReply.unpause();
+    check(until(() => widths.length === 2) && widths[1] === 32, 'the small one still answers its own caller');
+    check(art.cache.get('race').get_width() === 112, 'the sharper one stays');
+
+    // A sharper one that cannot be had: the one there is counts for that size.
+    const small = art.cache.get('race');
+    let answer;
+    art.load(http('/missing.png'), 168, 'race', (t) => { answer = t; });
+    check(until(() => answer !== undefined) && answer === small, 'the smaller one answers for it');
+    check(art.madeFor.get(small) === 168, 'and nobody asks for the sharper one again');
+}
+// Bars on two screens with different scales load the same cover at two sizes. One load
+// fails and the other does not: both bars show the cover, whichever ends first. The
+// deadline of a load is two seconds here.
+const hurried = new Proxy(GLib, {
+    get: (glib, key) => (key === 'timeout_add' ? (prio, ms, fn) => glib.timeout_add(prio, Math.min(ms, 2000), fn) : glib[key]),
+});
+for (const [name, failsFirst] of [['/first.png', true], ['/second.png', false], ['/slow-small.png'], ['/slow-sharp.png']]) {
+    const uses = [];
+    const shared = { alive: () => true, onCleanup: (f) => uses.push(f) };
+    const slow = name.startsWith('/slow');
+    const arts = sharedArt(slow ? { ...ctx, GLib: hurried } : ctx, shared);
+    const player = { busName: 'org.mpris.MediaPlayer2.nobody', desktopEntry: '', artUrl: http(name), webArt: true };
+    const covers = [1, 2].map((scale) => {
+        const image = {
+            shows: null, get_scale_factor: () => scale, set_pixel_size: () => {}, clear: () => { image.shows = null; },
+            set_from_paintable: (t) => { image.shows = t; }, set_from_gicon: () => { image.shows = 'icon'; }, set_from_icon_name: () => { image.shows = 'icon'; },
+        };
+        const frame = { add_css_class: () => {}, remove_css_class: () => {} };
+        const cover = playerCover(ctx, arts, { image, frame, side: () => 32, iconSide: () => 24 });
+        const count = held.length;
+        cover.load(player);
+        check(until(() => held.length === count + 1), `${name}: the bar at scale ${scale} asks`);
+        return { image, cover };
+    });
+    // The load that fails gets a 404, or no answer before its deadline.
+    const late = name === '/slow-sharp.png' ? 1 : 0;
+    const [bad, good] = [held.at(late - 2), held.at(-1 - late)];
+    const answer = () => {
+        reply(good, 200, pngBytes);
+        good.unpause();
+    };
+    const fail = () => {
+        if (slow) return spin(2500);
+        reply(bad, 404, null);
+        bad.unpause();
+        return spin(300);
+    };
+    if (slow) {
+        answer();
+        fail();
+    } else for (const step of failsFirst ? [fail, answer] : [answer, fail]) step();
+    check(until(() => covers.every(({ image }) => image.shows instanceof Gdk.Texture)), `${name}: both show the cover`);
+    if (name === '/slow-sharp.png') {
+        const count = held.length;
+        covers[1].cover.load(player, true);
+        check(until(() => held.length === count + 1), 'the sharper one that ran out of time is asked for again');
+        reply(held.at(-1), 200, pngBytes);
+        held.at(-1).unpause();
+        check(until(() => covers[1].image.shows.get_width() === 112), 'and replaces the smaller one');
+    }
+    for (const { cover } of covers) cover.dispose();
+    for (const f of uses) f();
+}
 const req = requests.find((r) => r.path === '/a.png');
 check(req.ua === 'Workspace-shell' && req.cookie === null && req.auth === null && req.accept === 'image/*',
     `request headers ${JSON.stringify(req)}`);

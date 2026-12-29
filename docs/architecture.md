@@ -24,7 +24,7 @@
 | `desktop/workspace-resolver/` | Optional Rust DNS daemon and privileged configuration helper |
 | `desktop/session/` | Installers, session wrappers, systemd units, update and recovery scripts |
 | `desktop/config/` | Defaults, presets, and example themes |
-| `desktop/tools/` | Extension CLI and Workspace Monitor |
+| `desktop/tools/` | Extension CLI, Workspace Monitor and the hardware check |
 | `packaging/` | Package recipes and the licence list |
 | `.github/` | CI, nightly packaging, and contribution templates |
 | `docs/`, `desktop/docs/` | References |

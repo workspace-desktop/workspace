@@ -25,6 +25,7 @@ export const AGENT_WORKSPACES_DEFAULTS = Object.freeze({
     unwatchedFps: 'full',
     gpu: Object.freeze([1]),
     lockForGames: true,
+    workWhileScreenOff: true,
 });
 export const AGENT_COUNT_MIN = 1;
 export const AGENT_COUNT_MAX = 8;
@@ -66,7 +67,9 @@ export function agentWorkspacesConfig(cfg) {
     const gpu = [...new Set(validGpu ? raw.gpu : AGENT_WORKSPACES_DEFAULTS.gpu)].sort((a, b) => a - b);
     const lockForGames = typeof raw.lockForGames === 'boolean'
         ? raw.lockForGames : AGENT_WORKSPACES_DEFAULTS.lockForGames;
-    return { enabled, count, width, height, unwatchedFps, gpu, lockForGames };
+    const workWhileScreenOff = typeof raw.workWhileScreenOff === 'boolean'
+        ? raw.workWhileScreenOff : AGENT_WORKSPACES_DEFAULTS.workWhileScreenOff;
+    return { enabled, count, width, height, unwatchedFps, gpu, lockForGames, workWhileScreenOff };
 }
 
 /** A custom size occupies the row after the presets. */
@@ -227,6 +230,12 @@ function build(ctx) {
         (aw) => aw.lockForGames,
         (on) => ({ lockForGames: on }),
     );
+    const darkRow = savedSwitch(
+        'Keep working while the screen is off',
+        'Agents go on while the screen is dark or locked, and the computer does not go to sleep by itself meanwhile. Change it for one AI workspace in the bar.',
+        (aw) => aw.workWhileScreenOff,
+        (on) => ({ workWhileScreenOff: on }),
+    );
 
     const gpuRows = [];
     for (let n = AGENT_COUNT_MIN; n <= AGENT_COUNT_MAX; n++) {
@@ -240,7 +249,7 @@ function build(ctx) {
 
     const syncAgentRows = () => {
         const { enabled, count } = lastAgentWorkspaces;
-        for (const r of [countRow, sizeRow, fpsRow, gamesRow, ...gpuRows]) r.set_sensitive(enabled);
+        for (const r of [countRow, sizeRow, fpsRow, gamesRow, darkRow, ...gpuRows]) r.set_sensitive(enabled);
         lockRow.set_sensitive(enabled && lockKnown);
         gpuRows.forEach((r, i) => setRowVisible(r, i < count));
     };
@@ -282,6 +291,7 @@ function build(ctx) {
         allowAgentRow,
         lockRow,
         gamesRow,
+        darkRow,
         countRow,
         sizeRow,
         fpsRow,
@@ -303,6 +313,7 @@ export default {
         { title: 'Allow AI workspaces', keywords: ['enable', 'turn on'] },
         { title: 'Lock AI workspaces', keywords: ['freeze', 'pause', 'block', 'game'] },
         { title: 'Lock while a game is open', keywords: ['gaming', 'steam', 'block'] },
+        { title: 'Keep working while the screen is off', keywords: ['sleep', 'blank', 'lock screen', 'pause', 'overnight'] },
         { title: 'Graphics card', keywords: ['gpu', '3d', 'godot'] },
         { title: 'Screen size', keywords: ['resolution', 'virtual screen'] },
         { title: "Frame rate while you're not watching", keywords: ['fps', 'power'] },

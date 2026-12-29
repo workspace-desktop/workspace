@@ -2605,12 +2605,7 @@ fn paint_surface(
         }
         // Flip and Flow draw some windows the loop above skips.
         state.send_switcher_card_frames(output, now);
-        for layer in layer_map_for_output(output).layers() {
-            if state.reveal.suppress_frame(layer) {
-                continue;
-            }
-            layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
-        }
+        crate::barhide::send_frames(state, output, now, throttle);
         for surface in &pointer_surfaces {
             smithay::desktop::utils::send_frames_surface_tree(
                 surface,
@@ -2865,12 +2860,7 @@ fn paint_surface(
         }
         // Flip and Flow draw some windows the loop above skips.
         state.send_switcher_card_frames(output, now);
-        for layer in layer_map_for_output(output).layers() {
-            if state.reveal.suppress_frame(layer) {
-                continue;
-            }
-            layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
-        }
+        crate::barhide::send_frames(state, output, now, throttle);
         for surface in &pointer_surfaces {
             smithay::desktop::utils::send_frames_surface_tree(
                 surface,

@@ -79,6 +79,8 @@ internet in these cases:
 - The AI assistants page in Settings looks up the newest versions of the AI tools you have
   installed, for example at registry.npmjs.org, when you open it. It also starts these
   tools to ask for their version, and some for their sign-in.
+- The hardware check sends one report about your computer when you press Send in it, and never
+  by itself. You can read the whole report first.
 - Things you turn on or start yourself: currency rates (European Central Bank),
   downloads of extensions, language models, AI tools and virus definitions, GitHub runners,
   widgets that load something, encrypted DNS, Tailscale, Voice, the Magic Cursor and AI

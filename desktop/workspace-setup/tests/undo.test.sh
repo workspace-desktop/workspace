@@ -90,10 +90,12 @@ preview
 printf '%s' '{"mine": "preview"}' > "$CFG"
 
 # A broken note is no note, and a run without a window needs none.
-echo '{' > "$UNDO"
-start
-[ "$(cat "$CFG")" = '{"mine": "preview"}' ] || fail "a broken note changed the config"
-[ ! -e "$UNDO" ] || fail "a broken note stayed"
+for broken in '{' '{"config": 1, "theme": 1}'; do
+    echo "$broken" > "$UNDO"
+    start
+    [ "$(cat "$CFG")" = '{"mine": "preview"}' ] || fail "a broken note changed the config"
+    [ ! -e "$UNDO" ] || fail "a broken note stayed"
+done
 start --non-interactive --accent '#9141ac'
 grep -q '9141ac' "$CFG" || fail "the accent was not saved"
 [ ! -e "$UNDO" ] || fail "a run without previews left a note"
@@ -103,5 +105,76 @@ printf '%s' '{ broken' > "$CFG"
 start --non-interactive --accent '#9141ac'
 [ "$(cat "$CFG.bad")" = '{ broken' ] || fail "the broken config was not kept"
 [ ! -e "$CFG.bad.1" ] || fail "the broken config was kept twice"
+
+# Linked dotfiles (stow, chezmoi): the setup writes through the links, keeps the mode,
+# and going back leaves the links. The file behind the theme did not exist before.
+DOTS="$T/dotfiles"
+mkdir -p "$DOTS"
+rm -f "$CFG" "$THEME"
+printf '%s' '{"mine": "preview"}' > "$DOTS/config.json"
+chmod 600 "$DOTS/config.json"
+printf '%s' '/* preview */' > "$DOTS/theme.css"
+ln -s "$DOTS/config.json" "$CFG"
+ln -s "$DOTS/theme.css" "$THEME"
+note 1 '{"mine": "before"}' '{"mine": "preview"}'
+start
+[ -L "$CFG" ] && [ "$(cat "$DOTS/config.json")" = '{"mine": "before"}' ] || fail "the config did not go back through its link"
+[ "$(stat -c %a "$DOTS/config.json")" = 600 ] || fail "the config lost its mode"
+[ -L "$THEME" ] && [ ! -e "$DOTS/theme.css" ] || fail "the theme behind the link stayed, or the link went"
+start --non-interactive --accent '#9141ac'
+[ -L "$CFG" ] && grep -q '9141ac' "$DOTS/config.json" || fail "the accent did not go through the link"
+
+# A link that points elsewhere since leads to a file of somebody else, also with the same text.
+printf '%s' '{"mine": "preview"}' > "$DOTS/theirs.json"
+printf '%s' '/* preview */' > "$DOTS/theirs.css"
+ln -sfn "$DOTS/theirs.css" "$THEME"
+for moved in theme both; do
+    printf '%s' '{"mine": "preview"}' > "$DOTS/config.json"
+    [ "$moved" = theme ] || ln -sfn "$DOTS/theirs.json" "$CFG"
+    note 1 '{"mine": "before"}' '{"mine": "preview"}'
+    sed -i "s|\"config\": {|&\"at\": \"$DOTS/config.json\", |; s|\"theme\": {|&\"at\": \"$DOTS/theme.css\", |" "$UNDO"
+    start
+    [ "$(cat "$DOTS/theirs.css")" = '/* preview */' ] && [ "$(cat "$DOTS/theirs.json")" = '{"mine": "preview"}' ] || fail "a file of somebody else was changed ($moved)"
+done
+[ "$(cat "$DOTS/config.json")" = '{"mine": "preview"}' ] || fail "a config that is not in use was changed"
+rm -f "$DOTS/theirs.json" "$DOTS/theirs.css"
+ln -sfn "$DOTS/config.json" "$CFG"
+ln -sfn "$DOTS/theme.css" "$THEME"
+
+# With $WORKSPACE_CONFIG the desktop reads that file, so the answers go there and nowhere else.
+printf '%s' '{"own": true}' > "$T/own.json"
+rm -f "$DOTS/config.json"
+WORKSPACE_CONFIG="$T/own.json" start --non-interactive --accent '#9141ac'
+grep -q '9141ac' "$T/own.json" && grep -q '"own"' "$T/own.json" && [ ! -e "$DOTS/config.json" ] || fail "the answers did not go to the config in use"
+
+# A note of an older version is about the user's own config.json, whatever $WORKSPACE_CONFIG says.
+printf '%s' '{"mine": "preview"}' > "$DOTS/config.json"
+printf '%s' '/* preview */' > "$DOTS/theme.css"
+cp "$T/own.json" "$T/own-before.json"
+note 1 '{"mine": "before"}' '{"mine": "preview"}'
+WORKSPACE_CONFIG="$T/own.json" start
+[ "$(cat "$DOTS/config.json")" = '{"mine": "before"}' ] && [ ! -e "$DOTS/theme.css" ] || fail "the preview of an older version stayed"
+cmp -s "$T/own.json" "$T/own-before.json" || fail "the old note changed the config of \$WORKSPACE_CONFIG"
+
+# The theme of a layout goes back when its config cannot be written.
+mkdir "$T/locked"
+printf '%s' '{}' > "$T/locked/config.json"
+chmod 555 "$T/locked"
+printf '%s' '/* mine */' > "$DOTS/theme.css"
+WORKSPACE_CONFIG="$T/locked/config.json" gjs -m "$HERE/setup.js" --non-interactive --preset garden > "$T/log" 2>&1 || true
+[ "$(cat "$T/locked/config.json")" = '{}' ] || fail "the test could write the config after all"
+[ "$(cat "$DOTS/theme.css")" = '/* mine */' ] || fail "the theme of a layout stayed without its config"
+chmod 755 "$T/locked"
+
+# Without the file behind the link, the answers go on top of what the desktop runs on.
+rm -f "$DOTS/config.json"
+start --non-interactive --accent '#9141ac'
+[ -L "$CFG" ] && grep -q '9141ac' "$DOTS/config.json" && grep -q '"bars"' "$DOTS/config.json" || fail "the layout in use was lost"
+
+# A loop stays as it is.
+ln -sfn "$CFG" "$CFG"
+gjs -m "$HERE/setup.js" --non-interactive --accent '#9141ac' --preset garden > "$T/log" 2>&1 || true
+[ -L "$CFG" ] || fail "a link that leads nowhere was replaced"
+[ "$(cat "$DOTS/theme.css")" = '/* mine */' ] || fail "the theme changed, and the config could not"
 
 echo "undo: all checks passed"

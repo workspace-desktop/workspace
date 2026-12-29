@@ -5,13 +5,16 @@
 %global __requires_exclude ^(/usr)?/bin/.*$
 %bcond_with prebuilt
 
+# RPM allows no hyphen, and sorts 0.1.0~alpha.1 before 0.1.0.
+%global upstream 0.1.0-alpha.1
+
 Name:           workspace-desktop
-Version:        0.1.0
+Version:        %(echo %{upstream} | tr - '~')
 Release:        1%{?dist}
 Summary:        Wayland desktop with a Rust compositor and a GTK shell
 License:        GPL-3.0-only
 URL:            https://github.com/workspace-desktop/workspace
-Source0:        workspace-v%{version}.tar.zst
+Source0:        workspace-v%{upstream}.tar.zst
 ExclusiveArch:  x86_64 aarch64
 
 BuildRequires:  zstd systemd-rpm-macros
@@ -25,6 +28,8 @@ BuildRequires:  pkgconfig(wayland-server) pkgconfig(xkbcommon)
 Requires:       bash coreutils curl findutils gawk grep sed systemd util-linux
 Requires:       gjs xdg-desktop-portal xdg-desktop-portal-gtk xdg-utils xkeyboard-config
 Recommends:     NetworkManager bluez bubblewrap openssl pipewire wireplumber
+# Fedora and openSUSE have eglinfo in packages of different names.
+Recommends:     /usr/bin/eglinfo
 # The volume in the bar.
 Recommends:     pipewire-pulseaudio pulseaudio-utils
 # Settings unpacks extensions with it.
@@ -57,7 +62,7 @@ Workspace manages windows, workspaces, screens and input in a compositor built o
 Smithay. Separate GTK programs draw the bar, dock, launcher, settings and wallpaper.
 
 %prep
-%autosetup -n workspace-v%{version}
+%autosetup -n workspace-v%{upstream}
 
 %build
 %if %{without prebuilt}

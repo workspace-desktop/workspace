@@ -53,7 +53,7 @@ check('names no command the CLI lacks', named.every((c) => commands.includes(c))
 const core = new TextDecoder().decode(GLib.file_get_contents(
     GLib.build_filenamev([here, '..', '..', 'workspace-core', 'src', 'agent', 'mod.rs']))[1]);
 const errors = [...AGENT_INSTRUCTIONS.matchAll(/^- ([A-Z][A-Za-z]+): /gm)].map((m) => m[1]);
-check('explains nine errors', errors.length === 9);
+check('explains ten errors', errors.length === 10);
 check('explains the graphics card', AGENT_INSTRUCTIONS.includes('workspace-agent start --gpu') && usage?.includes('start [--gpu]'));
 for (const e of errors) check(`Core can return ${e}`, core.includes(`"${e}"`));
 

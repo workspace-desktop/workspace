@@ -22,8 +22,8 @@ never edited loads as Workspace. Garden uses flat panels and pill buttons.
 Both follow the color scheme and accent. Meadow, Olive and Silver have a glossy
 bar, a green start button and raised buttons. They follow both as well, and
 picking one also sets `shell.accent` to its color. Your own accent comes back with
-the next theme, and an accent you pick after the theme stays. Picking a theme leaves your bars in
-place. Settings restores the previous theme after 30 seconds unless you keep it.
+the next theme that has no color of its own, and an accent you pick after the theme stays. Picking a
+theme leaves your bars in place. Settings restores the previous theme after 30 seconds unless you keep it.
 
 Picking a theme copies it to your `theme.css`. As long as you do not edit that
 copy, the shell shows the version it ships now, so an update reaches you without

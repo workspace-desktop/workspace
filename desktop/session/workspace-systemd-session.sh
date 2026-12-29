@@ -544,13 +544,16 @@ when=%s
         && command -v snapshot_latest >/dev/null 2>&1; then
         _rolled_back=1
         _good="$(snapshot_latest good 2>/dev/null)"
-        if [ -n "$_good" ] && snapshot_restore "$_good" >/dev/null 2>&1; then
+        _rc=1
+        [ -z "$_good" ] || { _rc=0; snapshot_restore "$_good" >&2 || _rc=$?; }
+        # 2: some of the files went back, which may be enough.
+        if [ "$_rc" != 1 ]; then
             echo "workspace: crashed $crashes times; restored the configuration from $(basename "$_good")" >&2
             printf 'restored=%s\nwhen=%s\n' "$(basename "$_good")" \
                 "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" \
                 > "$_sd/last-restore" 2>/dev/null || true
         else
-            echo "workspace: crashed $crashes times and have no known-good configuration to restore" >&2
+            echo "workspace: crashed $crashes times and could not restore a known-good configuration" >&2
         fi
     fi
 
