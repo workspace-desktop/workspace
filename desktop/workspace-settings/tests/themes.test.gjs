@@ -4,7 +4,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import { privateBuses } from './private-buses.js';
-import { THEMES, applyTheme, applyThemeAccent, currentThemeId, otherAppsGroup } from '../pages/appearance.js';
+import { THEMES, applyTheme, applyThemeAccent, currentThemeId, otherAppsGroup, titleBarRows } from '../pages/appearance.js';
 import { patchShell, replaceConfig, shellConfig } from '../lib/widgets.js';
 import { patchNightLight } from '../../workspace-theme/night-light-io.js';
 import { trialApply } from '../lib/trial.js';
@@ -12,6 +12,8 @@ import { appPalette, libadwaitaCss } from '../../workspace-theme/app-styles.js';
 import { stylePaths } from '../../workspace-theme/app-styles-io.js';
 import { installUserTheme } from '../../workspace-theme/theme.js';
 import { translateTheme } from '../../workspace-theme/contract.js';
+import { palette } from '../../workspace-tour/palette.js';
+import { css as tourCss } from '../../workspace-tour/style.js';
 
 privateBuses();
 const root = GLib.getenv('WORKSPACE_TEST_ROOT');
@@ -38,6 +40,30 @@ async function expectColor(expected) {
             return GLib.SOURCE_REMOVE;
         }));
     }
+}
+
+// The title bar rows show GNOME's key, follow it, and write it only on a choice.
+{
+    const wm = Gio.Settings.new('org.gnome.desktop.wm.preferences');
+    const layout = () => wm.get_string('button-layout');
+    const closing = [];
+    wm.set_string('button-layout', 'appmenu:maximize,close');
+    const [buttons, side] = titleBarRows({ oops: (m) => { throw new Error(m); }, onTeardown: (fn) => closing.push(fn) });
+    const chosen = () => buttons._dropdown.selected;
+    const sideButton = (label) => {
+        for (let b = side.get_last_child().get_first_child(); b; b = b.get_next_sibling()) if (b.label === label) return b;
+        throw new Error(`No button ${label}`);
+    };
+    const expect = (ok, what) => { if (!ok) throw new Error(`${what}: ${layout()}, choice ${chosen()}`); };
+    expect(layout() === 'appmenu:maximize,close' && chosen() === 3, 'Another mix stays as it is');
+    wm.set_string('button-layout', 'appmenu:close');
+    expect(chosen() === 0 && buttons._dropdown.model.get_n_items() === 3 && sideButton('Right').active && layout() === 'appmenu:close', 'Close only');
+    buttons._dropdown.selected = 2;
+    expect(layout() === 'appmenu:minimize,maximize,close' && chosen() === 2, 'All three');
+    sideButton('Left').active = true;
+    expect(layout() === 'close,minimize,maximize,appmenu:' && chosen() === 2, 'On the left');
+    wm.reset('button-layout');
+    for (const fn of closing) fn();
 }
 
 // The page says which themes have one look only.
@@ -182,6 +208,14 @@ for (const t of THEMES) {
 
 apply('garden');
 const watches = installUserTheme({ Gtk, Gdk, Gio, GLib });
+// The tour's windows to practise with are light in every theme, so their buttons are dark.
+const tour = new Gtk.CssProvider();
+tour.load_from_string(tourCss(palette('#3584e4', true), 16, null));
+Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), tour, Gtk.STYLE_PROVIDER_PRIORITY_USER + 10);
+const glyph = new Gtk.Image();
+const sampleBar = new Gtk.HeaderBar();
+sampleBar.pack_end(new Gtk.Button({ child: glyph, css_classes: ['window-button'] }));
+const sample = new Gtk.Window({ css_classes: ['tour-sample'], titlebar: sampleBar });
 try {
     for (const id of ['garden', 'workspace', 'meadow', 'olive', 'silver']) {
         apply(id);
@@ -210,8 +244,11 @@ try {
                 if (!panel.get_color().equal(foreground))
                     throw new Error(`${cls} does not follow ${id} in ${dark ? 'dark' : 'light'} mode`);
             }
+            if (glyph.get_color().to_string() !== 'rgb(38,39,47)')
+                throw new Error(`The tour's window buttons are ${glyph.get_color().to_string()} in ${id}, ${dark ? 'dark' : 'light'}`);
         }
     }
+    sample.destroy();
     apply('stock');
     await expectColor(null);
     settings.set_string('color-scheme', 'default');

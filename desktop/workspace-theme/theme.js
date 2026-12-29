@@ -16,11 +16,12 @@
 import './temp-dir.js';
 import { currentTheme } from './bundled.js';
 import { translateTheme } from './contract.js';
-import { ACCENT_WIDGET_CSS, BASE_WIDGET_CSS, DEFAULT_ACCENT, accentDefinitionsCss } from './accent.js';
+import { ACCENT_WIDGET_CSS, BASE_WIDGET_CSS, DEFAULT_ACCENT, WINDOW_BUTTON_CSS, accentDefinitionsCss } from './accent.js';
 import { setAccentHex } from './accent-icons.js';
 import { glassAlpha, sharedAlpha, shellTranslucency, tintCss } from './translucency.js';
 import { resolveConfigPath, watchConfig, watchPaths } from './config-path.js';
 import { DEFAULT_CURVE, cssTiming, curveFromConfig } from './easing.js';
+import { LAYOUT_KEY, layoutSettings, ownLayout } from './window-buttons.js';
 
 // The motion curve (`animations.curve`, easing.js), as the last config read in
 // this process gave it. Code-driven animations (the bar's slide-in) read it
@@ -211,10 +212,23 @@ function useBuiltinWidgets(Gtk) {
     settings.gtk_theme_name = 'Default';
 }
 
+// The window buttons people chose (window-buttons.js), also while the app is open.
+// Without this, GTK takes them from wherever the app happens to run, and with some
+// surroundings there was no button to close the window.
+function followWindowButtons(Gtk, Gio) {
+    const gtk = Gtk.Settings.get_default();
+    if (!gtk || gtk._workspaceButtons !== undefined) return;
+    const settings = gtk._workspaceButtons = layoutSettings(Gio);
+    const read = () => { gtk.gtk_decoration_layout = ownLayout(settings?.get_string(LAYOUT_KEY) ?? ''); };
+    settings?.connect(`changed::${LAYOUT_KEY}`, read);
+    read();
+}
+
 export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false, unblurred = false, asBlurred = false, minAlpha = 0, onTranslucency = null, onShell = null, onConfig = null } = {}) {
     const display = Gdk.Display.get_default();
     if (!display) return null;
     useBuiltinWidgets(Gtk);
+    followWindowButtons(Gtk, Gio);
 
     const path =
         GLib.getenv('WORKSPACE_THEME') ||
@@ -287,6 +301,10 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
         } catch (e) { /* never break the component on CSS trouble */ }
         Gtk.StyleContext.add_provider_for_display(
             display, widgets, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION - 1);
+        const buttons = new Gtk.CssProvider();
+        buttons.load_from_string(WINDOW_BUTTON_CSS);
+        Gtk.StyleContext.add_provider_for_display(
+            display, buttons, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1);
     }
     // Motion: above the components' own styles and the accent, below the user
     // theme, so a theme.css can still pick its own timing.
