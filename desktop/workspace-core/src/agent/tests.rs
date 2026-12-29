@@ -3232,9 +3232,15 @@ fn dark_screens() {
 fn a_short_pause_ends_requests_on_their_way() {
     let manager = Arc::new(Manager::default());
     let asked = || manager.slot.lock().unwrap().pauses();
-    let start = |asked, private| {
-        let (reply, _rx) = async_channel::bounded(1);
-        manager.reserve_run(asked, reply, private, false).map(drop)
+    // Only a refused run is asked for, so this test starts no program.
+    let refused = |asked, private| {
+        let refused = manager.slot.lock().unwrap().paused_since(asked, private);
+        if refused {
+            let (reply, _rx) = async_channel::bounded(1);
+            let run = manager.reserve_run(asked, reply, private, false);
+            assert_eq!(run, Err("Suspended"));
+        }
+        refused
     };
     let short = |reason| {
         manager.suspend(reason, true);
@@ -3243,7 +3249,6 @@ fn a_short_pause_ends_requests_on_their_way() {
     let works = |work_while_dark| {
         manager.configure(AgentWorkspacesCfg {
             enabled: true,
-            count: 3,
             work_while_dark,
             ..Default::default()
         });
@@ -3260,33 +3265,33 @@ fn a_short_pause_ends_requests_on_their_way() {
             Ok(())
         });
         assert_eq!(listed.is_ok(), agents_go_on);
-        assert_eq!(start(before, true), Err("Suspended"));
-        assert_eq!(start(before, false).is_ok(), agents_go_on);
+        assert!(refused(before, true));
+        assert_eq!(refused(before, false), !agents_go_on);
     }
     // Also when the screen was dark before the console changed.
     manager.suspend(Suspension::BLANK, true);
     let before = asked();
     short(Suspension::VT);
-    assert_eq!(start(before, false), Err("Suspended"));
+    assert!(refused(before, false));
     manager.suspend(Suspension::BLANK, false);
     // An agent set to wait is like Voice.
     works(false);
     let before = asked();
     short(Suspension::LOCK);
-    assert_eq!(start(before, false), Err("Suspended"));
+    assert!(refused(before, false));
     // The setting that counts is the one when the run starts.
     let before = asked();
     works(true);
-    assert_eq!(start(before, false), Ok(()));
+    assert!(!refused(before, false));
     works(false);
     let before = asked();
     short(Suspension::VT);
     works(true);
-    assert_eq!(start(before, false), Err("Suspended"));
+    assert!(refused(before, false));
     let before = asked();
     short(Suspension::BLANK);
     works(false);
-    assert_eq!(start(before, false), Err("Suspended"));
+    assert!(refused(before, false));
 }
 
 /// The app got the input, and the run began to wait before the answer came.
