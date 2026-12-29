@@ -38,7 +38,8 @@ restore "$point" || fail "the restore failed: $(cat "$T/log")"
 
 # A loop, and more links than the kernel follows.
 ln -sfn config.json "$LIVE/config.json"
-restore "$point" || true
+rc=0; restore "$point" || rc=$?
+[ "$rc" = 2 ] && grep -q 'only some' "$T/log" || fail "a refused file counted as restored ($rc): $(cat "$T/log")"
 [ -L "$LIVE/config.json" ] || fail "a loop was replaced with a file"
 last="$DOTS/config.json"
 for i in $(seq 1 40); do ln -s "$last" "$DOTS/l$i"; last="$DOTS/l$i"; done

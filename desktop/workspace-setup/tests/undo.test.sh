@@ -90,10 +90,12 @@ preview
 printf '%s' '{"mine": "preview"}' > "$CFG"
 
 # A broken note is no note, and a run without a window needs none.
-echo '{' > "$UNDO"
-start
-[ "$(cat "$CFG")" = '{"mine": "preview"}' ] || fail "a broken note changed the config"
-[ ! -e "$UNDO" ] || fail "a broken note stayed"
+for broken in '{' '{"config": 1, "theme": 1}'; do
+    echo "$broken" > "$UNDO"
+    start
+    [ "$(cat "$CFG")" = '{"mine": "preview"}' ] || fail "a broken note changed the config"
+    [ ! -e "$UNDO" ] || fail "a broken note stayed"
+done
 start --non-interactive --accent '#9141ac'
 grep -q '9141ac' "$CFG" || fail "the accent was not saved"
 [ ! -e "$UNDO" ] || fail "a run without previews left a note"

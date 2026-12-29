@@ -190,6 +190,7 @@ export function applyProfile(profile) {
     // rollback keeps apply all-or-nothing.
     const previousTheme = readFile(THEME_TARGET);
     const changeTheme = hasTheme && previousTheme !== profile.data.theme_css;
+    const themeAt = settingsTarget(THEME_TARGET);
     if (changeTheme) {
         try {
             writeSettings(THEME_TARGET, profile.data.theme_css);
@@ -201,10 +202,11 @@ export function applyProfile(profile) {
     // concurrent edit (such as setInputOption) cannot be dropped.
     const { name, shipped } = profile;
     if (!replaceConfig((current) => arrangementToApply(current, cfg, name, { shipped, keepsTheme: !hasTheme }))) {
-        if (changeTheme) {
+        // Only the file that this wrote. The link can lead to another one by now.
+        if (changeTheme && settingsTarget(THEME_TARGET) === themeAt && readFile(themeAt) === profile.data.theme_css) {
             try {
-                if (previousTheme !== null) writeSettings(THEME_TARGET, previousTheme);
-                else GLib.unlink(settingsTarget(THEME_TARGET));
+                if (previousTheme !== null) writeSettings(themeAt, previousTheme);
+                else GLib.unlink(themeAt);
             } catch (e) { /* best effort */ }
         }
         return 'Could not save. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.';

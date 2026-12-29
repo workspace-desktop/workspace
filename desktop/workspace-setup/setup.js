@@ -261,7 +261,7 @@ function dropUndo() {
  */
 async function undoLeftover() {
     const undo = readJson(UNDO);
-    if (!undo?.config || !undo.theme) {
+    if (!(undo?.config instanceof Object) || !undo.theme) {
         // A note that cannot be read helps nobody, and the session starts the setup as long as there is one.
         dropUndo();
         return true;
@@ -530,7 +530,7 @@ function apply() {
     const bytes = new TextEncoder().encode(`${JSON.stringify(cfg, null, 2)}\n`);
     if (!keepUndo({ config: bytes }) || !writeAtomic(configPath, bytes, lastWritten === null ? baselineBytes : lastWritten)) {
         // A theme without its layout is half of an answer.
-        if (themeWritten !== null && sameTheme(themeWritten)) writeTheme(themeWas);
+        if (sameTheme(themeWritten) && !sameBytes(themeWas, themeWritten)) writeTheme(themeWas);
         return false;
     }
     lastWritten = bytes;

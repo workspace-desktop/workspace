@@ -7,7 +7,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import System from 'system';
-import { exists, link, read, runIsolated } from './ai-fixture.js';
+import { exists, fixtureFolder, link, read, runIsolated } from './ai-fixture.js';
 
 let failures = 0;
 function check(name, cond) {
@@ -15,7 +15,7 @@ function check(name, cond) {
     else { failures++; print(`FAIL - ${name}`); }
 }
 
-const dir = GLib.getenv('FIXTURE');
+const dir = fixtureFolder();
 if (!dir) System.exit(runIsolated(GLib.filename_from_uri(import.meta.url)[0]) ? 0 : 1);
 const user = `${dir}/user`;
 const files = `${dir}/dotfiles`;
@@ -214,6 +214,17 @@ for (const [name, fn] of [
     ['the bar', () => ensureUserConfig(null)],
     ['a profile', () => applyProfile(profile) === null],
 ]) check(`${name} refuses a loop`, failed(fn) && nowhere());
+GLib.unlink(theme);
+link(theme, '../dotfiles/theme.css');
+GLib.file_set_contents(`${files}/theme.css`, '/* before */');
+check('a profile that cannot be saved puts the theme back', applyProfile(profile) !== null && read(theme) === '/* before */');
+GLib.file_set_contents(`${files}/theirs.css`, '/* theirs */');
+check('and not into another file that the link leads to by then', applyProfile({ data: profile.data, get name() {
+    link(theme, '../dotfiles/theirs.css');
+    return 'Work';
+} }) !== null && read(`${files}/theirs.css`) === '/* theirs */');
+link(`${files}/theme.css`, `${user}/theme.css`);
+link(theme, '../dotfiles/theme.css');
 const said = applySnapshot({ dir: point });
 check('a restore point refuses a loop, and names the file', nowhere() && said.includes(config) && said.includes('no file was changed'));
 check('no restore point says that such a file was absent', takeSnapshot('manual', { allowEmpty: true }) === null);

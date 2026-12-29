@@ -184,15 +184,19 @@ EOF
 }
 
 # snapshot_restore <dir> — put a snapshot back, keeping a copy of what it replaced.
+# Ends with 1 when nothing went back, and with 2 when only some of the files did.
 snapshot_restore() {
-    local dir restored f dest kept tmp
+    local dir restored refused f dest kept tmp
     dir="$1"
     [ -d "$dir" ] || return 1
     # The state being replaced is itself worth keeping: restoring the wrong snapshot
     # should not be the thing there is no way back from.
     kept="$(snapshot_take "pre-restore" "$dir" 2>/dev/null)" || kept=""
     restored=0
+    refused=0
     while IFS= read -r f; do
+        # Counted as refused until it is back.
+        refused=$((refused + 1))
         if [ -f "$dir/$f" ]; then
             dest="$(snap_dest "$f")" || { echo "the links at $(snap_target "$f") lead nowhere; not restored" >&2; continue; }
             # Behind a link is a file of the user's own, which may be the only copy.
@@ -220,14 +224,16 @@ snapshot_restore() {
             # point taken just now has a copy of it.
             dest="$(snap_target "$f")"
             if [ -e "$dest" ]; then
-                dest="$(snap_dest "$f")" || continue
+                dest="$(snap_dest "$f")" || { echo "the links at $(snap_target "$f") lead nowhere; not removed" >&2; continue; }
                 [ -n "$kept" ] && cmp -s "$dest" "$kept/$f" || { echo "$dest could not be saved first; not removed" >&2; continue; }
-                rm -f "$dest" 2>/dev/null || continue
+                rm -f "$dest" 2>/dev/null || { echo "$dest could not be removed" >&2; continue; }
             fi
             restored=$((restored + 1))
         fi
+        refused=$((refused - 1))
     done <<EOF
 $(snap_files)
 EOF
-    [ "$restored" -gt 0 ]
+    [ "$restored" -gt 0 ] || return 1
+    [ "$refused" = 0 ] || return 2
 }
