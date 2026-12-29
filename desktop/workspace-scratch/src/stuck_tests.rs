@@ -512,6 +512,78 @@ fn own_changes_do_not_start_the_wait() {
     });
 }
 
+/// The user marks one name of a file while another one is in an item that goes.
+#[test]
+fn new_marks_on_other_names_wait() {
+    const NAME: &str = "sweep::tests::stuck::new_marks_on_other_names_wait";
+    in_home(NAME, || {
+        let f = Fixture::new();
+        // Nobody knows the order of the listing.
+        let names = 0..12;
+        for i in names.clone() {
+            let file = f.folder.join(format!("delete-me--old{i}/file"));
+            put(&file, "data");
+            // Both names in the item have to go, although the file changed.
+            fs::hard_link(&file, file.with_file_name("second")).unwrap();
+            fs::hard_link(&file, f.folder.join(format!("new{i}"))).unwrap();
+        }
+        let end = wait_from_here(&f);
+        for i in names.clone() {
+            f.mark(&format!("new{i}"));
+        }
+        for old in [12, 0] {
+            let report = scan_at(&f.cfg, true, end).unwrap();
+            assert_eq!((report.ready, report.kept), (old, 12), "{:?}", report.items);
+            for i in names.clone() {
+                assert_eq!(found(&report, &format!("delete-me--new{i}")).0, RECENT);
+            }
+        }
+        // They go when their own wait is over.
+        assert_eq!(scan_at(&f.cfg, true, now() + 7200).unwrap().ready, 12);
+
+        // A deletion that stops puts the name back, in the same run or in the next one.
+        for (name, forced, later) in [
+            ("same", false, false),
+            ("next", false, true),
+            ("forced", true, false),
+        ] {
+            let folder = f.folder.join(format!("delete-me--{name}"));
+            put(&folder.join("file"), "data");
+            let other = f.home.join(name);
+            fs::hard_link(folder.join("file"), &other).unwrap();
+            let mut run = f.run();
+            // The file is new, so it stays unless somebody forces it.
+            let cutoff = if forced { i64::MAX } else { 1 };
+            (run.cutoff, run.old, run.forced) = (cutoff, 1, forced);
+            let dir = directory(&folder).unwrap();
+            let fd = child(&dir, Path::new("file"), OFlags::PATH).unwrap();
+            let before = rustix::fs::fstat(&fd).unwrap();
+            let path = Path::new(folder.file_name().unwrap()).join("file");
+            let gone = run.claim(&dir, &path, &fd, &before, 0, None).is_ok();
+            assert_eq!(gone, forced);
+            assert!(!folder.join("file").exists());
+            if later {
+                drop(run);
+                run = f.run();
+            } else if forced {
+                run.remember();
+            } else {
+                run.restore().map_err(Error::from).unwrap();
+            }
+            assert_eq!(folder.join("file").exists(), !forced);
+            run.next_item();
+            let st = rustix::fs::stat(&other).unwrap();
+            assert!(!run.own_change(&st), "{name}");
+            let list = settings::state().join(format!("changed-{}", f.cfg.identity));
+            let list = fs::read_to_string(list).unwrap();
+            assert!(
+                !list.contains(&format!(",{}]", st.st_ino)),
+                "{name}: {list}"
+            );
+        }
+    });
+}
+
 #[test]
 fn list_of_own_changes() {
     in_home("sweep::tests::stuck::list_of_own_changes", || {

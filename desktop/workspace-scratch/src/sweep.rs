@@ -317,6 +317,9 @@ struct Run<'a> {
     visited: Cell<u64>,
     /// The first second of the scan, or of the preview the user confirmed.
     checked_at: i64,
+    /// What changed before this has waited long enough.
+    old: i64,
+    /// The same, but a forced run does not wait.
     cutoff: i64,
     /// A file can have been read this many seconds after its recorded time.
     read_delay: i64,
@@ -327,6 +330,8 @@ struct Run<'a> {
     report: Report,
     /// What this space's own cleanups changed and then had to leave.
     changed: RefCell<HashMap<recovery::FileId, recovery::Times>>,
+    /// Files with more names that this item had, and if they were old.
+    links: RefCell<HashMap<recovery::FileId, bool>>,
     journal: Option<File>,
     /// Putting names back, which is also fine in a folder that is off.
     restoring: Cell<bool>,
@@ -1143,6 +1148,7 @@ impl Run<'_> {
             if marked || loose {
                 self.current()?;
                 self.loose = loose;
+                self.next_item();
                 let mut item = Item::default();
                 if loose && session_name(name, &self.cfg.marker) {
                     item.keep(Why::Firm, SESSION);
@@ -1551,6 +1557,7 @@ impl Run<'_> {
             LinkState::from(before) == LinkState::from(&fs::fstat(fd)?),
             CHANGED,
         )?;
+        self.link(before);
         fs::renameat_with(parent, name, parent, &slot, RenameFlags::NOREPLACE)?;
         #[cfg(test)]
         if kind(before) == FileType::Directory {
@@ -1679,6 +1686,7 @@ impl Run<'_> {
                     && after.st_mode == st.st_mode,
                 CHANGED,
             )?;
+            self.link(st);
             self.own(&after);
         } else {
             self.forget(st);
@@ -1802,11 +1810,13 @@ fn start<'a>(
         delete,
         checked_at: now.date as i64,
         cutoff: now.date as i64 - i64::from(cfg.untouched) * 60,
+        old: now.date as i64 - i64::from(cfg.untouched) * 60,
         read_delay: read_delay(vfs.f_flag.bits()),
         watch: Watch::open(&cfg.id, now),
         uses: None,
         uses_at: Instant::now(),
         changed: RefCell::default(),
+        links: RefCell::default(),
         journal: None,
         restoring: Cell::new(false),
         #[cfg(test)]

@@ -3,7 +3,7 @@
 // Only the marked item itself and the `.git` folders in it wait for the disk.
 // Otherwise a power cut can lose the old name of a file that was about to be
 // deleted.
-use super::{child, display, Run, CHANGED};
+use super::{child, display, linked, Run, CHANGED};
 use crate::{
     check, directory, file_id,
     settings::{self, Settings},
@@ -198,6 +198,25 @@ impl Run<'_> {
             .insert((st.st_dev, st.st_ino), times(st));
     }
 
+    /// A file with another name can be an item that the user has just marked. Remember if it
+    /// was old before this cleanup changed it. Otherwise the change counts as our own only
+    /// in the current item.
+    pub(super) fn link(&self, before: &fs::Stat) {
+        if linked(before) {
+            let old = before.st_ctime < self.old || self.own_change(before);
+            let id = (before.st_dev, before.st_ino);
+            self.links.borrow_mut().entry(id).or_insert(old);
+        }
+    }
+
+    pub(super) fn next_item(&self) {
+        for (id, old) in self.links.borrow_mut().drain() {
+            if !old {
+                self.changed.borrow_mut().remove(&id);
+            }
+        }
+    }
+
     /// It is gone, and a new file can get its inode.
     pub(super) fn forget(&self, st: &fs::Stat) {
         self.changed.borrow_mut().remove(&(st.st_dev, st.st_ino));
@@ -217,10 +236,12 @@ impl Run<'_> {
 
     /// Without this file the item only waits longer, so a failure changes nothing else.
     pub(super) fn remember(&self) {
+        let links = self.links.borrow();
         let list: Vec<_> = self
             .changed
             .borrow()
             .iter()
+            .filter(|(id, _)| links.get(id) != Some(&false))
             .take(50_000)
             .map(|(&file, &at)| (file, at))
             .collect();
@@ -484,7 +505,13 @@ impl Run<'_> {
         }
         self.clear_journal()?;
         for fd in &changed {
-            self.own(&fs::fstat(fd)?);
+            let st = fs::fstat(fd)?;
+            if linked(&st) {
+                // An earlier run did not write down if it was old.
+                let id = (st.st_dev, st.st_ino);
+                self.links.borrow_mut().entry(id).or_insert(false);
+            }
+            self.own(&st);
         }
         if !changed.is_empty() {
             self.remember();
