@@ -1,0 +1,98 @@
+// The report. Every field is named here with the shape it may have, and nothing is
+// copied over: a value that does not fit its shape becomes null, and a field that is
+// not in the list cannot get in. Pure code, see tests/report.test.js.
+
+import { STATES, UNITS } from './checks.js';
+
+export const NOTE_MAX = 500;
+export const REPORT_MAX_BYTES = 16 * 1024;
+
+/** The questions only a person can answer. `fits` gets the data of the checks. */
+export const QUESTIONS = [
+    { id: 'sound', title: 'Sound', hint: 'Press the button. Do you hear it?', fits: (d) => d.sound?.outputs > 0 },
+    { id: 'microphone', title: 'Microphone', hint: 'Can others hear you in a call or a recording?', fits: (d) => d.sound?.inputs > 0 },
+    { id: 'flicker', title: 'Picture', hint: 'Is it calm, without flicker or torn lines when windows move?' },
+    { id: 'lock', title: 'Lock and unlock', hint: 'Lock the screen and come back.' },
+    { id: 'sleep', title: 'Sleep and wake up', hint: 'Do the picture, the sound and the network come back?', fits: (d) => !['no', 'na', null, undefined].includes(d.power?.sleep) },
+    { id: 'second_screen', title: 'A second screen', hint: 'Plug one in and take it out again.', fits: (d) => d.screens?.connectors > 1 },
+    { id: 'gestures', title: 'Touchpad gestures', hint: 'Swipe with three or four fingers.', fits: (d) => d.input?.touchpads > 0 },
+    { id: 'video', title: 'Video in the browser', hint: 'Does it play without stutter, also in full screen?' },
+    { id: 'game', title: 'A game', hint: 'Does it start and run well?', fits: (d) => d.graphics?.renderer !== 'software' },
+    { id: 'x11', title: 'An X11 app', hint: 'Steam or GIMP 2, for example. Does it open and look right?', fits: (d) => d.x11?.installed === true },
+];
+export const ANSWERS = ['works', 'problem', 'not tried'];
+
+export const questionsFor = (results) => {
+    const data = Object.fromEntries(Object.entries(results).map(([id, r]) => [id, r.data]));
+    return QUESTIONS.filter((q) => !q.fits || q.fits(data));
+};
+
+const text = (pattern) => (v) => (typeof v === 'string' && v.length <= 120 && pattern.test(v) ? v : null);
+const oneOf = (list) => (v) => (list.includes(v) ? v : null);
+const number = (max, digits = 0) => (v) => (typeof v === 'number' && v >= 0 && v <= max ? Number(v.toFixed(digits)) : null);
+const bool = (v) => (typeof v === 'boolean' ? v : null);
+const object = (fields) => (v) => Object.fromEntries(Object.entries(fields).map(([k, shape]) => [k, shape(v?.[k])]));
+const list = (shape, max) => (v) => (Array.isArray(v) ? v.slice(0, max).map(shape) : []);
+
+const pci = text(/^[0-9a-f]{4}$/i);
+const driver = text(/^[a-z][a-z0-9_-]{1,31}$/i);
+const version = text(/^\d+(\.\d+){1,2}$/);
+const few = number(99);
+const sleep = oneOf(['yes', 'no', 'na', 'challenge', 'inhibited', 'inhibitor-blocked', 'challenge-inhibitor-blocked']);
+
+const SYSTEM = {
+    install: oneOf(['package', 'home', 'source']),
+    distribution: text(/^[a-z0-9._-]{1,40}$/),
+    distribution_version: text(/^(\d+(\.\d+){0,2}|rolling)$/),
+    // A kernel somebody built can carry any name after the numbers.
+    kernel: (v) => /^\d+\.\d+(\.\d+)?(-rc\d+)?/.exec(v ?? '')?.[0] ?? null,
+    processor: text(/^[\w ().,@/+-]+$/),
+    cores: number(1024), threads: number(1024), memory_gb: number(65536),
+};
+
+const CHECK_DATA = {
+    graphics: { cards: list(object({ vendor: pci, device: pci, driver }), 4), mesa: version, nvidia: version, renderer: oneOf(['hardware', 'software', 'unknown']) },
+    drawing: { fps: number(10000), average_ms: number(10000, 1), slowest_ms: number(10000, 1) },
+    screens: {
+        connectors: few,
+        screens: list(object({ width: number(65536), height: number(65536), hz: number(2000, 1), scale: number(10, 2), rotation: text(/^[a-z0-9-]{1,16}$/) }), 8),
+    },
+    recording: { hardware: driver, processor: driver, encodes: bool },
+    sound: { answers: bool, outputs: few, inputs: few },
+    network: { adapters: list(object({ kind: oneOf(['wifi', 'cable']), driver }), 8), undriven: few },
+    bluetooth: { adapters: few, driver },
+    power: {
+        battery: bool, brightness: bool, lid: bool, sleep, hibernate: sleep,
+        profiles: list(oneOf(['power-saver', 'balanced', 'performance']), 3),
+    },
+    input: { keyboards: few, mice: few, touchpads: few, touchscreens: few, pens: few, controllers: few },
+    x11: { installed: bool, unit: oneOf(['active', 'inactive', 'activating', 'deactivating', 'reloading', 'failed']) },
+    portals: { answers: bool, missing: list(oneOf(['ScreenCast', 'Screenshot', 'FileChooser', 'Settings']), 4) },
+    shell: {
+        memory_mb: number(1e6), swapped_mb: number(1e6), unread: few,
+        parts: list(object({ name: oneOf(UNITS), state: oneOf(['active', 'inactive', 'activating', 'deactivating', 'reloading', 'failed']), restarts: number(1e6) }), UNITS.length),
+    },
+    agents: { installed: bool, on: bool },
+};
+
+/** What a person typed: one paragraph per line, no control characters. */
+export const cleanNote = (note) => [...String(note ?? '').replace(/[\ud800-\udfff]/gu, '').replace(/[^\P{C}\n]/gu, '')]
+    .slice(0, NOTE_MAX).join('').trim();
+
+/**
+ * The object that Send, Copy, Save and --json give. `facts` is checks.js system(),
+ * `results` the checks by id, `answers` the answers by question id.
+ */
+export function buildReport({ facts, results, answers = {}, note = '' }) {
+    return {
+        schema: 1,
+        workspace: text(/^[\w.+-]{1,80}$/)(facts?.workspace),
+        system: object(SYSTEM)(facts),
+        checks: Object.fromEntries(Object.entries(CHECK_DATA).map(([id, fields]) => [id,
+            { state: oneOf(Object.keys(STATES))(results?.[id]?.state), ...object(fields)(results?.[id]?.data) }])),
+        answers: Object.fromEntries(QUESTIONS.filter((q) => ANSWERS.includes(answers[q.id])).map((q) => [q.id, answers[q.id]])),
+        note: cleanNote(note),
+    };
+}
+
+export const reportText = (report) => `${JSON.stringify(report, null, 2)}\n`;

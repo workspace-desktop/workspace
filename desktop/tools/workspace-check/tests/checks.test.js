@@ -1,0 +1,118 @@
+// The checks and the report, with made-up computers (computers.js).
+// Run: node desktop/tools/workspace-check/tests/checks.test.js
+import assert from 'node:assert/strict';
+
+import { CHECKS, STATES, system } from '../lib/checks.js';
+import { NOTE_MAX, QUESTIONS, REPORT_MAX_BYTES, buildReport, cleanNote, questionsFor, reportText } from '../lib/report.js';
+import { COMPUTERS, PRIVATE } from './computers.js';
+
+async function look(name) {
+    const io = COMPUTERS[name]();
+    const results = Object.fromEntries(await Promise.all(CHECKS.map(async (c) => [c.id, await c.run(io)])));
+    for (const [id, r] of Object.entries(results)) {
+        assert.ok(r.state in STATES && r.detail && r.data, `${name}: ${id} answers in full`);
+        assert.doesNotMatch(r.detail, /undefined|NaN|null|\[object/, `${name}: ${id}`);
+    }
+    const states = Object.fromEntries(Object.entries(results).map(([id, r]) => [id, r.state]));
+    return { results, states, report: buildReport({ facts: system(io), results }), asked: questionsFor(results).map((q) => q.id) };
+}
+
+const desktop = await look('desktop');
+assert.deepEqual(desktop.states, {
+    drawing: 'works', graphics: 'works', screens: 'works', recording: 'works', sound: 'works', network: 'works', bluetooth: 'works',
+    power: 'works', input: 'works', x11: 'works', portals: 'works', shell: 'works', agents: 'untested',
+});
+assert.deepEqual(desktop.report.system, {
+    install: 'package', distribution: 'fedora', distribution_version: '44', kernel: '7.2.4',
+    processor: 'AMD Ryzen 5 5600X 6-Core Processor', cores: 6, threads: 12, memory_gb: 31,
+});
+assert.equal(desktop.report.workspace, '0.9.0-alpha.1');
+assert.deepEqual(desktop.report.checks.graphics, {
+    state: 'works', cards: [{ vendor: '1002', device: '73df', driver: 'amdgpu' }], mesa: '26.1.2', nvidia: null, renderer: 'hardware',
+});
+assert.deepEqual(desktop.report.checks.screens.screens, [{ width: 2560, height: 1440, hz: 144, scale: 1, rotation: 'normal' }], 'a screen that is off is left out');
+assert.equal(desktop.report.checks.screens.connectors, 2);
+assert.deepEqual(desktop.report.checks.network.adapters.map((a) => a.kind).sort(), ['cable', 'wifi'], 'docker0 is no adapter');
+assert.equal(desktop.report.checks.sound.outputs, 1, 'the empty output does not count');
+const { state: _s, ...inputs } = desktop.report.checks.input;
+assert.deepEqual(inputs, { keyboards: 1, mice: 1, touchpads: 0, touchscreens: 0, pens: 0, controllers: 1 }, 'a mouse with keys is a mouse');
+assert.equal(desktop.report.checks.shell.memory_mb, 250);
+assert.ok(!desktop.asked.includes('gestures') && desktop.asked.includes('game') && desktop.asked.includes('second_screen'));
+
+const laptop = await look('laptop');
+for (const id of ['drawing', 'recording', 'x11', 'portals', 'shell']) assert.equal(laptop.states[id], 'problem', id);
+assert.equal(laptop.report.system.kernel, '7.0.0', 'the name of a home-made kernel stays out');
+assert.equal(laptop.report.system.install, 'home');
+assert.deepEqual(laptop.report.checks.power.profiles, ['balanced', null], 'only the known profiles have a name');
+assert.deepEqual(laptop.report.checks.portals.missing, ['ScreenCast']);
+assert.equal(laptop.report.checks.recording.encodes, false);
+assert.deepEqual([laptop.report.checks.input.keyboards, laptop.report.checks.input.mice, laptop.report.checks.input.touchpads], [1, 0, 1]);
+assert.deepEqual([laptop.report.checks.shell.swapped_mb, laptop.report.checks.shell.unread], [50, 1]);
+assert.ok(laptop.asked.includes('gestures'));
+
+const nvidia = await look('nvidia');
+assert.equal(nvidia.report.checks.graphics.nvidia, '610.42.01');
+assert.match(nvidia.results.graphics.detail, /NVIDIA 610\.42\.01/);
+assert.match(nvidia.results.recording.detail, /does not use it yet/);
+
+const virtual = await look('virtual');
+assert.equal(virtual.report.checks.graphics.renderer, 'software', 'the renderer of the desktop counts');
+assert.equal(virtual.states.graphics, 'problem');
+assert.equal(virtual.states.drawing, 'untested', 'a still screen measures nothing');
+assert.equal(virtual.states.sound, 'problem');
+assert.equal(virtual.states.power, 'problem');
+assert.deepEqual(['game', 'sound', 'sleep', 'x11'].filter((q) => virtual.asked.includes(q)), []);
+
+const two = await look('two');
+assert.deepEqual(two.report.checks.graphics.cards.map((c) => c.driver), ['xe', 'nouveau']);
+assert.equal(two.states.network, 'problem', 'a network card without a driver');
+
+// Outside Workspace the Core does not answer. That is no fault of the computer.
+const elsewhere = COMPUTERS.desktop();
+elsewhere.call = async () => { throw new Error('nobody there'); };
+elsewhere.run = async () => ({ ok: false, stdout: '' });
+for (const id of ['drawing', 'screens', 'x11', 'shell']) assert.equal((await CHECKS.find((c) => c.id === id).run(elsewhere)).state, 'untested', id);
+const portal = CHECKS.find((c) => c.id === 'portals');
+assert.equal((await portal.run(elsewhere)).state, 'problem');
+elsewhere.call = async (...a) => { if (a[4] !== 'ListActivatableNames') throw new Error('not running'); return ['org.freedesktop.portal.Desktop']; };
+assert.equal((await portal.run(elsewhere)).state, 'untested', 'a service that starts on demand is no problem');
+
+// Private facts, in every place that a check or a person could put them.
+const quiet = (report) => {
+    const out = reportText(report).toLowerCase();
+    for (const secret of PRIVATE) assert.ok(!out.includes(secret.toLowerCase()), `${secret} is not in the report`);
+};
+for (const { report } of [desktop, laptop, nvidia, virtual, two]) quiet(report);
+const poison = (value, secret) => {
+    if (Array.isArray(value)) return [...value.map((v) => poison(v, secret)), secret, { name: secret }];
+    if (value && typeof value === 'object') return { ...Object.fromEntries(Object.entries(value).map(([k, v]) => [k, poison(v, secret)])), hostname: secret, extra: { secret } };
+    return typeof value === 'string' ? `${secret} ${value}` : secret;
+};
+for (const secret of PRIVATE) {
+    const results = poison(laptop.results, secret);
+    const report = buildReport({ facts: { ...poison(system(COMPUTERS.laptop()), secret), processor: null }, results, answers: { sound: secret, lock: 'works', [secret]: 'works' } });
+    quiet(report);
+    assert.deepEqual(report.answers, { lock: 'works' });
+}
+// The same facts alone, where the shape of a field could let a single word through.
+const word = buildReport({ facts: system(COMPUTERS.desktop()), results: { shell: { state: 'works', data: { parts: [{ name: 'runner-deadbeefcafe4711deadbeefcafe4711', state: 'active' }] } } } });
+quiet(word);
+
+// The size: every list too long, every number large, a note in emoji.
+const long = Array(500);
+const big = buildReport({
+    facts: Object.fromEntries(Object.keys(desktop.report.system).map((k) => [k, 1e9]).concat([['processor', 'x'.repeat(120)], ['workspace', 'v'.repeat(80)]])),
+    results: {
+        graphics: { state: 'untested', data: { cards: long.fill({ vendor: 'ffff', device: 'ffff', driver: 'x'.repeat(32) }) } },
+        screens: { state: 'untested', data: { screens: Array(500).fill({ width: 65536, height: 65536, hz: 1999.9, scale: 9.99, rotation: 'x'.repeat(16) }) } },
+        network: { state: 'untested', data: { adapters: Array(500).fill({ kind: 'cable', driver: 'x'.repeat(32) }) } },
+        shell: { state: 'untested', data: { parts: Array(500).fill({ name: 'trash-cleanup', state: 'deactivating', restarts: 999999 }) } },
+    },
+    answers: Object.fromEntries(QUESTIONS.map((q) => [q.id, 'not tried'])), note: '😀'.repeat(5000),
+});
+assert.ok(Buffer.byteLength(reportText(big)) <= REPORT_MAX_BYTES, `${Buffer.byteLength(reportText(big))} bytes`);
+assert.equal([...big.note].length, NOTE_MAX);
+assert.equal(cleanNote(' one\u0000\u202e\ntwo\ud800 '), 'one\ntwo');
+assert.equal(buildReport({ facts: { processor: 'x'.repeat(121) } }).system.processor, null, 'no text over 120 characters');
+assert.doesNotThrow(() => reportText(buildReport({})));
+console.log('workspace-check: all passed');
