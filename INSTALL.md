@@ -1,7 +1,7 @@
 # Install Workspace
 
-The package adds an entry to the login screen, and Workspace Settings and Workspace Monitor
-to the app menu. It starts nothing by itself. After installing, log out and choose
+The package adds an entry to the login screen, and Workspace Settings, Workspace Monitor and
+the Hardware check to the app menu. It starts nothing by itself. After installing, log out and choose
 Workspace. The [README](README.md#install) says which settings it shares with GNOME.
 
 Download the file for your system from the

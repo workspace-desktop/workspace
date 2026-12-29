@@ -57,6 +57,8 @@ private_bus gjs -m desktop/workspace-settings/tests/profile-apply.test.js
 private_bus gjs -m desktop/workspace-settings/tests/snapshot-restore.test.js
 private_bus bash desktop/workspace-settings/tests/extensions-install.test.sh
 private_bus gjs -m desktop/tools/workspace-monitor/tests/procs.test.js
+node desktop/tools/workspace-check/tests/checks.test.js
+python3 -B desktop/workspace-settings/tests/private-buses.py --broadway gjs -m desktop/tools/workspace-check/tests/window.test.gjs
 private_bus gjs -m desktop/workspace-settings/tests/about.test.js
 private_bus gjs -m desktop/workspace-shot/tests/screens.test.js
 private_bus gjs -m desktop/workspace-shot/tests/control.test.js
