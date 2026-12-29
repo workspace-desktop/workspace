@@ -178,8 +178,6 @@ export function checkWindow(app, services = {}) {
         if (main) header.pack_end(main);
         bar.set_visible(fraction !== null);
         if (fraction !== null) bar.set_fraction(fraction);
-        // After the checks a full bar would say that all is done. It keeps its place, so nothing moves.
-        bar.set_opacity(fraction === 1 && !asking ? 0 : 1);
         say('');
     };
     // A page is built when it is shown and goes when the next one stands.
@@ -229,7 +227,8 @@ export function checkWindow(app, services = {}) {
             next.set_visible(true);
             for (const [id, tile] of tiles) tile._urgent = results[id].state === 'problem';
             grid.queue_resize();
-            frame({ back: () => home(SLIDE_RIGHT), forward: () => ask(0, SLIDE_LEFT), fraction: 1 });
+            // No bar here. A full one would say that all is done.
+            frame({ back: () => home(SLIDE_RIGHT), forward: () => ask(0, SLIDE_LEFT) });
         };
         const words = box([heading, below], { spacing: 2 });
         // As wide as the last tile next to it, and below the words in a narrow window.

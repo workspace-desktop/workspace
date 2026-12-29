@@ -143,7 +143,7 @@ check(!first.can_target, 'A second press while the page fades starts nothing');
 await until(() => says('5 problems found'), 'The checks run by themselves');
 check(says('Intel UHD Graphics 620') && says('Older apps cannot open') && says('Lenovo ThinkPad T480') && says('No crash'), 'Each check has its tile and its state');
 narrow('The tiles');
-check(button('Back').sensitive && button('Forward').sensitive && !button('Skip all') && bar.visible, 'The title bar leads on and back');
+check(button('Back').sensitive && button('Forward').sensitive && !button('Skip all') && !bar.visible, 'The title bar leads on and back');
 press('Back');
 check(says('What works on this computer?') && button('Check again') && !button('Back').sensitive, 'Back to the start');
 press('Forward');

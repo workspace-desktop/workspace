@@ -31,7 +31,6 @@ window.workspace-check .check-answer.chosen { background: alpha(@workspace_accen
 .check-next { margin-top: 3px; font-weight: 500; }
 .check-level > trough, .check-level > trough > progress { min-height: 6px; border-radius: 99px; }
 .check-help-button { margin-top: 6px; }
-window.workspace-check .check-help-button:not(:hover):not(:active) { background: alpha(currentColor, 0.12); }
 .check-note, .check-note text { background: transparent; color: inherit; caret-color: currentColor; }
 .check-note { padding: 10px 12px; min-height: 84px; }
 .check-field { border: 1px solid alpha(currentColor, 0.3); border-radius: 10px; background: @workspace_panel_tint; }
