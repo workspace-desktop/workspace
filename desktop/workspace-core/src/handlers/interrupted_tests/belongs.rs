@@ -213,6 +213,24 @@ fn a_tile_that_was_seen_meanwhile_has_a_layout_when_its_monitor_is_back() {
     }
 }
 
+/// The app draws a smaller size after the last movement of the pointer. Then the user lets go.
+#[test]
+fn a_dropped_window_is_at_the_pointer() {
+    let mut desk = Desk::new("floating");
+    let it = desk.float((900, 600), (100, 100));
+    let start = desk.press((900.0, 600.0));
+    let serial = SERIAL_COUNTER.next_serial();
+    assert!(desk.state().start_window_move(it.1.clone(), start, serial));
+    desk.point((950.0, 650.0));
+    desk.draw_as(it.0, (300, 200));
+    desk.button(ButtonState::Released);
+    desk.pump();
+    let at = Rectangle::new(desk.at(&it.1).unwrap(), it.1.geometry().size);
+    let mut under = at;
+    under.size += (1, 1).into();
+    assert!(under.contains((950, 650)), "{at:?}");
+}
+
 /// A window is maximised and then goes fullscreen before its app has drawn that. The app has
 /// only taken note of the size.
 #[test]
