@@ -5,7 +5,7 @@ use crate::{
 };
 use rustix::fs::{fstat, renameat_with, FileType, OFlags, RenameFlags};
 use rustix::process::{set_parent_process_death_signal, Signal};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Seek};
@@ -637,6 +637,7 @@ pub fn no_own_files(
     }
     let same = !staged && diff.arg("--").status()?.success();
     problems.note(check(same, DIRTY))?;
+    let left = Cell::new(ENTRIES);
     let list = |args: &[&str], names: &mut Vec<String>, wanted: &dyn Fn(&[u8]) -> bool| {
         let mut cmd = cmd();
         first(
@@ -649,7 +650,7 @@ pub fn no_own_files(
                         names.push(path);
                     }
                 }
-                names.len() > 3
+                names.len() > 3 || left.get() == 0
             },
         )
     };
@@ -669,20 +670,34 @@ pub fn no_own_files(
     let mut keys = vec![];
     list(&[standard, "--ignored", "--directory"], &mut keys, &secret)?;
     // The same in folders that Git ignores as a whole.
-    let left = Cell::new(ENTRIES);
+    let tagged =
+        |dir: &&Path| child(fd, dir, OFlags::PATH | OFlags::DIRECTORY).is_ok_and(|dir| cache(&dir));
+    // The folder of the last file, and the last cache.
+    let at = RefCell::new((PathBuf::new(), None::<PathBuf>));
     let own = |name: &[u8]| {
         let path = Path::new(OsStr::from_bytes(name));
-        let mut dirs = path.ancestors().skip(1);
-        if left.get() == 0 || path.parent().is_some_and(|dir| dir.iter().any(built)) {
+        let folder = path.parent().unwrap_or(path);
+        if folder.iter().any(built) {
+            return false;
+        }
+        let (last, tag) = &mut *at.borrow_mut();
+        if folder != last {
+            if !tag.as_ref().is_some_and(|tag| folder.starts_with(tag)) {
+                // The folders that both files are in have no tag.
+                let new = folder.ancestors().take_while(|dir| !last.starts_with(dir));
+                *tag = new.filter(tagged).last().map(Path::to_owned);
+            }
+            folder.clone_into(last);
+        }
+        if tag.is_some() {
             return false;
         }
         left.set(left.get() - 1);
-        let tagged =
-            |dir| child(fd, dir, OFlags::PATH | OFlags::DIRECTORY).is_ok_and(|dir| cache(&dir));
-        secret(name) && !dirs.any(tagged)
+        secret(name)
     };
     list(&[standard, "--ignored"], &mut keys, &own)?;
-    let few = left.get() > 0;
+    // The other lists have no limit.
+    let few = left.replace(1) > 0;
     problems.note(check(few, "{} has too many ignored files to check."))?;
     copy(common, temp.path(), "info/exclude")?;
     list(&[standard], &mut names, &listed)?;

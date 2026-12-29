@@ -517,6 +517,21 @@ fn files() {
         for i in 0..1000 {
             fs::write(many.join(i.to_string()), "").unwrap();
         }
+        let path = f.folder.join("many");
+        put(&path.join(".git/info/exclude"), "/vendor/my.key\n");
+        put(&path.join("vendor/my.key"), "KEY");
+        // A cache does not count. The files around it do.
+        let cached = f.clone("cached", &[]).join("ignored");
+        for i in 0..1000 {
+            put(&cached.join(format!("b/{}/{i}", i % 9)), "");
+        }
+        put(&cached.join("b/CACHEDIR.TAG"), TAG);
+        put(&cached.join("a/file"), "");
+        put(&cached.join("c/file"), "");
+        f.clone("behind", &[]);
+        put(&f.folder.join("behind/ignored/b/CACHEDIR.TAG"), TAG);
+        put(&f.folder.join("behind/ignored/b/x/file"), "");
+        put(&f.folder.join("behind/ignored/c/.env"), "KEY=1");
         // Only the list of the user ignores this one.
         let list = f.home.join("list");
         fs::write(&list, "/mine\n").unwrap();
@@ -592,6 +607,8 @@ fn files() {
             ("build", "can be the only copy, build/.env."),
             ("vendor", "can be the only copy, vendor/.env."),
             ("lone", "can be the only copy, vendor/app/deep/.env."),
+            ("cached", ""),
+            ("behind", "can be the only copy, ignored/c/.env."),
             ("many", "This clone has too many ignored files to check."),
             ("user", "an untracked file, mine."),
             ("hidden", CHANGES),
@@ -606,6 +623,11 @@ fn files() {
         ]);
 
         // The same with the button. It names the key, and a key after the preview is new.
+        let many = f.folder.join("delete-me--many");
+        let (reason, offer) = f.kept("delete-me--many");
+        assert!(reason.contains("too many") && reason.contains("vendor/my.key"));
+        assert_eq!(f.confirm(&offer.unwrap()).ready, 1);
+        assert!(!many.exists());
         for file in ["build/.env", "vendor/.env"] {
             let path = f.clone("late", &[]);
             put(&path.join("build/code"), "code");
