@@ -260,7 +260,7 @@ number of rebuilds before it recovers. Remove the line afterwards.
 
 The session takes the layout that `localectl status` shows, and the one of the text
 console when there is no other. Layouts without Latin letters get US in front of them,
-unless the system already has a key that switches. Press both Shift keys to switch.
+unless the desktop already has a key that switches. Press both Shift keys to switch.
 
 To use another layout, for example with a variant, set it in a file such as
 `~/.config/environment.d/keyboard.conf` and restart the computer. Files there need
