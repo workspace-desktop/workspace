@@ -194,7 +194,6 @@ app.connect('activate', () => {
     win.connect('close-request', () => {
         GLib.source_remove(timer);
         if (shotTimer) { GLib.source_remove(shotTimer); shotTimer = 0; }
-        procs.teardown();
         logs.teardown();
         state.teardown();
         configView.teardown();

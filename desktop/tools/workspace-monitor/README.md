@@ -24,6 +24,7 @@ Run the headless tests from the repository root:
 ```sh
 dbus-run-session --config-file="$PWD/desktop/workspace-core/src/agent/bus.conf" -- gjs -m desktop/tools/workspace-monitor/tests/procs.test.js
 dbus-run-session --config-file="$PWD/desktop/workspace-core/src/agent/bus.conf" -- gjs -m desktop/tools/workspace-monitor/tests/state-data.test.js
+python3 -B desktop/workspace-settings/tests/private-buses.py --broadway gjs -m desktop/tools/workspace-monitor/tests/pages.test.gjs
 dbus-run-session --config-file="$PWD/desktop/workspace-core/src/agent/bus.conf" -- gjs -m desktop/workspace-bar/tests/inspect.test.gjs
 dbus-run-session --config-file="$PWD/desktop/workspace-core/src/agent/bus.conf" -- gjs -m desktop/workspace-grid/tests/inspect.test.gjs
 node desktop/workspace-theme/tests/corners.test.js

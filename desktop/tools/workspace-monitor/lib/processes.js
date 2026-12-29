@@ -3,7 +3,6 @@
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
-import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 
 import { MIN_SHOWN_KB, MONITOR_NAME, fmtMb, fmtUptime, formatRecentExit } from './procs.js';
@@ -189,6 +188,13 @@ export class ProcessesPage {
         wrap.add_css_class('monitor-procs');
         this.scroller = wrap;
         this.widget.append(wrap);
+        // GTK keeps the first visible row in view when a sort moves it, and takes the
+        // table along. Unless the user has scrolled, the first row must be the first
+        // of the new order. This runs after the sort and before the next layout, so
+        // the scroll position still says where the user left it.
+        view.get_sorter().connect('changed', () => {
+            if (wrap.get_vadjustment().get_value() <= 1 && this.sorted.get_n_items() > 0) view.scroll_to(0, null, Gtk.ListScrollFlags.NONE, null);
+        });
 
         // Selected process / Shared row detail graphs
         const selHead = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 12 });
@@ -334,24 +340,10 @@ export class ProcessesPage {
         for (let i = this.store.get_n_items() - 1; i >= 0; i--) {
             if (!seen.has(this.store.get_item(i).pid)) this.store.remove(i);
         }
-        const vadj = this.scroller.get_vadjustment();
-        const wasAtTop = !vadj || vadj.get_value() <= 1;
         const colSorter = this.view.get_sorter()?.get_primary_sort_column?.()?.get_sorter?.();
         if (colSorter) colSorter.changed(Gtk.SorterChange.DIFFERENT);
         else this.sorted.get_sorter()?.changed(Gtk.SorterChange.DIFFERENT);
-        if (wasAtTop && vadj && !this._pinTopIdle) {
-            this._pinTopIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-                this._pinTopIdle = 0;
-                if (!this._torn) this.scroller.get_vadjustment()?.set_value(0);
-                return GLib.SOURCE_REMOVE;
-            });
-        }
         this.renderSelected();
-    }
-
-    teardown() {
-        this._torn = true;
-        if (this._pinTopIdle) { GLib.source_remove(this._pinTopIdle); this._pinTopIdle = 0; }
     }
 
     renderSelected() {
