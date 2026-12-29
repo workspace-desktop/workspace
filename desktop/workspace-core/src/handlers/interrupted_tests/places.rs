@@ -964,7 +964,7 @@ impl Tiles {
     }
 
     /// The user goes to window `i`, which comes to the front.
-    fn to_front(&mut self, i: usize) {
+    fn goes_to(&mut self, i: usize) {
         let window = self.windows[i].clone();
         self.desk.focus(&window);
         self.desk.state().space.raise_element(&window, true);
@@ -1049,7 +1049,7 @@ fn the_tab_in_front_is_there_again_when_its_monitor_is_back() {
 fn the_window_in_front_of_a_full_screen_stays_there() {
     let on = |name: &'static str, x: f64, mode: &str, front: usize| {
         let mut tiles = Tiles::on(name, (x + 640.0, 400.0), mode, 3);
-        tiles.to_front(front);
+        tiles.goes_to(front);
         tiles
     };
     let stack = LayoutKind::from_mode("stack").unwrap();
@@ -1067,7 +1067,7 @@ fn the_window_in_front_of_a_full_screen_stays_there() {
                 let gone = tiles.desk.screen_goes(name, Some(other));
                 tiles.settle();
                 if let Some(i) = gone_to {
-                    tiles.to_front(i);
+                    tiles.goes_to(i);
                 }
                 tiles.back(&gone, hidden);
                 let case = format!("{name}, {front}, {gone_to:?}, hidden {hidden}");
@@ -1080,7 +1080,7 @@ fn the_window_in_front_of_a_full_screen_stays_there() {
         let bar = tiles.desk.bar(40);
         tiles.settle();
         look(&tiles, 0.0, front, format!("a bar comes, {front}"));
-        tiles.to_front(front);
+        tiles.goes_to(front);
         tiles.bar_goes(bar);
         tiles.settle();
         look(&tiles, 0.0, front, format!("a bar goes, {front}"));
@@ -1121,14 +1121,14 @@ fn the_tab_in_front_is_there_when_a_tile_ends_its_fullscreen() {
             for (full, hidden) in [(1, false), (1, true), (3, false), (3, true)] {
                 let case = format!("{mode}, {full} is fullscreen, hidden {hidden}");
                 let mut tiles = Tiles::tabs("DP-1", 0.0, mode);
-                tiles.to_front(1);
-                tiles.to_front(3);
+                tiles.goes_to(1);
+                tiles.goes_to(3);
                 tiles.desk.windows[full].2.set_fullscreen(None);
                 tiles.settle();
                 let gone = tiles.desk.screen_goes("DP-1", Some("DP-2"));
                 tiles.settle();
                 for i in [0, 2, full] {
-                    tiles.to_front(i);
+                    tiles.goes_to(i);
                 }
                 tiles.back(&gone, hidden);
                 assert!(crate::layout::is_fullscreen(&tiles.windows[full]), "{case}");
