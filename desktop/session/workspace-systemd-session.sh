@@ -548,8 +548,10 @@ when=%s
         [ -z "$_good" ] || { _rc=0; snapshot_restore "$_good" >&2 || _rc=$?; }
         # 2: some of the files went back, which may be enough.
         if [ "$_rc" != 1 ]; then
-            echo "workspace: crashed $crashes times; restored the configuration from $(basename "$_good")" >&2
-            printf 'restored=%s\nwhen=%s\n' "$(basename "$_good")" \
+            _part=all
+            [ "$_rc" = 0 ] || _part=some
+            echo "workspace: crashed $crashes times; restored $_part files of the configuration from $(basename "$_good")" >&2
+            printf 'restored=%s\nfiles=%s\nwhen=%s\n' "$(basename "$_good")" "$_part" \
                 "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" \
                 > "$_sd/last-restore" 2>/dev/null || true
         else

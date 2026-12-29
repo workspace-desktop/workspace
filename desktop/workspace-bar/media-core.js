@@ -1041,7 +1041,7 @@ export function artLoader(ctx, life, { remoteConnectable = null, proxyResolver =
             // No cookie jar is added, and the auth manager goes: a 401 fails
             // instead of answering with stored credentials. No proxy either
             // (see readHttp), so every connection goes to the origin.
-            const props = { timeout: 10, idle_timeout: 30, max_conns: 4, max_conns_per_host: 2, user_agent: ART_USER_AGENT,
+            const props = { timeout: ART_DEADLINE_MS / 1000 + 5 /* the deadline of the load comes first */, idle_timeout: 30, max_conns: 4, max_conns_per_host: 2, user_agent: ART_USER_AGENT,
                 proxy_resolver: null };
             if (remoteConnectable) props.remote_connectable = remoteConnectable;
             session = new Soup.Session(props);
@@ -1483,7 +1483,7 @@ export function playerCover(ctx, art, { image, frame, side, iconSide }) {
         // another scale, may have failed before that.
         arrived: (url, tex) => {
             if (wanted !== url || shown === url || stopLoad) return;
-            failed = false;
+            failed = art.get(url, wantedPx) === undefined;
             show(tex, url);
         },
         // `retry` asks again for a cover whose last load ran out of time.

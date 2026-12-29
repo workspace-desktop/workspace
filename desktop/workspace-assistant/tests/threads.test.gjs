@@ -1,6 +1,6 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import { read, runIsolated, script, sleep, write } from '../../workspace-settings/tests/ai-fixture.js';
+import { fixtureFolder, read, runIsolated, script, sleep, write } from '../../workspace-settings/tests/ai-fixture.js';
 import { answer, findProject, findThreads, repository } from '../threads.js';
 
 function check(value, why) { if (!value) throw Error(why); }
@@ -94,5 +94,5 @@ async function run() {
     print('Threads are found by project and title, and only opened.');
 }
 
-if (GLib.getenv('FIXTURE')) await run();
+if (fixtureFolder()) await run();
 else if (!runIsolated(GLib.filename_from_uri(import.meta.url)[0])) imports.system.exit(1);

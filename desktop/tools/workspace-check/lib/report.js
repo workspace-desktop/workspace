@@ -66,7 +66,7 @@ const SYSTEM = {
     distribution,
     distribution_version: text(/^(\d+(\.\d+){0,2}|rolling)$/),
     // A kernel somebody built can carry any name after the numbers.
-    kernel: (v) => /^\d+\.\d+(\.\d+)?(-rc\d+)?/.exec(v ?? '')?.[0] ?? null,
+    kernel: (v) => (typeof v === 'string' ? /^\d{1,3}\.\d{1,3}(\.\d{1,4})?(-rc\d{1,2})?/.exec(v)?.[0] ?? null : null),
     processor,
     cores: number(1024), threads: number(1024), memory_gb: number(65536),
 };

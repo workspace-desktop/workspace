@@ -16,6 +16,7 @@ let stopped = false;
 
 /** End every process of session `sid`, whatever process group it is in. Any sh can do this, pkill is not on every computer. */
 function endSession(sid) {
+    if (!sid) return;
     // One of them can start another in between, so look twice.
     for (let i = 0; i < 2; i++) {
         const pids = io.list('/proc').filter((n) => /^\d+$/.test(n)

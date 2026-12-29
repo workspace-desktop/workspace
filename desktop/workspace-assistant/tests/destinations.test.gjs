@@ -1,6 +1,6 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import { read, runIsolated, script, sleep, write } from '../../workspace-settings/tests/ai-fixture.js';
+import { fixtureFolder, read, runIsolated, script, sleep, write } from '../../workspace-settings/tests/ai-fixture.js';
 import { website, websites, draft, threadRoute } from '../destinations.js';
 import { listThreads } from '../t3.js';
 import { listAgents, handOffUri, places } from '../registry.js';
@@ -144,5 +144,5 @@ echo '[{"title":"Real","threadId":"id","link":"[Real](t3-thread://v2/env/id)"},{
     print('Fake desktop entries, HTTPS targets, local-only mode and T3 thread list passed.');
 }
 
-if (GLib.getenv('FIXTURE')) await run();
+if (fixtureFolder()) await run();
 else if (!runIsolated(GLib.filename_from_uri(import.meta.url)[0])) imports.system.exit(1);

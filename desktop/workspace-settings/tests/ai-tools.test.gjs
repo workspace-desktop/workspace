@@ -5,7 +5,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import System from 'system';
 
-import { exists, fakeServer, fakeTools, link, npmPath, read, runIsolated, script, sleep, write } from './ai-fixture.js';
+import { exists, fakeServer, fakeTools, fixtureFolder, link, npmPath, read, runIsolated, script, sleep, write } from './ai-fixture.js';
 import { installedPaths, places, programDirs, toolInfo } from '../../workspace-assistant/registry.js';
 import {
     commandText, compareVersions, installPlan, installSource, installedVersion, latestVersion, logFile, logText, loginArgv, net,
@@ -290,7 +290,7 @@ async function jobs(home, tools) {
     result = await runPlan('opencode', { argv: ['/nothing/here'], env: {} }, new Gio.Cancellable());
     check(!result.ok && !result.cancelled, 'missing program');
     // With systemd, stand-ins for systemd-run and systemctl: a scope of its own, one at a time.
-    const bin = `${GLib.getenv('FIXTURE')}/bin`;
+    const bin = `${fixtureFolder()}/bin`;
     script(`${bin}/systemd-run`, `[ -e "$HOME/scope" ] && { echo "Failed to start transient scope unit: Unit workspace-ai-tools.scope was already loaded or has a fragment file." >&2; exit 1; }
 while [ "$1" != -- ]; do shift; done; shift
 echo $$ > "$HOME/scope"; exec "$@"`);
@@ -650,7 +650,7 @@ async function pageTest(home, tools) {
     check((read(`${home}/calls`).match(/ add -g @openai\/codex@latest| install -g .*@google\/gemini-cli@latest/g) ?? []).length === 5, 'each ran once');
 
     // Sign in waits for approval of the exact terminal command.
-    script(`${GLib.getenv('FIXTURE')}/bin/xdg-terminal-exec`, 'printf "%s\\n" "$@" > "$HOME/terminal"');
+    script(`${fixtureFolder()}/bin/xdg-terminal-exec`, 'printf "%s\\n" "$@" > "$HOME/terminal"');
     click(button('Codex', 'Sign in'));
     const login = loginArgv(toolInfo('codex'), `${home}/.bun/bin/codex`);
     check(text(near('Codex')).includes(login.slice(2).join(' ')) && !text(near('Codex')).includes('PATH=') && !exists(`${home}/terminal`), 'the sign in command appears before launch, without the PATH');
@@ -850,7 +850,7 @@ esac`);
     await until(() => text(near('Claude Code')).includes(`${first}/claude update`) && button('Claude Code', 'Cancel'), 'the new launcher needs approval');
     check(!exists(`${home}/unconfirmed`), 'the old launcher never ran');
 
-    const curl = `${GLib.getenv('FIXTURE')}/bin/curl`;
+    const curl = `${fixtureFolder()}/bin/curl`;
     script(curl, `touch "$HOME/looking"
 for i in $(seq 250); do test -f "$HOME/answer" && break; sleep 0.02; done
 echo '{"version":"1.0.1"}'`);
@@ -1083,7 +1083,7 @@ unlink "$HOME/.bun/bin/codex"`);
     places.dirs = [bin];
     tools.program(`${bin}/ollama`, '1.0.0');
     write(configPath, '{"agent":{"default":"local"}}');
-    script(`${GLib.getenv('FIXTURE')}/bin/curl`, 'echo $$ >> "$HOME/models"; exec sleep 1');
+    script(`${fixtureFolder()}/bin/curl`, 'echo $$ >> "$HOME/models"; exec sleep 1');
     open();
     await until(() => read(`${home}/models`), 'model lookup started');
     const modelPid = read(`${home}/models`).trim();
@@ -1118,7 +1118,7 @@ async function run() {
     print(`AI tools ${GLib.getenv('GSK_RENDERER') ? 'page' : 'library'} passed ${count} checks.`);
 }
 
-if (GLib.getenv('FIXTURE')) {
+if (fixtureFolder()) {
     let code = 0;
     const loop = new GLib.MainLoop(null, false);
     run().catch((e) => { logError(e); code = 1; }).finally(() => loop.quit());

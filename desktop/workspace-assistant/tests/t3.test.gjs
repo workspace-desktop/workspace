@@ -1,6 +1,6 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import { read, runIsolated, script, sleep, write } from '../../workspace-settings/tests/ai-fixture.js';
+import { fixtureFolder, read, runIsolated, script, sleep, write } from '../../workspace-settings/tests/ai-fixture.js';
 import { cachedThreads, freshThreads, t3Connection, listThreads } from '../t3.js';
 import { folder, savePicture } from '../magic-store.js';
 
@@ -179,5 +179,5 @@ await listThreads('${path}', new Gio.Cancellable(), 60000);`);
     await connection.stop();
     print('T3 connection tests passed.');
 }
-if (GLib.getenv('FIXTURE')) await run();
+if (fixtureFolder()) await run();
 else if (!runIsolated(GLib.filename_from_uri(import.meta.url)[0])) imports.system.exit(1);

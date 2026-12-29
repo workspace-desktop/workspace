@@ -222,9 +222,8 @@ snapshot_restore() {
         elif [ -f "$dir/.absent" ] && grep -qx "$f" "$dir/.absent" 2>/dev/null; then
             # Absent when the point was taken: remove what was created since, once the
             # point taken just now has a copy of it.
-            dest="$(snap_target "$f")"
+            dest="$(snap_dest "$f")" || { echo "the links at $(snap_target "$f") lead nowhere; not removed" >&2; continue; }
             if [ -e "$dest" ]; then
-                dest="$(snap_dest "$f")" || { echo "the links at $(snap_target "$f") lead nowhere; not removed" >&2; continue; }
                 [ -n "$kept" ] && cmp -s "$dest" "$kept/$f" || { echo "$dest could not be saved first; not removed" >&2; continue; }
                 rm -f "$dest" 2>/dev/null || { echo "$dest could not be removed" >&2; continue; }
             fi

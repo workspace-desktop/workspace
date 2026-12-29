@@ -356,6 +356,32 @@ RELAUNCH_FAIL=99 UNSET_FAIL=1 run_wrapper 1
 grep -q 'could not clear WORKSPACE_CORE_RELAUNCH; this session may start locked' "$T/err" \
     || fail "a login that could neither set nor clear the marker did not say so"
 
+# --- three crashes in a row bring the last good settings back ----------------------
+for tool in ls sort wc readlink dirname mktemp cmp rmdir; do ln -s "$(command -v "$tool")" "$T/bin/$tool"; done
+mkdir -p "$T/home/.local/lib/workspace"
+ln -s "$HERE/../lib/snapshot.sh" "$T/home/.local/lib/workspace/snapshot.sh"
+live="$T/home/.config/workspace"
+good="$T/home/.local/state/workspace/snapshots/20260101-000000-good"
+back="$T/home/.local/state/workspace/last-restore"
+mkdir -p "$good"
+echo good > "$good/.reason"
+for case in all some none; do
+    rm -rf "$live" "$back"; mkdir -p "$live"
+    for file in config.json theme.css; do echo good > "$good/$file"; echo broken > "$live/$file"; done
+    # A link to itself leads nowhere, so that file is refused.
+    [ "$case" = all ] || ln -sfn theme.css "$live/theme.css"
+    [ "$case" = none ] && ln -sfn config.json "$live/config.json"
+    CRASHES=3 run_wrapper 1
+    if [ "$case" = none ]; then
+        grep -q 'could not restore' "$T/err" && [ ! -e "$back" ] || fail "a restore without a file was reported as one"
+        continue
+    fi
+    [ "$(cat "$live/config.json")" = good ] || fail "the last good settings did not come back ($case)"
+    grep -q "restored $case files" "$T/err" && grep -qx "files=$case" "$back" || fail "the log does not say that $case files went back"
+done
+rm -rf "$live" "$good" "$back"
+rm -f "$T/home/.local/lib/workspace/snapshot.sh"
+
 # --- default look for a new user ------------------------------------------------
 # Before the first run, with no config anywhere, login copies config.default.json
 # and the Workspace theme. Anyone with a config, a theme or a finished first run

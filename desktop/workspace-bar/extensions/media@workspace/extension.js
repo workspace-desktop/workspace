@@ -37,7 +37,7 @@ export function mediaBarMetrics(barSize, barEdge = 'top') {
     const size = Number.isFinite(barSize) && barSize > 0 ? Math.round(barSize) : 32;
     const vertical = barEdge === 'left' || barEdge === 'right';
     if (vertical) {
-        const artPx = Math.min(32, size - 6); // 3 px of padding on both sides
+        const artPx = Math.max(1, Math.min(32, size - 6)); // 3 px of padding on both sides
         return {
             size,
             vertical: true,
@@ -81,7 +81,7 @@ export function mediaBarMetrics(barSize, barEdge = 'top') {
             sizeClass: 'media-bar-default',
         };
     }
-    const artPx = Math.min(24, size - (size < 24 ? 4 : 6)); // the pill has 2 px above and below
+    const artPx = Math.max(1, Math.min(24, size - (size < 24 ? 4 : 6))); // the pill has 2 px above and below
     return {
         size,
         vertical: false,
