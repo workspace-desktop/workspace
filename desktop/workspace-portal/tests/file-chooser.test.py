@@ -313,10 +313,12 @@ class FileChooserTest(unittest.TestCase):
     def test_nothing_else_is_inherited(self):
         self.plan('{}')
         self.choose('OpenFile')
-        numbers = [line.split()[-3] for line in (self.folder / 'open-files').read_text().splitlines() if '->' in line]
-        self.assertLessEqual({int(n) for n in numbers}, {0, 1, 2, 3, 10, 255}, 'a shell itself uses 3, 10 or 255')
-        self.assertNotIn('socket', ' '.join(
-            line for line in (self.folder / 'open-files').read_text().splitlines() if ' 2 ->' not in line))
+        lines = (self.folder / 'open-files').read_text().splitlines()
+        files = {line.split(' -> ')[1] for line in lines if ' -> ' in line}
+        # The numbers say little: a shell keeps copies and its script open under numbers of its own.
+        others = {file for file in files if not file.startswith(str(self.folder))}
+        self.assertTrue(all(file.startswith('pipe:') for file in others), others)
+        self.assertEqual(len(others), 2, 'the call and the answer')
 
     def test_gtk_is_the_way_back(self):
         got = []
