@@ -48,6 +48,8 @@ pub struct Minimized {
     pub workspace_id: u64,
     pub output: String,
     pub floating: bool,
+    /// Its layout there floated every window, so `floating` was nobody's choice.
+    pub undecided: bool,
 }
 
 /// Internal split-boundary / node id inside a tiling tree.

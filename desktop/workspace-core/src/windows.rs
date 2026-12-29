@@ -620,6 +620,9 @@ impl WorkspaceCore {
         let floating = self.workspaces[idx]
             .layout(&output)
             .is_none_or(|l| !l.tracks(id) || l.floats(id));
+        let undecided = self
+            .kind_for_output(idx, self.workspaces[idx].kind, &output)
+            .floats_everything();
         let loc = self.space.element_location(window).unwrap_or_default();
         let loc = self.unscrolled(window, loc);
         let had_focus = self
@@ -641,6 +644,7 @@ impl WorkspaceCore {
             workspace_id: self.workspaces[idx].stable_id,
             output,
             floating,
+            undecided,
         });
         self.arrange_all();
         if had_focus {
@@ -804,7 +808,12 @@ impl WorkspaceCore {
             }
         };
         let w = m.window.clone();
-        let floating = m.floating;
+        // Its screen can have got a layout with tiles since.
+        let parked = self
+            .fullscreen_origins
+            .contains_key(&layout::WinId::from(id));
+        let decided = home || !m.undecided || layout::undecided_floats(parked, Some(&w));
+        let floating = m.floating && decided;
         self.with_layout_on(&on, |layout, space, area| {
             layout.adopt(space, area, w, floating)
         });
@@ -865,6 +874,9 @@ impl WorkspaceCore {
         let floating = self.workspaces[ws]
             .layout(&output)
             .is_none_or(|l| !l.tracks(st.id) || l.floats(st.id));
+        let undecided = self
+            .kind_for_output(ws, self.workspaces[ws].kind, &output)
+            .floats_everything();
         for layout in self.workspaces[ws].layouts.values_mut() {
             layout.forget(&w);
         }
@@ -874,6 +886,7 @@ impl WorkspaceCore {
             workspace_id: self.workspaces[ws].stable_id,
             output,
             floating,
+            undecided,
         });
         tracing::info!(win = st.id, workspace = ws, "stashed window minimised");
         self.refresh_windows_snapshot();

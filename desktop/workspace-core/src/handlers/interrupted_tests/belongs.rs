@@ -143,6 +143,25 @@ fn a_minimised_window_that_gets_wider_comes_back_on_its_screen() {
     }
 }
 
+/// Everything floats when it is minimised. By the time it comes back, its screen has tiles.
+#[test]
+fn a_minimised_window_becomes_a_tile_in_a_new_layout() {
+    for chosen in [false, true] {
+        let mut desk = Desk::new("floating");
+        let it = desk.tile();
+        if chosen {
+            crate::layout::set_user_float(&it.1, Some(true));
+        }
+        assert!(desk.state().minimize_window(&it.1));
+        desk.state()
+            .set_workspace_layout(0, LayoutKind::from_mode("mixed").unwrap());
+        let id = desk.id(&it) as u32;
+        assert!(desk.state().restore_window_by_id(id));
+        settle(&mut desk);
+        assert_eq!(held_by(&desk, 0, &it), [("DP-1".to_string(), chosen)]);
+    }
+}
+
 /// Every window of the second screen floats. While that sleeps, it gets a layout with tiles.
 #[test]
 fn a_hidden_window_is_a_tile_when_its_monitor_is_back_with_tiles() {
