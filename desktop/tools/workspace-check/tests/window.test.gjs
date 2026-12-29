@@ -118,16 +118,19 @@ const report = JSON.parse(shown);
 check(report.answers.sound === 'works' && report.answers.microphone === 'problem' && report.answers.game === 'not tried' && report.note === 'It hums.', 'The report holds the answers and the note');
 narrow('The report');
 
-status = 500;
+check(says('PostHog in the EU'), 'It says who gets the report');
+for (const [code, words] of [[500, 'could not be sent'], [503, 'not open yet']]) {
+    status = code;
+    press('Send');
+    await until(() => says(words), `${code}: it says so`);
+    check(button('Send').sensitive && note.editable, 'and Send works again');
+}
 requests.length = 0;
-press('Send');
-await until(() => says('could not be sent'), 'An error says so');
-check(button('Send').sensitive, 'and Send works again');
 status = 200;
 press('Send');
 await until(() => says('Sent. Thank you.'), 'It sends');
-check(!button('Send').sensitive && !note.editable && requests.length === 2, 'only once');
-check(requests[1].body === shown, 'It sends exactly what it shows');
+check(!button('Send').sensitive && !note.editable && requests.length === 1, 'only once');
+check(requests[0].body === shown, 'It sends exactly what it shows');
 
 press('Save');
 const folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) ?? GLib.get_home_dir();

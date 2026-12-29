@@ -144,9 +144,9 @@ export function checkWindow(app, services = {}) {
             const answer = await send(text());
             if (answer === 'sent') return say('Sent. Thank you.');
             note.set_editable(true);
-            if (answer === 'closed') return say('Reports are not open yet. Copy the report or save it instead.');
             sendButton.set_sensitive(true);
-            return say('The report could not be sent. Try again, or copy or save it.');
+            return say(answer === 'closed' ? 'Reports are not open yet. Copy the report or save it instead.'
+                : 'The report could not be sent. Try again, or copy or save it.');
         }, 'suggested-action');
         const buttons = new Gtk.Box({ spacing: 8, homogeneous: true });
         for (const b of [sendButton,
@@ -169,7 +169,7 @@ export function checkWindow(app, services = {}) {
                 say(copy() ? 'Copied. Paste the report into the issue.' : 'The report could not be copied.');
                 open(ISSUES, () => say(`No browser opened. The address is ${ISSUES}`));
             })]),
-        ], [status, buttons]));
+        ], [status, dim('The Workspace project gets the report. It is kept by PostHog in the EU.'), buttons]));
         update();
     }
 
