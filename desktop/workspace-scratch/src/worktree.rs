@@ -6,6 +6,7 @@ use crate::{
 use rustix::fs::{fstat, renameat_with, FileType, OFlags, RenameFlags};
 use rustix::process::{set_parent_process_death_signal, Signal};
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Seek};
@@ -723,17 +724,46 @@ pub fn no_own_files(
         left.set(left.get() - 1);
         secret(name)
     };
+    // The folders that Git ignores as a whole, and those in build folders that only
+    // `info/exclude` names.
+    let (whole, hidden) = (RefCell::new(HashSet::new()), RefCell::new(HashSet::new()));
+    let folder = |name: &[u8]| {
+        let path = Path::new(OsStr::from_bytes(name));
+        name.ends_with(b"/").then(|| path.to_owned())
+    };
+    let ignored = |name: &[u8]| {
+        whole.borrow_mut().extend(folder(name));
+        secret(name)
+    };
     // A key next to tracked files in a build folder is not on the first lists.
-    let key = |name: &[u8]| listed(name) && secret(name);
+    let key = |name: &[u8]| {
+        hidden.borrow_mut().extend(folder(name).filter(|path| {
+            let inside = path.parent().is_some_and(|dir| dir.iter().any(built));
+            inside && !path.file_name().is_some_and(built) && !whole.borrow().contains(path)
+        }));
+        listed(name) && secret(name)
+    };
+    let inside = |name: &[u8]| {
+        let path = Path::new(OsStr::from_bytes(name));
+        let hidden = hidden.borrow();
+        let mut dirs = path.ancestors().skip(1);
+        let first = dirs.find(|dir| hidden.contains(*dir) || dir.file_name().is_some_and(built));
+        secret(name)
+            && first.is_some_and(|dir| hidden.contains(dir))
+            && !path.ancestors().skip(1).any(|dir| tagged(&dir))
+    };
     let result = (|| {
         list(&[standard], &mut names, &|name| !listed(name))?;
-        list(&[standard, "--ignored", "--directory"], &mut keys, &secret)?;
+        list(&[standard, "--ignored", "--directory"], &mut keys, &ignored)?;
         list(&[standard, "--ignored"], &mut keys, &own)?;
         // The other lists have no limit.
         let few = left.replace(1) > 0;
         copy(common, temp.path(), "info/exclude")?;
         list(&[standard], &mut names, &listed)?;
         list(&[standard, "--ignored", "--directory"], &mut keys, &key)?;
+        if !hidden.borrow().is_empty() {
+            list(&[standard, "--ignored"], &mut keys, &inside)?;
+        }
         check(few, "{} has too many ignored files to check.")
     })();
     // The user has to know what is on the lists, also when a later one failed.

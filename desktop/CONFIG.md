@@ -346,7 +346,8 @@ somebody's work.
 * Files that Git ignores go with the item, as with `git worktree remove`. The
   `.gitignore` files count, your global list does not. What only
   `.git/info/exclude` lists is untracked and keeps the item, unless it is in a
-  build folder. A key or settings file there next to tracked files keeps it.
+  build folder. A key or settings file in there keeps the item too, unless the
+  list names the build folder itself.
 * An ignored file that can be the only copy of settings, keys, notes or data
   keeps the item. Upper and lower case are the same here.
   * Settings are `.env`, `*.env`, `.envrc`, `.env.*` and `.dev.vars.*` except

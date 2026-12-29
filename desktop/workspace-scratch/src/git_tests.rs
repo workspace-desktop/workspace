@@ -524,6 +524,23 @@ fn files() {
         for i in 0..1001 {
             put(&most.join(i.to_string()), "");
         }
+        // Only this clone ignores the folders. Builds in there do not count.
+        for (name, key) in [
+            ("folder", "private/x/my.key"),
+            ("built", "private/dist/my.key"),
+        ] {
+            let path = f.clone(name, &[]);
+            put(&path.join("vendor/code"), "code");
+            git(&path, &["add", "."]);
+            commit(&path, "code");
+            sent(&path, "origin/main", PUSH);
+            put(
+                &path.join(".git/info/exclude"),
+                "/vendor/private/\n/vendor/build/\n",
+            );
+            put(&path.join("vendor").join(key), "KEY");
+            put(&path.join("vendor/build/x/my.key"), "KEY");
+        }
         // A cache does not count. The files around it do.
         let cached = f.clone("cached", &[]).join("ignored");
         for i in 0..1000 {
@@ -614,6 +631,8 @@ fn files() {
             ("vendor", "can be the only copy, vendor/.env."),
             ("lone", "can be the only copy, vendor/app/deep/.env."),
             ("cached", ""),
+            ("folder", "can be the only copy, vendor/private/x/my.key."),
+            ("built", ""),
             ("behind", "can be the only copy, ignored/c/.env."),
             ("many", "can be the only copy, vendor/my.key."),
             ("most", "This clone has too many ignored files to check."),
