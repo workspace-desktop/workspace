@@ -134,4 +134,20 @@ button(win, 'Copy and open').emit('clicked');
 await tick();
 check(!paste() && says(win, 'clipboard changed'), 'a late success cannot restore a stale paste instruction');
 win.close();
+
+// The copied log stays on the clipboard when the window closes, until something else is copied.
+let holds = 0;
+app.hold = () => { holds++; };
+app.release = () => { holds--; };
+win = show({ ask: false });
+await tick();
+button(win, 'Copy').emit('clicked');
+check(button(win, 'Copied') && holds === 1, 'the log keeps the app alive');
+button(win, 'Copied').emit('clicked');
+check(holds === 1, 'copying twice holds once');
+win.close();
+await tick();
+check(holds === 1 && clipboard.is_local(), 'closing keeps the log');
+clipboard.set('Something else');
+check(holds === 0, 'the next copy lets it go');
 print('Launch dialog navigation, clipboard changes, retry, draft review, cancellation and assistant list passed.');

@@ -54,6 +54,8 @@ pub struct Failure {
     pub log: String,
     /// Why there was no process.
     pub message: String,
+    /// A command the user bound, not an app: an error at its end is its answer.
+    pub command: bool,
 }
 
 struct Pending {
@@ -244,9 +246,17 @@ impl Failure {
         !(self.argv.is_empty() || refused)
     }
 
+    /// The command as the user knows it, without the Core's own file helper.
+    fn shown_argv(&self) -> &[String] {
+        match self.argv.get(1) {
+            Some(arg) if arg == crate::runfile::RUN_FILE_ARG => &self.argv[2..],
+            _ => &self.argv,
+        }
+    }
+
     /// How it ended, in one sentence.
     fn how(&self) -> String {
-        let program = self.argv.first().map_or("", String::as_str);
+        let program = self.shown_argv().first().map_or("", String::as_str);
         match (self.signal, self.code) {
             _ if self.pid == 0 && !self.message.is_empty() => self.message.clone(),
             _ if self.pid == 0 => "The shell could not start a process for it.".into(),
@@ -269,6 +279,10 @@ impl Failure {
         ) {
             return false;
         }
+        // The exec step ends with 126 or 127 when there was nothing to run.
+        if self.command && self.pid != 0 && !matches!(self.code, 126 | 127) {
+            return false;
+        }
         (self.pid == 0 || self.code != 0 || self.signal != 0) && !showed_window(self.pid)
     }
 }
@@ -288,16 +302,15 @@ pub fn ended(
 }
 
 /// A shortcut can supply an executable path as the name. Drop its folders
-/// before shortening it for the notification and the assistant question.
+/// before shortening it for the notification and the assistant question. Other
+/// names keep a slash, as in "CD/DVD Creator".
 fn display_name(name: &str) -> String {
-    let short: String = name
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
+    let name = if name.starts_with('/') {
+        name.rsplit('/').next().unwrap_or_default()
+    } else {
+        name
+    };
+    let short: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
     if short.trim().is_empty() {
         "The app".into()
     } else {
@@ -413,7 +426,8 @@ async fn notify(summary: &str, body: &str, button: bool) -> zbus::Result<Option<
                 body,
                 buttons(button, ask),
                 hints,
-                -1i32,
+                // The history has no buttons, so give the user time to press one.
+                if button { 20_000i32 } else { -1 },
             ),
         )
         .await?;
@@ -464,7 +478,7 @@ fn details(
     );
     let text = serde_json::json!({
         "name": name, "how": how, "output": output,
-        "command": f.argv.join(" "), "again": f.retryable(),
+        "command": f.shown_argv().join(" "), "again": f.retryable(),
         "ask": action == Action::Ask, "code": f.code, "signal": f.signal,
     })
     .to_string();
@@ -605,6 +619,7 @@ mod tests {
         let parent = "/private".repeat(12);
         assert_eq!(display_name(&format!("{parent}/Draw")), "Draw");
         assert_eq!(display_name("My\nApp"), "MyApp");
+        assert_eq!(display_name("CD/DVD Creator"), "CD/DVD Creator");
         assert_eq!(display_name(&format!("{parent}/")), "The app");
         assert_eq!(display_name(&"é".repeat(75)), "é".repeat(64));
     }
@@ -621,6 +636,9 @@ mod tests {
         f.argv = crate::runfile::run_file_argv(Path::new("/test"), true).unwrap();
         f.code = 127;
         assert!(f.retryable());
+        assert_eq!(f.shown_argv(), ["/test"]);
+        (f.pid, f.code) = (1, 126);
+        assert_eq!(f.how(), "/test can't be run as a program.");
     }
 
     #[test]
@@ -679,6 +697,13 @@ mod tests {
         assert!(
             !f(9_999_991, 0, libc::SIGTERM).counts() && !f(9_999_991, 0, libc::SIGKILL).counts()
         );
+        let command = |pid, code, signal| Failure {
+            command: true,
+            ..f(pid, code, signal)
+        };
+        assert!(!command(9_999_991, 1, 0).counts(), "a command answered no");
+        assert!(!command(9_999_991, 0, libc::SIGSEGV).counts());
+        assert!(command(9_999_991, 127, 0).counts() && command(0, 0, 0).counts());
         assert_eq!(f(1, 3, 0).how(), "It ended right away with exit code 3.");
         assert_eq!(f(1, 0, libc::SIGSEGV).how(), "It crashed (signal 11).");
         // An incompatible library can also produce exit code 127.

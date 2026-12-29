@@ -427,11 +427,6 @@ pub fn buffer_for(key: &IconKey, pixels: Option<Vec<u8>>) -> Option<MemoryRender
     ))
 }
 
-/// Rasterise `key`: the named icon, else (when the key asks for the fallback)
-/// the theme's fallback icon, else the built-in one. Icon files are decoded in
-/// a helper process, so a hostile one costs a helper, not the Core. A panic in
-/// what still runs here (the theme lookup, the built-in icon) is caught, so the
-/// worker thread survives it and the icon counts as missing.
 fn try_desktop_icon_with(
     icon_field: &str,
     use_accent: Option<&str>,
@@ -476,6 +471,11 @@ fn try_desktop_icon(
     )
 }
 
+/// Rasterise `key`: the named icon, else (when the key asks for the fallback)
+/// the theme's fallback icon, else the built-in one. Icon files are decoded in
+/// a helper process, so a hostile one costs a helper, not the Core. A panic in
+/// what still runs here (the theme lookup, the built-in icon) is caught, so the
+/// worker thread survives it and the icon counts as missing.
 fn rasterise(key: &IconKey, fallbacks: &mut FallbackRasters) -> IconReply {
     use crate::iconhelper::Decoded;
     let size = key.px();

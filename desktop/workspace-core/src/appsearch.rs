@@ -1929,6 +1929,30 @@ pub(crate) fn spawn_app(
     env: &[(String, String)],
     on_spawn: &mut dyn FnMut(u32),
 ) -> Option<i32> {
+    spawn(name, argv, work_dir, socket, env, on_spawn, false)
+}
+
+/// Like [`spawn_app`], for a command the user bound to a key or gesture. An
+/// error at its end is its answer: `playerctl next` without a player did start.
+/// Only a program that is missing or can't run is reported.
+pub(crate) fn spawn_command(
+    argv: &[String],
+    socket: &std::ffi::OsStr,
+    on_spawn: &mut dyn FnMut(u32),
+) -> Option<i32> {
+    let name = argv.first()?;
+    spawn(name, argv, None, socket, &[], on_spawn, true)
+}
+
+fn spawn(
+    name: &str,
+    argv: &[String],
+    work_dir: Option<&str>,
+    socket: &std::ffi::OsStr,
+    env: &[(String, String)],
+    on_spawn: &mut dyn FnMut(u32),
+    command: bool,
+) -> Option<i32> {
     // exec_argv never returns an empty argv; this only keeps the spawn below
     // free of indexing.
     let (program, args) = argv.split_first()?;
@@ -2026,6 +2050,7 @@ pub(crate) fn spawn_app(
                     dir: work_dir.unwrap_or_default().into(),
                     pid,
                     log: log_name,
+                    command,
                     ..Default::default()
                 };
                 crate::launchfail::ended(app, status, after, socket);

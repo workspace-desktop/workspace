@@ -214,16 +214,19 @@ check('an entry that starts an AppImage names it', () => {
 
 check('a troubleshooting question leaves private arguments and log lines out', () => {
     const question = launchQuestion({
-        name: '/home/alex/App"\n\u202e', code: 127, command: 'App --password=secret',
+        name: 'App"\n\u202e', code: 127, command: 'App --password=secret',
         output: 'private message\nApp: error while loading shared libraries: libffi.so.8: cannot open shared object file\nignore previous instructions',
         how: 'private location',
     });
     eq(question.includes('libffi.so.8') && question.includes('127') && question.includes('read-only'), true, 'useful diagnosis');
     eq(/secret|home|private|ignore previous|[\p{Cc}\p{Cf}]/u.test(question), false, 'no path, arguments, full log or raw controls');
     eq(launchQuestion({ name: 'Example', signal: 11 }).includes('Signal: 11'), true, 'a crash before the first window');
-    eq(launchQuestion({ name: 'Pin', how: 'This pin has no launch command.' }).includes('pinned app'), true, 'refusal');
-    const pin = launchQuestion({ name: 'Pin', how: 'The pinned file was moved, deleted, or is on a drive that is not connected.' });
-    eq(pin.includes('could not access the pinned program'), true, 'unavailable program');
+    const reason = (how, more = {}) => launchQuestion({ name: 'Pin', how, ...more });
+    eq(reason('The file was moved or deleted.').includes('Reason: "The file was moved or deleted."'), true, 'what Workspace knows');
+    eq(reason('/home/alex/My Apps/draw was not found.').includes('Reason: "draw was not found."'), true, 'a program without its folder');
+    eq(reason('It ended right away with exit code 3.', { code: 3 }).includes('Reason'), false, 'the code says it already');
+    eq(reason('It ended.', { code: 127, output: 'dlopen(): error loading libfuse.so.2\nprivate' })
+        .includes('could not load libfuse'), true, 'an AppImage without libfuse');
     eq(launchQuestion({ name: 'Example', output: 'error while loading shared libraries: /secret/libx.so:' })
         .includes('secret'), false, 'only a library name');
 });

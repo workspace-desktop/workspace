@@ -486,7 +486,6 @@ window.workspace-settings .dim-label {
 .settings-tag,
 .settings-lab-badge {
   background: alpha(@workspace_accent, 0.18);
-  color: @workspace_accent;
   border-radius: 99px;
   padding: 1px 8px;
   font-size: 0.72em;
