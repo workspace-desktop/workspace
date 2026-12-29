@@ -1,4 +1,5 @@
 // Headless: gjs -m desktop/tools/workspace-monitor/tests/procs.test.js
+import GLib from 'gi://GLib';
 import System from 'system';
 import {
     classify,
@@ -9,6 +10,9 @@ import {
     parseRssKbOrNull,
     parsePssKb,
     parseSmapsRollup,
+    parseGraphicsFdinfo,
+    GraphicsMemory,
+    findCompositor,
     parseUnit,
     parseKernelUptimeSecs,
     initialCpuSample,
@@ -201,6 +205,38 @@ check('totals by kind carry private and pss', sum.totals.js.privateKb === 32000 
     check('swapped memory is summed beside PSS, in total and by kind',
         swapped.totalSwapKb === 196000 && swapped.totals.js.swapKb === 120000 && swapped.totals.rust.swapKb === 76000
         && swapped.totalPssKb === 45000);
+}
+
+// Graphics memory
+{
+    const amdgpu = (client, total, shared) => `pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t${client}\ndrm-pdev:\t0000:0d:00.0\n`
+        + `drm-total-vram:\t${total} KiB\ndrm-shared-vram:\t${shared} KiB\ndrm-memory-vram:\t${total} KiB\n`;
+    const one = parseGraphicsFdinfo(amdgpu(7, 533308, 283344));
+    check('graphics memory reads the total once, not also its older drm-memory name', one?.totalKb === 533308 && one.sharedKb === 283344);
+    check('graphics memory accepts drm-memory-vram alone and MiB', parseGraphicsFdinfo('drm-client-id:\t3\ndrm-memory-vram:\t2 MiB\n')?.totalKb === 2048);
+    check('files that are not a GPU give no graphics memory',
+        parseGraphicsFdinfo('pos:\t0\nflags:\t02\n') === null && parseGraphicsFdinfo(null) === null
+        && parseGraphicsFdinfo('drm-client-id:\t3\ndrm-total-gtt:\t9 KiB\n') === null);
+
+    const root = GLib.dir_make_tmp('ws-mon-fdinfo-XXXXXX');
+    const dir = `${root}/42/fdinfo`;
+    GLib.mkdir_with_parents(dir, 0o700);
+    const files = { 0: 'pos:\t0\n', 9: amdgpu(7, 1000, 400), 10: amdgpu(7, 1000, 400), 11: amdgpu(8, 50, 0) };
+    for (const [fd, text] of Object.entries(files)) GLib.file_set_contents(`${dir}/${fd}`, text);
+    const reader = new GraphicsMemory(root);
+    const sumOf = (r) => `${r?.totalKb}/${r?.sharedKb}`;
+    check('each GPU client counts once however many files it has open', sumOf(reader.read(42)) === '1050/400');
+    check('only the GPU files are read again', reader.fds.length === 2 && sumOf(reader.read(42)) === '1050/400');
+    for (const fd of [9, 10, 11]) GLib.unlink(`${dir}/${fd}`);
+    GLib.file_set_contents(`${dir}/12`, amdgpu(9, 70, 0));
+    check('a reopened GPU file is found again at once', sumOf(reader.read(42)) === '70/0');
+    check('a process that is gone has no graphics memory', reader.read(43) === null);
+    for (const f of ['42/fdinfo/0', '42/fdinfo/12']) GLib.unlink(`${root}/${f}`);
+    for (const d of ['42/fdinfo', '42', '']) GLib.rmdir(`${root}/${d}`);
+
+    const nested = { pid: 5, name: 'workspace-core', unit: 'app.scope' };
+    const session = { pid: 6, name: 'workspace-core', unit: 'workspace-compositor.service' };
+    check('the session compositor wins over a nested one', findCompositor([nested, session]) === session && findCompositor([nested]) === nested && findCompositor([]) === null);
 }
 
 const sharedRow = buildSharedRow(sampleProcs, sum);

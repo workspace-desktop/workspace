@@ -250,6 +250,89 @@ export function parsePssKb(rollupText) {
     return parseSmapsRollup(rollupText)?.pssKb ?? null;
 }
 
+/**
+ * Graphics memory held by one open GPU file, from /proc/<pid>/fdinfo/<fd> text.
+ * `sharedKb` is the part another program can also use, such as window contents.
+ * Returns null for any other file, or a driver that does not report it.
+ * @returns {{client: string, totalKb: number, sharedKb: number}|null}
+ */
+export function parseGraphicsFdinfo(text) {
+    if (!text || !text.includes('drm-client-id:')) return null;
+    const client = `${text.match(/^drm-pdev:\s*(\S+)/m)?.[1] ?? ''} ${text.match(/^drm-client-id:\s*(\d+)/m)?.[1]}`;
+    const sum = (key) => {
+        let kb = null;
+        for (const m of text.matchAll(new RegExp(`^drm-${key}-(?:vram|local)\\d*:\\s*(\\d+) ?(KiB|MiB)?`, 'gm'))) {
+            kb = (kb ?? 0) + Number(m[1]) * (m[2] === 'MiB' ? 1024 : (m[2] === 'KiB' ? 1 : 1 / 1024));
+        }
+        return kb;
+    };
+    const totalKb = sum('total') ?? sum('memory');
+    return totalKb === null ? null : { client, totalKb, sharedKb: sum('shared') ?? 0 };
+}
+
+/**
+ * Reads one process's graphics memory. The compositor has some 250 open files and
+ * only a few belong to the GPU, so `read()` keeps to those and goes through the
+ * whole list only every twelfth time, or when one of them is gone.
+ */
+export class GraphicsMemory {
+    constructor(root = '/proc') {
+        this.root = root;
+        this.pid = 0;
+        this.fds = [];
+        this.reads = 0;
+    }
+
+    /** @returns {{totalKb: number, sharedKb: number}|null} */
+    read(pid) {
+        const all = pid !== this.pid || this.reads % 12 === 0;
+        this.pid = pid;
+        this.reads += 1;
+        if (all) this.fds = this._list();
+        let found = this._sum();
+        if (!found && !all) {
+            this.fds = this._list();
+            found = this._sum();
+        }
+        return found;
+    }
+
+    _list() {
+        const fds = [];
+        try {
+            const dir = GLib.Dir.open(`${this.root}/${this.pid}/fdinfo`, 0);
+            for (let fd = dir.read_name(); fd !== null; fd = dir.read_name()) fds.push(fd);
+            dir.close();
+        } catch (e) { /* gone, or another user's */ }
+        return fds;
+    }
+
+    _sum() {
+        // Several files can be one client, and each reports that client's whole memory.
+        const clients = new Map();
+        const gpu = [];
+        for (const fd of this.fds) {
+            const info = parseGraphicsFdinfo(readText(`${this.root}/${this.pid}/fdinfo/${fd}`));
+            if (!info || clients.has(info.client)) continue;
+            clients.set(info.client, info);
+            gpu.push(fd);
+        }
+        this.fds = gpu;
+        if (!gpu.length) return null;
+        const values = [...clients.values()];
+        return {
+            totalKb: values.reduce((s, c) => s + c.totalKb, 0),
+            sharedKb: values.reduce((s, c) => s + c.sharedKb, 0),
+        };
+    }
+}
+
+/** The compositor of this session among the sampled processes, or null. */
+export function findCompositor(procs) {
+    const cores = procs.filter((p) => p.name === 'workspace-core');
+    return cores.find((p) => p.unit === 'workspace-compositor.service') ?? cores[0] ?? null;
+}
+
 /** The systemd unit a cgroup line places the process in, e.g. `workspace-bar.service`. */
 export function parseUnit(cgroupText) {
     const line = cgroupText.split('\n').find((l) => l.startsWith('0::')) ?? '';
@@ -569,6 +652,7 @@ export class Sampler {
         readStatus = null,
         readRollup = null,
         readUptime = null,
+        readGraphics = null,
         nowFn = null,
     } = {}) {
         this.history = history;
@@ -576,6 +660,9 @@ export class Sampler {
         this._readStatus = readStatus ?? ((pid) => readText(`/proc/${pid}/status`) ?? '');
         this._readRollup = readRollup ?? ((pid) => readText(`/proc/${pid}/smaps_rollup`) ?? '');
         this._readUptime = readUptime ?? (() => readText('/proc/uptime') ?? '');
+        const graphics = new GraphicsMemory();
+        this._readGraphics = readGraphics ?? ((pid) => graphics.read(pid));
+        this.lastGraphics = null; // {totalKb, sharedKb} of the compositor
         this._nowFn = nowFn ?? (() => GLib.get_monotonic_time() / 1e6);
         this.prev = new Map(); // pid -> {ticks, at, starttime, name, kind, peakCpu, peakPssKb, peakRssKb}
         this.series = new Map(); // pid -> {cpu: number[], pss: number[], priv: number[], rss: number[]}
@@ -611,7 +698,7 @@ export class Sampler {
         }
     }
 
-    /** @returns {{procs: object[], totals: object, summary: object, sharedRow: object, recentPeak: object|null, recentExits: object[]}} */
+    /** @returns {{procs: object[], totals: object, summary: object, sharedRow: object, compositor: object|null, graphics: object|null, recentPeak: object|null, recentExits: object[]}} */
     tick() {
         this.tickCount += 1;
         const now = this._nowFn();
@@ -763,6 +850,11 @@ export class Sampler {
         procs.sort((a, b) => b.cpu - a.cpu || (b.privateKb ?? b.rssKb) - (a.privateKb ?? a.rssKb) || a.name.localeCompare(b.name));
         const sharedRow = buildSharedRow(procs, summary);
 
+        const compositor = findCompositor(procs);
+        if (!compositor) this.lastGraphics = null;
+        else if (this.tickCount % 5 === 1 || compositor.pid !== this.graphicsPid) this.lastGraphics = this._readGraphics(compositor.pid);
+        this.graphicsPid = compositor?.pid ?? 0;
+
         const recentPeak = summarizeRecentPeak(this.cpuEvents, seenStarttimes, this.exitTimes, now);
 
         const recentExits = this.recentExits.map((e) => ({
@@ -776,6 +868,8 @@ export class Sampler {
             totals: summary.totals,
             summary,
             sharedRow,
+            compositor,
+            graphics: this.lastGraphics,
             recentPeak,
             recentExits,
         };

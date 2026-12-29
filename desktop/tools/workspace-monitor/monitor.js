@@ -58,8 +58,7 @@ class CompactView {
     }
 
     update(sample, hist) {
-        const { totals, procs, summary } = sample;
-        const core = procs.find((p) => p.name === 'workspace-core');
+        const { totals, procs, summary, compositor: core } = sample;
         const swap = summary.totalSwapKb >= MIN_SHOWN_KB ? ` + ${fmtMb(summary.totalSwapKb)} swap` : '';
         this.line1.set_label(`core ${core ? core.cpu.toFixed(0) : '-'}% · JS ${totals.js.cpu.toFixed(0)}% · ${fmtMb(summary.totalPssKb)} PSS${swap}`);
         const top = procs.slice(0, 3).map((p) => `${p.name} ${p.cpu.toFixed(0)}%`).join('  ');

@@ -244,7 +244,7 @@ export class ProcessesPage {
 
     /** Render tiles, charts, and process table when the Processes page is visible. */
     render(sample) {
-        const { procs, totals, summary, sharedRow, recentPeak, recentExits } = sample;
+        const { procs, totals, summary, sharedRow, compositor: core, graphics, recentPeak, recentExits } = sample;
         this.tCpu.value.set_label(`${summary.totalCpu.toFixed(1)} %`);
         if (recentPeak && recentPeak.cpu >= 5) {
             let status;
@@ -273,7 +273,6 @@ export class ProcessesPage {
             this.tMem.warn.set_visible(false);
         }
 
-        const core = procs.find((p) => p.name === 'workspace-core');
         if (core) {
             const coreMem = core.pssKb !== null ? fmtMb(core.pssKb) : `${fmtMb(core.rssKb)} RSS`;
             this.tCore.value.set_label(`${core.cpu.toFixed(1)} % · ${coreMem}`);
@@ -283,6 +282,11 @@ export class ProcessesPage {
             this.tCore.value.set_label('not running');
             this.tCore.detail.set_visible(false);
         }
+
+        this.tCore.sub.set_label(graphics ? `workspace-core + ${fmtMb(graphics.totalKb)} graphics` : 'workspace-core');
+        this.tCore.set_tooltip_text(graphics
+            ? `${fmtMb(graphics.sharedKb)} of the graphics memory is shared with other programs, such as window contents.`
+            : null);
 
         this.tJs.value.set_label(`${totals.js.n} procs · ${totals.js.cpu.toFixed(1)} % · ${fmtMb(totals.js.pssKb)}`);
         this.tJs.detail.set_label(memDetail(totals.js.privateKb, totals.js.swapKb, totals.js.rssKb));
