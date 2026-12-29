@@ -6,7 +6,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 
-import { MIN_SHOWN_KB, fmtMb, fmtUptime, formatRecentExit } from './procs.js';
+import { MIN_SHOWN_KB, MONITOR_NAME, fmtMb, fmtUptime, formatRecentExit } from './procs.js';
 import { TimeSeriesChart, LegendItem, PALETTE } from './chart.js';
 
 const KIND_LABEL = { rust: 'Rust', js: 'JS', x11: 'X11', other: 'Helper', shared: 'Shared' };
@@ -113,7 +113,7 @@ export class ProcessesPage {
         this.widget.append(charts);
 
         const note = new Gtk.Label({
-            label: 'RAM shows each process\'s Private memory plus one Shared row for shared runtimes and libraries. Together they sum to Shell RAM (PSS).',
+            label: 'RAM shows each process\'s Private memory plus one Shared row for shared runtimes and libraries. Together they sum to Shell RAM (PSS). This monitor is listed but not counted.',
             xalign: 0,
             ellipsize: 3,
             css_classes: ['dim-label', 'monitor-note'],

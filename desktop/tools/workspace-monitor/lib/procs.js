@@ -5,6 +5,9 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+/** This program. It is a tool, not part of the desktop, so totals leave it out. */
+export const MONITOR_NAME = 'workspace-monitor';
+
 /** Linux USER_HZ for /proc/<pid>/stat tick counts. */
 export const CLK_TCK = 100;
 
@@ -168,7 +171,7 @@ export function classify(argv, comm, ctx = {}) {
             ?? script.match(/\/desktop\/(?:tools\/)?(workspace-[^/]+)\/[^/]+\.js$/);
         if (m) {
             const hidden = argv.includes('--start-hidden') || argv.includes('--prewarm');
-            const role = m[1] === 'workspace-monitor' ? 'monitor' : (hidden ? 'pre-warmed' : 'component');
+            const role = m[1] === MONITOR_NAME ? 'monitor' : (hidden ? 'pre-warmed' : 'component');
             return { name: m[1], kind: 'js', role };
         }
         return null;
@@ -519,6 +522,8 @@ export function sameProcess(prev, stat) {
  *
  * PSS counts the pages in RAM only. `totalSwapKb` is the same processes' share of
  * the pages in swap (SwapPss). What the shell needs is the two together.
+ *
+ * The monitor's own process is left out: watching must not change the figures.
  */
 export function summarizeMemory(procs) {
     const kinds = ['rust', 'js', 'x11', 'other'];
@@ -536,6 +541,7 @@ export function summarizeMemory(procs) {
     let unreadableRssKb = 0;
 
     for (const p of procs) {
+        if (p.name === MONITOR_NAME) continue;
         const t = totals[p.kind] ?? totals.other;
         const hasPss = p.pssKb !== null && p.pssKb !== undefined;
 
@@ -679,6 +685,7 @@ export class Sampler {
     }
 
     _recordExit(pid, info, now) {
+        if (info.name === MONITOR_NAME) return;
         this.exitTimes.set(processKey(pid, info.starttime), now);
         const notableCpu = info.peakCpu !== null && info.peakCpu !== undefined && info.peakCpu >= 5.0;
         const memPeakKb = info.peakPssKb !== null && info.peakPssKb !== undefined
@@ -780,7 +787,7 @@ export class Sampler {
                 peakRssKb,
             });
 
-            if (measured && eventCpu >= 1.0) {
+            if (measured && eventCpu >= 1.0 && p.name !== MONITOR_NAME) {
                 this.cpuEvents.push({ at: now, pid: p.pid, starttime: stat.starttime, name: p.name, kind: p.kind, cpu: eventCpu });
             }
 

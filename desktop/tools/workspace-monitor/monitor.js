@@ -19,7 +19,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import system from 'system';
 
-import { MIN_SHOWN_KB, Sampler, fmtMb } from './lib/procs.js';
+import { MIN_SHOWN_KB, MONITOR_NAME, Sampler, fmtMb } from './lib/procs.js';
 import { CPU_KINDS, MEM_BUCKETS, ProcessesPage } from './lib/processes.js';
 import { TimeSeriesChart, PALETTE } from './lib/chart.js';
 import { LogsView } from './lib/logs.js';
@@ -61,7 +61,7 @@ class CompactView {
         const { totals, procs, summary, compositor: core } = sample;
         const swap = summary.totalSwapKb >= MIN_SHOWN_KB ? ` + ${fmtMb(summary.totalSwapKb)} swap` : '';
         this.line1.set_label(`core ${core ? core.cpu.toFixed(0) : '-'}% · JS ${totals.js.cpu.toFixed(0)}% · ${fmtMb(summary.totalPssKb)} PSS${swap}`);
-        const top = procs.slice(0, 3).map((p) => `${p.name} ${p.cpu.toFixed(0)}%`).join('  ');
+        const top = procs.filter((p) => p.name !== MONITOR_NAME).slice(0, 3).map((p) => `${p.name} ${p.cpu.toFixed(0)}%`).join('  ');
         this.line2.set_label(top);
         if (hist) {
             this.cpu.setSeries(CPU_KINDS.map((k) => ({ color: PALETTE[k], values: hist.cpu[k] })));

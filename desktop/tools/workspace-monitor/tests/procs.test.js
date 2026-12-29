@@ -207,6 +207,34 @@ check('totals by kind carry private and pss', sum.totals.js.privateKb === 32000 
         && swapped.totalPssKb === 45000);
 }
 
+// The monitor watches the shell and is not part of it
+{
+    const own = { pid: 9, name: 'workspace-monitor', kind: 'js', cpu: 30, rssKb: 150000, pssKb: 90000, privateKb: 80000, sharedSliceKb: 10000, swapPssKb: 500 };
+    const withOwn = summarizeMemory([...sampleProcs, own]);
+    check('the monitor itself is in none of the totals', JSON.stringify(withOwn) === JSON.stringify(sum));
+    check('the shared row does not count the monitor', buildSharedRow([...sampleProcs, own], withOwn).unit === 'split across 2 processes');
+
+    let ticks = 0;
+    const argv = ['gjs', '-m', '/usr/lib/workspace/tools/workspace-monitor/monitor.js'];
+    const sampler = new Sampler({
+        scan: () => (ticks > 300 ? [] : [{
+            pid: 9, argv, unit: 'app.scope', ...classify(argv, 'gjs'),
+            stat: { state: 'R', ppid: 1, utime: ticks += 100, stime: 0, threads: 1, starttime: 1 },
+        }]),
+        readStatus: () => 'VmRSS:\t 150000 kB\n',
+        readRollup: () => 'Rss: 150000 kB\nPss: 90000 kB\nPrivate_Dirty: 80000 kB\n',
+        readUptime: () => '1000 0\n',
+        nowFn: () => ticks / 50,
+    });
+    sampler.tick();
+    const own2 = sampler.tick();
+    check('its row stays, with its CPU, but is no peak of the shell',
+        own2.procs.length === 1 && own2.procs[0].cpu > 0 && own2.summary.totalCpu === 0 && own2.recentPeak === null);
+    sampler.tick();
+    ticks = 1000;
+    check('a closed monitor window is no exit of the shell', sampler.tick().recentExits.length === 0);
+}
+
 // Graphics memory
 {
     const amdgpu = (client, total, shared) => `pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t${client}\ndrm-pdev:\t0000:0d:00.0\n`
