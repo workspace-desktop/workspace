@@ -961,6 +961,13 @@ fn git_that_hangs() {
         let hangs = "Checking this clone took too long.".to_owned();
         assert!(report.items.contains(&("delete-me--hangs".into(), hangs)));
         assert!(f.folder.join("delete-me--hangs/tracked").exists());
+        // It had only a part of the time, so the next run starts with it, but not every run.
+        let position = settings::state().join(format!("position-{}", f.cfg.identity));
+        assert_eq!(fs::read(&position).unwrap(), b"delete-me--hangs");
+        let mut run = f.run();
+        run.start -= Duration::from_secs(limit() - 8);
+        assert!(run.finish(&directory(&f.folder).unwrap()).unwrap().resumed);
+        assert_eq!(fs::read(&position).unwrap(), b"");
 
         // Git also ends with the helper, here with the thread that started it.
         let admin = f.folder.join("delete-me--hangs/.git");

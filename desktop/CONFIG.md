@@ -478,7 +478,8 @@ The user timer `workspace-scratch-<id>.timer` runs `workspace-scratch run
 scheduled run has ten minutes, and one that you start in Settings has two. The
 last result is in `$XDG_STATE_HOME/workspace/scratch/`. The preview shows up
 to 50 items per page. Changing pages checks the space again. If the time
-runs out, the next cleanup continues where this one stopped. Previews
+runs out, the next cleanup continues where this one stopped. It starts with an
+item that had too little time to be checked. Previews
 never change that position. The helper estimates sizes from allocated blocks
 and can count hard links more than once.
 

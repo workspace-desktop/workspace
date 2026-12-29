@@ -1191,6 +1191,10 @@ impl Run<'_> {
                         );
                         item.keep(if blocked { Why::Firm } else { Why::Git }, &e.to_string());
                     }
+                    if !first && item.why.is_some() && Instant::now() >= problems.end {
+                        // It had less time than the first one gets. Start with it next time.
+                        self.cursor = path.clone();
+                    }
                 }
                 let offer = if marked && self.cfg.level != Level::Never {
                     item.offer(&path, &st, self.checked_at)
@@ -1241,6 +1245,7 @@ impl Run<'_> {
             self.cursor = PathBuf::from(OsStr::from_bytes(&bytes));
             self.report.resumed = !self.cursor.as_os_str().is_empty();
         }
+        let from = self.cursor.clone();
         let untouched = self.cfg.level == Level::Untouched;
         if untouched && self.delete {
             // Nothing unmarked goes when this fails.
@@ -1267,10 +1272,10 @@ impl Run<'_> {
             }
             self.report.incomplete = true;
         }
-        if self.delete && (self.report.incomplete || self.report.resumed) {
-            if !self.report.incomplete {
-                self.cursor.clear();
-            }
+        if !self.report.incomplete && self.cursor == from {
+            self.cursor.clear();
+        }
+        if self.delete && (self.report.resumed || !self.cursor.as_os_str().is_empty()) {
             settings::replace(&position, self.cursor.as_os_str().as_bytes())?;
         }
         Ok(self.report)
