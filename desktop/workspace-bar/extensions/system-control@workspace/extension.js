@@ -858,6 +858,7 @@ export function buildHeader(ctx, life) {
     ctx.connect(power, 'clicked', () => powers.open(() => {
         if (power.get_mapped()) menu.popup();
     }));
+    life.onClose(powers.cancel);
     life.onCleanup(() => menu.unparent());
     row.append(power);
 

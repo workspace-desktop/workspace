@@ -5,26 +5,30 @@
 //
 // Pure: every call goes through `backend` (bus-call.js has the real one):
 //   call(bus, name, path, iface, method, args)   see actions.js
+//   variant(signature, value)   a value for a D-Bus field that takes any type
 //   gone(error)   whether the other side ended before it answered
 //   uid           the number of the user
 //
 // logind knows who holds what (org.freedesktop.login1.Manager):
-//   ListInhibitors   the locks of the apps. Only the modes "block" and "block-weak"
-//                    refuse something, "delay" just gets a few seconds.
-//   Can*             "yes" when the call works right now, also when a lock is there
-//                    that does not count for this user. "na" and "no" when it never
-//                    works. "challenge" needs a password, for example because
-//                    somebody else is logged in. systemd 257 added "inhibited",
-//                    "inhibitor-blocked" and "challenge-inhibitor-blocked".
-// Since 257 the plain call is refused while an app blocks it, whatever its
-// `interactive` argument says. Only the flag below goes on, and polkit then asks for the
-// administrator password. Older versions do not know the flag and ask that
-// question for the plain call.
+//   ListInhibitors   the locks of the apps. "block" refuses for everyone, "block-weak"
+//                    for everyone but its own user. "delay" just gets a few seconds.
+//   Can*             "na" and "no" when it never works, "challenge" when it needs a
+//                    password, for example because somebody else is logged in. "yes" can
+//                    come with a lock that refuses the call all the same. systemd 260
+//                    added "inhibited", "inhibitor-blocked" and
+//                    "challenge-inhibitor-blocked".
+// Since systemd 257 the plain call is refused while an app blocks it, whatever its
+// `interactive` argument says. 257 answers AccessDenied, 258 has its own error for it.
+// Only the flag below goes on, and polkit then asks for the administrator password. Older
+// versions do not know the flag and ask that question for the plain call.
 
 const LOGIND = ['org.freedesktop.login1', '/org/freedesktop/login1', 'org.freedesktop.login1.Manager'];
 const CORE = ['org.workspacedesktop.Core', '/org/workspacedesktop/Core', 'org.workspacedesktop.Core1'];
 const NOTIFY = ['org.freedesktop.Notifications', '/org/freedesktop/Notifications', 'org.freedesktop.Notifications'];
 const SKIP_INHIBITORS = 0x10; // SD_LOGIND_SKIP_INHIBITORS
+/** How logind says that a lock refused the call: the error of 258, the text of 257. */
+const REFUSED_BY_LOCK = /BlockedByInhibitorLock|block inhibitor/;
+const URGENT = 2;
 
 // `ask` is the question when nothing speaks against it. Sleep has none.
 const ACTIONS = {
@@ -61,42 +65,44 @@ const list = (words) => (words.length < 2 ? words.join('') : `${words.slice(0, -
 
 /**
  * What logind's answers mean for each action in `can` ({ id: answer of Can* }):
- * { id: { can, apps: [{ name, why }], people: [name] } }. `rows` is ListInhibitors,
- * `sessions` is ListSessions, `uid` the user who asks.
+ * { id: { can, blocked, apps: [{ name, why }], people: [name] } }. `rows` is
+ * ListInhibitors, `sessions` is ListSessions, `uid` the user who asks. `refused` when
+ * logind refused the call because of a lock, which counts more than its other answers.
  */
-export function readAnswers({ rows, can, sessions, uid }) {
+export function readAnswers({ rows, can, sessions, uid, refused = false }) {
     const state = {};
     for (const [id, answer] of Object.entries(can)) {
         const apps = new Map();
-        const free = answer === 'yes' || answer === 'na';
-        for (const [what, who, why, mode] of free ? [] : rows ?? []) {
-            if (!['block', 'block-weak'].includes(mode) || !`${what}`.split(':').includes(ACTIONS[id].lock)) continue;
-            const name = cleanText(who) || 'An app';
+        for (const [what, who, why, mode, owner] of answer === 'na' ? [] : rows ?? []) {
+            if (mode !== 'block' && (mode !== 'block-weak' || owner === uid)) continue;
+            if (!`${what}`.split(':').includes(ACTIONS[id].lock)) continue;
+            const name = cleanText(who);
             if (!apps.has(name)) apps.set(name, { name, why: cleanText(why).replace(/\.$/, '') });
         }
         const people = new Set();
         // Accounts below 1000 and from 60000 on are not people: the login screen has one.
         for (const [, user, name] of `${answer}`.startsWith('challenge') ? sessions ?? [] : [])
             if (user !== uid && user >= 1000 && user < 60000) people.add(cleanText(name) || 'Somebody');
-        state[id] = { can: answer, apps: [...apps.values()], people: [...people] };
+        const blocked = refused || apps.size > 0 || /inhibit/.test(`${answer}`);
+        state[id] = { can: answer, blocked, apps: [...apps.values()], people: [...people] };
     }
     return state;
 }
 
-/** Ask logind about `ids`. After it refused the call because of an app, a "yes" does not count. */
+/** Ask logind about `ids`. */
 export async function readPower(backend, ids = POWER_IDS, refused = false) {
     const ask = (method) => backend.call('system', ...LOGIND, method, null).then(([value]) => value, () => undefined);
     const [rows, ...answers] = await Promise.all([ask('ListInhibitors'), ...ids.map((id) => ask(`Can${ACTIONS[id].method}`))]);
-    const can = Object.fromEntries(ids.map((id, i) => [id, refused && answers[i] === 'yes' ? 'inhibited' : answers[i]]));
+    const can = Object.fromEntries(ids.map((id, i) => [id, answers[i]]));
     const sessions = answers.some((a) => `${a}`.startsWith('challenge')) ? await ask('ListSessions') : [];
-    return readAnswers({ rows, can, sessions, uid: backend.uid });
+    return readAnswers({ rows, can, sessions, uid: backend.uid, refused });
 }
 
 /** Whether the computer can never do this for this user. */
 export const isOff = (one) => one?.can === 'na' || one?.can === 'no';
-const isBlocked = (one) => one.apps.length > 0 || /inhibit/.test(`${one.can}`);
 
-const blocks = ({ name, why }, nouns) => `${name} blocks ${list(nouns)}${why ? `: "${why}"` : ''}`;
+// The quotes tell the words of an app from ours: one can call itself "Nothing".
+const blocks = ({ name, why }, nouns) => `${name ? `"${name}"` : 'An app'} blocks ${list(nouns)}${why ? `: "${why}"` : ''}`;
 const more = (count, nouns) => `${count} more ${count === 1 ? 'app blocks' : 'apps block'} ${list(nouns)}`;
 const loggedIn = (people) => {
     const names = people.slice(0, NAMED);
@@ -128,13 +134,15 @@ export function powerNotes(state) {
         const ids = Object.keys(state).filter((id) => rest.some((app) => app.ids.includes(id)));
         lines.push({ ids, text: more(rest.length, nouns(ids)) });
     }
+    const unnamed = Object.keys(state).filter((id) => state[id].blocked && !state[id].apps.length);
+    if (unnamed.length) lines.push({ ids: unnamed, text: blocks({}, nouns(unnamed)) });
     const shared = Object.keys(state).filter((id) => state[id].people.length);
     if (shared.length) {
         const text = `${loggedIn(state[shared[0]].people)}, so ${list(nouns(shared))} ${shared.length === 1 ? 'needs' : 'need'} a password`;
         lines.push({ ids: shared, text });
     }
     for (const [id, one] of Object.entries(state))
-        if (isOff(one) && !one.apps.length) lines.push({ ids: [id], text: offText(one, id) });
+        if (isOff(one) && !one.blocked) lines.push({ ids: [id], text: offText(one, id) });
     return lines;
 }
 
@@ -142,7 +150,7 @@ function reasons(one, id) {
     const noun = [ACTIONS[id].noun];
     const lines = one.apps.slice(0, NAMED).map((app) => blocks(app, noun));
     if (one.apps.length > NAMED) lines.push(more(one.apps.length - NAMED, noun));
-    if (!lines.length && isBlocked(one)) lines.push(`An app blocks ${noun}`);
+    if (!lines.length && one.blocked) lines.push(blocks({}, noun));
     if (one.people.length) lines.push(loggedIn(one.people));
     return lines.map((line) => `${line}.`).join('\n');
 }
@@ -154,14 +162,19 @@ function questionText(one, id) {
 }
 
 /** Tell the user that the computer did not do `id`, and why. */
-async function tell(backend, id, why) {
+async function tell(backend, id, why, title = ACTIONS[id].failed) {
     // A notification may read < and > as markup.
-    const body = why.replaceAll('<', '‹').replaceAll('>', '›');
-    await backend.call('session', ...NOTIFY, 'Notify', {
-        sig: '(susssasa{sv}i)',
-        values: ['Workspace', 0, 'dialog-warning-symbolic', ACTIONS[id].failed, body, [], {}, -1],
-    }).catch(() => { /* nothing shows notifications */ });
-    return { ok: false };
+    const body = (why || 'The system did not say why.').replaceAll('<', '‹').replaceAll('>', '›');
+    try {
+        await backend.call('session', ...NOTIFY, 'Notify', {
+            sig: '(susssasa{sv}i)',
+            // Urgent: it answers a click, so Do Not Disturb must not hold it back.
+            values: ['Workspace', 0, 'dialog-warning-symbolic', title, body, [], { urgency: backend.variant('y', URGENT) }, -1],
+        });
+    } catch {
+        return { ok: false }; // nothing shows notifications
+    }
+    return { ok: false, told: true };
 }
 
 async function callLogind(backend, id, skip) {
@@ -176,59 +189,56 @@ async function callLogind(backend, id, skip) {
     return backend.call('system', ...LOGIND, method, { sig: '(b)', values: [true] });
 }
 
-const tellOff = (backend, id, one) => tell(backend, id, reasons(one, id) || `${offText(one, id)}.`);
+/** Whether a yes to the question about `asked` is also one to `one`. */
+const covers = (asked, one) => (asked.blocked || !one.blocked)
+    && one.apps.every(({ name }) => asked.apps.some((app) => app.name === name));
 
 /**
- * For the Core, which shows its prompt itself: { body, blocked } to ask before
- * `id`, or null for a sleep that needs no question. {} when the computer cannot do
- * it, and the user was told.
+ * Do `id`, after a yes to `confirm(question)`. The question is empty for a sleep that
+ * nothing speaks against. Without `confirm` that sleep starts at once, and every
+ * other question goes to the system prompt with `title` above it. A yes counts for the
+ * apps that the question was about. Another one that blocks it by then gets its own
+ * question, once. Resolves to { ok, cancelled, told }.
  */
-export async function powerQuestion(backend, id) {
-    const one = (await readPower(backend, [id]))[id];
-    if (isOff(one)) {
-        await tellOff(backend, id, one);
-        return {};
-    }
-    const body = questionText(one, id);
-    return body ? { body, blocked: isBlocked(one) } : null;
-}
-
-/**
- * Do `id`. Asks on the system prompt first, with `title` above the question, but
- * sleeps without one when nothing speaks against it. `confirmed` means that the user
- * said yes already, and `skip` that they knew about the app that blocks it.
- * Resolves to { ok, cancelled }.
- */
-export async function runPower(backend, id, { title = '', confirmed = false, skip = false } = {}) {
-    for (let refused = false; ; refused = true) {
+export async function runPower(backend, id, { title = '', confirm } = {}) {
+    const onPrompt = async (question) => question === ''
+        || (await backend.call('session', ...CORE, 'Confirm', { sig: '(ss)', values: [title, question] }))[0] === 'confirm';
+    let asked = null;
+    let refused = false;
+    for (let questions = 0; ;) {
         const one = (await readPower(backend, [id], refused))[id];
-        if (isOff(one)) return tellOff(backend, id, one);
-        const question = confirmed ? '' : questionText(one, id);
-        if (question) {
+        if (isOff(one)) return tell(backend, id, reasons(one, id) || `${offText(one, id)}.`);
+        if (!asked || !covers(asked, one)) {
+            const question = questionText(one, id);
+            if (question && questions++ === 2) return tell(backend, id, reasons(one, id));
             try {
-                const [choice] = await backend.call('session', ...CORE, 'Confirm', { sig: '(ss)', values: [title, question] });
-                if (choice !== 'confirm') return { ok: false, cancelled: true };
+                if (!await (confirm ?? onPrompt)(question)) return { ok: false, cancelled: true };
             } catch (e) {
-                return backend.gone?.(e) ? { ok: false } : tell(backend, id, 'Workspace could not ask you first.');
+                return backend.gone(e) ? { ok: false } : tell(backend, id, 'Workspace could not ask you first.');
             }
-            skip = isBlocked(one);
+            asked = one;
+            if (question) continue; // that took a while, so look again
         }
         try {
-            await callLogind(backend, id, skip);
+            await callLogind(backend, id, asked.blocked);
             return { ok: true };
         } catch (e) {
             // The computer can be on its way down before the answer arrives.
-            if (backend.gone?.(e)) return { ok: true };
+            if (backend.gone(e)) return { ok: true };
             const message = `${e?.message ?? e}`;
-            const blocked = message.includes('BlockedByInhibitorLock');
-            // An app began to block it after the question, so ask again with its name.
-            if (blocked && !confirmed && !skip) continue;
-            const now = blocked || skip ? (await readPower(backend, [id], true))[id] : one;
-            const why = [reasons(now, id)];
-            if (/AccessDenied|InteractiveAuthorizationRequired|NotAuthorized/.test(message))
+            const blocked = REFUSED_BY_LOCK.test(message);
+            if (blocked && !asked.blocked) {
+                refused = true;
+                continue;
+            }
+            if (message.includes('OperationInProgress'))
+                return tell(backend, id, 'The computer is already going to sleep or shutting down.', 'Already under way');
+            const why = [reasons((await readPower(backend, [id], blocked))[id], id)];
+            const answer = cleanText(message.replace(/^GDBus\.Error:[\w.]+:/, ''));
+            if (!blocked && /AccessDenied|InteractiveAuthorizationRequired|NotAuthorized/.test(message))
                 why.push('Going on needs the administrator password.');
-            else if (!blocked)
-                why.push(`The system answered: "${cleanText(message.replace(/^GDBus\.Error:[\w.]+:/, ''))}"`);
+            else if (!blocked && answer)
+                why.push(`The system answered: "${answer}"`);
             return tell(backend, id, why.filter(Boolean).join('\n'));
         }
     }

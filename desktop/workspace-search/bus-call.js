@@ -16,12 +16,13 @@ export function busBackend({ GLib, Gio }) {
     return {
         uid: new Gio.Credentials().get_unix_user(),
         call(bus, name, path, iface, method, args) {
-            const conn = bus === 'system' ? Gio.DBus.system : Gio.DBus.session;
-            const params = args ? new GLib.Variant(args.sig, args.values) : null;
-            // SuspendWithFlags and the like have no `interactive` argument, they read it from here.
-            const flags = method.endsWith('WithFlags')
-                ? Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION : Gio.DBusCallFlags.NONE;
             return new Promise((resolve, reject) => {
+                // This throws without the bus. In here that rejects like any failed call.
+                const conn = bus === 'system' ? Gio.DBus.system : Gio.DBus.session;
+                const params = args ? new GLib.Variant(args.sig, args.values) : null;
+                // SuspendWithFlags and the like have no `interactive` argument, they read it from here.
+                const flags = method.endsWith('WithFlags')
+                    ? Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION : Gio.DBusCallFlags.NONE;
                 conn.call(name, path, iface, method, params, null, flags, timeoutFor(name, method), null, (c, res) => {
                     try {
                         resolve(c.call_finish(res).recursiveUnpack());
@@ -31,6 +32,7 @@ export function busBackend({ GLib, Gio }) {
                 });
             });
         },
+        variant: (signature, value) => new GLib.Variant(signature, value),
         /** Did the other side go away before it answered? */
         gone(e) {
             return e instanceof GLib.Error && (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CLOSED)

@@ -21,7 +21,18 @@ export function powerMenu(ctx) {
     const notes = []; // { label, about }
     let round = 0; // counts the openings, so that an old answer changes nothing
     let timer = 0;
-    ctx.onCleanup(() => { round++; });
+    /** Take back an `open` that has not shown the menu yet. Says whether there was one. */
+    const cancel = () => {
+        if (!timer) return false;
+        ctx.timeoutRemove(timer);
+        timer = 0;
+        round++;
+        return true;
+    };
+    ctx.onCleanup(() => {
+        cancel();
+        round++;
+    });
 
     const textOf = (lines, separator) => lines.map((line) => line.text).join(separator);
     // `oneLine` for a menu that opens before the answer, or is open when it comes.
@@ -35,9 +46,10 @@ export function powerMenu(ctx) {
             label.set_visible(oneLine || text !== '');
         }
     };
-    const showEntries = (state, lines) => {
+    // Without a `state` nothing is known, and every entry can be used.
+    const showEntries = (state, lines = []) => {
         for (const [id, button] of entries) {
-            button.set_sensitive(!isOff(state[id]));
+            button.set_sensitive(!isOff(state?.[id]));
             button.update_property([Gtk.AccessibleProperty.DESCRIPTION],
                 [textOf(lines.filter((line) => line.ids.includes(id)), '. ')]);
         }
@@ -65,12 +77,14 @@ export function powerMenu(ctx) {
             notes.push({ label, about });
             return label;
         },
-        /** Ask logind, then call `show`, which opens the menu. */
+        cancel,
+        /** Ask logind, then call `show`, which opens the menu. A second click before that takes the first one back. */
         open(show) {
-            if (timer) return; // a second click while the first one waits
+            if (cancel()) return;
             const mine = ++round;
             timer = ctx.timeoutAdd(WAIT_MS, () => {
                 timer = 0;
+                showEntries(null);
                 showNotes([], true);
                 show();
                 return false;

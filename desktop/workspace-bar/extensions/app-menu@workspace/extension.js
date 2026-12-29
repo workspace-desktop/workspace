@@ -1237,6 +1237,7 @@ export function enable(ctx) {
             return;
         }
         powers.open(() => {
+            if (!btn.get_mapped()) return;
             rescan();
             panel.onOpen();
             if (style !== 'kickoff') pop.set_position(positionAway(Gtk, ctx.barEdge));
@@ -1334,6 +1335,7 @@ export function enable(ctx) {
                 spop.popdown();
                 return;
             }
+            powers.cancel();
             rescan();
             entry.set_text('');
             fill();
