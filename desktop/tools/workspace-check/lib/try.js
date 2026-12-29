@@ -130,6 +130,7 @@ export async function sleepTest(byHand = () => {}) {
     const start = { up: uptime(), awake: io.monotonic() };
     const awake = () => (io.monotonic() - start.awake) / 1e6;
     const asleep = () => uptime() - start.up - awake();
+    const set = uptime();
     await run(['systemctl', '--user', 'stop', `${ALARM}.timer`], 3000);
     await run(['systemd-run', '--user', '--quiet', '--collect', `--unit=${ALARM}`, `--on-active=${SLEEP_S}s`,
         '--timer-property=WakeSystem=true', '--timer-property=AccuracySec=1s', 'true'], 5000);
@@ -146,6 +147,8 @@ export async function sleepTest(byHand = () => {}) {
     const limit = awake() + (goes ? SLEEP_S + 20 : 0);
     while (asleep() < 2 && awake() < limit) await io.sleep(500);
     const seconds = Math.round(asleep());
+    // Not every computer listens to the timer, and a person can be faster.
+    const late = uptime() - set - SLEEP_S;
     await run(['systemctl', '--user', 'stop', `${ALARM}.timer`], 3000);
     if (seconds < 2) {
         forgetSleep();
@@ -160,5 +163,5 @@ export async function sleepTest(byHand = () => {}) {
         lost = Object.keys(before).filter((k) => now[k] < before[k]);
     } while (lost.length && awake() < until);
     forgetSleep();
-    return { result: 'woke', by_itself: alarm, seconds, lost };
+    return { result: 'woke', by_itself: alarm && late > -3 && late < 10, seconds, lost };
 }

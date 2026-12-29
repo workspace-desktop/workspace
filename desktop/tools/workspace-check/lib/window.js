@@ -178,6 +178,8 @@ export function checkWindow(app, services = {}) {
         if (main) header.pack_end(main);
         bar.set_visible(fraction !== null);
         if (fraction !== null) bar.set_fraction(fraction);
+        // After the checks a full bar would say that all is done. It keeps its place, so nothing moves.
+        bar.set_opacity(fraction === 1 && !asking ? 0 : 1);
         say('');
     };
     // A page is built when it is shown and goes when the next one stands.
@@ -324,7 +326,7 @@ export function checkWindow(app, services = {}) {
         if (tests[q.id]) tried();
         const choices = box([['Yes', 'works', MARKS.works], ['No', 'problem', 'window-close-symbolic'], ['Not tried', 'not tried', MARKS.untested]]
             .map(([text, value, icon]) => button(text, () => choose(value), ['check-answer', ...(answers[q.id] === value && value !== 'not tried' ? ['chosen'] : [])], icon)),
-        { orientation: Gtk.Orientation.HORIZONTAL, spacing: 10, homogeneous: true, margin_top: 10 });
+        { orientation: Gtk.Orientation.HORIZONTAL, spacing: 10, homogeneous: true, margin_top: trial ? 0 : 10 });
         show(single([
             bubble(q.icon),
             label(q.ask, ['settings-page-title'], { justify: Gtk.Justification.CENTER, xalign: 0.5 }), hint,
@@ -364,7 +366,7 @@ export function checkWindow(app, services = {}) {
             wrong.length && `${listed([bad.length && plural(bad.length, 'check'), no.length && plural(no.length, 'answer')].filter(Boolean))} ${wrong.length === 1 ? 'shows' : 'show'} a problem.`,
             `${listed([be(states('works'), 'fine'), be(states('missing'), 'about parts this computer does not have'), be(states('untested'), 'without a result')].filter(Boolean))}.`,
             `You answered ${questions.length - unsaid.length} of ${plural(questions.length, 'question')}.`,
-            'Nothing is sent until you press "Send report".',
+            '"Send report" sends the results, your hardware and your answers, without your name.',
         ].filter(Boolean).join(' ');
 
         const typed = new Gtk.TextView({ wrap_mode: Gtk.WrapMode.WORD_CHAR, accepts_tab: false, css_classes: ['check-note'] });
@@ -430,7 +432,11 @@ export function checkWindow(app, services = {}) {
                     open(ISSUES, () => say(`No browser opened. The address is ${ISSUES}`));
                 }, ['check-help-button']),
             ], { css_classes: ['check-tile', 'help'], spacing: 6 })], { css_classes: ['settings-card'] }),
-            wrong.length && group(null, wrong),
+            wrong.length && box([
+                box([label('What you can do', ['check-heading'], { hexpand: true }), bad.length && button('Check again', () => check().catch(logError))],
+                    { orientation: Gtk.Orientation.HORIZONTAL, spacing: 8 }),
+                group(null, wrong),
+            ], { spacing: 8 }),
             !wrong.length && words,
         ], { spacing: 18 });
         // Beside the problems, not below them.

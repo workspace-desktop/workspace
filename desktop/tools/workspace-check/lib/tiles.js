@@ -23,12 +23,12 @@ export const stop = (text) => text && text.replace(/\.?$/, '.');
 export const listed = (names) => names.join(', ').replace(/, ([^,]+)$/, ' and $1');
 
 /** What the sleep test found, in words. */
-export function sleepWords({ result, seconds, lost }) {
+export function sleepWords({ result, by_itself, seconds, lost }) {
     if (result === 'no wake') return 'The last sleep test did not end. The computer had to be started again.';
     if (result === 'closed') return 'The last sleep test did not end, because this window closed before it was over.';
     if (result === 'no sleep') return 'The computer did not fall asleep. An app can hold that off, for example one that plays a video.';
     const names = { network: 'the network', sound: 'the sound', screens: 'a screen' };
-    return `It slept for ${plural(seconds, 'second')}. ${lost.length ? `Not back yet: ${listed(lost.map((l) => names[l]))}.` : 'The screens, the sound and the network are back.'}`;
+    return `It slept for ${plural(seconds, 'second')}${by_itself ? '' : ', until somebody woke it'}. ${lost.length ? `Not back yet: ${listed(lost.map((l) => names[l]))}.` : 'The screens, the sound and the network are back.'}`;
 }
 
 /** In the order of the grid, which is not the order the checks run in. */

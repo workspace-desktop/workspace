@@ -241,6 +241,8 @@ check(saved.every((name) => new TextDecoder().decode(GLib.file_get_contents(`${f
 press('Get help on GitHub');
 check(opened === 'https://github.com/workspace-desktop/workspace/issues/new', 'The issue page gets no report in its address');
 check(forgotten > 0, 'A sent report needs no note about the sleep any more');
+press('Check again');
+await until(() => says('5 problems found') && button('Answer 10 questions'), 'It can check again right from the problems');
 win.destroy();
 
 // The next window after a computer that did not wake up.
@@ -262,9 +264,9 @@ press('Yes');
 await until(() => says('Does it wake up well after sleep?') && says('had to be started again'), 'The question about sleep knows what happened');
 press('Try it again');
 await until(() => says('It slept for 38 seconds. The screens, the sound and the network are back.'), 'It can be tried again');
-slept = { result: 'woke', by_itself: true, seconds: 40, lost: ['network', 'screens'] };
+slept = { result: 'woke', by_itself: false, seconds: 95, lost: ['network', 'screens'] };
 press('Try it again');
-await until(() => says('Not back yet: the network and a screen.'), 'It tells what is not back');
+await until(() => says('It slept for 95 seconds, until somebody woke it. Not back yet: the network and a screen.'), 'It tells what is not back');
 press('No');
 press('Skip all');
 await until(() => says('6 problems found') && says('It does not wake up well'), 'It is one of the problems');
