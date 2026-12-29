@@ -6,7 +6,7 @@ let
   user = "alice";
   password = "correct horse";
 
-  # Asks the portal as an app does: "portal-ask screenshot" or "portal-ask screencast".
+  # Asks the portal as an app does, for a screenshot, a screencast or a file.
   portalAsk =
     pkgs.writers.writePython3Bin "portal-ask"
       {
@@ -50,6 +50,9 @@ let
         if sys.argv[1] == "screenshot":
             options = {"interactive": False}
             print(ask("Screenshot", "Screenshot", "", options)["uri"])
+        elif sys.argv[1] == "file":
+            nothing = dbus.Dictionary(signature="sv")
+            print(ask("FileChooser", "OpenFile", "", "Open", nothing)["uris"][0])
         else:
             options = {"session_handle_token": "test"}
             made = ask("ScreenCast", "CreateSession", options)

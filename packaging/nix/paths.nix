@@ -13,6 +13,7 @@
   closureInfo,
   coreutils,
   dbus,
+  fontconfig,
   getent,
   gitMinimal,
   gjs,
@@ -249,6 +250,17 @@ in
       [
         ''"/etc/ca-certificates",''
         ''"/etc/static/ssl", "/etc/static/fonts", "${system}",''
+      ]
+    ];
+    # Its font, and where it looks if fontconfig does not answer.
+    "desktop/workspace-picker/src/look.rs" = [
+      [
+        ''"fc-match"''
+        ''"${lib.getExe' fontconfig "fc-match"}"''
+      ]
+      [
+        ''"/usr/share/fonts"''
+        ''"${adwaita-fonts}/share/fonts"''
       ]
     ];
     "desktop/workspace-widgets/lib/sandbox.js" = [

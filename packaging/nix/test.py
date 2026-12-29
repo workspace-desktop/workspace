@@ -66,6 +66,17 @@ def click(x, y):
     pause(1)
 
 
+def allow(answers):
+    # On a slow machine the question comes late, and a click before that hits the desktop.
+    for tries in range(12):
+        pause(5)
+        machine.screenshot(f"07-portal-question-{tries}")
+        click(785, 437)
+        if machine.execute(f"grep -q file:// {answers}")[0] == 0:
+            return
+    fail(f"no answer from the portal: {machine.execute(f'cat {answers}')[1]}")
+
+
 def launch(name, title):
     # Its first start takes a while on a slow machine, and keys before that are lost.
     for wait in (2, 6, 15):
@@ -151,11 +162,18 @@ with subtest("only the shell controls the Core"):
 
 with subtest("an app takes a screenshot through the portal"):
     machine.succeed(user("portal-ask screenshot > /tmp/portal.txt 2>&1 &"))
-    pause(8)
-    machine.screenshot("07-portal-question")
-    click(785, 437)
-    machine.wait_until_succeeds("grep -q file:// /tmp/portal.txt")
+    allow("/tmp/portal.txt")
     machine.succeed("file $(sed -n 's|.*file://||p' /tmp/portal.txt) | grep 'PNG image data, 1280 x 800'")
+
+with subtest("an app that asks for a file gets our file picker"):
+    machine.succeed(user("touch ~/holiday.txt; portal-ask file > /tmp/file.txt 2>&1 &"))
+    machine.wait_until_succeeds("pgrep -x workspace-picke")
+    pause(5)
+    machine.screenshot("07-file-picker")
+    machine.send_chars("holiday")
+    pause(2)
+    machine.send_key("ret")
+    machine.wait_until_succeeds("grep -qx file:///home/alice/holiday.txt /tmp/file.txt", timeout=60)
 
 with subtest("an app that wants to share the screen gets our chooser"):
     machine.succeed(user("portal-ask screencast > /tmp/cast.txt 2>&1 &"))

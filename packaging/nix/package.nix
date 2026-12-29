@@ -251,6 +251,14 @@ let
       # The speech engine that Settings downloads needs the C++ library.
       opens = [ stdenv.cc.cc ];
     };
+    workspace-picker = build "workspace-picker" {
+      libraries = [ wayland ];
+      opens = [
+        libglvnd
+        libxkbcommon
+        wayland
+      ];
+    };
     workspace-scratch = build "workspace-scratch" { };
     workspace-storage = build "workspace-storage" { };
     workspace-usage = build "workspace-usage" { libraries = [ sqlite ]; };
