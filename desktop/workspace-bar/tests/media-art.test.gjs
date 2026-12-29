@@ -74,6 +74,13 @@ const reply = (msg, status, bytes, type = 'image/png') => {
     if (bytes) msg.get_response_body().append_bytes(new GLib.Bytes(bytes));
 };
 serve('/a.png', (m) => reply(m, 200, pngBytes));
+let heldReply = null; // the first request, answered after the second
+serve('/race.png', (m) => {
+    reply(m, 200, pngBytes);
+    if (heldReply) return;
+    heldReply = m;
+    m.pause();
+});
 serve('/missing.png', (m) => reply(m, 404, null));
 serve('/auth.png', (m) => {
     m.get_response_headers().append('WWW-Authenticate', 'Basic realm="x"');
@@ -173,6 +180,24 @@ check(art.cache.size <= 6, `the cache stays small (${art.cache.size})`);
 }
 
 ok(http('/a.png'), 112, 'http png');
+// A small load that ends after a larger one of the same cover.
+{
+    const widths = [];
+    art.load(http('/race.png'), 32, 'race', (t) => widths.push(t?.get_width()));
+    check(until(() => heldReply), 'the small one waits for its answer');
+    art.load(http('/race.png'), 112, 'race', (t) => widths.push(t?.get_width()));
+    check(until(() => widths.length === 1) && widths[0] === 112, 'the large one is done first');
+    heldReply.unpause();
+    check(until(() => widths.length === 2) && widths[1] === 32, 'the small one still answers its own caller');
+    check(art.cache.get('race').get_width() === 112, 'the sharper one stays');
+
+    // A sharper one that cannot be had: the one there is counts for that size.
+    const small = art.cache.get('race');
+    let answer;
+    art.load(http('/missing.png'), 168, 'race', (t) => { answer = t; });
+    check(until(() => answer !== undefined) && answer === small, 'the smaller one answers for it');
+    check(art.madeFor.get(small) === 168, 'and nobody asks for the sharper one again');
+}
 const req = requests.find((r) => r.path === '/a.png');
 check(req.ua === 'Workspace-shell' && req.cookie === null && req.auth === null && req.accept === 'image/*',
     `request headers ${JSON.stringify(req)}`);

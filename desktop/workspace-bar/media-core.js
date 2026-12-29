@@ -600,6 +600,7 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
     // `owner` is the connection behind busName. A new owner gets a new handle.
     const makeHandle = (busName, owner) => {
         const props = new Map(); // name -> Variant, what the player said last
+        let newer = null; // what it changed while a read of all of them runs
         let fetched = false; // it answered with properties
         let fetching = false;
         let fetchAgain = false;
@@ -701,7 +702,9 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
                 const entry = dict.get_child_value(i);
                 const key = entry.get_child_value(0).get_string()[0];
                 if (!PLAYER_PROPS.has(key)) continue;
-                props.set(key, entry.get_child_value(1).get_variant());
+                const value = entry.get_child_value(1).get_variant();
+                props.set(key, value);
+                newer?.set(key, value);
                 any = true;
             }
             return any;
@@ -742,13 +745,17 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
                 return;
             }
             fetching = true;
+            newer = new Map();
             fetches++;
             askPlayer(PROPS_IFACE, 'GetAll', V('(s)', [PLAYER_IFACE]), '(a{sv})', (reply) => {
                 fetching = false;
+                const late = newer;
+                newer = null;
                 const all = reply?.get_child_value(0);
                 if (all && (fetched || all.n_children() > 0)) {
                     props.clear();
                     take(all);
+                    for (const [k, v] of late) props.set(k, v);
                     const first = !fetched;
                     fetched = true;
                     update();
@@ -860,12 +867,25 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
             if (newOwner) queueAdd(name);
         }, 'NameOwnerChanged')
     );
-    askBus('ListNames', null, '(as)', (reply, error) => {
-        if (error) ctx.logError(error, 'MPRIS ListNames');
-        else for (const n of reply.deepUnpack()[0]) if (isPlayer(n)) add(n);
+    let listRetryId = 0;
+    const listNames = (attempt) => askBus('ListNames', null, '(as)', (reply, error) => {
+        if (!error) {
+            for (const n of reply.deepUnpack()[0]) if (isPlayer(n)) add(n);
+            return;
+        }
+        ctx.logError(error, 'MPRIS ListNames');
+        if (attempt >= retryDelays.length) return;
+        listRetryId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, retryDelays[attempt], () => {
+            listRetryId = 0;
+            listNames(attempt + 1);
+            return GLib.SOURCE_REMOVE;
+        });
     });
+    listNames(0);
     life.onCleanup(() => {
         conn.signal_unsubscribe(watchId);
+        if (listRetryId) GLib.source_remove(listRetryId);
+        listRetryId = 0;
         if (queueId) GLib.source_remove(queueId);
         queueId = 0;
         for (const p of [...players.values(), ...pending.values()]) p.dispose();
@@ -1229,13 +1249,18 @@ export function artLoader(ctx, life, { remoteConnectable = null, proxyResolver =
                 // A finished decode is kept on panel close so a quick reopen
                 // finds it, but dropped when the card hid or went away.
                 if (tex) madeFor.set(tex, px);
-                if (tex && !dropped.has(cancel)) cache.set(key, tex);
+                const sharper = (madeFor.get(cache.get(key)) ?? 0) > px; // a later load, done first
+                if (tex && !sharper && !dropped.has(cancel)) cache.set(key, tex);
                 // The card moved on. A deadline that fires after the cancel
                 // must not answer it either: a newer load may own the key.
                 if (callerGone) return;
-                // A timeout may be a slow network, so it is not remembered. A
-                // failure never replaces a texture another load put there.
-                if (!tex && !timedOut && !cache.get(key)) cache.set(key, null);
+                // A timeout may be a slow network, so it is not remembered. After any
+                // other failure a smaller texture of the same cover has to do.
+                if (!tex && !timedOut) {
+                    tex = cache.get(key);
+                    if (!tex) cache.set(key, null);
+                    else if (!sharper) madeFor.set(tex, px);
+                }
                 try {
                     done(tex || null);
                 } catch (e) {
@@ -1326,6 +1351,8 @@ function startSharedArt({ Gio, GLib, Gdk }) {
             alive = false;
             cancel.cancel();
             for (const fn of cleanups) fn();
+            for (const id of timers) GLib.source_remove(id);
+            timers.clear();
         },
     };
 }
@@ -1470,7 +1497,7 @@ export function playerCover(ctx, art, { image, frame, side, iconSide }) {
                 stopLoad = null;
                 failed = !tex && art.get(url, px) === undefined;
                 if (tex) show(tex, url);
-                else showIcon();
+                else if (shown !== url) showIcon();
             });
         },
         // Stops a load in flight, and forgets an answer that was not cached.
@@ -1757,6 +1784,7 @@ export function mediaCards(ctx, life, { height, order = orderPlayers, pin = null
     const art = sharedArt(ctx, life);
     const cards = new Map(); // busName -> card
     let placed = '';
+    let pinned = null; // what the pin buttons show
     let tickId = 0;
     const dirty = new Set(); // busNames with a change not rendered yet
     let flushId = 0;
@@ -1794,6 +1822,12 @@ export function mediaCards(ctx, life, { height, order = orderPlayers, pin = null
     };
     const relayout = () => {
         if (!life.isOpen()) return; // opening places every card
+        // One player that comes, goes or gets a pin changes the buttons of the others.
+        const pins = pin ? `${pin.offered()} ${pin.busName()}` : '';
+        if (pins !== pinned) {
+            pinned = pins;
+            for (const c of cards.values()) c.render();
+        }
         const sorted = order([...cards.values()].map((c) => c.p));
         const key = sorted.map((p) => p.busName).join('\n');
         if (key !== placed) {
@@ -1809,7 +1843,7 @@ export function mediaCards(ctx, life, { height, order = orderPlayers, pin = null
         syncTick();
     };
     const renderAll = () => {
-        for (const c of cards.values()) c.render();
+        pinned = null;
         relayout();
     };
     life.onOpen(renderAll);

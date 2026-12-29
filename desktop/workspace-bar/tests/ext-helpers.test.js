@@ -541,7 +541,7 @@ const here = dirname(fileURLToPath(import.meta.url));
     assert.equal(side.sizeClass, 'media-bar-vertical');
     assert.equal(side.artPx, 30);
 
-    // Invalid or zero bar sizes fall back to default 36 px.
+    // Invalid or zero bar sizes fall back to the default of 32 px.
     assert.deepEqual(mediaBarMetrics(0, 'top'), mediaBarMetrics(32, 'top'));
     assert.deepEqual(mediaBarMetrics(NaN, 'top'), mediaBarMetrics(32, 'top'));
 

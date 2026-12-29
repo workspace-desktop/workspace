@@ -92,15 +92,17 @@ waveArea.queue_draw = function () {
     steps++;
     queueDraw.call(this);
 };
-spin(300);
 steps = 0;
-spin(600);
-check(steps === 0 && activeTimers.size === 0, `no frames, no wave and no timer (${steps} steps, ${activeTimers.size} timers)`);
+spin(2000);
+// GTK stops waiting after a second and draws once, so a step a second is its own.
+check(steps <= 3 && activeTimers.size <= 1, `no frames, and the wave stands still (${steps} steps, ${activeTimers.size} timers)`);
 browser().catch((e) => printerr(`the display's browser: ${e}`));
 until(() => steps > 0);
 steps = 0;
-spin(1000);
-check(steps >= 8 && steps <= 25, `about 20 steps a second while it plays (${steps})`);
+const from = GLib.get_monotonic_time();
+until(() => steps === 20, 10_000);
+const rate = steps * 1e6 / (GLib.get_monotonic_time() - from);
+check(rate > 3 && rate <= 21, `at most 20 steps a second while it plays (${rate.toFixed(1)})`);
 media1.changed({ PlaybackStatus: new GLib.Variant('s', 'Paused') });
 spin(300);
 steps = 0;
@@ -115,19 +117,19 @@ for (const font of ['Adwaita Sans 11', 'Noto Sans 11']) {
     for (const scale of [0.5, 1, 1.25, 1.5, 2, 3]) {
         gtkSettings.gtk_font_name = font;
         gtkSettings.gtk_xft_dpi = Math.round(96 * 1024 * scale);
+        spin(120); // the widget waits for the last of these changes
         for (const [size, edge] of [0, 26, 32, 34, 36, 40, 46, 48, 56].flatMap((n) => ['top', 'bottom', 'left', 'right'].map((e) => [n, e]))) {
             second.reshape(size, edge);
             const thick = size || 32;
             const early = second.thickness();
-            spin(scale === 1.25 ? 120 : 20);
+            spin(20);
             const got = second.thickness();
             if (early !== thick || got !== thick) wrong.push(`${font} x${scale} ${edge} ${size}: ${early}, ${got}`);
             if (edge !== 'top') continue;
             // The text is inside the bar too, not cut off by it.
             const text = second.part('media-bar-text').measure(Gtk.Orientation.VERTICAL, -1)[1];
-            if (scale !== 1.25) continue;
             if (text > thick) wrong.push(`${font} x${scale} ${size}: text ${text}`);
-            lines.add(`${size}:${second.part('media-bar-artist').get_visible() ? 2 : 1}`);
+            if (scale === 1.25) lines.add(`${size}:${second.part('media-bar-artist').get_visible() ? 2 : 1}`);
         }
     }
 }

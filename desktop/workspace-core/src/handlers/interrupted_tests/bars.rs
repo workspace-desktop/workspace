@@ -81,11 +81,34 @@ fn a_covered_bar_waits_for_its_next_frame_until_it_shows() {
         "from {area:?}"
     );
     assert_eq!(desk.frame(), 0);
+    let _ = desk.state().take_dirty_outputs();
+    layer.set_exclusive_zone(48);
+    bar.commit();
+    desk.pump();
+    assert!(desk.repaints());
+    assert_eq!(
+        desk.state().non_exclusive_geometry().loc.y,
+        area.loc.y + 16,
+        "the same size with more space"
+    );
+
+    // In front of the window for a moment, and behind it again.
+    layer.set_layer(Layer::Overlay);
+    assert!(desk.draw_bar(&bar));
+    assert!(desk.draw_bar(&bar));
+    assert_eq!(
+        desk.frame(),
+        3,
+        "each picture gets its answer, the old one too"
+    );
+    layer.set_layer(Layer::Top);
+    assert!(desk.draw_bar(&bar), "what it drew has to go");
+    assert!(!desk.draw_bar(&bar));
 
     desk.windows[slot].2.unset_fullscreen();
     desk.pump();
     assert!(desk.repaints(), "a frame comes on its own");
     desk.state().ws_slide = None;
-    assert_eq!(desk.frame(), 1, "the answer it waited for");
+    assert_eq!(desk.frame(), 2, "the answers it waited for");
     assert!(desk.draw_bar(&bar));
 }

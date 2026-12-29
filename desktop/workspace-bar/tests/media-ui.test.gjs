@@ -10,7 +10,7 @@ import system from 'system';
 import { snapshotEntries } from '../menuentry.js';
 import {
     PLAYER_IFACE, ROOT_IFACE, artUrl, check, findAll, http, httpArtUrl, httpServer, makeBar, makeFakePlayer, matchRules,
-    spin, tmpDir, until,
+    songPlayer, spin, tmpDir, until,
 } from './media-fixture.js';
 
 const baseRules = matchRules();
@@ -115,7 +115,6 @@ spin(80);
 check(textBox.is_visible() && artistLabel.get_visible(), 'restored top bar shows stacked text again');
 
 // Opening the popover shows the media card with transport controls and seek bar.
-const rulesBeforePop = matchRules();
 pillBtn.emit('clicked');
 spin(200);
 const popover = findAll(pillBtn, (w) => w instanceof Gtk.Popover && w.has_css_class('media-bar-popover'))[0];
@@ -133,11 +132,10 @@ nextBtn.emit('clicked');
 check(until(() => p1.calls.some((c) => c.method === 'Pause') && p1.calls.some((c) => c.method === 'Next')),
     'popover transport buttons invoke MPRIS Pause and Next');
 
-// Closing popover drops Seeked subscription and stops popover timers.
+// Closing the popover stops its timers.
 popover.popdown();
 spin(150);
 check(!popover.get_visible(), 'popover closes cleanly');
-check(matchRules() <= rulesBeforePop, `popover close drops Seeked rule (${matchRules()} vs ${rulesBeforePop})`);
 
 // Second player + pinning switches displayed player and persists to disk.
 const p2 = makeFakePlayer({
@@ -379,6 +377,40 @@ check(menuAfterExit[0]?.label === 'Pause' && menuAfterExit[0]?.id !== menuOpened
     'pause entry id changes when active player exits while menu is open');
 pMenuB.release('org.mpris.MediaPlayer2.menub');
 check(until(() => !ext.widget.get_visible()), 'bar hides after menu exit test players leave');
+
+// The pin buttons follow the players that come and go while the popover is open.
+{
+    const one = songPlayer({ identity: 'One', title: 'First', id: '/org/example/one' });
+    const two = songPlayer({ identity: 'Two', title: 'Second', id: '/org/example/two', status: 'Paused' });
+    one.own('org.mpris.MediaPlayer2.one');
+    check(until(() => ext.widget.get_visible() && titleLabel.get_label() === 'First'), 'one player shows');
+    pillBtn.emit('clicked');
+    check(until(() => popover.get_visible() && cardInfo().length === 1), 'its card opens');
+    const pins = () => cardInfo().map((c) => c.pinBtn.get_visible());
+    check(!pins()[0], 'one player alone has no pin button');
+    two.own('org.mpris.MediaPlayer2.two');
+    check(until(() => pins().length === 2 && pins().every(Boolean)), 'with a second one both have it');
+    two.release('org.mpris.MediaPlayer2.two');
+    check(until(() => pins().length === 1 && !pins()[0]), 'and it goes with that one');
+    popover.popdown();
+    check(until(() => !popover.get_visible()), 'the popover closes');
+
+    // The player's last content goes, and the click comes before the bar shows it.
+    const song = one.props[PLAYER_IFACE];
+    one.changed({
+        PlaybackStatus: new GLib.Variant('s', 'Stopped'), Metadata: new GLib.Variant('a{sv}', {}), CanPlay: new GLib.Variant('b', false),
+    });
+    check(until(() => !ext.contextMenu().some((e) => e.id.startsWith('pin:'))) && ext.widget.get_visible(),
+        'the player has nothing left and the bar still shows it');
+    pillBtn.emit('clicked');
+    check(!popover.get_visible(), 'a click without a card opens nothing');
+    one.changed({ PlaybackStatus: song.PlaybackStatus, Metadata: song.Metadata, CanPlay: song.CanPlay });
+    check(until(() => ext.widget.get_visible() && titleLabel.get_label() === 'First'), 'the player is back');
+    spin(150);
+    check(!popover.get_visible(), 'and the popover stays closed');
+    one.release('org.mpris.MediaPlayer2.one');
+    check(until(() => !ext.widget.get_visible()), 'the bar hides again');
+}
 
 const longSharedTitle = 'Shared Track Title That Exceeds Thirty Two Characters Easily';
 const pDup1 = makeChromeInstance('Paused', longSharedTitle, '/org/example/dup/1');

@@ -484,6 +484,64 @@ check(until(() => !players().has(aliasName) && !players().has(instanceName)), 'w
     check(active.size === 0, `retry watcher cleanup leaves no timer (${active.size})`);
 }
 
+// A bus that fails to list its names is asked again, and an answer that was on its
+// way does not undo a change that came after it.
+{
+    let failures = 2;
+    let hold = false;
+    const held = [];
+    const slowBus = new Proxy(bus, {
+        get(target, prop) {
+            const v = target[prop];
+            if (prop !== 'call') return typeof v === 'function' ? v.bind(target) : v;
+            return (...args) => {
+                const done = args.pop();
+                const [, , , method, params] = args;
+                if (method === 'ListNames' && failures > 0) {
+                    failures--;
+                    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                        done({ call_finish: () => { throw new Error('no answer'); } }, null);
+                        return GLib.SOURCE_REMOVE;
+                    });
+                    return;
+                }
+                const late = hold && method === 'GetAll' && params.deepUnpack()[0] === playerIface;
+                target.call(...args, (c, res) => {
+                    if (late) held.push(() => done(c, res));
+                    else done(c, res);
+                });
+            };
+        },
+    });
+    const title = (text) => V('a{sv}', { 'xesam:title': V('s', text) });
+    const player = fakePlayer({ [playerIface]: { PlaybackStatus: V('s', 'Playing'), Metadata: title('Old') } });
+    const name = 'org.mpris.MediaPlayer2.race';
+    player.own(name);
+    const slowCleanups = [];
+    let slowAlive = true;
+    const slowLife = { cancel: new Gio.Cancellable(), alive: () => slowAlive, isOpen: () => false, onCleanup: (f) => slowCleanups.push(f) };
+    const logged = [];
+    const slowGio = new Proxy(Gio, { get: (target, prop) => (prop === 'DBus' ? { session: slowBus } : target[prop]) });
+    const slowWatch = watchMpris({ Gio: slowGio, GLib, logError: (_e, m) => logged.push(m) }, slowLife,
+        { added: () => {}, changed: () => {}, removed: () => {} }, { retryDelays: [20, 40] });
+    check(until(() => slowWatch.players.get(name)?.title === 'Old'), 'a running player is found after two failed lists');
+    check(failures === 0 && logged.length === 2, `each failure is logged (${logged.join('; ')})`);
+
+    hold = true;
+    player.conn.emit_signal(null, '/org/mpris/MediaPlayer2', 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+        V('(sa{sv}as)', [playerIface, {}, ['Rate']]));
+    check(until(() => held.length === 1), 'an invalidated property reads all of them');
+    player.props[playerIface].Metadata = title('New');
+    player.changed({ Metadata: title('New') });
+    check(until(() => slowWatch.players.get(name).title === 'New'), 'a change arrives meanwhile');
+    held.shift()();
+    check(slowWatch.players.get(name).title === 'New', 'the older answer does not bring the old track back');
+    slowAlive = false;
+    slowLife.cancel.cancel();
+    for (const f of slowCleanups.reverse()) f();
+    player.close();
+}
+
 // --- the cap and churn ------------------------------------------------------------
 const many = [];
 for (let i = 0; i < MAX_PLAYERS + 3; i++) {

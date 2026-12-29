@@ -343,6 +343,7 @@ export function enable(ctx) {
         });
     };
 
+    let cardShows = false;
     const closed = () => {
         if (!popoverOpen) return;
         popoverOpen = false;
@@ -360,6 +361,7 @@ export function enable(ctx) {
                 toggle: togglePin,
             },
             laidOut: (any) => {
+                cardShows = any;
                 if (!any) popover.popdown();
             },
         });
@@ -380,7 +382,9 @@ export function enable(ctx) {
         popover.set_position(positionAway(Gtk, ctx.barEdge));
         popoverOpen = true;
         for (const fn of openHooks) fn();
-        popover.popup();
+        // The player can leave between the last render and the click.
+        if (cardShows) popover.popup();
+        else closed();
     });
 
     const playPause = (p) => {

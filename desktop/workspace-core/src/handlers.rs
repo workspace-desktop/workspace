@@ -576,12 +576,16 @@ impl WorkspaceCore {
 
         // Layer surface (bar, wallpaper, toast): redraw only its own output.
         // Skip bars that are out of sight and not drawn in the scene. A commit
-        // that moves the work area has queued its own redraw by now.
+        // that moves the work area has queued its own redraw by now. One that
+        // moves behind a fullscreen window still has to go from the screen.
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
             let bars_hidden = crate::barhide::hidden(self, &output);
             let suppressed = layer_map_for_output(&output)
                 .layer_for_surface(&root, WindowSurfaceType::ALL)
-                .map(|l| crate::barhide::out_of_sight(self, l, bars_hidden));
+                .map(|l| {
+                    !crate::barhide::layer_changed(l)
+                        && crate::barhide::out_of_sight(self, l, bars_hidden)
+                });
             if let Some(skip) = suppressed {
                 if !skip {
                     self.queue_redraw_output(&output);
@@ -2690,8 +2694,9 @@ impl WorkspaceCore {
         // non-exclusive zone the tiling layout uses). Smithay's `arrange()` repositions
         // the LAYER surfaces but does NOT reflow app windows, so re-run the layout here —
         // otherwise already-tiled windows keep their old geometry and overlap or leave a
-        // gap under the bar until the next unrelated window event.
-        if zones_changed {
+        // gap under the bar until the next unrelated window event. A bar that only
+        // reserves more or less space changes no layer, but does change the area.
+        if zones_changed || free_changed {
             self.arrange_all();
             self.queue_redraw();
         }

@@ -13,6 +13,7 @@
 //! instead. Hidden bars take no pointer input; nothing reveals them at the screen
 //! edge. They get no frame callbacks either, and their commits start no frame.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use smithay::desktop::{layer_map_for_output, LayerSurface, Window, WindowSurfaceType};
@@ -114,6 +115,14 @@ pub fn out_of_sight(state: &WorkspaceCore, layer: &LayerSurface, hidden: f64) ->
         || (hidden >= 1.0
             && layer.layer() == WlrLayer::Top
             && !crate::overview::is_live_modal(state, layer.wl_surface()))
+}
+
+/// Did this commit move `layer` to another layer? Ask once for each commit.
+pub fn layer_changed(layer: &LayerSurface) -> bool {
+    struct Last(Cell<WlrLayer>);
+    let now = layer.layer();
+    let last = layer.user_data().get_or_insert(|| Last(Cell::new(now)));
+    last.0.replace(now) != now
 }
 
 /// Tell the layer surfaces on `output` to draw their next frame. One that is out

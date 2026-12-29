@@ -79,3 +79,18 @@ export function normalizeEntry(item) {
     }
     return { label, value, checked, choices };
 }
+
+// The entry of a new contextMenu() result that `item`, shown at place `i`, stands
+// for, or null. Matched on the entry's own id when it has one, because a label is
+// not an identity. Every app's entry in the taskbar is called "Pin to Dock", so if
+// the icons re-rendered while the menu sat open (a window opening is enough),
+// place `i` could belong to a different app whose entry passes a label check, and
+// the click would pin an app the user never picked. An entry with an id may have
+// moved, because one above it came or went.
+export function entryNow(entries, item, i) {
+    const fresh = item.id ? entries.find((e) => e.id === item.id) : entries[i];
+    if (!fresh || (!item.id && (fresh.id || fresh.label !== item.label))) return null;
+    // A setting that changed while the menu sat open (another program wrote it)
+    // must not be flipped the other way from what the menu showed.
+    return fresh.checked === item.checked && fresh.value === item.value ? fresh : null;
+}
