@@ -88,7 +88,7 @@ async function drawing(io) {
     const fps = Math.round(data.fps);
     // Above 144 Hz nobody sees the difference in a small bar, and GTK may not keep up.
     if (io.moving && data.fps < Math.min(hz, 144) * 2 / 3) return problem(`Only ${count(fps, 'picture')} a second while the bar in this window moved. The screen can show ${Math.round(hz)}`, data);
-    if (data.frames < after.window_frames) return untested(`Only ${count(data.frames, 'new picture')}, too few to measure${io.moving ? '' : '. The window of the check moves a bar for this'}`, data);
+    if (!data.frames || data.frames < after.window_frames) return untested(`Only ${count(data.frames, 'new picture')}, too few to measure${io.moving ? '' : '. The window of the check moves a bar for this'}`, data);
     const text = `${count(fps, 'picture')} a second on all screens together. The processor needs ${data.average_ms.toFixed(1)} ms for each, ${data.slowest_ms.toFixed(1)} ms for the slowest`;
     return data.average_ms > 16 ? problem(`${text}. The average should stay below 16 ms`, data) : works(text, data);
 }

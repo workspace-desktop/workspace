@@ -115,6 +115,7 @@ const few = await draw({ fps: 24 }, slowScreen(24));
 assert.equal(few.state, 'untested', 'old pictures would still count');
 assert.match(few.detail, /too few to measure/);
 assert.equal((await draw({ fps: 12 }, { moving: false })).state, 'untested', 'without the window nothing has to move');
+assert.equal((await draw({ fps: 0, window_frames: 0 }, { moving: false })).state, 'untested', 'no picture at all since the start');
 
 // What the desktop can do without.
 for (const name of ['org.freedesktop.UPower.PowerProfiles', 'net.hadess.PowerProfiles']) {

@@ -25,7 +25,10 @@ export const run = (argv, ms, all = false) => new Promise((resolve) => {
     const end = () => {
         proc.force_exit();
         // They can be in process groups of their own, `timeout` makes one. The session holds them all.
-        if (all) Gio.Subprocess.new(['pkill', '-KILL', '-s', pid], Gio.SubprocessFlags.STDERR_SILENCE);
+        if (!all) return;
+        try {
+            Gio.Subprocess.new(['pkill', '-KILL', '-s', pid], Gio.SubprocessFlags.STDERR_SILENCE);
+        } catch (e) { /* no pkill: the helpers end by themselves */ }
     };
     const done = (ok, stdout = '', timedOut = false) => {
         if (timer) GLib.source_remove(timer);
