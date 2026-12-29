@@ -773,3 +773,55 @@ fn a_group_has_its_places_when_its_monitor_is_back() {
         }
     }
 }
+
+/// The bar starts again, so it is gone for a moment. Windows that do not fit on the screen
+/// together are where they were before that, also where the user has put them. One that the
+/// user `moves` meanwhile stays there.
+#[test]
+fn a_full_group_stays_when_the_bar_starts_again() {
+    type Case = ([(i32, i32); 3], (usize, (f64, f64)));
+    let cases: [Case; 2] = [
+        ([(860, 500), (800, 480), (660, 280)], (1, (463.0, 319.0))),
+        ([(800, 500), (560, 360), (460, 260)], (1, (328.0, 398.0))),
+    ];
+    for ((sizes, drag), moves) in cases.map(|c| [(c, false), (c, true)]).concat() {
+        let case = format!("{sizes:?}, moves {moves}");
+        let mut tiles = Tiles::new("chill", 3);
+        let (surface, bar) = tiles.desk.bar(40);
+        for (slot, size) in sizes.into_iter().enumerate() {
+            let window = tiles.windows[slot].clone();
+            tiles.desk.ask(&window, size);
+            tiles.desk.draw(slot);
+        }
+        tiles.settle();
+        let drop = |tiles: &mut Tiles, i: usize, to| {
+            let window = tiles.windows[i].clone();
+            tiles.desk.drag(&window, to);
+            tiles.desk.button(ButtonState::Released);
+            tiles.settle();
+        };
+        drop(&mut tiles, drag.0, drag.1);
+        let at = |tiles: &Tiles| [0, 1, 2].map(|i| tiles.desk.at(&tiles.windows[i]));
+        let before = at(&tiles);
+        bar.destroy();
+        surface.destroy();
+        tiles.desk.pump();
+        tiles.desk.state().arrange_all();
+        tiles.settle();
+        let without = at(&tiles);
+        assert_ne!(without, before, "{case}: the bar makes no difference");
+        if moves {
+            // Chill can put it back to where it was.
+            let places = [(700.0, 300.0), (1100.0, 700.0), (200.0, 100.0)];
+            for (i, to) in [2, 1, 0].into_iter().flat_map(|i| places.map(|to| (i, to))) {
+                if at(&tiles) == without {
+                    drop(&mut tiles, i, to);
+                }
+            }
+            assert_ne!(at(&tiles), without, "{case}: nothing moved");
+        }
+        tiles.desk.bar(40);
+        tiles.settle();
+        assert_eq!(at(&tiles) == before, !moves, "{case}");
+    }
+}

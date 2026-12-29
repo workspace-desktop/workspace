@@ -255,6 +255,19 @@ pub struct Chill {
     /// The clear area the last arrange saw. When it changes (a new screen
     /// size, a bar or dock that came or went), the group re-centres.
     seen_clear: Option<Rect>,
+    /// The group before the clear area changed, for when it is as it was again.
+    moved_for: Option<AreaChange>,
+}
+
+/// What [`Chill`] notes when the clear area changes: a bar that starts again is gone for a moment.
+struct AreaChange {
+    /// The clear area and the snaps before.
+    clear: Rect,
+    snapped: Vec<Rect>,
+    /// The group in that area.
+    then: Group,
+    /// The group after the arrange for the new area. None until that is over.
+    after: Option<Group>,
 }
 
 /// The windows of a group and where they are.
@@ -447,6 +460,46 @@ impl Chill {
             self.places.retain(|id, _| !group.contains_key(id));
         }
         changed
+    }
+
+    /// The clear area is `now` and was `was` before. When it is as it was before an earlier change
+    /// again, and nobody has moved a window meanwhile, the group goes back to where it was then.
+    /// Centring it once more could give other places: windows that do not fit overlap, and the
+    /// user can have put them like that. `snapped`: the snaps before. Returns whether it is done.
+    fn area_is_back(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        was: Rect,
+        snapped: Vec<Rect>,
+    ) -> bool {
+        let group = (!crowded(space)).then(|| group_on(space, area)).flatten();
+        let Some(group) = group else {
+            self.moved_for = None;
+            return false;
+        };
+        let same = |change: &AreaChange| change.after.as_ref() == Some(&group);
+        let Some(change) = self.moved_for.take().filter(same) else {
+            self.moved_for = Some(AreaChange {
+                clear: was,
+                snapped,
+                then: group,
+                after: None,
+            });
+            return false;
+        };
+        if change.clear != area.clear || change.snapped != self.snapped {
+            let after = None;
+            self.moved_for = Some(AreaChange { after, ..change });
+            return false;
+        }
+        let (wins, rects) = neighbours(space, area, None);
+        let then = wins.iter().zip(&rects).map(|(window, rect)| {
+            let id = window_state(window).map(|s| s.id);
+            *id.and_then(|id| change.then.get(&id)).unwrap_or(rect)
+        });
+        let then: Vec<Rect> = then.collect();
+        then == rects || apply_moves(space, room(area), &wins, &rects, &then)
     }
 
     /// Whether the next arrange has to centre the group.
@@ -1041,16 +1094,19 @@ impl Layout for Chill {
         // and any other change waits for the next arrange.
         let snapped = snapped_on(space, area);
         if !crate::grabs::interactive_grab_held() {
-            if snapped != self.snapped {
-                self.snapped = snapped;
-                self.recentre = true;
-            }
+            let resnapped = snapped != self.snapped;
+            let before = std::mem::replace(&mut self.snapped, snapped);
             // The screen or its bars changed: the group centres in the new
             // area. Not on the first arrange, so switching to Chill moves nobody.
-            if area_moved(self.seen_clear, area.clear) {
+            let was = self.seen_clear.replace(area.clear);
+            if let Some(was) = was.filter(|was| area_moved(Some(*was), area.clear)) {
+                let waits = self.waits();
+                if waits || !self.area_is_back(space, area, was, before) {
+                    self.recentre = true;
+                }
+            } else if resnapped {
                 self.recentre = true;
             }
-            self.seen_clear = Some(area.clear);
         }
         if self.waits() {
             // Not during a move or resize, which would undo it, and not once the
@@ -1088,6 +1144,9 @@ impl Layout for Chill {
             }
         }
         self.note_members(space, area);
+        if let Some(change) = &mut self.moved_for {
+            change.after.get_or_insert_with(|| self.members.clone());
+        }
     }
 
     fn pointer_action(
