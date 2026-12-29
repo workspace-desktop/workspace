@@ -130,7 +130,13 @@ to `allow` with the reason why it can stay.
 `nix/module.nix` does what a package cannot do on NixOS: the entry on the login screen,
 the PAM file, `pkexec`, the portals and the system services. `/etc/systemd/system` is
 read-only there, so Settings switches the DNS resolver on with the file
-`/etc/workspace/resolver.on`, and the unit looks for it.
+`/etc/workspace/resolver.on`, and the unit looks for it. The module leaves the network, the
+sound server and the passwords to whatever the system already uses. The check `neighbours`
+in `nix/test.nix` evaluates it next to GNOME, Plasma, Sway and PulseAudio.
+
+An update gives everything a new path, but the Core only accepts callers of its own version.
+So the start scripts that `nix/paths.nix` changes hand over to the version of the running
+session until the next login.
 
 `nix flake update` moves `flake.lock` to a newer nixpkgs.
 

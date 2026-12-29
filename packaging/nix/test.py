@@ -134,12 +134,19 @@ with subtest("only the shell controls the Core"):
     assert "AccessDenied" in answer, answer
 
 with subtest("an app takes a screenshot through the portal"):
-    machine.succeed(user("portal-screenshot > /tmp/portal.txt 2>&1 &"))
+    machine.succeed(user("portal-ask screenshot > /tmp/portal.txt 2>&1 &"))
     pause(4)
     machine.screenshot("07-portal-question")
     click(785, 437)
     machine.wait_until_succeeds("grep -q file:// /tmp/portal.txt")
     machine.succeed("file $(sed -n 's|.*file://||p' /tmp/portal.txt) | grep 'PNG image data, 1280 x 800'")
+
+with subtest("an app that wants to share the screen gets our chooser"):
+    machine.succeed(user("portal-ask screencast > /tmp/cast.txt 2>&1 &"))
+    wait_window("Share your screen")
+    machine.screenshot("07-share-screen")
+    machine.send_key("esc")
+    machine.wait_until_succeeds("grep 'refused with' /tmp/cast.txt")
 
 with subtest("a widget runs in its sandbox"):
     machine.succeed("pkill -f '[w]orkspace-settings/'")
@@ -148,6 +155,10 @@ with subtest("a widget runs in its sandbox"):
     pause(6)
     machine.screenshot("08-widget")
     machine.succeed(user(f"{widget} remove my-try"))
+    # The code of a widget sees what its sandbox needs of the store, and not the system.
+    machine.succeed(user(f"{widget} new my-look && install -m 644 /etc/look.js ~/.local/share/workspace/widgets/my-look/widget.js"))
+    seen = machine.succeed(user(f"{widget} check my-look --json"))
+    assert "gjs true, system 0" in seen, seen
 
 with subtest("the lock screen knows the password"):
     session = machine.succeed("loginctl list-sessions --no-legend | awk '$4 == \"seat0\" {print $1}'").strip()
@@ -164,10 +175,15 @@ with subtest("the lock screen knows the password"):
     machine.wait_until_fails("pgrep -x workspace-lock")
 
 with subtest("the DNS resolver can be switched on and off"):
-    control = f"{LIB}/workspace-resolver-ctl"
+    # pkexec, which Settings uses, leaves the programs this environment.
+    control = f"env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin:/root/bin {LIB}/workspace-resolver-ctl"
     status = user(f"{control} status")
     assert '"installed":true,"enabled":false,"active":false' in machine.succeed(status)
     config = '{"servers":[{"address":"9.9.9.9"}]}'
+    # Nothing to start with: the switch stays off.
+    machine.fail(f"{control} enable")
+    assert '"enabled":false,"active":false' in machine.succeed(status)
+    machine.succeed("systemctl reset-failed workspace-resolver")
     machine.succeed(f"echo '{config}' | {control} set-config && {control} enable")
     assert '"enabled":true,"active":true' in machine.succeed(status)
     machine.succeed("systemctl restart multi-user.target && systemctl is-active workspace-resolver")
@@ -193,9 +209,25 @@ with subtest("Settings changes the accent, and a new login keeps it"):
 
 with subtest("a new version waits for the next login"):
     before = machine.succeed("pgrep -x workspace-core").strip()
+    old = machine.succeed(f"readlink -f {LIB}").strip()
+    machine.succeed("pkill -f '[w]orkspace-settings/'")
     machine.succeed("/run/current-system/specialisation/next/bin/switch-to-configuration test >&2")
     pause(3)
     assert machine.succeed("pgrep -x workspace-core").strip() == before, "the update ended the session"
+    assert machine.succeed(f"readlink -f {LIB}").strip() != old
+    # Until then, what starts anew is the version that the Core knows.
+    bar = machine.succeed("pgrep -f '[w]orkspace-bar/bar.js'").strip()
+    machine.succeed(f"kill -9 {bar}")
+    machine.wait_until_fails(f"kill -0 {bar}")
+    machine.wait_until_succeeds(f"pgrep -f '{old}/[w]orkspace-bar/bar.js'")
+    pause(8)
+    click(51, 24)
+    pause(2)
+    assert core("Overview", "State").split()[1] != "0", "the Core refused a bar that started again"
+    machine.send_key("esc")
+    pause(2)
+    launch("workspace settings", "Settings")
+    machine.succeed(f"pgrep -f '{old}/[w]orkspace-settings/settings.js'")
     machine.send_key("meta_l-ctrl-alt-delete")
     machine.wait_until_fails(f"kill -0 {before}")
     # A portal of the old session would tell the new one nothing about fonts.

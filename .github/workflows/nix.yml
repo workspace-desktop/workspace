@@ -1,5 +1,5 @@
-# Builds the package for NixOS and evaluates its module. Only a change to the recipe or to
-# the locked crates can break the build itself, so other pull requests do not wait for it.
+# Builds the package for NixOS and evaluates its module. The build stops when the code names
+# a path that NixOS does not have, so every change of the desktop runs it.
 # The weekly run also tries nixpkgs unstable, to see a coming problem before the next
 # NixOS release has it.
 name: Nix
@@ -9,9 +9,12 @@ on:
     paths: &paths
       - '.github/workflows/nix.yml'
       - 'packaging/nix/**'
+      - 'packaging/fedora/workspace-desktop.spec'
+      - 'packaging/resolver-off.sh'
       - 'packaging/stage.sh'
+      - 'packaging/workspace.desktop'
       - 'flake.*'
-      - 'desktop/*/Cargo.lock'
+      - 'desktop/**'
   push:
     branches: [develop]
     paths: *paths
@@ -32,6 +35,8 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 90
     env:
+      # Two runs on one machine must not share a container.
+      NAME: nix-${{ github.run_id }}-${{ github.run_attempt }}
       # nixos/nix:2.36.1
       IMAGE: nixos/nix@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90
     steps:
@@ -41,19 +46,19 @@ jobs:
       # Nix and everything it builds stay in this container. It sees the checkout read-only.
       - name: Start Nix
         run: |
-          docker run --detach --init --name nix --security-opt=no-new-privileges \
+          docker run --detach --init --name "$NAME" --security-opt=no-new-privileges \
             --volume "$GITHUB_WORKSPACE:/src:ro" \
             --env NIX_CONFIG='experimental-features = nix-command flakes' "$IMAGE" sleep infinity
       - name: Evaluate the package, the module and the test
-        run: docker exec nix nix flake check --no-build --all-systems --print-build-logs path:/src
+        run: docker exec "$NAME" nix flake check --no-build --all-systems --print-build-logs path:/src
       - name: Evaluate with nixpkgs unstable
         if: github.event_name != 'pull_request'
         run: |
-          docker exec nix nix flake check --no-build --all-systems --no-write-lock-file \
+          docker exec "$NAME" nix flake check --no-build --all-systems --no-write-lock-file \
             --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable path:/src
       - name: Build the package
-        run: docker exec nix nix build --no-link --print-build-logs path:/src
+        run: docker exec "$NAME" nix build --no-link --print-build-logs path:/src
       # A runner of our own keeps its containers.
       - name: Stop Nix
         if: always()
-        run: docker rm --force --volumes nix
+        run: docker rm --force --volumes "$NAME"

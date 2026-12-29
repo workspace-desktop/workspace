@@ -10,6 +10,7 @@
   at-spi2-core,
   bash,
   bubblewrap,
+  closureInfo,
   coreutils,
   dbus,
   getent,
@@ -48,6 +49,46 @@ let
   screencast = "${xdg-desktop-portal-wlr}/libexec/.xdg-desktop-portal-wlr-wrapped";
   # `/usr/lib` has folders for each processor on some systems.
   optional = path: why: { inherit path why; };
+
+  # A file with the store paths that these packages need, one in each line.
+  needs = packages: "${closureInfo { rootPaths = packages; }}/store-paths";
+
+  # After an update the units and the .desktop files name the new version, but the Core of a
+  # session that goes on only accepts callers of its own. Both of these give the start over
+  # to the version of that Core. They come after the first `set` of a script.
+  root = "@out@/lib/workspace";
+  # An app inherits the folder of the session it was opened in.
+  sameVersion =
+    script: set:
+    let
+      running = "$WORKSPACE_ROOT/${script}";
+    in
+    [
+      "\n${set}\n"
+      ''
+
+        ${set}
+        if [ "''${WORKSPACE_ROOT:-${root}}" != ${root} ] && [ -x "${running}" ]; then
+            exec "${running}" "$@"
+        fi
+      ''
+    ];
+  # systemd gives a part of the shell that restarts the new folder, so the Core is asked.
+  sameVersionAsCore = [
+    "\nset -u\n"
+    ''
+
+      set -u
+      core="$(${lib.getExe' systemd "systemctl"} --user show -P MainPID workspace-compositor.service 2>/dev/null)"
+      core="$(readlink "/proc/''${core:-0}/exe" 2>/dev/null)"
+      core="''${core%/workspace-core}"
+      part="''${1#${root}}"
+      if [ "$core" != ${root} ] && [ -x "$core/run-gjs.sh" ] && [ -e "$core$part" ]; then
+          export WORKSPACE_ROOT="$core"
+          exec "$core/run-gjs.sh" "$core$part" "''${@:2}"
+      fi
+    ''
+  ];
 in
 {
   paths = {
@@ -166,32 +207,63 @@ in
       ]
     ];
 
-    # The sandboxes show the store in the place of /usr.
+    # Two sandboxes show only the parts of the store that their programs need, in the place
+    # of /usr. The store also has the configuration of the system, which is not for widgets.
     "desktop/workspace-core/src/agent/access.rs" = [
       [
-        ''"/usr",''
-        ''"${builtins.storeDir}",''
+        ''
+          "--ro-bind",
+                      "/usr",
+                      "/usr",
+                      "--symlink",
+                      "usr/bin",''
+        ''
+          ])
+                  .args(
+                      include_str!("${
+                        needs [
+                          at-spi2-core
+                          dbus
+                        ]
+                      }")
+                      .lines()
+                      .flat_map(|path| ["--ro-bind", path, path]),
+                  )
+                  .args([
+                      "--symlink",
+                      "usr/bin",''
       ]
       [
         ''"/usr/bin",''
         ''"${dbus}/bin",''
       ]
     ];
+    # This one keeps the whole store. It runs Firefox and other apps of the user, and what
+    # those need is not known here.
     "desktop/workspace-core/src/live/launch.rs" = [
       [
         ''"/usr",''
         ''"${builtins.storeDir}",''
       ]
-      # /etc/ssl/certs has links into the first, and the apps are in the second.
+      # /etc/ssl/certs and /etc/fonts have links into the first two. The apps are in the third.
       [
         ''"/etc/ca-certificates",''
-        ''"/etc/static/ssl", "/run/current-system",''
+        ''"/etc/static/ssl", "/etc/static/fonts", "${system}",''
       ]
     ];
     "desktop/workspace-widgets/lib/sandbox.js" = [
       [
-        "'--ro-bind', '/usr', '/usr',"
-        "'--ro-bind', '${builtins.storeDir}', '${builtins.storeDir}',"
+        "'--ro-bind', '/usr', '/usr', ...usr"
+        "...usr"
+      ]
+      [
+        "['lib', 'lib64', 'lib32', 'bin', 'sbin'].flatMap((d) => {\n        const path = `/\${d}`;"
+        "new TextDecoder().decode(GLib.file_get_contents('${
+          needs [
+            startGjs
+            util-linux
+          ]
+        }')[1]).trim().split('\\n').flatMap((path) => {"
       ]
       # The sandbox does not show the folders of $PATH.
       [
@@ -235,6 +307,18 @@ in
         "/usr/bin/python3"
         "${own}/nix/python3"
       ]
+    ];
+
+    "desktop/session/lib/run-gjs.sh" = [ sameVersionAsCore ];
+    "desktop/workspace-settings/run-settings.sh" = [
+      (sameVersion "workspace-settings/run-settings.sh" "set -euo pipefail")
+    ];
+    "desktop/workspace-setup/run-setup.sh" = [ (sameVersion "workspace-setup/run-setup.sh" "set -u") ];
+    "desktop/workspace-tour/run-tour.sh" = [
+      (sameVersion "workspace-tour/run-tour.sh" "set -euo pipefail")
+    ];
+    "desktop/tools/workspace-check/run-check.sh" = [
+      (sameVersion "tools/workspace-check/run-check.sh" "set -euo pipefail")
     ];
 
     "desktop/session/lib/cursor-env.sh" = [

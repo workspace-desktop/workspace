@@ -17,6 +17,19 @@ let
         builtins.attrNames (builtins.readDir ../../desktop/session/systemd)
       )
     );
+
+  # The portal looks for its configuration in the folder of its own package, so the unit has
+  # to name ours. Our screen chooser needs our Core, so other desktops keep what they had.
+  wlr = config.xdg.portal.wlr;
+  startPortal = pkgs.writeShellScript "xdg-desktop-portal-wlr" ''
+    case ":''${XDG_CURRENT_DESKTOP-}:" in
+      *:Workspace:*) set -- --config=${cfg.package}/etc/xdg/xdg-desktop-portal-wlr/Workspace ;;
+      ${lib.optionalString wlr.enable "*) set -- --config=${
+        (pkgs.formats.ini { }).generate "xdg-desktop-portal-wlr.ini" wlr.settings
+      } ;;"}
+    esac
+    exec ${pkgs.xdg-desktop-portal-wlr}/libexec/xdg-desktop-portal-wlr "$@"
+  '';
 in
 {
   options.programs.workspace-desktop = {
@@ -33,8 +46,11 @@ in
   config = lib.mkIf cfg.enable {
     services.displayManager = {
       sessionPackages = [ cfg.package ];
-      # Below mkDefault, so another desktop on the same system can set its own.
-      defaultSession = lib.mkOverride 1400 "workspace";
+      # Without a default, GDM starts gnome-session for a user who never chose, and that fails
+      # on a system without GNOME. Next to another desktop the user decides.
+      defaultSession = lib.mkIf (config.services.displayManager.sessionPackages == [ cfg.package ]) (
+        lib.mkOverride 1400 "workspace"
+      );
     };
 
     environment.systemPackages = [
@@ -52,7 +68,11 @@ in
       openssl
       pipewire
       procps
-      pulseaudio
+      # Only these two. The whole package has a D-Bus file for a user that does not exist here.
+      (runCommand "workspace-pulseaudio-tools" { } ''
+        mkdir -p $out/bin
+        ln -s ${lib.getExe' pulseaudio "pactl"} ${lib.getExe' pulseaudio "parec"} $out/bin/
+      '')
       unzip
       util-linux
       wireplumber
@@ -79,11 +99,19 @@ in
     ];
 
     systemd.packages = [ cfg.package ];
-    systemd.user.services = lib.genAttrs (unitNames ".service") (_: {
-      # A new system must not end the session that installs it. The next login uses it.
-      restartIfChanged = false;
-      enableDefaultPath = false;
-    });
+    systemd.user.services = lib.mkMerge [
+      (lib.genAttrs (unitNames ".service" ++ [ "xdg-desktop-portal-wlr" ]) (_: {
+        # A new system must not end the session that installs it. The next login uses it.
+        restartIfChanged = false;
+        enableDefaultPath = false;
+      }))
+      {
+        xdg-desktop-portal-wlr.serviceConfig.ExecStart = lib.mkForce [
+          ""
+          startPortal
+        ];
+      }
+    ];
     # Settings switches the resolver on with a file, since /etc/systemd/system is read-only.
     systemd.services.workspace-resolver = {
       wantedBy = [ "multi-user.target" ];
@@ -107,10 +135,9 @@ in
         pkgs.xdg-desktop-portal-gtk
         pkgs.xdg-desktop-portal-wlr
       ];
-      configPackages = [ cfg.package ];
+      # GNOME and Plasma set theirs with mkDefault, and anything stronger would replace it.
+      configPackages = lib.mkDefault [ cfg.package ];
     };
-    environment.etc."xdg/xdg-desktop-portal-wlr/Workspace".source =
-      "${cfg.package}/etc/xdg/xdg-desktop-portal-wlr/Workspace";
 
     programs = {
       dconf.enable = true;
@@ -120,16 +147,21 @@ in
       graphics.enable = lib.mkDefault true;
       bluetooth.enable = lib.mkDefault true;
     };
-    networking.networkmanager.enable = lib.mkDefault true;
+    # NetworkManager is not here: switched on, it takes the network away from dhcpcd,
+    # wpa_supplicant, iwd or networkd, whichever the system uses. Plasma leaves it out too.
     services = {
       graphical-desktop.enable = true;
       accounts-daemon.enable = lib.mkDefault true;
-      gnome.gnome-keyring.enable = lib.mkDefault true;
+      # Plasma has a wallet of its own. With both, apps would find the wrong passwords.
+      gnome.gnome-keyring.enable = lib.mkIf (!config.services.desktopManager.plasma6.enable) (
+        lib.mkDefault true
+      );
       gvfs.enable = lib.mkDefault true;
-      pipewire = {
-        enable = lib.mkDefault true;
-        alsa.enable = lib.mkDefault true;
-        pulse.enable = lib.mkDefault true;
+      # graphical-desktop makes PipeWire the sound server. Next to PulseAudio it only shares
+      # the screen.
+      pipewire = lib.mkIf config.services.pulseaudio.enable {
+        alsa.enable = lib.mkOverride 900 false;
+        pulse.enable = lib.mkOverride 900 false;
       };
       udisks2.enable = lib.mkDefault true;
       upower.enable = lib.mkDefault true;

@@ -77,13 +77,21 @@ with the name of your computer for `mycomputer`:
 }
 ```
 
-Then run `sudo nixos-rebuild switch`, log out and choose Workspace. The module adds no login
-screen, so keep the one you have. It does switch on what the table under "Extras" lists,
-except `ddcutil`. There is no binary cache yet, so your computer builds Workspace itself.
+Then run `sudo nixos-rebuild switch`. It looks for the flake in `/etc/nixos`. For another
+folder, add `--flake /path/to/folder#mycomputer`. Restart the computer once, because GDM
+shows a new desktop only after that, and choose Workspace on the login screen.
+
+The module adds no login screen, so keep the one you have. It switches on what the table
+under "Extras" lists, except `ddcutil` and NetworkManager. The network pages in Settings
+need `networking.networkmanager.enable = true;`, which most configurations already have.
+There is no binary cache yet, so your computer builds Workspace itself.
 
 To update, run `nix flake update` in the folder of your configuration and
-`sudo nixos-rebuild switch` again. The session you are in stays on the old version until
-you log out.
+`sudo nixos-rebuild switch` again. The update is complete after your next login. Until then
+the session you are in stays on the old version.
+
+Before you take the module out again, turn off the DNS server of Workspace in Settings.
+Otherwise your network keeps asking a server that is gone.
 
 In Settings, the Storage page shows where `/tmp` is but cannot move it, because your
 configuration sets that.

@@ -28,6 +28,9 @@ KINDS = {".rs", ".js", ".py", ".sh", ".service", ".socket", ".path", ".timer", "
 BEFORE = r"(?:(?<=:-)|(?<![A-Za-z0-9_.~}*)\]\\-]))"
 # gjs without its folder comes out of $PATH.
 BARE = re.compile(r"""(?:exec |=|JIT=1 )gjs(?= -m)|(?<=["'])gjs(?=["'] *[,)])""")
+# pkexec starts these with a $PATH that has nothing on NixOS.
+AS_ROOT = re.compile(r"/src/bin/(ctl|workspace-tmp)\.rs$")
+BARE_AS_ROOT = re.compile(r'''Command::new\("([^"/]+)"''')
 STORE = re.compile(r"/nix/store/[a-z0-9]{32}-[^\s:\"'`,;)]*")
 OUTSIDE = re.compile(BEFORE + r"/(?:usr|bin|sbin|lib|lib64|opt)(?![A-Za-z0-9_-])[^\s\"'`<>;,)|\\]*")
 
@@ -112,7 +115,7 @@ def strip_tests(text):
 def shipped(name, text):
     if name.endswith(".rs"):
         # A file of tests is a module of its own behind #[cfg(test)].
-        return "" if re.search(r"tests?\.rs$|/regression\.rs$", name) else strip_tests(strip_code(text, True))
+        return "" if re.search(r"(^|[/_])tests?\.rs$|/regression\.rs$", name) else strip_tests(strip_code(text, True))
     if name.endswith(".js") or text.startswith("#!/usr/bin/env -S gjs"):
         # The build gives the scripts that start by themselves another first line.
         return strip_code(re.sub(r"\A#!.*", "", text), False)
@@ -158,7 +161,8 @@ def check(table, root):
     allowed, used, left = table["allow"], set(), []
     for name, _, text in sources(root):
         for number, line in enumerate(shipped(name, text).split("\n"), 1):
-            for found in OUTSIDE.findall(line) + BARE.findall(line):
+            root = BARE_AS_ROOT.findall(line) if AS_ROOT.search(name) else []
+            for found in OUTSIDE.findall(line) + BARE.findall(line) + root:
                 hit = next((a for a in allowed if re.fullmatch(a["path"], found)
                             and re.search(a.get("file", ""), name)), None)
                 if hit:
