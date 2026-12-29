@@ -27,6 +27,8 @@ dbus-run-session --config-file="$PWD/desktop/workspace-core/src/agent/bus.conf" 
 python3 -B desktop/workspace-settings/tests/private-buses.py --broadway gjs -m desktop/tools/workspace-monitor/tests/pages.test.gjs
 dbus-run-session --config-file="$PWD/desktop/workspace-core/src/agent/bus.conf" -- gjs -m desktop/workspace-bar/tests/inspect.test.gjs
 dbus-run-session --config-file="$PWD/desktop/workspace-core/src/agent/bus.conf" -- gjs -m desktop/workspace-grid/tests/inspect.test.gjs
+python3 -B desktop/workspace-settings/tests/private-buses.py --broadway gjs -m desktop/workspace-bar/tests/live-inspect.test.gjs
+python3 -B desktop/workspace-settings/tests/private-buses.py --broadway gjs -m desktop/workspace-grid/tests/live-inspect.test.gjs
 node desktop/workspace-theme/tests/corners.test.js
 ```
 

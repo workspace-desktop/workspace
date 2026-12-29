@@ -123,6 +123,24 @@ export function collectHostExtensionInspect(host, { loading, ledger, roots }) {
     });
 }
 
+/** One live bar for buildBarInspection. */
+export function inspectBar({ key, cfg, home, win, host }) {
+    return {
+        key,
+        id: cfg.id,
+        connector: home.connector,
+        orphanOf: home.orphanOf,
+        edge: cfg.edge,
+        mode: cfg.mode,
+        length: cfg.length,
+        reveal: cfg.reveal,
+        size: Number.isFinite(cfg.size) ? cfg.size : 0,
+        margin: cfg.margin,
+        visible: win.get_visible(),
+        ...host.inspectState(),
+    };
+}
+
 /**
  * Normalize a single extension inspection record into a stable, JSON-safe shape.
  */
