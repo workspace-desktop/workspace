@@ -30,9 +30,40 @@ sudo zypper install --allow-unsigned-rpm ./workspace-desktop-*.lp161.x86_64.rpm 
 Debian 13 has Rust 1.85 and Workspace needs 1.89, so there is no package. With a newer
 Rust from [rustup.rs](https://rustup.rs) you can build it yourself.
 
-NixOS keeps programs outside `/usr`. Workspace starts some of its programs by their fixed
-path, so that no other program of the same name can take their place, and does not run
-there yet. The BSDs have no systemd and no logind, which start and watch the session.
+The BSDs have no systemd and no logind, which start and watch the session.
+
+## NixOS
+
+You need NixOS 26.11 or newer and a configuration with a `flake.nix`. Add Workspace to it,
+with the name of your computer for `mycomputer`:
+
+```nix
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+  inputs.workspace.url = "github:workspace-desktop/workspace";
+
+  outputs = { nixpkgs, workspace, ... }: {
+    nixosConfigurations.mycomputer = nixpkgs.lib.nixosSystem {
+      modules = [
+        ./configuration.nix
+        workspace.nixosModules.default
+        { programs.workspace-desktop.enable = true; }
+      ];
+    };
+  };
+}
+```
+
+Then run `sudo nixos-rebuild switch`, log out and choose Workspace. The module adds no login
+screen, so keep the one you have. It does switch on what the table under "Extras" lists,
+except `ddcutil`. There is no binary cache yet, so your computer builds Workspace itself.
+
+To update, run `nix flake update` in the folder of your configuration and
+`sudo nixos-rebuild switch` again. The session you are in stays on the old version until
+you log out.
+
+In Settings, the Storage page shows where `/tmp` is but cannot move it, because your
+configuration sets that.
 
 ## Build it yourself
 
@@ -76,6 +107,7 @@ out and choose your old desktop. To remove Workspace, remove its package:
 | Fedora | `sudo dnf remove workspace-desktop` |
 | openSUSE | `sudo zypper remove workspace-desktop` |
 | Ubuntu | `sudo apt remove workspace-desktop` |
+| NixOS | take the module out of your configuration, then `sudo nixos-rebuild switch` |
 
 A package you built from source on Arch is called `workspace-desktop-git`.
 
