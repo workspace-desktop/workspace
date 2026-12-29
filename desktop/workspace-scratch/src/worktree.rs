@@ -1,14 +1,18 @@
 use crate::{
     check, clone, directory, file_id, open_regular, read_small, settings,
-    sweep::{child, display, each, recovery::rest_of_git, CHANGED},
+    sweep::{cache, child, display, each, recovery::rest_of_git, CHANGED},
     Result,
 };
 use rustix::fs::{fstat, renameat_with, FileType, OFlags, RenameFlags};
+use rustix::process::{set_parent_process_death_signal, Signal};
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Seek};
 use std::os::fd::AsRawFd;
-use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -21,7 +25,7 @@ pub struct Worktree {
     old: PathBuf,
     state: State,
     oid: String,
-    end: Instant,
+    pub end: Instant,
 }
 
 /// What `git add`, a commit or a checkout changes in the registration of a worktree.
@@ -42,18 +46,56 @@ fn state(admin: &Path) -> Result<State> {
 // `inspect` puts the name of the repository in place of the brackets.
 pub const UNKNOWN: &str = "Could not verify {}.";
 const DIRTY: &str = "{} has uncommitted changes.";
-const UNIQUE: &str = "{} has commits that no other branch or remote has.";
+
+/// Why deleting an item could lose work.
+pub struct Problems {
+    /// The user decides and has to know all of them. Automatic cleanup needs only one.
+    pub all: bool,
+    /// Git stops then, and nothing that it says after that is true.
+    pub end: Instant,
+    pub list: Vec<Error>,
+}
+
+impl Problems {
+    pub fn new(all: bool) -> Self {
+        let (end, list) = (Instant::now(), vec![]);
+        Self { all, end, list }
+    }
+
+    /// Go on after a problem when all of them count.
+    pub fn note(&mut self, result: Result<()>) -> Result<()> {
+        if Instant::now() >= self.end {
+            return result;
+        }
+        self.keep(result)
+    }
+
+    /// The same for what Git found before the time was up.
+    fn keep(&mut self, result: Result<()>) -> Result<()> {
+        match result {
+            Err(e) if self.all => {
+                let last = self.list.last().map(Error::to_string);
+                if last != Some(e.to_string()) {
+                    self.list.push(e);
+                }
+                Ok(())
+            }
+            result => result,
+        }
+    }
+}
 
 /// Check the repository at `rest` in an item, where `rest` is empty for the item
-/// itself. It fails when deleting the item could lose work. An empty marker is
-/// for an item that nobody marked. A worktree comes back to be pruned.
+/// itself. An empty marker is for an item that nobody marked. A worktree comes back
+/// to be pruned.
 pub fn inspect(
     item: &File,
     path: &Path,
     rest: &Path,
     marker: &str,
-    end: Instant,
+    problems: &mut Problems,
 ) -> Result<Option<Worktree>> {
+    let before = problems.list.len();
     let top = rest == Path::new("");
     let mut what = "this worktree";
     let result = (|| {
@@ -67,12 +109,22 @@ pub fn inspect(
             .is_dir()
         {
             what = "this clone";
-            clone::inspect(&fd, &path.join(rest).join(".git"), end)?;
+            clone::inspect(&fd, &path.join(rest).join(".git"), problems)?;
             return Ok(None);
         }
-        Worktree::inspect(item, &fd, path, rest, marker, end).map(Some)
+        Worktree::inspect(item, &fd, path, rest, marker, problems).map(Some)
     })();
-    result.map_err(|e: Error| {
+    let mut own = problems.list.split_off(before);
+    let found = result.unwrap_or_else(|e| {
+        let late = Instant::now() >= problems.end;
+        own.push(if late {
+            Error::other("Checking {} took too long.")
+        } else {
+            e
+        });
+        None
+    });
+    let mut own = own.into_iter().map(|e| {
         let name = if top { what.into() } else { display(rest) };
         let text = e.to_string();
         Error::new(
@@ -83,7 +135,12 @@ pub fn inspect(
                 _ => format!("Could not verify {name}. {text}"),
             },
         )
-    })
+    });
+    if problems.all {
+        problems.list.extend(own);
+        return Ok(found);
+    }
+    own.next().map_or(Ok(found), Err)
 }
 
 pub fn git(dir: &Path, end: Instant) -> Command {
@@ -91,12 +148,16 @@ pub fn git(dir: &Path, end: Instant) -> Command {
     let mut cmd = Command::new("/usr/bin/timeout");
     cmd.env_clear()
         .env("PATH", "/usr/bin")
+        // Git stops at an include in `~/` without it. The settings of the user stay out.
+        .env("HOME", settings::home())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_NO_LAZY_FETCH", "1")
+        // Some Git processes ignore the first signal. The alarm of the helper comes later.
+        .arg("--kill-after=5")
         .arg(left.to_string())
         .arg("/usr/bin/git")
         .arg("--git-dir")
@@ -106,9 +167,18 @@ pub fn git(dir: &Path, end: Instant) -> Command {
             "core.hooksPath=/dev/null",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "-c",
+            "core.attributesFile=/dev/null",
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
+    // Settings stops a check that nobody waits for any more. `timeout` passes this on to Git.
+    // If the helper ends just before this call, `timeout` still ends Git when the time is up.
+    unsafe {
+        cmd.pre_exec(|| Ok(set_parent_process_death_signal(Some(Signal::TERM))?));
+    }
     cmd
 }
 
@@ -153,14 +223,18 @@ pub fn first(
 ) -> Result<Option<Vec<u8>>> {
     let mut process = cmd.stdout(Stdio::piped()).spawn()?;
     let pipe = process.stdout.take().ok_or_else(|| Error::other(UNKNOWN))?;
+    let mut pipe = BufReader::new(pipe);
     let mut found = None;
-    for entry in BufReader::new(pipe).split(end) {
-        let entry = entry?;
+    let mut entry = vec![];
+    // The last one has no end when something stopped Git.
+    while pipe.read_until(end, &mut entry)? > 0 && entry.pop() == Some(end) {
         if wanted(&entry) {
             found = Some(entry);
             break;
         }
+        entry.clear();
     }
+    drop(pipe);
     // Git stops at the closed pipe when the rest of the list is not needed.
     let status = process.wait()?;
     check(found.is_some() || status.success(), UNKNOWN)?;
@@ -200,63 +274,15 @@ pub fn no_own_refs(admin: &Path, end: Instant) -> Result<()> {
 }
 
 /// Refuse a busy repository. For a linked worktree, return its checkout pointer.
-pub fn unused(admin: &Path, end: Instant) -> Result<Option<PathBuf>> {
+pub fn unused(admin: &Path) -> Result<Option<PathBuf>> {
     let fd = directory(admin)?;
-    let checkout = check_metadata(admin, &fd, end)?;
+    let checkout = linked(admin, &fd)?;
+    let common = checkout.is_some().then(|| admin.join("../.."));
+    // Its HEAD and its histories are in another format there.
+    let table = common.as_deref().unwrap_or(admin).join("reftable");
+    check(!table.try_exists()?, UNKNOWN)?;
     unused_dir(&fd, "Git is using {}.")?;
     Ok(checkout)
-}
-
-/// A symbolic ref can send Git to a pipe outside the refs we checked.
-/// Check each link in the chain, including HEAD, without following it.
-fn check_ref(fd: &File) -> Result<()> {
-    let mut bytes = vec![];
-    open_regular(fd)?.take(4097).read_to_end(&mut bytes)?;
-    let Some(target) = bytes.strip_prefix(b"ref:") else {
-        return Ok(());
-    };
-    let target = target.trim_ascii();
-    if bytes.len() > 4096
-        || !target.starts_with(b"refs/")
-        || target.iter().any(u8::is_ascii_control)
-        || target
-            .split(|&b| b == b'/')
-            .any(|p| matches!(p, b"" | b"." | b".."))
-    {
-        return Err(Error::new(ErrorKind::InvalidData, UNKNOWN));
-    }
-    Ok(())
-}
-
-/// A linked worktree's object store is outside the item we already walked.
-/// Check object types from directory entries. Only refs need their contents read.
-fn git_files(dir: &File, name: &Path, depth: u8, end: Instant, refs: bool) -> Result<()> {
-    check(depth < 96, UNKNOWN)?;
-    let fd = match child(dir, name, OFlags::PATH) {
-        Err(e) if depth == 0 && e.kind() == ErrorKind::NotFound => return Ok(()),
-        fd => fd?,
-    };
-    match FileType::from_raw_mode(fstat(&fd)?.st_mode) {
-        FileType::RegularFile if depth > 0 && refs => check_ref(&fd),
-        FileType::RegularFile if depth > 0 => Ok(()),
-        FileType::Directory => each(&fd, |entry, kind| {
-            if Instant::now() >= end {
-                return Err(Error::new(ErrorKind::TimedOut, UNKNOWN));
-            }
-            if !refs && kind == FileType::RegularFile {
-                return Ok(());
-            }
-            git_files(&fd, entry, depth + 1, end, refs)
-        }),
-        _ => Err(Error::other(UNKNOWN)),
-    }
-}
-
-fn check_refs(dir: &File, end: Instant) -> Result<()> {
-    // Both the shared repository and the worktree can have their own tables.
-    check(!settings::exists(dir, "reftable")?, UNKNOWN)?;
-    check_ref(&child(dir, Path::new("HEAD"), OFlags::PATH)?)?;
-    git_files(dir, Path::new("refs"), 0, end, true)
 }
 
 /// A linked worktree's registration must point back to a checkout.
@@ -274,49 +300,18 @@ fn checkout_file(admin: &File) -> Result<PathBuf> {
     Ok(PathBuf::from(value))
 }
 
-/// Check Git's files before calling Git. Return the checkout pointer for a linked worktree.
-fn check_metadata(path: &Path, dir: &File, end: Instant) -> Result<Option<PathBuf>> {
-    let readable = |dir: &File, name: &str| match child(dir, Path::new(name), OFlags::PATH) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        fd => open_regular(&fd?).map(drop),
-    };
-    let linked = settings::exists(dir, "commondir")?;
-    check_refs(dir, end)?;
-    let checkout = if linked {
-        Some(checkout_file(dir)?)
-    } else {
-        readable(dir, "gitdir")?;
-        None
-    };
-    readable(dir, "index")?;
-    check_includes(path, dir, !linked && path.ends_with(".git"), end)?;
-    let shared;
-    let repository = if linked {
-        let common = path
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(|| Error::other(UNKNOWN))?;
-        check(line(&path.join("commondir"))? == "../..", UNKNOWN)?;
-        shared = directory(common)?;
-        // Git also runs directly on the common directory. A second pointer
-        // would send it to an unchecked repository.
-        check(!settings::exists(&shared, "commondir")?, UNKNOWN)?;
-        check_refs(&shared, end)?;
-        check_includes(common, &shared, false, end)?;
-        &shared
-    } else {
-        dir
-    };
-    for name in ["packed-refs", "shallow", "info/grafts"] {
-        readable(repository, name)?;
+/// The checkout that the registration of a linked worktree names. Other repositories have none.
+fn linked(path: &Path, admin: &File) -> Result<Option<PathBuf>> {
+    if !settings::exists(admin, "commondir")? {
+        return Ok(None);
     }
-    git_files(repository, Path::new("objects"), 0, end, false)?;
-    // Alternate object stores can in turn name more stores outside this one.
+    // A second pointer would send Git to a repository that nobody checked.
+    let next = path.join("../../commondir");
     check(
-        !settings::exists(repository, "objects/info/alternates")?,
+        line(&path.join("commondir"))? == "../.." && !next.try_exists()?,
         UNKNOWN,
     )?;
-    Ok(checkout)
+    checkout_file(admin).map(Some)
 }
 
 fn unused_dir(admin: &File, reason: &str) -> Result<()> {
@@ -336,6 +331,10 @@ fn unused_dir(admin: &File, reason: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn gone(path: &Path) -> bool {
+    matches!(directory(path), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
 fn registration(gitfile: &File) -> Result<PathBuf> {
@@ -371,94 +370,62 @@ fn inside(item: &File, at: &Path, value: &str) -> bool {
     }
 }
 
-/// Have Git parse only this file. It must not open an include before we
-/// know whether the target is a pipe.
-fn config_fields(mut file: File, end: Instant) -> Result<String> {
-    let mut bytes = vec![];
-    file.by_ref().take((1 << 20) + 1).read_to_end(&mut bytes)?;
-    check(bytes.len() <= 1 << 20, UNKNOWN)?;
+/// The files of a clone can be in another folder. An include can say so too, and nothing
+/// follows it here. The ordinary clone check reads Git's effective settings.
+fn local_checkout(item: &File, at: &Path, admin: &File, end: Instant) -> Result<()> {
     // Most build caches have neither key. Avoid starting Git for each entry.
-    bytes.make_ascii_lowercase();
-    if !bytes.windows(8).any(|s| s == b"worktree") && !bytes.windows(7).any(|s| s == b"include") {
-        return Ok(String::new());
+    for (key, value) in own_settings(admin, &["worktree", "include"], end)? {
+        let include =
+            key == "include.path" || key.starts_with("includeif.") && key.ends_with(".path");
+        check(
+            !include && (key != "core.worktree" || inside(item, at, &value)),
+            "Another checkout may need this repository.",
+        )?;
     }
-    file.rewind()?;
-    output(
-        git(Path::new("/dev/null"), end)
-            .args(["config", "--file", "-", "--no-includes", "--list", "-z"])
-            .stdin(file),
-    )
+    Ok(())
 }
 
-fn include(key: &str) -> bool {
-    key == "include.path" || key.starts_with("includeif.") && key.ends_with(".path")
+/// Does the repository itself say that it has no checkout? One that somebody made with
+/// `--separate-git-dir` looks the same, and only its checkout knows where it is.
+pub fn bare(admin: &File, end: Instant) -> bool {
+    let list = own_settings(admin, &["bare", "worktree"], end).unwrap_or_default();
+    let mut values = list.iter().filter(|(key, _)| key == "core.bare").peekable();
+    values.peek().is_some()
+        && values.all(|(_, value)| value == "true")
+        && !list.iter().any(|(key, _)| key == "core.worktree")
 }
 
-fn config_entries(
-    admin: &File,
-    end: Instant,
-    mut visit: impl FnMut(&str, &str) -> Result<()>,
-) -> Result<()> {
+/// The settings in the files of a repository, without what they include. A file without any
+/// of these words has nothing to say.
+fn own_settings(admin: &File, words: &[&str], end: Instant) -> Result<Vec<(String, String)>> {
+    let mut list = vec![];
     for name in ["config", "config.worktree"] {
         let fd = match child(admin, Path::new(name), OFlags::PATH) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             fd => fd?,
         };
-        let config = config_fields(open_regular(&fd)?, end)?;
-        for entry in config.split_terminator('\0') {
+        let mut file = open_regular(&fd)?;
+        let mut bytes = vec![];
+        file.by_ref().take((1 << 20) + 1).read_to_end(&mut bytes)?;
+        check(bytes.len() <= 1 << 20, UNKNOWN)?;
+        bytes.make_ascii_lowercase();
+        let has = |word: &&str| {
+            bytes
+                .windows(word.len())
+                .any(|part| part == word.as_bytes())
+        };
+        if !words.iter().any(has) {
+            continue;
+        }
+        file.rewind()?;
+        let mut cmd = git(Path::new("/dev/null"), end);
+        cmd.args(["config", "--file", "-", "--no-includes", "--list", "-z"]);
+        for entry in output(cmd.stdin(file))?.split_terminator('\0') {
             let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-            visit(key, value)?;
+            list.push((key.into(), value.into()));
         }
     }
-    Ok(())
-}
-
-/// Check direct includes before any command that reads repository settings.
-/// Leave nested includes and paths that need Git's expansion alone.
-fn check_includes(path: &Path, admin: &File, clone: bool, end: Instant) -> Result<()> {
-    let mut left = 10;
-    config_entries(admin, end, |key, value| {
-        if include(key) {
-            check(
-                left > 0 && !value.is_empty() && !value.starts_with(['~', '%']),
-                UNKNOWN,
-            )?;
-            left -= 1;
-            let target = Path::new(value);
-            let fd = if target.is_relative() {
-                child(admin, target, OFlags::PATH)?
-            } else if let Ok(local) = target.strip_prefix(path) {
-                child(admin, local, OFlags::PATH)?
-            } else {
-                // Ordinary clones can share a settings file in the user's home.
-                // A linked worktree must keep its includes in Git's directory.
-                let home = settings::home();
-                check(clone && home.is_absolute(), UNKNOWN)?;
-                let local = target
-                    .strip_prefix(&home)
-                    .map_err(|_| Error::other(UNKNOWN))?;
-                child(&directory(&home)?, local, OFlags::PATH)?
-            };
-            let fields = config_fields(open_regular(&fd)?, end)?;
-            for entry in fields.split_terminator('\0') {
-                let key = entry.split_once('\n').map_or(entry, |(key, _)| key);
-                check(!include(key), UNKNOWN)?;
-            }
-        }
-        Ok(())
-    })
-}
-
-/// A config include can redirect the checkout too. Do not follow it during
-/// an override. The ordinary clone check reads Git's effective settings.
-fn local_checkout(item: &File, at: &Path, admin: &File, end: Instant) -> Result<()> {
-    let reason = "Another checkout may need this repository.";
-    config_entries(admin, end, |key, value| {
-        check(
-            !include(key) && (key != "core.worktree" || inside(item, at, value)),
-            reason,
-        )
-    })
+    Ok(list)
 }
 
 fn check_checkout(old: &Path, path: &Path, rest: &Path, marker: &str) -> Result<()> {
@@ -522,18 +489,19 @@ pub fn check_idle(
     let link = format!("/proc/self/fd/{}", git.as_raw_fd());
     let admin = registration(git).map_err(|_| Error::other(unknown))?;
     // Both worktrees and submodules can record a relative Git directory.
-    // A missing or unreadable registration cannot tell us whether Git is busy.
+    // An unreadable registration cannot tell us whether Git is busy.
     let checkout = fs::read_link(link)?;
     let path = checkout
         .parent()
         .ok_or_else(|| Error::other(unknown))?
         .join(admin);
+    if gone(&path) {
+        // Git cannot be using what is not there.
+        return Ok(());
+    }
     let dir = directory(&path).map_err(|_| Error::other(unknown))?;
     check(settings::git_admin(&dir)?, unknown)?;
-    // Resolve ".." in a relative pointer before comparing absolute includes.
-    let path = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))
-        .map_err(|_| Error::other(unknown))?;
-    if let Some(pointer) = check_metadata(&path, &dir, end).map_err(|_| Error::other(unknown))? {
+    if let Some(pointer) = linked(&path, &dir).map_err(|_| Error::other(unknown))? {
         let rest = at.parent().ok_or_else(|| Error::other(unknown))?;
         let root = original
             .or_else(|| checkout.ancestors().nth(at.components().count()))
@@ -555,10 +523,48 @@ pub fn head(admin: &Path, end: Instant) -> Result<String> {
     Ok(oid.to_owned())
 }
 
+/// The folder for the private Git directories. Only the helper uses it.
+fn private_folder() -> Result<PathBuf> {
+    let folder = settings::state().join("git");
+    let mut make = fs::DirBuilder::new();
+    make.recursive(true).mode(0o700).create(&folder)?;
+    let st = folder.symlink_metadata()?;
+    let mine = st.uid() == rustix::process::getuid().as_raw();
+    check(st.is_dir() && mine && st.mode() & 0o077 == 0, UNKNOWN)?;
+    Ok(folder)
+}
+
+/// The process that made a private Git directory, from a name such as `1234-aB3xYz`.
+fn maker(name: &OsStr) -> Option<u32> {
+    let (id, rest) = name.to_str()?.split_once('-')?;
+    let own = rest.len() == 6
+        && (id.to_owned() + rest)
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric());
+    id.parse().ok().filter(|_| own)
+}
+
+/// Delete the private Git directories of runs that somebody stopped.
+pub fn leftovers() {
+    let entries = private_folder().and_then(fs::read_dir);
+    for entry in entries.into_iter().flatten().flatten() {
+        let ended =
+            maker(&entry.file_name()).is_some_and(|id| !Path::new(&format!("/proc/{id}")).exists());
+        // This is the type of the entry itself, so never of what a link leads to.
+        if ended && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// An empty Git directory. With the objects of a repository it answers questions
 /// about its commits and files, and no setting, filter or hook of it can run.
 pub fn private(oid: &str) -> Result<tempfile::TempDir> {
-    let temp = tempfile::tempdir()?;
+    let name = format!("{}-", std::process::id());
+    let temp = tempfile::Builder::new()
+        .prefix(&name)
+        .rand_bytes(6)
+        .tempdir_in(private_folder()?)?;
     for dir in ["refs", "objects", "info"] {
         fs::create_dir(temp.path().join(dir))?;
     }
@@ -574,16 +580,43 @@ pub fn copy(common: &Path, private: &Path, name: &str) -> Result<()> {
     }
 }
 
-/// Files that Git ignores can be made again, except for settings and keys. Those
-/// are often the only copy.
+/// Files that Git ignores can be made again, except for settings, keys, notes and data.
+/// Those are often the only copy.
 fn secret(name: &[u8]) -> bool {
-    let ends = |list: &[&str]| list.iter().any(|end| name.ends_with(end.as_bytes()));
+    const NAMES: &str = ".env .envrc .dev.vars .netrc .npmrc .pypirc .htpasswd credentials \
+        credentials.json id_rsa id_ecdsa id_ed25519 notes.md notes.txt todo.md todo.txt";
+    const ENDS: &str = ".env .pem .key .p12 .pfx .jks .keystore .kdbx .ppk .tfstate \
+        .tfstate.backup .tfvars .sqlite .sqlite3 .db";
     let name = name.rsplit(|b| *b == b'/').next().unwrap_or(name);
-    match name {
-        b".env" | b".envrc" | b".netrc" | b"id_rsa" | b"id_ecdsa" | b"id_ed25519" => true,
-        _ if name.starts_with(b".env.") => !ends(&[".example", ".sample", ".template", ".dist"]),
-        _ => ends(&[".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"]),
+    let name = String::from_utf8_lossy(name).to_lowercase();
+    let ends = |list: &str| list.split(' ').any(|end| name.ends_with(end));
+    if name.starts_with(".env.") || name.starts_with(".dev.vars.") {
+        return !ends(".example .sample .template .dist");
     }
+    NAMES.split(' ').any(|known| name == known) || ends(ENDS)
+}
+
+/// Programs fill these folders again. Nobody looks for own files in there.
+const BUILT: &str =
+    "node_modules bower_components site-packages vendor target dist build coverage \
+    DerivedData __pycache__ venv .venv .tox .nox .next .nuxt .svelte-kit .output .turbo .cache \
+    .parcel-cache .gradle .terraform .pnpm-store .yarn .npm";
+
+fn built(name: &OsStr) -> bool {
+    BUILT.split(' ').any(|built| name == built)
+}
+
+/// So many ignored files outside of those folders are fine for one repository.
+const ENTRIES: u32 = if cfg!(test) { 1000 } else { 1_000_000 };
+
+/// Name the first files of a list. Nobody reads a thousand.
+fn files(one: &str, many: &str, names: &[String]) -> Result<()> {
+    Err(Error::other(match names {
+        [] => return Ok(()),
+        [name] => format!("{{}} has {one} {name}."),
+        [a, b, c, _, ..] => format!("{{}} has {many} {a}, {b}, {c} and more."),
+        _ => format!("{{}} has {many} {}.", names.join(", ")),
+    }))
 }
 
 /// Does the index in `admin` have changes that the commit does not have? The
@@ -600,16 +633,17 @@ pub fn staged(temp: &Path, admin: &Path, common: &Path, oid: &str, end: Instant)
     Ok(!same)
 }
 
-/// Fails when a checkout has files that its commit does not have. `admin` holds
-/// its index and `common` its objects.
+/// Look for files in a checkout that its commit does not have. `admin` holds its index
+/// and `common` its objects.
 pub fn no_own_files(
     fd: &File,
     admin: &Path,
     common: &Path,
     oid: &str,
     marked: bool,
-    end: Instant,
+    problems: &mut Problems,
 ) -> Result<()> {
+    let end = problems.end;
     // The checkout can define filters. Compare against a clean index in
     // a private Git directory so no repository or user filters can run.
     let temp = private(oid)?;
@@ -620,7 +654,7 @@ pub fn no_own_files(
             .arg("--work-tree=.");
         cmd
     };
-    check(!staged(temp.path(), admin, common, oid, end)?, DIRTY)?;
+    let staged = staged(temp.path(), admin, common, oid, end)?;
     check(cmd().args(["read-tree", oid]).status()?.success(), UNKNOWN)?;
     let mut diff = cmd();
     diff.args(["diff", "--quiet", "--no-ext-diff", "--no-textconv"]);
@@ -631,31 +665,130 @@ pub fn no_own_files(
         // and so does a sparse checkout.
         diff.arg("--diff-filter=d");
     }
-    check(diff.arg("--").status()?.success(), DIRTY)?;
-    let list = |args: &[&str], wanted: fn(&[u8]) -> bool| {
-        let found = first(
-            cmd().args(["ls-files", "--others", "-z"]).args(args),
+    let same = !staged && diff.arg("--").status()?.success();
+    problems.note(check(same, DIRTY))?;
+    let left = Cell::new(ENTRIES + 1);
+    let list = |args: &[&str], names: &mut Vec<String>, wanted: &dyn Fn(&[u8]) -> bool| {
+        let mut cmd = cmd();
+        first(
+            cmd.args(["ls-files", "--others", "-z"]).args(args),
             0,
-            wanted,
-        )?;
-        Ok::<_, Error>(found.map(|name| display(Path::new(OsStr::from_bytes(&name)))))
+            |name| {
+                if wanted(name) {
+                    let path = display(Path::new(OsStr::from_bytes(name)));
+                    if !names.contains(&path) {
+                        names.push(path);
+                    }
+                }
+                names.len() > 3 || left.get() == 0
+            },
+        )
     };
+    let mut names = vec![];
     if !marked {
-        return check(list(&[], |_| true)?.is_none(), DIRTY);
+        let result = list(&[], &mut names, &|_| true);
+        problems.keep(check(names.is_empty(), DIRTY))?;
+        return result.map(drop);
     }
-    copy(common, temp.path(), "info/exclude")?;
-    if let Some(name) = list(&["--exclude-standard"], |_| true)? {
-        return Err(Error::other(format!("{{}} has an untracked file, {name}.")));
+    // `info/exclude` is a list that only this repository has. People put their own files
+    // there, so what it names is untracked. Only builds and repositories in there are not.
+    let listed = |name: &[u8]| {
+        let folder = Path::new(OsStr::from_bytes(name)).parent();
+        name.ends_with(b"/") || folder.is_some_and(|folder| folder.iter().any(built))
+    };
+    let standard = "--exclude-standard";
+    let mut keys = vec![];
+    // The same in folders that Git ignores as a whole.
+    let tagged =
+        |dir: &&Path| child(fd, dir, OFlags::PATH | OFlags::DIRECTORY).is_ok_and(|dir| cache(&dir));
+    // The folder of the last file, and the last cache.
+    let at = RefCell::new((PathBuf::new(), None::<PathBuf>));
+    let own = |name: &[u8]| {
+        let path = Path::new(OsStr::from_bytes(name));
+        let folder = path.parent().unwrap_or(path);
+        if folder.iter().any(built) {
+            return false;
+        }
+        let (last, tag) = &mut *at.borrow_mut();
+        if folder != last {
+            if !tag.as_ref().is_some_and(|tag| folder.starts_with(tag)) {
+                // The folders that both files are in have no tag.
+                let new = folder.ancestors().take_while(|dir| !last.starts_with(dir));
+                *tag = new.filter(tagged).last().map(Path::to_owned);
+            }
+            folder.clone_into(last);
+        }
+        if tag.is_some() {
+            return false;
+        }
+        left.set(left.get() - 1);
+        secret(name)
+    };
+    // The folders that Git ignores as a whole, without and with `info/exclude`.
+    let (whole, all) = (RefCell::new(HashSet::new()), RefCell::new(HashSet::new()));
+    let folder = |name: &[u8]| {
+        let path = Path::new(OsStr::from_bytes(name));
+        name.ends_with(b"/").then(|| path.to_owned())
+    };
+    let ignored = |name: &[u8]| {
+        whole.borrow_mut().extend(folder(name));
+        secret(name)
+    };
+    // A key next to tracked files in a build folder is not on the first lists.
+    let key = |name: &[u8]| {
+        all.borrow_mut().extend(folder(name));
+        listed(name) && secret(name)
+    };
+    // Git names no file in a folder that only `info/exclude` names.
+    let hidden = |dir: &Path| !dir.file_name().is_some_and(built) && !whole.borrow().contains(dir);
+    let inside = |name: &[u8]| {
+        let path = Path::new(OsStr::from_bytes(name));
+        let mut dirs = path.ancestors().skip(1);
+        let ignored = |dir: &&Path| all.borrow().contains(*dir) || whole.borrow().contains(*dir);
+        listed(name)
+            && secret(name)
+            && dirs.find(ignored).is_some_and(hidden)
+            && !path.ancestors().skip(1).any(|dir| tagged(&dir))
+    };
+    // The first list leaves these to a later one, which an error can prevent.
+    let later = RefCell::new(vec![]);
+    let first_list = |name: &[u8]| {
+        if listed(name) && secret(name) && later.borrow().len() < 4 {
+            let path = display(Path::new(OsStr::from_bytes(name)));
+            later.borrow_mut().push(path);
+        }
+        !listed(name)
+    };
+    let result = (|| {
+        list(&[standard], &mut names, &first_list)?;
+        list(&[standard, "--ignored", "--directory"], &mut keys, &ignored)?;
+        list(&[standard, "--ignored"], &mut keys, &own)?;
+        // The other lists have no limit.
+        let few = left.replace(1) > 0;
+        copy(common, temp.path(), "info/exclude")?;
+        list(&[standard], &mut names, &listed)?;
+        list(&[standard, "--ignored", "--directory"], &mut keys, &key)?;
+        if all.borrow().iter().any(|dir| hidden(dir)) {
+            list(&[standard, "--ignored"], &mut keys, &inside)?;
+        }
+        check(few, "{} has too many ignored files to check.")
+    })();
+    // The user has to know what is on the lists, also when a later one failed.
+    if result.is_err() {
+        let mut later = later.into_inner();
+        later.retain(|name| !names.contains(name) && !keys.contains(name));
+        names.splice(0..0, later);
     }
-    let ignored = ["--exclude-standard", "--ignored", "--directory"];
-    if let Some(name) = list(&ignored, secret)? {
-        return Err(Error::other(format!(
-            "{{}} has a file that can hold settings or keys, {name}."
-        )));
-    }
+    problems.keep(files("an untracked file,", "untracked files:", &names))?;
+    problems.keep(files(
+        "an ignored file that can be the only copy,",
+        "ignored files that can be the only copy:",
+        &keys,
+    ))?;
+    problems.note(result)?;
     // Git does not list files in the folder of a submodule that nobody fetched.
-    let mut stray = None;
-    let submodule = |entry: &[u8]| {
+    let mut names = vec![];
+    let result = first(cmd().args(["ls-files", "--stage", "-z"]), 0, |entry| {
         let path = entry
             .strip_prefix(b"160000 ")
             .and_then(|entry| entry.splitn(2, |b| *b == b'\t').nth(1));
@@ -667,17 +800,16 @@ pub fn no_own_files(
             Err(e) => e.kind() != ErrorKind::NotFound,
         };
         if own {
-            stray = Some(display(path));
+            names.push(display(path));
         }
-        own
-    };
-    first(cmd().args(["ls-files", "--stage", "-z"]), 0, submodule)?;
-    if let Some(name) = stray {
-        return Err(Error::other(format!(
-            "{{}} has untracked files in the submodule {name}."
-        )));
-    }
-    Ok(())
+        names.len() > 3
+    });
+    problems.keep(files(
+        "untracked files in the submodule",
+        "untracked files in the submodules",
+        &names,
+    ))?;
+    result.map(drop)
 }
 
 /// A cleanup that somebody stopped can leave a part of a `.git` folder.
@@ -696,10 +828,20 @@ impl Worktree {
         path: &Path,
         rest: &Path,
         marker: &str,
-        end: Instant,
+        problems: &mut Problems,
     ) -> Result<Self> {
+        let end = problems.end;
         let gitfile = child(fd, Path::new(".git"), OFlags::PATH)?;
         let admin = registration(&gitfile)?;
+        let at = path.join(rest).join(&admin);
+        if gone(&at) {
+            let common = at.parent().and_then(Path::parent);
+            return Err(Error::other(if common.is_none_or(gone) {
+                "The repository of {} is gone or has moved."
+            } else {
+                "The repository of {} does not know it any more."
+            }));
+        }
         let entries = admin.parent().ok_or_else(|| Error::other(UNKNOWN))?;
         let common = entries
             .parent()
@@ -723,10 +865,10 @@ impl Worktree {
             UNKNOWN,
         )?;
         let identity = file_id(&directory(&admin)?)?;
-        let old = unused(&admin, end)?.ok_or_else(|| Error::other(UNKNOWN))?;
+        let old = unused(&admin)?.ok_or_else(|| Error::other(UNKNOWN))?;
         check_checkout(&old, path, rest, marker)?;
-        no_submodules(&admin)?;
-        no_own_refs(&admin, end)?;
+        problems.note(no_submodules(&admin))?;
+        problems.note(no_own_refs(&admin, end))?;
         let state = state(&admin)?;
         let oid = head(&admin, end)?;
         let worktree = Self {
@@ -739,11 +881,20 @@ impl Worktree {
             oid,
             end,
         };
-        check(worktree.saved()?, UNIQUE)?;
+        // Its folder does not hold the branch, so that stays after a deletion.
+        let unique = match worktree.state.0.strip_prefix("ref: refs/heads/") {
+            Some(branch) => format!(
+                "{{}} is on the branch {}, and no other branch or remote has all of its commits. The branch stays in its repository.",
+                display(Path::new(branch))
+            ),
+            None => "{} has commits that no branch or remote has.".into(),
+        };
+        problems.note(worktree.saved().and_then(|saved| check(saved, &unique)))?;
         let Self {
             common, admin, oid, ..
         } = &worktree;
-        no_own_files(fd, admin, common, oid, !marker.is_empty(), end)?;
+        let marked = !marker.is_empty();
+        no_own_files(fd, admin, common, oid, marked, problems)?;
         Ok(worktree)
     }
 
@@ -776,7 +927,7 @@ impl Worktree {
 
     pub fn unchanged(&self) -> Result<()> {
         // `git reset --soft` only moves the branch.
-        let same = unused(&self.admin, self.end).is_ok_and(|old| old.as_ref() == Some(&self.old))
+        let same = unused(&self.admin).is_ok_and(|old| old.as_ref() == Some(&self.old))
             && no_submodules(&self.admin).is_ok()
             && no_own_refs(&self.admin, self.end).is_ok()
             && self.state == state(&self.admin)?
@@ -822,7 +973,7 @@ impl Worktree {
                     OFlags::PATH | OFlags::DIRECTORY,
                 )?)? == self.identity
                     // Git can have written there up to the rename, and to the other branches.
-                    && unused(&moved, self.end).is_ok_and(|old| old.as_ref() == Some(&self.old))
+                    && unused(&moved).is_ok_and(|old| old.as_ref() == Some(&self.old))
                     && no_submodules(&moved).is_ok()
                     && no_own_refs(&moved, self.end).is_ok()
                     && self.state == state(&moved)?
@@ -865,4 +1016,46 @@ fn private_registration(dir: &File, depth: u8) -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[test]
+fn half_an_entry() {
+    let mut list = Command::new("printf");
+    let mut seen = vec![];
+    let see = |entry: &[u8]| {
+        seen.push(entry.to_vec());
+        false
+    };
+    first(list.arg("a\\0b\\0half"), 0, see).unwrap();
+    assert_eq!(seen, [b"a", b"b"]);
+}
+
+#[test]
+fn found_before_the_end() {
+    let mut problems = Problems::new(true);
+    assert!(problems.note(Err(Error::other("late"))).is_err());
+    assert!(problems.keep(Err(Error::other("found"))).is_ok());
+    assert_eq!(problems.list.len(), 1);
+    assert!(Problems::new(false)
+        .keep(Err(Error::other("found")))
+        .is_err());
+}
+
+#[test]
+fn own_names() {
+    for name in [
+        ".env",
+        "app/prod.env",
+        ".env.local",
+        ".dev.vars",
+        "terraform.tfstate",
+        "data.sqlite",
+        "local/Server.KEY",
+        "NOTES.md",
+    ] {
+        assert!(secret(name.as_bytes()), "{name}");
+    }
+    for name in [".env.example", "a.log", "keys", "main.o", "notes.md.html"] {
+        assert!(!secret(name.as_bytes()), "{name}");
+    }
 }

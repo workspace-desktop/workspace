@@ -1,5 +1,6 @@
 //! What happens to the repositories in marked items.
 use super::*;
+use std::os::unix::process::CommandExt;
 
 const URL: &str = "https://example.invalid/x.git";
 const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# A cache.\n";
@@ -173,7 +174,7 @@ impl Fixture {
         let item = PathBuf::from(format!("delete-me--{name}"));
         let fd = child(&parent, &item, OFlags::PATH).unwrap();
         let before = rustix::fs::fstat(&fd).unwrap();
-        let repos = run.repositories(&item, &fd, vec![PathBuf::new()], false);
+        let repos = run.repositories(&item, &fd, vec![PathBuf::new()], &mut Problems::new(false));
         then();
         assert_eq!(run.used(&item, &[]), None);
         run.remove(&parent, &item, &fd, &before, Some(repos.unwrap()), None)
@@ -185,7 +186,12 @@ impl Fixture {
         let preview = scan_at(&self.cfg, false, now() + 7200).unwrap();
         assert!(marked.iter().all(|path| path.exists()));
         let report = self.clean();
-        assert_eq!(report.items, preview.items);
+        // Cleanup stops at the first problem, and a preview lists all of them.
+        assert_eq!(report.items.len(), preview.items.len());
+        for ((item, first), (same, all)) in report.items.iter().zip(&preview.items) {
+            assert!(item == same && all.starts_with(first), "{first}: {all}");
+            assert_eq!(first.is_empty(), all.is_empty(), "{first}: {all}");
+        }
         for ((name, wanted), path) in cases.iter().zip(marked) {
             let marked = format!("delete-me--{name}");
             let found = report.items.iter().find(|(item, _)| *item == marked);
@@ -233,6 +239,10 @@ fn saved_commits() {
             commit(&path, "mine");
             sent(&path, "origin/main", what);
         }
+        // Settings and the instructions say that dropped commits go.
+        let dropped = f.clone("dropped", &[]);
+        commit(&dropped, "mine");
+        git(&dropped, &["reset", "-q", "--hard", "origin/main"]);
         // Nothing but the last fetch has this commit.
         let fetched = f.clone("fetched", &[]);
         let commit_id = read(&f.home.join("origin"), &["rev-parse", "loose"]);
@@ -249,6 +259,7 @@ fn saved_commits() {
             ("dangling", ""),
             ("tag", ""),
             ("below", ""),
+            ("dropped", ""),
             ("fetched", ""),
         ]);
     });
@@ -463,16 +474,91 @@ fn files() {
             put(&make("local").join("app/.env.local"), "KEY=1");
             put(&make("pem").join("deep/my.pem"), "KEY");
             let ignored = make("ignored");
-            put(&ignored.join("ignored/.env"), "KEY=1");
+            put(&ignored.join("ignored/file"), "out");
+            put(&ignored.join("ignored/target/x/.env"), "KEY=1");
+            put(&ignored.join("ignored/cache/CACHEDIR.TAG"), TAG);
+            put(&ignored.join("ignored/cache/cert.pem"), "KEY");
             put(&ignored.join("node_modules/x/test.pem"), "KEY");
             put(&ignored.join(".env.example"), "KEY=");
+            let inside = make("inside");
+            put(&inside.join("ignored/secrets/.env"), "KEY=1");
+            put(&inside.join("ignored/data.sqlite"), "data");
             put(&ignored.join("a.log"), "log");
             // An interrupted cleanup leaves some files out.
             fs::remove_file(make("missing").join("deep/file")).unwrap();
         }
-        let exclude = f.clone("exclude", &[]);
-        put(&exclude.join(".git/info/exclude"), "/mine\n");
-        put(&exclude.join("mine"), "out");
+        // Only this clone ignores the notes. The rest of the list is for builds.
+        for (name, file) in [("exclude", "NOTES.md"), ("excluded", "app/target/x/a.key")] {
+            let path = f.clone(name, &[]);
+            let list = "# own files\n/NOTES.md\ntarget/\n";
+            put(&path.join(".git/info/exclude"), list);
+            put(&path.join(file), "mine");
+        }
+        put(&f.clone("target", &[]).join("target/file"), "mine");
+        // Only this clone ignores the keys, and their build folders have tracked files.
+        for (name, file, key) in [
+            ("vendored", "vendor/app/code", "vendor/app/.env"),
+            ("signing", "build/code", "build/signing.key"),
+            ("build", "build/code", "build/.env"),
+            ("vendor", "vendor/code", "vendor/.env"),
+            ("lone", "vendor/code", "vendor/app/deep/.env"),
+        ] {
+            let path = f.clone(name, &[]);
+            put(&path.join(file), "code");
+            put(&path.join(".gitignore"), "ignored/\n");
+            git(&path, &["add", "."]);
+            commit(&path, "code");
+            sent(&path, "origin/main", PUSH);
+            put(&path.join(".git/info/exclude"), &format!("/{key}\n"));
+            put(&path.join(key), "KEY=1");
+        }
+        let many = f.clone("many", &[]).join("ignored/many");
+        fs::create_dir_all(&many).unwrap();
+        for i in 0..1001 {
+            fs::write(many.join(i.to_string()), "").unwrap();
+        }
+        let path = f.folder.join("many");
+        put(&path.join(".git/info/exclude"), "/vendor/my.key\n");
+        put(&path.join("vendor/my.key"), "KEY");
+        let most = f.clone("most", &[]).join("ignored");
+        for i in 0..1001 {
+            put(&most.join(i.to_string()), "");
+        }
+        // Only this clone ignores the folders. A folder that also everybody else ignores, or
+        // that is itself for builds, does not count.
+        for (name, key) in [
+            ("folder", "vendor/private/x/my.key"),
+            ("built", "vendor/private/dist/my.key"),
+            ("alone", "private/vendor/my.key"),
+            ("inner", "private/node_modules/x/my.key"),
+        ] {
+            let path = f.clone(name, &[]);
+            put(&path.join("vendor/code"), "code");
+            git(&path, &["add", "."]);
+            commit(&path, "code");
+            sent(&path, "origin/main", PUSH);
+            put(
+                &path.join(".git/info/exclude"),
+                "/private/\n/vendor/private/\n/vendor/build/\n",
+            );
+            put(&path.join(key), "KEY");
+            put(&path.join("vendor/build/x/my.key"), "KEY");
+            put(&path.join("private/dist/out"), "out");
+        }
+        // A cache does not count. The files around it do.
+        let cached = f.clone("cached", &[]).join("ignored");
+        for i in 0..1000 {
+            put(&cached.join(format!("b/{}/{i}", i % 9)), "");
+        }
+        put(&cached.join("b/CACHEDIR.TAG"), TAG);
+        for i in 0..999 {
+            put(&cached.join(format!("a/{i}")), "");
+        }
+        put(&cached.join("c/file"), "");
+        f.clone("behind", &[]);
+        put(&f.folder.join("behind/ignored/b/CACHEDIR.TAG"), TAG);
+        put(&f.folder.join("behind/ignored/b/x/file"), "");
+        put(&f.folder.join("behind/ignored/c/.env"), "KEY=1");
         // Only the list of the user ignores this one.
         let list = f.home.join("list");
         fs::write(&list, "/mine\n").unwrap();
@@ -505,12 +591,13 @@ fn files() {
         assert!(!sparse.join("deep").exists());
         put(&f.clone("lazy", &partial).join("deep/file"), "mine");
 
-        let key = "file that can hold settings or keys, ";
+        let key = "an ignored file that can be the only copy, ";
         let (env, local, pem) = (
             format!("{key}.env."),
             format!("{key}app/.env.local."),
             format!("{key}deep/my.pem."),
         );
+        let inside = "ignored files that can be the only copy: ";
         let tree = "This worktree has uncommitted changes.";
         f.expect(&[
             ("clone-changed", CHANGES),
@@ -524,6 +611,7 @@ fn files() {
             ("clone-local", &local),
             ("clone-pem", &pem),
             ("clone-ignored", ""),
+            ("clone-inside", inside),
             ("clone-missing", ""),
             ("tree-changed", tree),
             ("tree-staged", tree),
@@ -536,8 +624,24 @@ fn files() {
             ("tree-local", &local),
             ("tree-pem", &pem),
             ("tree-ignored", ""),
+            ("tree-inside", inside),
             ("tree-missing", ""),
-            ("exclude", ""),
+            ("exclude", "This clone has an untracked file, NOTES.md."),
+            ("excluded", ""),
+            ("target", "an untracked file, target/file."),
+            ("vendored", "can be the only copy, vendor/app/.env."),
+            ("signing", "can be the only copy, build/signing.key."),
+            ("build", "can be the only copy, build/.env."),
+            ("vendor", "can be the only copy, vendor/.env."),
+            ("lone", "can be the only copy, vendor/app/deep/.env."),
+            ("cached", ""),
+            ("folder", "can be the only copy, vendor/private/x/my.key."),
+            ("built", "can be the only copy, vendor/private/dist/my.key."),
+            ("alone", "can be the only copy, private/vendor/my.key."),
+            ("inner", ""),
+            ("behind", "can be the only copy, ignored/c/.env."),
+            ("many", "can be the only copy, vendor/my.key."),
+            ("most", "This clone has too many ignored files to check."),
             ("user", "an untracked file, mine."),
             ("hidden", CHANGES),
             ("skipped", CHANGES),
@@ -549,6 +653,53 @@ fn files() {
             ("sparse", ""),
             ("lazy", CHANGES),
         ]);
+
+        // The lists that Git made before an error count too.
+        let path = f.clone("error", &[]);
+        put(&path.join("mine"), "mine");
+        put(&path.join(".env"), "KEY=1");
+        put(&path.join("build/signing.key"), "KEY");
+        let list = path.join(".git/info/exclude");
+        put(&list, "");
+        fs::set_permissions(&list, fs::Permissions::from_mode(0o000)).unwrap();
+        f.mark("error");
+        let (reason, offer) = f.kept("delete-me--error");
+        for part in [
+            "untracked files: build/signing.key, mine.",
+            "copy, .env.",
+            "Permission denied",
+        ] {
+            assert!(reason.contains(part), "{part}: {reason}");
+        }
+        assert!(offer.unwrap().git);
+
+        // The same with the button. It names the key, and a key after the preview is new.
+        let many = f.folder.join("delete-me--many");
+        let (reason, offer) = f.kept("delete-me--many");
+        assert!(reason.contains("too many") && reason.contains("vendor/my.key"));
+        assert_eq!(f.confirm(&offer.unwrap()).ready, 1);
+        assert!(!many.exists());
+        for file in ["build/.env", "vendor/.env"] {
+            let path = f.clone("late", &[]);
+            put(&path.join("build/code"), "code");
+            put(&path.join("vendor/code"), "code");
+            put(&path.join(".gitignore"), "ignored/\n");
+            git(&path, &["add", "."]);
+            commit(&path, "code");
+            put(&path.join(".git/info/exclude"), ".env\n");
+            let key = f.mark("late").join(file);
+            let offer = f.kept("delete-me--late").1.unwrap();
+            put(&key, "KEY=1");
+            assert_eq!(f.confirm(&offer).ready, 0);
+            assert!(key.exists());
+            let (reason, offer) = f.kept("delete-me--late");
+            assert!(
+                reason.contains(COMMITS) && reason.contains(file),
+                "{reason}"
+            );
+            assert_eq!(f.confirm(&offer.unwrap()).ready, 1);
+            assert!(!key.exists());
+        }
     });
 }
 
@@ -611,15 +762,12 @@ fn nested_worktrees() {
             ("plain", ""),
             ("outer", ""),
             ("needed", "Another checkout needs this clone."),
-            (
-                "commit",
-                "lib-e has commits that no other branch or remote has.",
-            ),
+            ("commit", "lib-e has commits that no branch or remote has."),
             ("change", "lib-f has uncommitted changes."),
             ("again-1", "Could not verify lib-g."),
             ("moved", "Could not verify there/lib-h."),
             ("unrelated", "Could not verify lib-i."),
-            ("module", "ignored/sub belongs to another repository"),
+            ("module", "The repository of ignored/sub does not know it"),
         ]);
         assert!(!f.folder.join("delete-me--named").exists());
         assert!(at.exists() && clone.exists() && last.exists());
@@ -743,9 +891,12 @@ fn clones_in_use() {
             ("empty", ""),
             ("merge", "Git is using this clone."),
             ("far", "Could not verify this clone."),
-            ("hidden", internal),
+            (
+                "hidden",
+                ".git/mine is a Git repository without a checkout.",
+            ),
             ("twice", internal),
-            ("bare", internal),
+            ("bare", "store.git is a Git repository without a checkout."),
             ("link", "Could not verify this worktree."),
             ("many", "more than 256 Git repositories"),
         ]);
@@ -807,20 +958,20 @@ fn caches() {
             .stdin(File::open(open).unwrap())
             .spawn()
             .unwrap();
-        let internal = "This folder contains Git's internal files.";
+        let bare = "one is a Git repository without a checkout.";
         f.expect(&[
             ("tagged", ""),
-            ("untagged", internal),
-            ("wrong", internal),
-            ("linked", internal),
+            ("untagged", bare),
+            ("wrong", bare),
+            ("linked", bare),
             ("uv", ""),
             ("empty", "Could not verify this worktree."),
             ("tree", "target/try has uncommitted changes."),
             ("unpushed", "target/src/one has commits that no remote has."),
             ("saved", ""),
-            ("store", internal),
-            ("other", internal),
-            ("checkout", internal),
+            ("store", bare),
+            ("other", bare),
+            ("checkout", bare),
             ("busy", "A process is using this item."),
         ]);
         user.kill().unwrap();
@@ -888,6 +1039,291 @@ fn settings_run_nothing() {
             ("outer", ""),
         ]);
         assert!(!ran.exists(), "{}", fs::read_to_string(&ran).unwrap());
+    });
+}
+
+/// Git waits for ever for a named pipe that a setting names.
+#[test]
+fn git_that_hangs() {
+    in_home("sweep::tests::repos::git_that_hangs", || {
+        let f = Fixture::new();
+        let pipe = f.home.join("pipe");
+        let made = Command::new("/usr/bin/mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        // In any order of the listing, one file comes after the clone.
+        put(&f.folder.join("delete-me--one"), "");
+        let path = f.clone("hangs", &[]);
+        git(&path, &["config", "include.path", pipe.to_str().unwrap()]);
+        f.mark("hangs");
+        put(&f.folder.join("delete-me--two"), "");
+        let mut run = f.run();
+        run.start -= Duration::from_secs(limit() - 24);
+        let report = run.finish(&directory(&f.folder).unwrap()).unwrap();
+        assert!(!report.incomplete);
+        assert_eq!((report.ready, report.kept), (2, 1), "{:?}", report.items);
+        let hangs = "Checking this clone took too long.".to_owned();
+        assert!(report.items.contains(&("delete-me--hangs".into(), hangs)));
+        assert!(f.folder.join("delete-me--hangs/tracked").exists());
+        // It had only a part of the time, so the next run starts with it, but not every run.
+        let position = settings::state().join(format!("position-{}", f.cfg.identity));
+        assert_eq!(fs::read(&position).unwrap(), b"\0delete-me--hangs");
+        // A preview still has everything.
+        put(&f.folder.join("delete-me--three"), "");
+        put(&f.folder.join("delete-me--four"), "");
+        let mut run = f.run();
+        run.delete = false;
+        run.start -= Duration::from_secs(limit() - 8);
+        let report = run.finish(&directory(&f.folder).unwrap()).unwrap();
+        assert_eq!((report.resumed, report.ready, report.kept), (false, 2, 1));
+        for name in ["three", "four"] {
+            fs::remove_file(f.folder.join(format!("delete-me--{name}"))).unwrap();
+        }
+        let mut run = f.run();
+        run.start -= Duration::from_secs(limit() - 16);
+        assert!(run.finish(&directory(&f.folder).unwrap()).unwrap().resumed);
+        assert_eq!(fs::read(&position).unwrap(), b"");
+
+        // Git also ends with the helper, here with the thread that started it.
+        let admin = f.folder.join("delete-me--hangs/.git");
+        let start = move || {
+            let end = Instant::now() + Duration::from_secs(60);
+            worktree::git(&admin, end).arg("status").spawn().unwrap()
+        };
+        let began = Instant::now();
+        let mut left = std::thread::spawn(start).join().unwrap();
+        assert!(!left.wait().unwrap().success());
+        assert!(began.elapsed().as_secs() < 30);
+
+        // It also ends when it ignores the first signal.
+        let admin = f.folder.join("delete-me--hangs/.git");
+        let mut deaf = worktree::git(&admin, Instant::now());
+        unsafe {
+            deaf.pre_exec(|| {
+                let mut set = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        let began = Instant::now();
+        let mut left = deaf.arg("status").spawn().unwrap();
+        while left.try_wait().unwrap().is_none() {
+            assert!(began.elapsed().as_secs() < 20);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(began.elapsed().as_secs() >= 5);
+    });
+}
+
+/// Each item that had too little time gets its turn.
+#[test]
+fn two_late_items() {
+    in_home("sweep::tests::repos::two_late_items", || {
+        let f = Fixture::new();
+        let pipe = f.home.join("pipe");
+        let made = Command::new("/usr/bin/mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        for name in ["a", "b"] {
+            let path = f.clone(name, &[]);
+            git(&path, &["config", "include.path", pipe.to_str().unwrap()]);
+            f.mark(name);
+        }
+        let mut run = f.run();
+        run.start -= Duration::from_secs(limit() - 24);
+        let report = run.finish(&directory(&f.folder).unwrap()).unwrap();
+        assert!(!report.incomplete && report.kept == 2);
+        let position = settings::state().join(format!("position-{}", f.cfg.identity));
+        let position = fs::read_to_string(position).unwrap();
+        assert_eq!(position, format!("\0{}", report.items[0].0));
+    });
+}
+
+/// The repository of a worktree can borrow objects and settings.
+#[test]
+fn worktrees_of_borrowing_repositories() {
+    const NAME: &str = "sweep::tests::repos::worktrees_of_borrowing_repositories";
+    in_home(NAME, || {
+        let f = Fixture::new();
+        let origin = f.home.join("origin");
+        let origin = origin.to_str().unwrap();
+        let more = f.home.join("more");
+        put(&more, "[user]\n\tname = Test\n");
+        let more = more.to_str().unwrap();
+        let from = format!("file://{origin}");
+        let shared: &[&str] = &["--shared", origin];
+        for (name, args, key) in [
+            ("shared", shared, ""),
+            ("reference", &["--reference", origin, &from], ""),
+            ("include", &[origin], "include.path"),
+            ("include-if", &[origin], "includeIf.gitdir:/home/.path"),
+            ("include-home", &[origin], "include.path"),
+        ] {
+            git(&f.home, &[&["clone", "-q"], args, &[name]].concat());
+            let repo = f.home.join(name);
+            if !key.is_empty() {
+                let home = name == "include-home";
+                git(&repo, &["config", key, if home { "~/more" } else { more }]);
+            }
+            for (part, text) in [("clean", "two"), ("changed", "mine")] {
+                let path = f.folder.join(format!("{name}-{part}"));
+                let at = path.to_str().unwrap();
+                git(&repo, &["worktree", "add", "-q", "--detach", at]);
+                put(&path.join("tracked"), text);
+            }
+            let changed = format!("{name}-changed");
+            f.expect(&[
+                (&format!("{name}-clean"), ""),
+                (&changed, "This worktree has uncommitted changes."),
+            ]);
+            assert_eq!(f.press(&format!("delete-me--{changed}")).ready, 1);
+        }
+    });
+}
+
+/// The user decides about the whole item, so the preview names everything in it.
+#[test]
+fn every_problem() {
+    in_home("sweep::tests::repos::every_problem", || {
+        let f = Fixture::new();
+        // The first clone has only a stray file. The second has the only copy of a commit.
+        put(&f.clone("work/first", &[]).join("mine"), "mine");
+        let second = f.clone("work/second", &[]);
+        commit(&second, "mine");
+        put(&second.join("tracked"), "stash");
+        git(&second, &["stash", "-q"]);
+        for name in ["a", "b", "c", ".env"] {
+            put(&second.join(name), "mine");
+        }
+        let tree = f.worktree("work/tree");
+        git(&tree, &["switch", "-qc", "side"]);
+        commit(&tree, "mine");
+        put(&tree.join("tracked"), "more");
+        commit(&f.worktree("work/zz"), "loose");
+        let closed = f.folder.join("work/aa");
+        put(&closed.join("file"), "mine");
+        let mode = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        f.mark("work");
+        let closed = f.folder.join("delete-me--work/aa");
+        let (reason, offer) = f.kept("delete-me--work");
+        let mut found: Vec<_> = reason.lines().collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                super::super::UNREADABLE,
+                "first has an untracked file, mine.",
+                "second has a stash.",
+                "second has an ignored file that can be the only copy, .env.",
+                "second has commits that no remote has.",
+                "second has untracked files: a, b, c.",
+                "tree has uncommitted changes.",
+                "tree is on the branch side, and no other branch or remote has all of its commits. The branch stays in its repository.",
+                "zz has commits that no branch or remote has.",
+            ]
+            .map(String::from)
+        );
+        let offer = offer.unwrap();
+        assert!(offer.git && offer.partial);
+
+        // One more commit after the preview needs a new decision.
+        commit(&f.folder.join("delete-me--work/first"), "late");
+        assert_eq!(f.confirm(&offer).ready, 0);
+        fs::set_permissions(closed, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // A list that is too long says how much is missing.
+        for i in 0..25 {
+            let bare = f.folder.join(format!("many/{i}"));
+            fs::create_dir_all(bare.join("objects")).unwrap();
+            fs::create_dir(bare.join("refs")).unwrap();
+            put(&bare.join("HEAD"), "ref: refs/heads/main\n");
+            put(&bare.join("config"), "[core]\n\tbare = true\n");
+        }
+        f.mark("many");
+        let (reason, offer) = f.kept("delete-me--many");
+        assert_eq!(reason.lines().count(), 21, "{reason}");
+        let last = reason.lines().last().unwrap();
+        assert_eq!(last, "More problems that are not listed here: 5.");
+        assert_eq!(f.confirm(&offer.unwrap()).ready, 1);
+    });
+}
+
+/// Nothing can check these, so they stay until the user decides.
+#[test]
+fn repositories_nobody_can_check() {
+    const NAME: &str = "sweep::tests::repos::repositories_nobody_can_check";
+    in_home(NAME, || {
+        let f = Fixture::new();
+        let repo = f.home.join("repo");
+        f.worktree("pruned");
+        fs::rename(f.folder.join("pruned"), f.home.join("away")).unwrap();
+        git(&repo, &["worktree", "prune"]);
+        fs::rename(f.home.join("away"), f.folder.join("pruned")).unwrap();
+        f.expect(&[(
+            "pruned",
+            "The repository of this worktree does not know it any more.",
+        )]);
+        f.worktree("one");
+        f.worktree("deep/two");
+        let relative = "gitdir: ../../repo/.git/worktrees/one\n";
+        put(&f.folder.join("one/.git"), relative);
+        fs::rename(&repo, f.home.join("elsewhere")).unwrap();
+        // Go keeps such repositories in its module cache.
+        for name in ["go/mod/cache/vcs/1f", "busy/1f", "linked/1f"] {
+            let to = f.folder.join(name);
+            let to = ["clone", "-q", "--bare", "origin", to.to_str().unwrap()];
+            git(&f.home, &to);
+        }
+        put(&f.folder.join("busy/1f/index.lock"), "");
+        fs::create_dir(f.folder.join("linked/1f/worktrees")).unwrap();
+        // The checkout of this one is outside. Nothing in the Git folder says where.
+        let apart = f.folder.join("apart/1f");
+        fs::create_dir(f.folder.join("apart")).unwrap();
+        let at = format!("--separate-git-dir={}", apart.display());
+        git(&f.home, &["clone", "-q", &at, "origin", "checkout"]);
+        // This one says nothing at all.
+        git(&f.folder, &["init", "-q", "--bare", "silent/1f"]);
+        fs::remove_file(f.folder.join("silent/1f/config")).unwrap();
+        // The second settings file of a repository can name a checkout too.
+        let both = f.home.join("both");
+        git(&f.home, &["init", "-q", "--bare", "both"]);
+        let bare = || {
+            worktree::bare(
+                &directory(&both).unwrap(),
+                Instant::now() + Duration::from_secs(9),
+            )
+        };
+        assert!(bare());
+        put(
+            &both.join("config.worktree"),
+            "[core]\n\tworktree = /elsewhere\n",
+        );
+        assert!(!bare());
+        f.expect(&[
+            (
+                "one",
+                "The repository of this worktree is gone or has moved.",
+            ),
+            ("deep", "The repository of two is gone or has moved."),
+            (
+                "go",
+                "mod/cache/vcs/1f is a Git repository without a checkout.",
+            ),
+            ("busy", "Git is using this repository."),
+            ("linked", "Another checkout may need this repository."),
+            ("apart", "Another checkout may need this repository."),
+            ("silent", "Another checkout may need this repository."),
+        ]);
+        for name in ["busy", "linked", "apart", "silent"] {
+            assert_eq!(f.kept(&format!("delete-me--{name}")).1, None);
+        }
+        for name in ["pruned", "one", "deep", "go"] {
+            let name = format!("delete-me--{name}");
+            assert!(f.kept(&name).1.unwrap().git);
+            assert_eq!(f.press(&name).ready, 1);
+            assert!(!f.folder.join(name).exists());
+        }
     });
 }
 
@@ -997,7 +1433,9 @@ fn late_changes() {
         let item = Path::new("delete-me--quick");
         let fd = child(&parent, item, OFlags::PATH).unwrap();
         let before = rustix::fs::fstat(&fd).unwrap();
-        let check = |run: &Run| run.repositories(item, &fd, vec![PathBuf::new()], false);
+        let check = |run: &Run| {
+            run.repositories(item, &fd, vec![PathBuf::new()], &mut Problems::new(false))
+        };
         let git_data = check(&run).unwrap();
         let first = check(&run).unwrap().worktrees.remove(0);
         git(&marked, &["add", "-f", "ignored/mine"]);
@@ -1191,7 +1629,10 @@ fn git_folder_goes_in_parts() {
     });
 }
 
-/// The power can go after each step, and a name that was not on the disk yet is lost.
+/// The power can go after each step, and a name that was not on the disk yet is lost. The
+/// folder `deep` can keep its hidden name then. Git calls the file in it untracked, so the
+/// half-deleted clone stays, and the user has to delete it. Waiting for the disk before each
+/// folder made a cleanup of 4000 folders take 11 to 62 seconds instead of 3.
 #[test]
 fn power_cuts() {
     in_home("sweep::tests::repos::power_cuts", || {
@@ -1206,7 +1647,6 @@ fn power_cuts() {
         git(&inner, &["worktree", "add", "-q", "--detach", at]);
         fs::remove_dir_all(tree).unwrap();
         for clone in [&outer, &inner] {
-            fs::remove_dir_all(clone.join("deep")).unwrap();
             fs::remove_dir_all(clone.join(".git/hooks")).unwrap();
         }
         // The same clone as a project in a folder.
@@ -1226,16 +1666,26 @@ fn power_cuts() {
             fs::rename(first, &saved).unwrap();
             let marked = f.folder.join(format!("delete-me--{name}"));
             let mut cuts = 0;
+            let mut stayed = 0;
             loop {
                 copy(&saved, &marked);
                 if f.cut(&marked, cuts, false) {
                     break;
                 }
                 let report = f.clean();
-                assert_eq!(report.ready, 1, "{name}, {cuts}: {:?}", report.items);
+                if report.ready == 0 {
+                    let reason = &report.items[0].1;
+                    let hidden = reason.contains(" an untracked file, ")
+                        && reason.contains(".workspace-scratch-")
+                        && reason.ends_with("/file.");
+                    assert!(hidden, "{name}, {cuts}: {reason}");
+                    stayed += 1;
+                    fs::remove_dir_all(&marked).unwrap();
+                }
                 assert!(!marked.exists(), "{name}, {cuts}");
                 cuts += 1;
             }
+            assert!((1..4).contains(&stayed), "{name}: {stayed}");
             assert!(cuts > 20, "{name}: {cuts}");
             fs::remove_dir_all(saved).unwrap();
         }
@@ -1278,11 +1728,80 @@ fn unmarked_items() {
             ("missing", dirty),
             ("plain", "This folder contains another Git worktree."),
             ("clone", "This folder contains a full Git clone."),
-            ("cache", "This folder contains Git's internal files."),
+            ("cache", BARE),
         ] {
             let found = report.items.iter().find(|(item, _)| item == name);
             let reason = &found.unwrap().1;
             assert!(reason.contains(wanted), "{name}: {reason}");
         }
+    });
+}
+
+/// The next check can get further, and then "Delete anyway" has to work all the same.
+#[test]
+fn unchecked_repositories_do_not_change_the_offer() {
+    let st = rustix::fs::stat("/").unwrap();
+    let seen = |reason: &str| {
+        let mut item = Item::default();
+        item.keep(Why::Git, "a has a stash.");
+        item.keep(Why::Git, reason);
+        item.offer(Path::new("x"), &st, 1).unwrap().seen
+    };
+    let left = |n: &str| seen(&format!("{UNCHECKED}{n}"));
+    assert_eq!(left("7."), left("12."));
+    assert_ne!(left("7."), left("x has a stash."));
+    assert_ne!(left("7."), seen("b has a stash."));
+}
+
+/// A run that somebody stopped cannot delete its private Git folder.
+#[test]
+fn leftover_git_folders() {
+    in_home("sweep::tests::repos::leftover_git_folders", || {
+        let f = Fixture::new();
+        let make = || worktree::private(&"0".repeat(40));
+        let mine = make().unwrap().keep();
+        let folder = mine.parent().unwrap();
+        assert_eq!(folder, settings::state().join("git"));
+        assert_eq!(
+            fs::metadata(folder).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let mut other = Command::new("true").spawn().unwrap();
+        other.wait().unwrap();
+        let id = other.id();
+        let old = folder.join(format!("{id}-aB3xYz"));
+        put(&old.join("info/exclude"), "");
+        // Everything else belongs to somebody.
+        let named = |name: &str| format!("{id}-{name}");
+        let temp = std::env::temp_dir().join(format!("workspace-scratch-git-{id}-aB3xYz"));
+        let kept = [
+            temp,
+            f.home.join("target"),
+            folder.join(named("backup1")),
+            folder.join(named("a.b_cd")),
+            folder.join("notes"),
+        ];
+        for path in &kept {
+            put(&path.join("file"), "mine");
+        }
+        let link = folder.join(named("linked"));
+        std::os::unix::fs::symlink(&kept[1], &link).unwrap();
+        put(&folder.join(named("single")), "mine");
+        scan(&f.cfg, false).unwrap();
+        assert!(mine.exists() && !old.exists());
+        assert!(kept.iter().all(|path| path.join("file").exists()));
+        assert!(link.symlink_metadata().is_ok() && folder.join(named("single")).exists());
+
+        // The folder itself cannot lead somewhere else, or be open to others.
+        let moved = f.home.join("moved");
+        fs::rename(folder, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, folder).unwrap();
+        put(&moved.join(named("aB3xYz")).join("file"), "mine");
+        scan(&f.cfg, false).unwrap();
+        assert!(make().is_err() && moved.join(named("aB3xYz/file")).exists());
+        fs::remove_file(folder).unwrap();
+        fs::rename(&moved, folder).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(make().is_err());
     });
 }

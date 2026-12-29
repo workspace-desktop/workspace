@@ -3,7 +3,7 @@
 // Only the marked item itself and the `.git` folders in it wait for the disk.
 // Otherwise a power cut can lose the old name of a file that was about to be
 // deleted.
-use super::{child, display, Run, CHANGED};
+use super::{child, display, more_names, Run, CHANGED};
 use crate::{
     check, directory, file_id,
     settings::{self, Settings},
@@ -20,6 +20,7 @@ use std::os::unix::{
     fs::{FileExt, MetadataExt},
 };
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const BLOCK: u64 = 2048;
 const FIRST: u64 = 16384;
@@ -158,7 +159,101 @@ pub fn rest_of_registration(fd: &File, path: &Path) -> Result<bool> {
         && !settings::exists(fd, "objects")?)
 }
 
+/// The times that a cleanup left on a file or folder.
+pub(super) type Times = (i64, u64, i64, u64);
+
+/// The device and the inode. Every drive counts its inodes from the start.
+pub(super) type FileId = (u64, u64);
+
+fn times(st: &fs::Stat) -> Times {
+    (st.st_mtime, st.st_mtime_nsec, st.st_ctime, st.st_ctime_nsec)
+}
+
+fn list_of(cfg: &Settings) -> PathBuf {
+    settings::state().join(format!("changed-{}", cfg.identity))
+}
+
+/// A list that is damaged or from an older version says nothing.
+fn own_changes(cfg: &Settings) -> Vec<(FileId, Times)> {
+    let list = crate::read_small(&list_of(cfg), 8 << 20).unwrap_or_default();
+    serde_json::from_slice(&list).unwrap_or_default()
+}
+
+/// A preview offers nothing with a file from the last two seconds, see `Run::inspect`.
+/// Wait that long after a cleanup that had to put files back.
+pub(super) fn settle(cfg: &Settings) {
+    let wait = own_changes(cfg)
+        .iter()
+        .filter_map(|(_, at)| {
+            let date = u64::try_from(at.2).ok()?.checked_add(2)?;
+            UNIX_EPOCH.checked_add(Duration::from_secs(date))
+        })
+        .filter_map(|old| old.duration_since(SystemTime::now()).ok())
+        .filter(|left| left.as_secs() <= 2)
+        .max();
+    std::thread::sleep(wait.unwrap_or_default());
+}
+
 impl Run<'_> {
+    pub(super) fn own(&self, st: &fs::Stat) {
+        self.changed
+            .borrow_mut()
+            .insert((st.st_dev, st.st_ino), times(st));
+    }
+
+    /// A file with another name can be an item that the user has just marked. Remember if it
+    /// was old before this cleanup changed it. Otherwise the change counts as our own only
+    /// in the current item.
+    pub(super) fn link(&self, before: &fs::Stat) {
+        if more_names(before) {
+            let old = before.st_ctime < self.old || self.own_change(before);
+            let id = (before.st_dev, before.st_ino);
+            // Somebody can mark another name between two of our changes.
+            *self.links.borrow_mut().entry(id).or_insert(true) &= old;
+        }
+    }
+
+    pub(super) fn next_item(&self) {
+        for (id, old) in self.links.borrow_mut().drain() {
+            if !old {
+                self.changed.borrow_mut().remove(&id);
+            }
+        }
+    }
+
+    /// It is gone, and a new file can get its inode.
+    pub(super) fn forget(&self, st: &fs::Stat) {
+        self.changed.borrow_mut().remove(&(st.st_dev, st.st_ino));
+    }
+
+    /// Did a cleanup of this space make the last change to it?
+    pub(super) fn own_change(&self, st: &fs::Stat) -> bool {
+        self.changed.borrow().get(&(st.st_dev, st.st_ino)) == Some(&times(st))
+    }
+
+    /// Changes by an earlier cleanup do not start the wait again. Older ones no longer matter.
+    pub(super) fn recall(&mut self) {
+        let new = own_changes(self.cfg).into_iter();
+        let new = new.filter(|(_, at)| at.2 >= self.cutoff);
+        self.changed.borrow_mut().extend(new);
+    }
+
+    /// Without this file the item only waits longer, so a failure changes nothing else.
+    pub(super) fn remember(&self) {
+        let links = self.links.borrow();
+        let list: Vec<_> = self
+            .changed
+            .borrow()
+            .iter()
+            .filter(|(id, _)| links.get(id) != Some(&false))
+            .take(50_000)
+            .map(|(&file, &at)| (file, at))
+            .collect();
+        if let Ok(bytes) = serde_json::to_vec(&list) {
+            let _ = settings::replace(&list_of(self.cfg), &bytes);
+        }
+    }
+
     pub(super) fn open_journal(&mut self) -> Result<()> {
         if !self.delete {
             self.report.pending = pending(self.cfg)?;
@@ -323,7 +418,8 @@ impl Run<'_> {
 
     fn restore_names(&self, top: &mut PathBuf) -> Result<bool> {
         let file = self.journal()?;
-        let size = file.metadata()?.len();
+        let meta = file.metadata()?;
+        let size = meta.len();
         check(size <= MAX, "Invalid scratch recovery file.")?;
         let mut buf = vec![0; size as usize];
         file.read_exact_at(&mut buf, 0)?;
@@ -331,6 +427,7 @@ impl Run<'_> {
         let gone = || Error::new(ErrorKind::NotFound, CHANGED);
         let mut prefix = PathBuf::new();
         let mut stack = Vec::new();
+        let mut changed = Vec::new();
         for depth in 0..96 {
             let at = offset(depth) as usize;
             if at >= buf.len() {
@@ -379,8 +476,14 @@ impl Run<'_> {
             };
             check(entry.identity == file_id(&fd)?, CHANGED)?;
             prefix.push(&hidden);
-            let dir =
-                fs::FileType::from_raw_mode(fs::fstat(&fd)?.st_mode) == fs::FileType::Directory;
+            let st = fs::fstat(&fd)?;
+            self.link(&st);
+            let dir = fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Directory;
+            // Cleanup writes the next name down before each step. A later change in here came
+            // from somebody else.
+            if st.st_mtime <= meta.mtime() + 2 {
+                changed.push(fd.try_clone()?);
+            }
             // The checks of a clone have passed when its `.git` folder goes. They could not
             // pass again, so what is left of it does not get the name back.
             if !dir || name != ".git" || settings::exists(&fd, "HEAD")? {
@@ -406,6 +509,12 @@ impl Run<'_> {
             sync_dir(&dir)?;
         }
         self.clear_journal()?;
+        for fd in &changed {
+            self.own(&fs::fstat(fd)?);
+        }
+        if !changed.is_empty() {
+            self.remember();
+        }
         Ok(restored)
     }
 }

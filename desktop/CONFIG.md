@@ -262,6 +262,9 @@ would lose its access list or attributes. It keeps the old version in `$XDG_STAT
 * `marked`, the default. Cleanup deletes an item when its name starts with
   the mark, such as `delete-me--target`. The wait counts from the rename and
   from the newest change anywhere inside. Remove the mark to undo it.
+  For a file with more than one name (a hard link) only a change to its
+  contents counts, because a link that a program makes elsewhere says nothing
+  about this item. When only one name is left, the wait starts again.
 * `untouched`. Cleanup also deletes every unmarked item at the top of the
   space that nothing has read or changed for the chosen time. Only a private
   folder that Workspace created can use this level. The folder must be empty
@@ -271,7 +274,7 @@ would lose its access list or attributes. It keeps the old version in `$XDG_STAT
 * `never`. Settings lists the marked items and deletes nothing.
 
 Every level keeps the same protections. Cleanup stays on one mount. It keeps
-items in use, bare repositories, other Git metadata and
+items in use, repositories without a checkout, other Git metadata and
 whole projects directly under `~/Projects`. It looks for open files, working
 folders, running programs, loaded libraries and folders that a sandbox,
 container or overlay mount uses. While Bubblewrap runs with an overlay, or an
@@ -286,8 +289,10 @@ Cleanup keeps sockets, devices, named pipes and folders other users can
 write to. The preview never changes permissions.
 
 In **Next cleanup**, **Delete anyway** lets you remove one marked item with
-a Git warning or an unreadable folder. You see the path, size and
-reason before you confirm. Files and commits saved only there will be lost.
+a Git warning or an unreadable folder. You see the path, the size and every
+problem of every repository in it before you confirm, up to 20. After those
+the list says how many there are. Files and commits saved only there will be
+lost. The branch of a worktree stays in its repository.
 For a Git warning you can ask your default coding assistant to check what
 to save. Review the draft with the path and warning, then choose **Copy
 and open** to paste the question into your assistant.
@@ -298,6 +303,11 @@ you own so it can check inside. Some may stay readable even if it stops.
 Workspace refuses if the item changed since the preview, another user owns
 anything inside, a program uses it or another checkout needs the repository.
 When you override a warning for a worktree, its Git registration stays.
+A deletion that stops in the middle puts the names back, and you can go on
+with **Delete anyway** at once. What the cleanup itself changed does not start
+the wait again. It keeps a list of that in
+`~/.local/state/workspace/scratch/changed-<space>`. `<space>` is the `identity`
+of the space in the settings file, such as `drive-...` for a whole drive.
 Timers and **Clean up now** never override a warning.
 
 Cleanup checks each Git clone and worktree in a marked item, also in the
@@ -312,10 +322,10 @@ somebody's work.
   that points back to the checkout. Workspace accounts for a renamed
   checkout or parent folder when it checks this path.
   If Workspace cannot verify a linked worktree's registration, it keeps
-  the worktree and hides **Delete anyway**. Examples include a second
-  `commondir` in the shared repository, an alternate object store, a
-  symbolic link under `refs` or `objects`, or a symbolic ref that leads
-  outside `refs/`.
+  the worktree and hides **Delete anyway**. An example is a second
+  `commondir` in the shared repository. When the repository is gone, has
+  moved or no longer knows the worktree, nothing can say what is saved. The
+  worktree stays, and **Delete anyway** can remove it.
 * In a clone every branch, tag, note and other ref has to lead to commits that
   came from a remote on the network. A remote in a folder on this computer does
   not count, and neither does a clone made from one. The history of a
@@ -334,22 +344,47 @@ somebody's work.
   submodules, and while Git is in the middle of something such as a merge.
   A tracked file that is missing keeps nothing, because the commit has it.
 * Files that Git ignores go with the item, as with `git worktree remove`. The
-  `.gitignore` files and `info/exclude` count, your global list does not. A
-  single ignored file that can hold settings or keys keeps the item: `.env`,
-  `.env.*` except `.example`, `.sample`, `.template` and `.dist`, `.envrc`,
-  `.netrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`,
-  `id_rsa`, `id_ecdsa` and `id_ed25519`. Cleanup does not look for these in a
-  folder that Git ignores as a whole, such as `node_modules`.
+  `.gitignore` files count, your global list does not. What only
+  `.git/info/exclude` lists is untracked and keeps the item, unless it is in a
+  build folder. A key or settings file in there keeps the item too, unless the
+  list names the build folder itself.
+* An ignored file that can be the only copy of settings, keys, notes or data
+  keeps the item. Upper and lower case are the same here.
+  * Settings are `.env`, `*.env`, `.envrc`, `.env.*` and `.dev.vars.*` except
+    `.example`, `.sample`, `.template` and `.dist`, `.dev.vars`, `.npmrc`,
+    `.pypirc`, `*.tfstate`, `*.tfstate.backup` and `*.tfvars`.
+  * Keys are `.netrc`, `.htpasswd`, `credentials`, `credentials.json`,
+    `id_rsa`, `id_ecdsa`, `id_ed25519`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+    `*.jks`, `*.keystore`, `*.kdbx` and `*.ppk`.
+  * Notes and data are `notes` and `todo` with `.md` or `.txt`, `*.sqlite`,
+    `*.sqlite3` and `*.db`.
+* Cleanup also looks for these in folders that Git ignores as a whole. It
+  leaves out folders with a valid `CACHEDIR.TAG` and those that programs fill
+  again, such as `node_modules`, `target`, `dist`, `build`, `vendor`, `.venv`
+  and `.next`. The list is `BUILT` in `workspace-scratch/src/worktree.rs`. An
+  item stays when one repository has more than a million ignored files outside
+  of those folders.
 * What Cargo and uv fetched needs no check. These are the folders `db` and
   `checkouts` in a folder that is named `git` or starts with `git-v`, when that
   folder or one above it in the item has a valid `CACHEDIR.TAG`. Cleanup checks
   everything else below such a tag.
+* A repository without a checkout stays, such as those that Go keeps in its
+  module cache. **Delete anyway** can remove it when its own settings say
+  `core.bare = true`, unless Git is using it or it has worktrees. A Git folder
+  that somebody made with `--separate-git-dir` has its checkout elsewhere, so
+  it stays.
+* Git can hang, for example on a network folder. Checking the repositories of
+  an item ends after half of the time that the run has left. The item stays.
 * An item with more than 256 repositories stays, and so does a clone with files
   of git-annex, with reftable or with SHA-256.
 
-A commit that only `git reflog` still shows goes with its clone or worktree.
-So do the hooks and settings of a clone, and the message of a tag that was made
-here and never pushed. Cleanup does not ask the remote whether it still has the
+Cleanup looks at the branches, tags, stashes, other refs and the current commit.
+A commit that only `git reflog` still shows goes with its clone or worktree. That
+is every commit that somebody dropped, as after `git reset --hard`,
+`git commit --amend`, a rebase or `git branch -D`. Agents do this all the time,
+and otherwise almost nothing would ever go. Give a commit that you still need a
+branch. The hooks and settings of a clone go too, and so does the message of a
+tag that was made here and never pushed. Cleanup does not ask the remote whether it still has the
 commits. It cannot see
 
 * a repository elsewhere that borrows objects from a clone, as after
@@ -445,16 +480,20 @@ The user timer `workspace-scratch-<id>.timer` runs `workspace-scratch run
 scheduled run has ten minutes, and one that you start in Settings has two. The
 last result is in `$XDG_STATE_HOME/workspace/scratch/`. The preview shows up
 to 50 items per page. Changing pages checks the space again. If the time
-runs out, the next cleanup continues where this one stopped. Previews
-never change that position. The helper estimates sizes from allocated blocks
+runs out, the next cleanup continues where this one stopped. It starts with an
+item that had too little time to be checked. Previews
+never change that position, and show everything after a cleanup that got to
+the end. The helper estimates sizes from allocated blocks
 and can count hard links more than once.
 
 If a run stops while it removes a folder, some contents may already be gone.
 The helper records each temporary rename before it makes it. The next cleanup
-restores the original names, also in a folder that is off by now, and starts
-the wait again. If that is not possible yet, only this folder waits. If the
-folder is gone, the helper says so once, keeps the record and goes on. After a
-power cut, a file inside an item may keep its hidden name. Removing a space
+restores the original names, also in a folder that is off by now. If that is
+not possible yet, only this folder waits. If the folder is gone, the helper
+says so once, keeps the record and goes on. After a power cut, a file or folder
+inside an item may keep its hidden name. In a clone or worktree Git then calls
+it untracked, so the half-deleted item stays until you delete it. Nothing is lost, because the item had passed every
+check. Removing a space
 also restores the names first, and Settings tells you when that fails.
 Recovery checks the
 folder and item identities and never overwrites a replacement. A hidden

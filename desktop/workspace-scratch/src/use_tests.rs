@@ -443,11 +443,14 @@ fn single_folder_on_any_mount() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
     fs::create_dir(&data).unwrap();
+    // The build folder and the temporary one can be below `/mnt` themselves.
+    let exe = std::env::current_exe().unwrap();
     for mount in [["--bind", data.to_str().unwrap()].as_slice(), &["--tmpfs"]] {
         let mut command = Command::new("/usr/bin/bwrap");
         command
             .args(PRIVATE)
-            .args(["--tmpfs", "/mnt", "--dir", "/mnt/data"])
+            .args(["--tmpfs", "/mnt", "--dir", "/mnt/data", "--ro-bind"])
+            .args([exe.as_os_str(), OsStr::new("/mnt/test")])
             .args(mount)
             .arg("/mnt/data");
         if !command
@@ -460,15 +463,13 @@ fn single_folder_on_any_mount() {
         }
         let mut args: Vec<_> = command.get_args().map(OsStr::to_owned).collect();
         args.pop();
-        let home = tmp.path().join(mount[0]);
         let status = Command::new("/usr/bin/bwrap")
             .args(args)
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture"])
+            .args(["/mnt/test", "--exact", NAME, "--nocapture"])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("SCRATCH_TEST_MOUNT", "1")
-            .env("HOME", home)
+            .env("HOME", "/mnt/home")
             .status()
             .unwrap();
         assert!(status.success(), "{mount:?}");
@@ -499,7 +500,9 @@ impl Fixture {
             delete: true,
             uses: None,
             uses_at: std::time::Instant::now(),
-            links: HashMap::new(),
+            changed: Default::default(),
+            links: RefCell::default(),
+            old: 0,
             journal: None,
             restoring: Cell::new(false),
             cut: Default::default(),

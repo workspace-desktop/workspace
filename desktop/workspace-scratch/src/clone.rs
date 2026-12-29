@@ -5,7 +5,7 @@ use crate::{
     sweep::child,
     worktree::{
         copy, first, git, head, is_commit_id, line, no_own_files, no_own_refs, no_submodules,
-        output, private, refs, staged, unused, UNKNOWN,
+        output, private, refs, staged, unused, Problems, UNKNOWN,
     },
     Result,
 };
@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const UNIQUE: &str = "{} has commits that no remote has.";
+const LOCAL: &str = "{} was cloned from this computer, so its remote may not have everything.";
 const NEEDED: &str = "Another checkout needs {}.";
 
 /// Is this repository on another computer? A copy on this one can go next.
@@ -111,10 +112,7 @@ fn cloned(fd: &File) -> Result<Option<(String, u64)>> {
         return Ok(None);
     };
     // The names of its remote can have been those of the other folder ever since.
-    check(
-        network(url),
-        "{} was cloned from this computer, so its remote may not have everything.",
-    )?;
+    check(network(url), LOCAL)?;
     let commit = who.split(' ').nth(1).filter(|id| is_commit_id(id));
     let time = who.rsplit(' ').nth(1).and_then(|time| time.parse().ok());
     Ok(commit.map(str::to_owned).zip(time))
@@ -290,25 +288,33 @@ fn received(dir: &Path, name: &str, id: &str, remotes: &[(String, bool)]) -> Res
 }
 
 /// `dir` is the `.git` folder in `fd`.
-pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
+pub fn inspect(fd: &File, dir: &Path, problems: &mut Problems) -> Result<()> {
+    let end = problems.end;
     let admin = child(fd, Path::new(".git"), OFlags::PATH | OFlags::DIRECTORY)?;
     check(file_id(&admin)? == file_id(&directory(dir)?)?, UNKNOWN)?;
-    unused(dir, end)?;
-    no_submodules(dir)?;
+    unused(dir)?;
+    problems.note(no_submodules(dir))?;
     // The files themselves can be in here.
-    check(
-        !dir.join("annex").try_exists()?,
-        "{} has files of git-annex.",
-    )?;
+    let annex = dir.join("annex").try_exists()?;
+    problems.note(check(!annex, "{} has files of git-annex."))?;
     // Its refs and files would be in another folder.
     check(!dir.join("commondir").try_exists()?, UNKNOWN)?;
     let oid = head(dir, end)?;
-    let temp = private(&oid)?;
-    let mut own = vec![oid.clone()];
+    let commits = saved(fd, dir, &oid, problems);
+    problems.note(commits)?;
+    // A clone that nobody marked stays, so nobody asks about it here.
+    no_own_files(fd, dir, dir, &oid, true, problems)
+}
+
+/// Fails when no remote may have a commit in this clone.
+fn saved(fd: &File, dir: &Path, oid: &str, problems: &mut Problems) -> Result<()> {
+    let end = problems.end;
+    let temp = private(oid)?;
+    let mut own = vec![oid.to_owned()];
     match fs::read_dir(dir.join("worktrees")) {
         Err(e) if e.kind() == ErrorKind::NotFound => (),
         entries => {
-            for entry in entries? {
+            let mut commit = |entry: std::io::Result<fs::DirEntry>| {
                 let entry = entry?.path();
                 let checkout = PathBuf::from(line(&entry.join("gitdir"))?);
                 check(
@@ -317,21 +323,28 @@ pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
                         && !renamed(&checkout, &entry, end)?,
                     NEEDED,
                 )?;
-                unused(&entry, end)?;
+                unused(&entry)?;
                 no_submodules(&entry)?;
                 no_own_refs(&entry, end)?;
                 let commit = head(&entry, end)?;
                 // Somebody can have moved the checkout, and only this has what they staged.
                 check(!staged(temp.path(), &entry, dir, &commit, end)?, NEEDED)?;
                 own.push(commit);
+                Ok(())
+            };
+            for entry in entries? {
+                let checked = commit(entry);
+                problems.note(checked)?;
             }
         }
     }
 
-    let clone = cloned(fd)?;
+    let clone = cloned(fd);
     let remotes = remotes(dir, end)?;
     let mut saved = fetched(dir)?;
-    saved.extend(clone.iter().map(|(commit, _)| commit.clone()));
+    if let Ok(Some((commit, _))) = &clone {
+        saved.push(commit.clone());
+    }
     let mut tags = vec![];
     let format = "--format=%(objectname) %(objecttype) %(*objecttype) %(refname) %(symref)";
     let refs = refs(dir, &[format], end)?;
@@ -340,12 +353,14 @@ pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
         let [id, kind, target, name, other] = fields[..] else {
             return Err(Error::other(UNKNOWN));
         };
-        check(
-            is_commit_id(id) && (kind == "commit" || (kind == "tag" && target == "commit")),
-            "{} has a Git ref that leads to no commit.",
-        )?;
+        let commit =
+            is_commit_id(id) && (kind == "commit" || (kind == "tag" && target == "commit"));
+        problems.note(check(commit, "{} has a Git ref that leads to no commit."))?;
         // The ref has only the newest stash.
-        check(name != "refs/stash", "{} has a stash.")?;
+        problems.note(check(name != "refs/stash", "{} has a stash."))?;
+        if !commit || name == "refs/stash" {
+            continue;
+        }
         // One remote can have the name of another at the start of its own.
         let mut from = remotes.iter().filter(|(remote, _)| {
             let rest = name.strip_prefix("refs/remotes/");
@@ -365,6 +380,7 @@ pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
         list.push(id.to_owned());
     }
 
+    let clone = clone?;
     copy(dir, temp.path(), "shallow")?;
     let unsaved = |ids: &[String], wanted: &dyn Fn(&[u8]) -> bool| {
         let mut list = String::new();
@@ -391,9 +407,7 @@ pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
         let time: Option<u64> = std::str::from_utf8(time).ok().and_then(|t| t.parse().ok());
         !matches!((time, &clone), (Some(time), Some((_, made))) if time < *made)
     };
-    check(!unsaved(&tags, &new)?, UNIQUE)?;
-    // A clone that nobody marked stays, so nobody asks about it here.
-    no_own_files(fd, dir, dir, &oid, true, end)
+    check(!unsaved(&tags, &new)?, UNIQUE)
 }
 
 #[test]

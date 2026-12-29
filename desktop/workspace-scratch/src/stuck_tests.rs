@@ -34,7 +34,7 @@ impl Fixture {
     }
 
     /// Why the item stays, and what the button for it would send.
-    fn kept(&self, name: &str) -> (String, Option<Offer>) {
+    pub fn kept(&self, name: &str) -> (String, Option<Offer>) {
         found(&self.preview(), name)
     }
 
@@ -52,13 +52,13 @@ impl Fixture {
     }
 
     /// Press the button that the preview offers.
-    fn press(&self, name: &str) -> Report {
+    pub fn press(&self, name: &str) -> Report {
         let offer = self.kept(name).1.expect(name);
         assert_eq!(offer.path, name);
         self.confirm(&offer)
     }
 
-    fn confirm(&self, offer: &Offer) -> Report {
+    pub fn confirm(&self, offer: &Offer) -> Report {
         let (original, root, drive) = super::super::ready(&self.cfg).unwrap();
         let target = self.wish(&offer.path, &offer.seen);
         force_in(&target, original, root, drive, &moment(now() + 7200)).unwrap()
@@ -410,7 +410,7 @@ fn save_during_recursive_deletion() {
             let dir = directory(&top).unwrap();
             let mut item = Item::default();
             run.inspect(&dir, &mut item).unwrap();
-            assert!(item.reason.is_none());
+            assert!(item.why.is_none());
             // The other name still works after claiming the whole folder.
             let claimed = Path::new("claimed");
             fs::rename(&top, f.folder.join(claimed)).unwrap();
@@ -426,6 +426,288 @@ fn save_during_recursive_deletion() {
             );
         },
     );
+}
+
+/// The end of the wait falls between what is there now and what comes next.
+fn wait_from_here(f: &Fixture) -> u64 {
+    let end = now() + 1 + u64::from(f.cfg.untouched) * 60;
+    std::thread::sleep(Duration::from_millis(2100));
+    end
+}
+
+#[test]
+fn links_elsewhere_do_not_start_the_wait() {
+    const NAME: &str = "sweep::tests::stuck::links_elsewhere_do_not_start_the_wait";
+    in_home(NAME, || {
+        let f = Fixture::new();
+        for name in ["linked", "written", "delete-me--top"] {
+            let file = match name {
+                "delete-me--top" => f.folder.join(name),
+                _ => f.folder.join(format!("delete-me--{name}/file")),
+            };
+            put(&file, "data");
+            fs::hard_link(file, f.home.join(name)).unwrap();
+        }
+        let end = wait_from_here(&f);
+        for name in ["linked", "written"] {
+            fs::hard_link(f.home.join(name), f.home.join(format!("{name}-2"))).unwrap();
+        }
+        fs::write(f.home.join("written"), "more").unwrap();
+        // Marking changes nothing else in a single file.
+        let top = f.folder.join("delete-me--top");
+        fs::rename(&top, f.folder.join("top")).unwrap();
+        fs::rename(f.folder.join("top"), &top).unwrap();
+        let report = scan_at(&f.cfg, true, end).unwrap();
+        assert_eq!(found(&report, "delete-me--linked").0, "");
+        assert_eq!(found(&report, "delete-me--written").0, RECENT);
+        assert_eq!(found(&report, "delete-me--top").0, RECENT);
+    });
+}
+
+#[test]
+fn own_changes_do_not_start_the_wait() {
+    const NAME: &str = "sweep::tests::stuck::own_changes_do_not_start_the_wait";
+    in_home(NAME, || {
+        let f = Fixture::new();
+        let repo = f.clone("project", &[]);
+        super::repos::commit(&repo, "mine");
+        // Two names for one file, and the first one goes before the time ends.
+        put(&repo.join("deep/one"), "data");
+        fs::create_dir(repo.join("deeper")).unwrap();
+        fs::hard_link(repo.join("deep/one"), repo.join("deeper/two")).unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "links"]);
+        let closed = f.folder.join("delete-me--closed");
+        put(&closed.join("sub/file"), "data");
+        set(&closed.join("sub"), 0o000);
+        let top = f.mark("project");
+        let end = wait_from_here(&f);
+        let state = |name: &str| found(&scan_at(&f.cfg, false, end).unwrap(), name);
+        let (reason, offer) = state("delete-me--project");
+        assert!(reason.contains("no remote has") && offer.is_some());
+
+        // The time ends in the middle, with one name of the file left or with none.
+        let names = || ["deep/one", "deeper/two"].map(|name| top.join(name).exists());
+        while names() == [true, true] {
+            assert!(!f.cut(&top, 2, true));
+        }
+        assert_ne!(names(), [false, false]);
+        assert_eq!(state("delete-me--project").0, reason);
+        assert!(state("delete-me--project").1.is_some());
+        // A new mark is not from the cleanup.
+        fs::rename(&top, f.folder.join("project")).unwrap();
+        f.mark("project");
+        assert_eq!(state("delete-me--project").0, RECENT);
+
+        // A program opens the file after the cleanup opened the folder.
+        let offer = state("delete-me--closed").1.unwrap();
+        let program = std::rc::Rc::new(Cell::new(None));
+        let (late, file) = (program.clone(), closed.join("sub/file"));
+        BEFORE_CLAIM.set(Some(Box::new(move || late.set(Some(holding(&file))))));
+        refused(&f.confirm(&offer), USED);
+        finish(program.take().unwrap());
+        assert!(closed.join("sub/file").exists());
+        assert_eq!(scan_at(&f.cfg, true, end).unwrap().ready, 1);
+        assert!(!closed.exists());
+    });
+}
+
+/// The user marks one name of a file while another one is in an item that goes.
+#[test]
+fn new_marks_on_other_names_wait() {
+    const NAME: &str = "sweep::tests::stuck::new_marks_on_other_names_wait";
+    in_home(NAME, || {
+        let f = Fixture::new();
+        // Nobody knows the order of the listing.
+        let names = 0..12;
+        for i in names.clone() {
+            let file = f.folder.join(format!("delete-me--old{i}/file"));
+            put(&file, "data");
+            // Both names in the item have to go, although the file changed.
+            fs::hard_link(&file, file.with_file_name("second")).unwrap();
+            fs::hard_link(&file, f.folder.join(format!("new{i}"))).unwrap();
+        }
+        let end = wait_from_here(&f);
+        for i in names.clone() {
+            f.mark(&format!("new{i}"));
+        }
+        for old in [12, 0] {
+            let report = scan_at(&f.cfg, true, end).unwrap();
+            assert_eq!((report.ready, report.kept), (old, 12), "{:?}", report.items);
+            for i in names.clone() {
+                assert_eq!(found(&report, &format!("delete-me--new{i}")).0, RECENT);
+            }
+        }
+        // They go when their own wait is over.
+        assert_eq!(scan_at(&f.cfg, true, now() + 7200).unwrap().ready, 12);
+
+        // The third name of an old file, which the user can mark at any time.
+        for (name, marked, stops) in [
+            ("early", true, false),
+            ("never", false, false),
+            ("back", true, true),
+            ("calm", false, true),
+            ("symlink", true, false),
+        ] {
+            let folder = f.folder.join(format!("delete-me--{name}"));
+            put(&folder.join("one"), "data");
+            if name == "symlink" {
+                fs::remove_file(folder.join("one")).unwrap();
+                std::os::unix::fs::symlink("nowhere", folder.join("one")).unwrap();
+            }
+            let third = f.home.join(name);
+            for other in [&folder.join("two"), &third] {
+                fs::hard_link(folder.join("one"), other).unwrap();
+            }
+            let mark = || {
+                std::thread::sleep(Duration::from_millis(20));
+                let to = third.with_extension("marked");
+                fs::rename(&third, if marked { &to } else { &third }).unwrap();
+                rustix::fs::lstat(if marked { &to } else { &third }).unwrap()
+            };
+            let mut run = f.run();
+            // Only what the cleanup itself changed is old here.
+            run.old = 0;
+            run.own(&rustix::fs::lstat(&third).unwrap());
+            let dir = directory(&folder).unwrap();
+            let claim = |run: &mut Run, file: &str| {
+                let fd = child(&dir, Path::new(file), OFlags::PATH).unwrap();
+                let before = rustix::fs::fstat(&fd).unwrap();
+                let path = Path::new(folder.file_name().unwrap()).join(file);
+                run.claim(&dir, &path, &fd, &before, 0, None).is_ok()
+            };
+            assert!(claim(&mut run, "one"));
+            run.clear_journal().unwrap();
+            if stops {
+                // The file itself is too new to go, so its name goes back.
+                run.cutoff = 1;
+                assert!(!claim(&mut run, "two"));
+                mark();
+                run.restore().map_err(Error::from).unwrap();
+                assert!(folder.join("two").exists());
+            } else {
+                mark();
+                assert!(claim(&mut run, "two"));
+            }
+            run.next_item();
+            let path = if marked {
+                third.with_extension("marked")
+            } else {
+                third.clone()
+            };
+            let st = rustix::fs::lstat(path).unwrap();
+            assert_eq!(run.own_change(&st), !marked, "{name}");
+        }
+
+        // A deletion that stops puts the name back, in the same run or in the next one.
+        for (name, forced, later) in [
+            ("same", false, false),
+            ("next", false, true),
+            ("forced", true, false),
+        ] {
+            let folder = f.folder.join(format!("delete-me--{name}"));
+            put(&folder.join("file"), "data");
+            let other = f.home.join(name);
+            fs::hard_link(folder.join("file"), &other).unwrap();
+            let mut run = f.run();
+            // The file is new, so it stays unless somebody forces it.
+            let cutoff = if forced { i64::MAX } else { 1 };
+            (run.cutoff, run.old, run.forced) = (cutoff, 1, forced);
+            let dir = directory(&folder).unwrap();
+            let fd = child(&dir, Path::new("file"), OFlags::PATH).unwrap();
+            let before = rustix::fs::fstat(&fd).unwrap();
+            let path = Path::new(folder.file_name().unwrap()).join("file");
+            let gone = run.claim(&dir, &path, &fd, &before, 0, None).is_ok();
+            assert_eq!(gone, forced);
+            assert!(!folder.join("file").exists());
+            if later {
+                drop(run);
+                // The other runs here are two hours ahead, and then the file is old.
+                let config = rustix::fs::stat(settings::config()).unwrap();
+                let root = directory(&f.folder).unwrap();
+                run = start(&f.cfg, true, &Moment::now().unwrap(), config, root, None).unwrap();
+            } else if forced {
+                run.remember();
+            } else {
+                run.restore().map_err(Error::from).unwrap();
+            }
+            assert_eq!(folder.join("file").exists(), !forced);
+            run.next_item();
+            let st = rustix::fs::stat(&other).unwrap();
+            assert!(!run.own_change(&st), "{name}");
+            let list = settings::state().join(format!("changed-{}", f.cfg.identity));
+            let list = fs::read_to_string(list).unwrap();
+            assert!(
+                !list.contains(&format!(",{}]", st.st_ino)),
+                "{name}: {list}"
+            );
+        }
+    });
+}
+
+#[test]
+fn list_of_own_changes() {
+    in_home("sweep::tests::stuck::list_of_own_changes", || {
+        let f = Fixture::new();
+        let top = f.folder.join("delete-me--file");
+        put(&top, "data");
+        let st = rustix::fs::stat(&top).unwrap();
+        let (file, at) = (
+            (st.st_dev, st.st_ino),
+            (st.st_mtime, st.st_mtime_nsec, st.st_ctime, st.st_ctime_nsec),
+        );
+        let list = settings::state().join(format!("changed-{}", f.cfg.identity));
+        let known = |text: Value| {
+            fs::write(&list, text.to_string()).unwrap();
+            let mut run = f.run();
+            run.changed.borrow_mut().clear();
+            run.cutoff = 0;
+            run.recall();
+            run
+        };
+        let run = f.run();
+        run.own(&st);
+        run.remember();
+        let saved: Value = serde_json::from_slice(&fs::read(&list).unwrap()).unwrap();
+        assert_eq!(saved, json!([[file, at]]));
+        // A preview with an offer for this file has to come two seconds later.
+        preview(&f.cfg, 0).unwrap();
+        assert!(now() as i64 >= st.st_ctime + 2);
+        // The next one does not wait, and neither does one after the clock went back or with
+        // a damaged list.
+        for date in [st.st_ctime, st.st_ctime + 7200, -1, i64::MIN, i64::MAX] {
+            known(json!([[file, (0, 0, date, 0)]]));
+            let began = Instant::now();
+            preview(&f.cfg, 0).unwrap();
+            assert!(began.elapsed().as_millis() < 1000);
+        }
+        // Before, the list had only the inode.
+        assert!(!known(json!([[st.st_ino, at]])).own_change(&st));
+        let run = known(saved);
+        assert!(run.own_change(&st));
+        for change in [
+            |st: &mut Stat| st.st_dev += 1,
+            |st: &mut Stat| st.st_mtime -= 1,
+            |st: &mut Stat| st.st_ctime_nsec += 1,
+        ] {
+            let mut other = st;
+            change(&mut other);
+            assert!(!run.own_change(&other));
+        }
+
+        // The entry goes with the last name, because a new file can get the inode.
+        fs::hard_link(&top, f.folder.join("delete-me--link")).unwrap();
+        let fd = File::open(&top).unwrap();
+        for left in [1, 0] {
+            let before = rustix::fs::fstat(&fd).unwrap();
+            let name = ["delete-me--link", "delete-me--file"][left];
+            fs::remove_file(f.folder.join(name)).unwrap();
+            run.record_links(&fd, &before).unwrap();
+            let now = rustix::fs::fstat(&fd).unwrap();
+            assert_eq!(run.changed.borrow().len(), left);
+            assert_eq!(run.own_change(&now), left == 1);
+        }
+    });
 }
 
 #[test]
@@ -579,6 +861,7 @@ fn forced_items_stay() {
         put(&locked.join(".git/index.lock"), "");
         f.mark("locked");
         git(&f.folder, &["init", "-q", "--bare", "delete-me--bare"]);
+        put(&f.folder.join("delete-me--bare/index.lock"), "");
         for name in ["delete-me--linked", "delete-me--locked", "delete-me--bare"] {
             let (reason, offer) = f.kept(name);
             assert!(offer.is_none(), "{name}: {reason}");
@@ -782,23 +1065,6 @@ fn interrupted_submodule_cleanup() {
     });
 }
 
-/// Opening the read end even briefly lets the waiting program exit.
-fn waiting_writer(path: &Path) -> Child {
-    let mut command = Command::new("/usr/bin/bash");
-    command.args(["-c", "echo ready; exec 7>\"$1\"", "x"]);
-    command.arg(path).stderr(Stdio::null());
-    ready(command)
-}
-
-fn still_waiting(mut writer: Child) -> bool {
-    if writer.try_wait().unwrap().is_some() {
-        return false;
-    }
-    writer.kill().unwrap();
-    writer.wait().unwrap();
-    true
-}
-
 #[test]
 fn linked_head_and_late_head_change() {
     in_home(
@@ -876,6 +1142,12 @@ fn registration_pointer_visible() {
             );
         }
         fs::write(&pointer, valid).unwrap();
+        // This one sends Git to another repository.
+        let second = f.home.join("repo/.git/commondir");
+        put(&second, "/elsewhere\n");
+        assert!(f.kept(name).1.is_none());
+        assert_eq!(f.clean().ready, 0);
+        fs::remove_file(second).unwrap();
         assert_eq!(f.press(name).ready, 1);
     });
 }
@@ -913,237 +1185,6 @@ fn registration_pointer_hidden() {
 }
 
 #[test]
-fn pipe_in_registration_metadata() {
-    in_home("sweep::tests::stuck::pipe_in_registration_metadata", || {
-        let f = Fixture::new();
-        let checkout = f.worktree("tree");
-        set(&checkout, 0o555);
-        let marked = f.mark("tree");
-        let admin = f.home.join("repo/.git/worktrees/tree");
-        for field in [
-            "commondir",
-            "gitdir",
-            "HEAD",
-            "index",
-            "config.worktree",
-            "../../config",
-            "../../HEAD",
-            "../../commondir",
-            "../../packed-refs",
-            "../../shallow",
-            "../../info/grafts",
-            "../../objects/info/alternates",
-            "../../objects/info/commit-graph",
-            "../../objects/pack/multi-pack-index",
-            "../../objects/info/commit-graphs/commit-graph-chain",
-            "../../objects/ab/cdef",
-            "../../refs/heads/wait",
-            "refs/worktree/wait",
-        ] {
-            let fifo = admin.join(field);
-            let saved = admin.join("saved");
-            let present = fifo.exists();
-            if present {
-                fs::rename(&fifo, &saved).unwrap();
-            }
-            pipe(&fifo);
-            keeps_git_pipe(&f, "delete-me--tree", &fifo);
-            assert!(marked.exists() && fifo.exists());
-            fs::remove_file(&fifo).unwrap();
-            if present {
-                fs::rename(&saved, &fifo).unwrap();
-                let original = mode(&fifo);
-                set(&fifo, 0);
-                assert!(f.kept("delete-me--tree").1.is_none(), "unreadable {field}");
-                set(&fifo, original);
-            }
-        }
-        // Even a regular file can redirect Git to an unchecked directory.
-        for field in ["../../commondir", "../../objects/info/alternates"] {
-            let pointer = admin.join(field);
-            put(&pointer, "/home/elsewhere\n");
-            assert!(f.kept("delete-me--tree").1.is_none());
-            assert_eq!(f.clean().ready, 0);
-            assert!(marked.exists());
-            fs::remove_file(pointer).unwrap();
-        }
-        assert_eq!(f.clean().ready, 1);
-        assert!(!marked.exists() && !admin.exists());
-    });
-}
-
-fn keeps_git_pipe(f: &Fixture, name: &str, fifo: &Path) {
-    for delete in [false, true] {
-        let mut command = Command::new("/usr/bin/bash");
-        // After a mistaken read, keep the next Git command from blocking.
-        command.args(["-c", r#"echo ready; exec 7>"$1"; mv "$1" "$1.opened"; echo '[invalid' >"$1"; echo '[invalid' >&7"#, "x"]);
-        command.arg(fifo).stderr(Stdio::null());
-        let writer = ready(command);
-        let report = if delete { f.clean() } else { f.preview() };
-        assert!(
-            still_waiting(writer),
-            "Git opened {fifo:?}, delete={delete}"
-        );
-        let (reason, offer) = found(&report, name);
-        assert!(offer.is_none(), "{name}: {reason}");
-        assert_eq!(report.ready, 0, "{:?}", report.items);
-        assert!(f.folder.join(name).exists());
-        assert_eq!(kind(&rustix::fs::lstat(fifo).unwrap()), FileType::Fifo);
-    }
-}
-
-#[test]
-fn pipe_in_clone_ref() {
-    in_home("sweep::tests::stuck::pipe_in_clone_ref", || {
-        let f = Fixture::new();
-        f.clone("clone", &[]);
-        let admin = f.mark("clone").join(".git");
-        let fifo = f.home.join("wait");
-        pipe(&fifo);
-        symlink(&fifo, admin.join("WAIT_HEAD")).unwrap();
-        let head = admin.join("HEAD");
-        let original = fs::read(&head).unwrap();
-        put(&head, "ref: WAIT_HEAD\n");
-        keeps_git_pipe(&f, "delete-me--clone", &fifo);
-        fs::write(&head, original).unwrap();
-        let other = admin.join("refs/heads/another");
-        for target in ["WAIT_HEAD", "refs/../WAIT_HEAD", "refs/heads/a\nb"] {
-            put(&other, &format!("ref: {target}\n"));
-            keeps_git_pipe(&f, "delete-me--clone", &fifo);
-        }
-        fs::remove_file(other).unwrap();
-        fs::remove_file(admin.join("WAIT_HEAD")).unwrap();
-        assert_eq!(f.clean().ready, 1);
-        assert!(fifo.exists());
-    });
-}
-
-#[test]
-fn pipe_in_worktree_ref() {
-    in_home("sweep::tests::stuck::pipe_in_worktree_ref", || {
-        let f = Fixture::new();
-        f.worktree("tree");
-        f.mark("tree");
-        let common = f.home.join("repo/.git");
-        let admin = common.join("worktrees/tree");
-        let fifo = common.join("local/wait");
-        pipe(&fifo);
-        for head in [admin.join("HEAD"), common.join("HEAD")] {
-            let original = fs::read(&head).unwrap();
-            put(&head, "ref: local/wait\n");
-            keeps_git_pipe(&f, "delete-me--tree", &fifo);
-            fs::write(head, original).unwrap();
-        }
-        for path in [
-            common.join("refs/heads/another"),
-            admin.join("refs/worktree/another"),
-        ] {
-            put(&path, "ref: local/wait\n");
-            keeps_git_pipe(&f, "delete-me--tree", &fifo);
-            fs::remove_file(path).unwrap();
-        }
-        assert_eq!(f.clean().ready, 1);
-        assert!(fifo.exists());
-    });
-}
-
-#[test]
-fn pipe_in_worktree_reftable() {
-    in_home("sweep::tests::stuck::pipe_in_worktree_reftable", || {
-        let f = Fixture::new();
-        f.worktree("tree");
-        f.mark("tree");
-        let common = f.home.join("repo/.git");
-        let fifo = common.join("worktrees/tree/reftable/tables.list");
-        pipe(&fifo);
-        put(
-            &common.join("config"),
-            "[core]\n repositoryformatversion = 1\n[extensions]\n refStorage = reftable\n",
-        );
-        keeps_git_pipe(&f, "delete-me--tree", &fifo);
-    });
-}
-
-#[test]
-fn pipe_in_git_include() {
-    in_home("sweep::tests::stuck::pipe_in_git_include", || {
-        let f = Fixture::new();
-        let checkout = f.worktree("tree");
-        set(&checkout, 0o555);
-        f.mark("tree");
-        let common = f.home.join("repo/.git");
-        let config = common.join("config");
-        let original = fs::read_to_string(&config).unwrap();
-        let fifo = common.join("worktrees/tree/local/wait");
-        pipe(&fifo);
-        let direct = "[include]\n path = worktrees/tree/local/wait\n";
-        put(&common.join("more"), direct);
-        for extra in [
-            direct,
-            "[include]\n path = more\n",
-            "[includeIf \"gitdir:**/tree/\"]\n path = worktrees/tree/local/wait\n",
-        ] {
-            put(&config, &format!("{original}\n{extra}"));
-            keeps_git_pipe(&f, "delete-me--tree", &fifo);
-        }
-        let local = common.join("worktrees/tree/config.worktree");
-        put(
-            &config,
-            &format!("{original}\n[extensions]\n worktreeConfig = true\n"),
-        );
-        put(&local, "[include]\n path = local/wait\n");
-        keeps_git_pipe(&f, "delete-me--tree", &fifo);
-        fs::remove_file(local).unwrap();
-        fs::remove_file(fifo).unwrap();
-        let shared = f.home.join("shared");
-        put(&shared, "[user]\n name = Test\n");
-        symlink(&shared, common.join("link")).unwrap();
-        for value in ["../../shared", "link", "~/.gitconfig", "missing"] {
-            put(
-                &config,
-                &format!("{original}\n[include]\n path = {value}\n"),
-            );
-            assert!(f.kept("delete-me--tree").1.is_none(), "{value}");
-            assert_eq!(f.clean().ready, 0);
-        }
-        put(&common.join("more"), "[user]\n name = Test\n");
-        put(&config, &format!("{original}\n[include]\n path = more\n"));
-        assert_eq!(f.clean().ready, 1);
-        let clone = f.clone("clone", &[]);
-        let outside = f.home.join("wait");
-        pipe(&outside);
-        git(
-            &clone,
-            &["config", "include.path", outside.to_str().unwrap()],
-        );
-        f.mark("clone");
-        keeps_git_pipe(&f, "delete-me--clone", &outside);
-    });
-}
-
-#[test]
-fn pipe_in_registration() {
-    in_home("sweep::tests::stuck::pipe_in_registration", || {
-        let f = Fixture::new();
-        let checkout = f.worktree("tree");
-        set(&checkout, 0o555);
-        f.mark("tree");
-        let admin = f.home.join("repo/.git/worktrees/tree");
-        let fifo = admin.join("local/wait");
-        pipe(&fifo);
-        let writer = waiting_writer(&fifo);
-        let report = f.clean();
-        assert!(still_waiting(writer) && fifo.exists() && admin.join("HEAD").exists());
-        assert_eq!(
-            (report.ready, report.prune_failed),
-            (1, 1),
-            "{:?}",
-            report.items
-        );
-    });
-}
-
-#[test]
 fn git_override_checks() {
     in_home("sweep::tests::stuck::git_override_checks", || {
         let f = Fixture::new();
@@ -1172,12 +1213,9 @@ fn git_override_checks() {
         fs::create_dir(folder.join("worktrees")).unwrap();
         assert!(f.kept("delete-me--other").1.is_none());
 
-        for (dir, pointer) in [("bad", "damaged"), ("missing", "gitdir: ../gone")] {
-            let name = format!("delete-me--{dir}");
-            put(&f.folder.join(&name).join(".git"), pointer);
-            assert!(f.kept(&name).1.is_none());
-            assert_eq!(force(&f.target(&name)).unwrap().ready, 0);
-        }
+        put(&f.folder.join("delete-me--bad/.git"), "damaged");
+        assert!(f.kept("delete-me--bad").1.is_none());
+        assert_eq!(force(&f.target("delete-me--bad")).unwrap().ready, 0);
         let cache = f.folder.join("delete-me--uv");
         put(
             &cache.join("CACHEDIR.TAG"),

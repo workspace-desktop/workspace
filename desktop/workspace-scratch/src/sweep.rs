@@ -9,12 +9,12 @@ use crate::{
     settings::{self, Level, Settings},
     spaces::Store,
     watch::{Moment, Watch},
-    worktree::{self, Worktree},
+    worktree::{self, Problems, Worktree},
     Result,
 };
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat};
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -131,7 +131,7 @@ impl Report {
             text.push_str(&format!(" {}", self.record));
         }
         if let Some((name, reason)) = self.items.iter().find(|(_, reason)| !reason.is_empty()) {
-            text.push_str(&format!(" {name} · {reason}"));
+            text.push_str(&format!(" {name} · {}", reason.replace('\n', " ")));
         }
         text
     }
@@ -220,11 +220,13 @@ const FULL: &str =
 const LINKS: &str = "Shared folders keep links and special files.";
 const SESSION: &str = "This looks like a session file.";
 const INTERNAL: &str = "This folder contains Git's internal files.";
+const BARE: &str = "is a Git repository without a checkout. Workspace cannot tell if it has the only copy of something.";
 const OWN: &str = "Another scratch space is in this folder.";
 const SPECIAL: &str = "This item is a special file.";
 const PIPE: &str =
     "A program may be waiting for this named pipe. Deleting it could leave the program stuck.";
 const UNKNOWN_USE: &str = "Could not check whether a process is using this item.";
+const UNCHECKED: &str = "Not enough time to check more repositories: ";
 const UNREADABLE: &str = "Workspace cannot read a folder in this item.";
 const OPEN: &str = "Other users can write to a folder in this item.";
 const AGAIN: &str = "This item changed or is gone. Refresh and look at it again.";
@@ -315,6 +317,9 @@ struct Run<'a> {
     visited: Cell<u64>,
     /// The first second of the scan, or of the preview the user confirmed.
     checked_at: i64,
+    /// What changed before this has waited long enough.
+    old: i64,
+    /// The same, but a forced run does not wait.
     cutoff: i64,
     /// A file can have been read this many seconds after its recorded time.
     read_delay: i64,
@@ -323,7 +328,10 @@ struct Run<'a> {
     uses: Option<Result<Uses>>,
     uses_at: Instant,
     report: Report,
-    links: HashMap<(u64, u64), LinkState>,
+    /// What this space's own cleanups changed and then had to leave.
+    changed: RefCell<HashMap<recovery::FileId, recovery::Times>>,
+    /// Files with more names that this item had, and if they were old.
+    links: RefCell<HashMap<recovery::FileId, bool>>,
     journal: Option<File>,
     /// Putting names back, which is also fine in a folder that is off.
     restoring: Cell<bool>,
@@ -338,7 +346,7 @@ struct Run<'a> {
 #[derive(Default)]
 struct PowerCut {
     after: Cell<Option<usize>>,
-    on_disk: std::cell::RefCell<Vec<u8>>,
+    on_disk: RefCell<Vec<u8>>,
 }
 
 #[cfg(test)]
@@ -389,7 +397,7 @@ impl From<&Stat> for LinkState {
 }
 
 /// What kind of reason keeps an item. A later one in this list counts more.
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Why {
     /// It goes by itself after a time.
     Wait,
@@ -401,9 +409,15 @@ enum Why {
     Firm,
 }
 
+/// How many reasons for one item a preview lists.
+const REASONS: usize = 20;
+
 #[derive(Default)]
 struct Item {
-    reason: Option<(Why, String)>,
+    why: Option<Why>,
+    reasons: Vec<String>,
+    /// How many there are after those.
+    more: usize,
     /// The check could not read all of it.
     partial: bool,
     /// Another checkout may need this repository, or we could not rule out a Git operation.
@@ -426,32 +440,79 @@ struct Item {
     before_rename: Option<(PathBuf, LinkState)>,
 }
 
+/// Another name for a file somewhere else changes its ctime, and so does taking one away.
+/// Both leave the contents and the mtime alone.
+fn linked(st: &Stat) -> bool {
+    kind(st) == FileType::RegularFile && st.st_nlink > 1
+}
+
+/// A symbolic link can have more names too.
+fn more_names(st: &Stat) -> bool {
+    kind(st) != FileType::Directory && st.st_nlink > 1
+}
+
 impl Item {
     fn hash_entry(st: &Stat, hash: &mut DefaultHasher) {
-        let changed = (st.st_mtime, st.st_mtime_nsec, LinkState::from(st).changed);
+        let written = (st.st_mtime, st.st_mtime_nsec);
+        let changed = if linked(st) {
+            written
+        } else {
+            LinkState::from(st).changed
+        };
+        let changed = (written, changed);
         (st.st_ino, st.st_mode, st.st_size, changed).hash(hash);
     }
 
     fn keep(&mut self, why: Why, reason: &str) {
-        if self.reason.as_ref().is_none_or(|(old, _)| *old < why) {
-            self.reason = Some((why, reason.into()));
+        let asks = [Some(Why::Access), Some(Why::Git)];
+        if asks.contains(&self.why) && asks.contains(&Some(why)) {
+            // The user decides about these and has to know all of them.
+            self.why = self.why.max(Some(why));
+            if self.reasons.iter().any(|old| old == reason) {
+            } else if self.reasons.len() < REASONS {
+                self.reasons.push(reason.into());
+            } else {
+                self.more += 1;
+            }
+        } else if self.why < Some(why) {
+            (self.why, self.reasons, self.more) = (Some(why), vec![reason.into()], 0);
         }
+    }
+
+    /// One reason on each line. Names have no line breaks here, see `display`.
+    fn reason(&self) -> String {
+        let mut text = self.reasons.join("\n");
+        if self.more > 0 {
+            text.push_str(&format!(
+                "\nMore problems that are not listed here: {}.",
+                self.more
+            ));
+        }
+        text
     }
 
     /// Bind the answer to the warning and everything the preview could read.
     fn offer(&self, path: &Path, st: &Stat, checked_at: i64) -> Option<Offer> {
-        let (why, reason) = self.reason.as_ref()?;
+        let why = self.why?;
         if self.protected_git || self.fresh_file || !matches!(why, Why::Access | Why::Git) {
             return None;
         }
         let mut hash = self.state.clone();
-        (path, reason, self.partial, checked_at).hash(&mut hash);
+        for reason in &self.reasons {
+            // The next check can get further in the same time.
+            let left = reason
+                .strip_prefix(UNCHECKED)
+                .map(|n| n.trim_end_matches('.'));
+            let number = left.is_some_and(|n| n.parse::<usize>().is_ok());
+            (if number { UNCHECKED } else { reason }).hash(&mut hash);
+        }
+        (path, self.more, self.partial, checked_at).hash(&mut hash);
         Some(Offer {
             path: path.to_str()?.into(),
             seen: format!("p:{checked_at}:{}:{:016x}", state_of(st), hash.finish()),
             bytes: self.bytes,
             partial: self.partial,
-            git: *why == Why::Git,
+            git: why == Why::Git,
         })
     }
 
@@ -490,7 +551,7 @@ struct Repos {
 
 /// Programs put this tag into a folder that they can fill again. A checkout with
 /// the tag is still a checkout.
-fn cache(dir: &File) -> bool {
+pub fn cache(dir: &File) -> bool {
     const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
     let read = || {
         let name = Path::new("CACHEDIR.TAG");
@@ -667,12 +728,11 @@ impl Run<'_> {
         // Allow only the ctime change we recorded after removing a hard link.
         if self.forced && kind(st) == FileType::RegularFile {
             check(
-                st.st_ctime < self.checked_at.saturating_sub(1)
-                    || self.links.get(&(st.st_dev, st.st_ino)) == Some(&LinkState::from(st)),
+                st.st_ctime < self.checked_at.saturating_sub(1) || self.own_change(st),
                 CHANGED,
             )?;
         }
-        match self.reason(st) {
+        match self.reason(st, false) {
             Some((why, reason)) if !self.skips(why) => Err(Error::other(reason)),
             _ => Ok(()),
         }
@@ -689,8 +749,9 @@ impl Run<'_> {
         }
     }
 
-    /// Why this file or folder has to stay, if it has to.
-    fn reason(&self, st: &Stat) -> Option<(Why, String)> {
+    /// Why this file or folder has to stay, if it has to. `top` is for the item itself, and
+    /// marking that changes only its ctime.
+    fn reason(&self, st: &Stat, top: bool) -> Option<(Why, String)> {
         let kind = kind(st);
         let firm = |reason: &str| Some((Why::Firm, reason.to_owned()));
         if !owned(st) {
@@ -717,9 +778,9 @@ impl Run<'_> {
         ) {
             return firm(SPECIAL);
         }
-        let old = st.st_mtime < self.cutoff
-            && (st.st_ctime < self.cutoff
-                || self.links.get(&(st.st_dev, st.st_ino)) == Some(&LinkState::from(st)));
+        let own = self.own_change(st);
+        let old = (st.st_mtime < self.cutoff || own && kind == FileType::Directory)
+            && (st.st_ctime < self.cutoff || own || linked(st) && !top);
         (!old).then(|| (Why::Wait, RECENT.into()))
     }
 
@@ -778,6 +839,7 @@ impl Run<'_> {
             // A refusal may leave the folder open. Preserve other readers.
             set_mode(fd, st.st_mode | 0o700)?;
             st = fs::fstat(fd)?;
+            self.own(&st);
         }
         item.bytes = item
             .bytes
@@ -793,14 +855,14 @@ impl Run<'_> {
             }
         }
         Item::hash_entry(&entry, &mut item.state);
-        if let Some((why, reason)) = self.reason(&st) {
+        if let Some((why, reason)) = self.reason(&st, depth == 0) {
             self.keep(item, why, &reason);
         }
         let admin = item.at.ends_with(".git") && !placeholder(fd, git)?;
         if admin && !dir {
-            self.check_git(root, fd, git, item)?;
+            self.check_git(root, fd, self.forced || git == Git::Cache, item)?;
         }
-        if self.loose && item.reason.is_none() && kind(&st) == FileType::RegularFile {
+        if self.loose && item.why.is_none() && kind(&st) == FileType::RegularFile {
             if let Err(e) = unopened(fd) {
                 self.keep(item, Why::Firm, &e.to_string());
             }
@@ -816,16 +878,6 @@ impl Run<'_> {
                 git = Git::Cache;
             } else if git == Git::Find && !self.loose && cache(fd) {
                 git = Git::Tagged;
-            }
-            if admin || matches!(git, Git::Admin | Git::Cache) && settings::git_admin(fd)? {
-                if settings::exists(fd, "worktrees")? {
-                    item.protected_git = true;
-                    check(
-                        !self.forced && git != Git::Cache,
-                        "Another checkout may need this repository.",
-                    )?;
-                }
-                self.check_git(root, fd, git, item)?;
             }
             if self.loose || !read_only(fd, &st) {
                 writable(fd)?;
@@ -851,8 +903,27 @@ impl Run<'_> {
                                 || at.parent() == Some(Path::new(".git/worktrees"))
                                 || at.starts_with(".git/modules")
                         });
-            if !known && settings::git_admin(fd)? {
-                item.keep(Why::Firm, INTERNAL);
+            let repository = settings::git_admin(fd)?;
+            if admin || repository && !(known && git == Git::Rest) {
+                // Nothing else says why these stay.
+                let strict = self.forced || git == Git::Cache || !known;
+                if settings::exists(fd, "worktrees")? {
+                    item.protected_git = true;
+                    check(!strict, "Another checkout may need this repository.")?;
+                }
+                self.check_git(root, fd, strict, item)?;
+            }
+            if repository && !known {
+                let name = match display(&item.at) {
+                    name if name.is_empty() => "This".into(),
+                    name => name,
+                };
+                let end = self.start + Duration::from_secs(limit());
+                if worktree::bare(fd, end) {
+                    self.keep(item, Why::Git, &format!("{name} {BARE}"));
+                } else {
+                    item.keep(Why::Firm, "Another checkout may need this repository.");
+                }
             }
             each(fd, |name, _| {
                 check(
@@ -893,14 +964,14 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Outside a cache, the ordinary Git check gives the more specific reason.
+    /// The ordinary Git check gives the more specific reason, unless this is `strict`.
     /// Never offer to skip that check if we cannot verify the registration.
-    fn check_git(&self, root: &File, fd: &File, git: Git, item: &mut Item) -> Result<()> {
+    fn check_git(&self, root: &File, fd: &File, strict: bool, item: &mut Item) -> Result<()> {
         let end = self.start + Duration::from_secs(limit());
         let original = item.before_rename.as_ref().map(|(path, _)| path.as_path());
         let marker = if self.loose { "" } else { &self.cfg.marker };
         if let Err(e) = worktree::check_idle(fd, root, &item.at, marker, original, end) {
-            if self.forced || git == Git::Cache {
+            if strict {
                 return Err(e);
             }
             item.protected_git = true;
@@ -1082,6 +1153,7 @@ impl Run<'_> {
             if marked || loose {
                 self.current()?;
                 self.loose = loose;
+                self.next_item();
                 let mut item = Item::default();
                 if loose && session_name(name, &self.cfg.marker) {
                     item.keep(Why::Firm, SESSION);
@@ -1113,18 +1185,27 @@ impl Run<'_> {
                 }
                 self.report.waiting = self.report.waiting.saturating_add(item.bytes);
                 let mut git = None;
-                if item.reason.is_none() && !item.repos.is_empty() {
-                    match self.repositories(&path, &fd, item.repos.clone(), loose) {
+                let all = !self.delete || target.is_some();
+                // What nobody can read must not hide what else the user would lose.
+                let asks =
+                    item.why.is_none() || all && matches!(item.why, Some(Why::Access | Why::Git));
+                if asks && !item.repos.is_empty() {
+                    let mut problems = Problems::new(all);
+                    match self.repositories(&path, &fd, item.repos.clone(), &mut problems) {
                         Ok(repos) => git = Some(repos),
-                        Err(e) => {
-                            let blocked = matches!(
-                                e.kind(),
-                                ErrorKind::TimedOut
-                                    | ErrorKind::ResourceBusy
-                                    | ErrorKind::InvalidData
-                            );
-                            item.keep(if blocked { Why::Firm } else { Why::Git }, &e.to_string());
-                        }
+                        Err(e) => problems.list.push(e),
+                    }
+                    for e in problems.list {
+                        let blocked = matches!(
+                            e.kind(),
+                            ErrorKind::TimedOut | ErrorKind::ResourceBusy | ErrorKind::InvalidData
+                        );
+                        item.keep(if blocked { Why::Firm } else { Why::Git }, &e.to_string());
+                    }
+                    let late = !first && item.why.is_some() && Instant::now() >= problems.end;
+                    if late && self.cursor.as_os_str().is_empty() {
+                        // It had less time than the first one gets. Start with it next time.
+                        self.cursor = path.clone();
                     }
                 }
                 let offer = if marked && self.cfg.level != Level::Never {
@@ -1134,18 +1215,20 @@ impl Run<'_> {
                 };
                 if let Some(target) = target {
                     if offer.as_ref().is_some_and(|o| o.seen == target.seen) {
-                        let result = self.remove_confirmed(parent, &path, &fd, &st, &item);
-                        item.reason = result.err().map(|e| (Why::Firm, e.to_string()));
+                        match self.remove_confirmed(parent, &path, &fd, &st, &item) {
+                            Ok(()) => (item.why, item.reasons, item.more) = (None, vec![], 0),
+                            Err(e) => item.keep(Why::Firm, &e.to_string()),
+                        }
                     } else {
                         item.keep(Why::Firm, AGAIN);
                     }
-                } else if self.delete && item.reason.is_none() {
+                } else if self.delete && item.why.is_none() {
                     let seen = loose.then(|| item.state());
                     if let Err(e) = self.remove(parent, &path, &fd, &st, git, seen) {
                         item.keep(Why::Firm, &e.to_string());
                     }
                 }
-                let reason = item.reason.map(|(_, reason)| reason).unwrap_or_default();
+                let reason = item.reason();
                 kept = !reason.is_empty();
                 self.report.skipped += u64::from(item.partial && kept);
                 self.record(&path, reason.clone(), offer.filter(|_| !self.delete));
@@ -1171,9 +1254,16 @@ impl Run<'_> {
     fn finish(mut self, root: &File) -> Result<Report> {
         let position = settings::state().join(format!("position-{}", self.cfg.identity));
         if let Ok(bytes) = crate::read_small(&position, 16384) {
-            self.cursor = PathBuf::from(OsStr::from_bytes(&bytes));
+            // After a run that got to the end, only the next cleanup starts somewhere else.
+            let path = match bytes.strip_prefix(b"\0") {
+                Some(path) if self.delete => path,
+                Some(_) => b"",
+                None => &bytes,
+            };
+            self.cursor = PathBuf::from(OsStr::from_bytes(path));
             self.report.resumed = !self.cursor.as_os_str().is_empty();
         }
+        let from = self.cursor.clone();
         let untouched = self.cfg.level == Level::Untouched;
         if untouched && self.delete {
             // Nothing unmarked goes when this fails.
@@ -1200,11 +1290,15 @@ impl Run<'_> {
             }
             self.report.incomplete = true;
         }
-        if self.delete && (self.report.incomplete || self.report.resumed) {
-            if !self.report.incomplete {
-                self.cursor.clear();
+        if !self.report.incomplete && self.cursor == from {
+            self.cursor.clear();
+        }
+        if self.delete && (self.report.resumed || !self.cursor.as_os_str().is_empty()) {
+            let mut bytes = self.cursor.as_os_str().as_bytes().to_vec();
+            if !self.report.incomplete && !bytes.is_empty() {
+                bytes.insert(0, 0);
             }
-            settings::replace(&position, self.cursor.as_os_str().as_bytes())?;
+            settings::replace(&position, &bytes)?;
         }
         Ok(self.report)
     }
@@ -1248,6 +1342,7 @@ impl Run<'_> {
         check(state_of(before) == state_of(&fs::fstat(fd)?), AGAIN)?;
         self.forced = true;
         let closed_top = item.partial && !readable(fd);
+        let known = self.changed.borrow().clone();
         let result = (|| {
             let seen = if item.partial {
                 let mut full = Item {
@@ -1255,9 +1350,7 @@ impl Run<'_> {
                     ..Item::default()
                 };
                 self.inspect(fd, &mut full)?;
-                if let Some((_, reason)) = full.reason {
-                    return Err(Error::other(reason));
-                }
+                check(full.why.is_none(), &full.reason())?;
                 check(
                     full.visible
                         .as_ref()
@@ -1275,6 +1368,10 @@ impl Run<'_> {
         // Hidden names inside need the new mode until they are back.
         if closed_top && result.is_err() && self.journal()?.metadata()?.len() == 0 {
             set_mode(fd, before.st_mode)?;
+            self.own(&fs::fstat(fd)?);
+        }
+        if result.is_err() && *self.changed.borrow() != known {
+            self.remember();
         }
         result
     }
@@ -1316,9 +1413,7 @@ impl Run<'_> {
             ..Item::default()
         };
         self.inspect(fd, &mut item)?;
-        if let Some((_, reason)) = item.reason.take() {
-            return Err(Error::other(reason));
-        }
+        check(item.why.is_none(), &item.reason())?;
         check(seen.is_none_or(|state| state == item.state()), CHANGED)?;
         if self.loose {
             self.unread(&item)?;
@@ -1344,16 +1439,28 @@ impl Run<'_> {
         path: &Path,
         fd: &File,
         list: Vec<PathBuf>,
-        loose: bool,
+        problems: &mut Problems,
     ) -> Result<Repos> {
         let at = Instant::now();
-        let marker = if loose { "" } else { &self.cfg.marker };
-        let end = self.start + Duration::from_secs(limit());
+        let marker = if self.loose { "" } else { &self.cfg.marker };
+        let last = self.start + Duration::from_secs(limit());
+        // Git can hang. The other items need the rest of the time.
+        let end = at + last.saturating_duration_since(at) / 2;
+        problems.end = end;
         let mut worktrees = vec![];
-        for rest in &list {
+        let item = self.cfg.folder.join(path);
+        for (i, rest) in list.iter().enumerate() {
             self.current()?;
-            let checked = worktree::inspect(fd, &self.cfg.folder.join(path), rest, marker, end);
+            if i > 0 && Instant::now() >= end {
+                let left = list.len() - i;
+                return Err(Error::other(format!("{UNCHECKED}{left}.")));
+            }
+            let checked = worktree::inspect(fd, &item, rest, marker, problems);
             worktrees.extend(checked.map_err(|e| self.current().err().unwrap_or(e))?);
+        }
+        self.current()?;
+        for worktree in &mut worktrees {
+            worktree.end = last;
         }
         Ok(Repos {
             list,
@@ -1392,7 +1499,8 @@ impl Run<'_> {
                 break;
             }
             if let Some(repos) = git {
-                git = Some(self.repositories(path, fd, repos.list, self.loose)?);
+                let mut problems = Problems::new(false);
+                git = Some(self.repositories(path, fd, repos.list, &mut problems)?);
             }
         }
         let worktrees = git
@@ -1455,7 +1563,11 @@ impl Run<'_> {
             LinkState::from(before) == LinkState::from(&fs::fstat(fd)?),
             CHANGED,
         )?;
+        self.link(before);
         fs::renameat_with(parent, name, parent, &slot, RenameFlags::NOREPLACE)?;
+        if more_names(before) {
+            self.own(&fs::fstat(fd)?);
+        }
         #[cfg(test)]
         if kind(before) == FileType::Directory {
             self.cut.step()?;
@@ -1573,8 +1685,8 @@ impl Run<'_> {
 
     // Renaming and unlinking one name changes ctime on every hard link.
     // Accept only the exact state observed through the still-open inode.
-    fn record_links(&mut self, fd: &File, st: &Stat) -> Result<()> {
-        if kind(st) != FileType::Directory && st.st_nlink > 1 {
+    fn record_links(&self, fd: &File, st: &Stat) -> Result<()> {
+        if more_names(st) {
             let after = fs::fstat(fd)?;
             check(
                 after.st_nlink == st.st_nlink - 1
@@ -1583,10 +1695,10 @@ impl Run<'_> {
                     && after.st_mode == st.st_mode,
                 CHANGED,
             )?;
-            self.links
-                .insert((st.st_dev, st.st_ino), LinkState::from(&after));
-        } else if !self.links.is_empty() {
-            self.links.remove(&(st.st_dev, st.st_ino));
+            self.link(st);
+            self.own(&after);
+        } else {
+            self.forget(st);
         }
         Ok(())
     }
@@ -1599,6 +1711,7 @@ pub fn scan(cfg: &Settings, delete: bool) -> Result<Report> {
 /// Keep the output bounded even when a space has thousands of marked items.
 pub fn preview(cfg: &Settings, page: u64) -> Result<Report> {
     let (original, root, drive) = ready(cfg)?;
+    recovery::settle(cfg);
     let mut run = start(
         cfg,
         false,
@@ -1706,11 +1819,13 @@ fn start<'a>(
         delete,
         checked_at: now.date as i64,
         cutoff: now.date as i64 - i64::from(cfg.untouched) * 60,
+        old: now.date as i64 - i64::from(cfg.untouched) * 60,
         read_delay: read_delay(vfs.f_flag.bits()),
         watch: Watch::open(&cfg.id, now),
         uses: None,
         uses_at: Instant::now(),
-        links: HashMap::new(),
+        changed: RefCell::default(),
+        links: RefCell::default(),
         journal: None,
         restoring: Cell::new(false),
         #[cfg(test)]
@@ -1721,6 +1836,8 @@ fn start<'a>(
             ..Report::default()
         },
     };
+    worktree::leftovers();
+    run.recall();
     run.open_journal()?;
     Ok(run)
 }
