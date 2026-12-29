@@ -694,6 +694,16 @@ impl WorkspaceCore {
         }
     }
 
+    /// A screen has got another layout in `layout.outputs`: [`Self::note_anew`] for the open
+    /// workspace. With another main screen it is the change itself that gave it one.
+    pub(crate) fn note_new_layouts(&mut self) {
+        let before = self.unconfirmed.as_ref();
+        if before.is_some_and(|before| before.main == self.layout_output_name()) {
+            let ids: Vec<WinId> = self.mapped_windows_by_id().into_keys().collect();
+            self.note_anew(&ids);
+        }
+    }
+
     /// The change stays. What waited for that comes now, see
     /// `WorkspaceCore::reclaim_side_screen_stashes`.
     pub(crate) fn keep_screens(&mut self) {

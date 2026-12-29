@@ -338,7 +338,7 @@ pub(crate) fn dispatch_snapshot(
                 if kind == new {
                     format!("The layout is already {old}.")
                 } else {
-                    core.set_workspace_layout(now.active, new);
+                    core.set_workspace_layout_by_user(now.active, new);
                     if core.workspaces.get(now.active).is_none_or(|w| {
                         w.kind != new || Some(&w.stable_id) != now.ids.get(now.active)
                     }) {

@@ -844,8 +844,20 @@ fn laid_out_anew(
     start: Start,
     tried: bool,
     acts: &dyn Fn(&mut Desk, &[Opened]),
-) -> Option<Vec<(Rectangle<i32, Logical>, bool)>> {
+) -> Option<Vec<Ended>> {
+    laid_out_on("DP-1", from, start, tried, acts)
+}
+
+/// [`laid_out_anew`] for the windows of the screen `on`.
+fn laid_out_on(
+    on: &str,
+    from: &str,
+    start: Start,
+    tried: bool,
+    acts: &dyn Fn(&mut Desk, &[Opened]),
+) -> Option<Vec<Ended>> {
     let mut desk = Desk::new(from);
+    desk.point((if on == "DP-1" { 640.0 } else { 1920.0 }, 400.0));
     let windows = [(); 3].map(|_| desk.tile());
     for (slot, _) in &windows {
         desk.draw(*slot);
@@ -903,12 +915,19 @@ fn same_as_without(case: &str, from: &str, start: Start, acts: &dyn Fn(&mut Desk
     let (Some(with), Some(without)) = (play(true), play(false)) else {
         return;
     };
-    for (n, (with, without)) in with.iter().zip(&without).enumerate() {
+    compare(case, &with, &without, 0);
+}
+
+type Ended = (Rectangle<i32, Logical>, bool);
+
+/// For [`same_as_without`], on the screen that starts at `x`.
+fn compare(case: &str, with: &[Ended], without: &[Ended], x: i32) {
+    for (n, (with, without)) in with.iter().zip(without).enumerate() {
         assert_eq!(with.1, without.1, "{case}, window {n}: a tile or not");
         if with.1 {
             assert_eq!(with.0, without.0, "{case}, window {n}");
         } else {
-            let screen = rect(0, 0, 1280, 800);
+            let screen = rect(x, 0, 1280, 800);
             assert!(screen.contains_rect(with.0), "{case}, window {n}: {with:?}");
         }
     }
@@ -927,6 +946,46 @@ fn a_layout_picked_during_the_countdown_keeps_its_windows() {
                         desk.state().set_workspace_layout_by_user(0, kind);
                     });
                 }
+            }
+        }
+    });
+}
+
+/// The same with a layout that Voice picks, or one for this screen in the settings.
+#[test]
+fn a_layout_picked_another_way_during_the_countdown_keeps_its_windows() {
+    use crate::voice::tools::{dispatch_snapshot, Snapshot};
+    use voice_protocol::{Layout, Tool};
+    let config = |mode: Option<&str>| match mode {
+        Some(mode) => serde_json::json!({ "maximize": "inPlace", "outputs": { "DP-2": mode } }),
+        None => serde_json::json!({ "maximize": "inPlace" }),
+    };
+    crate::state::with_test_layout(config(None), || {
+        for (from, to, mode) in [
+            ("floating", "tiled", Layout::Tiled),
+            ("chill", "tiled", Layout::Tiled),
+            ("floating", "mixed", Layout::Mixed),
+            ("tiled", "floating", Layout::Floating),
+        ] {
+            for start in [Start::Plain, Start::InAHalf, Start::Maximised] {
+                let case = format!("{from} to {to}, {start:?}");
+                same_as_without(&format!("{case}, Voice"), from, start, &|desk, _| {
+                    let state = desk.state();
+                    let now = Snapshot::capture(state);
+                    dispatch_snapshot(state, &now, Tool::SetLayout { mode }).unwrap();
+                });
+                // The other screen has a layout of its own.
+                let play = |tried| {
+                    crate::state::change_test_layout(config(Some(from)));
+                    laid_out_on("DP-2", from, start, tried, &|desk, _| {
+                        crate::state::change_test_layout(config(Some(to)));
+                        desk.state().arrange_all();
+                    })
+                };
+                if let (Some(with), Some(without)) = (play(true), play(false)) {
+                    compare(&format!("{case}, settings"), &with, &without, 1280);
+                }
+                crate::state::change_test_layout(config(None));
             }
         }
     });

@@ -3030,6 +3030,9 @@ impl WorkspaceCore {
         // per-commit snapshot refresh no longer walks every surface each frame.
         self.update_preferred_scales();
         self.note_windows_placed();
+        if rebuilt {
+            self.note_new_layouts();
+        }
         // Windows moved under a pointer that did not: the next click must go to what is
         // under it now, as after a layout swap.
         if rebuilt {
