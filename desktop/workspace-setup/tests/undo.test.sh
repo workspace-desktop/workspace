@@ -104,4 +104,27 @@ start --non-interactive --accent '#9141ac'
 [ "$(cat "$CFG.bad")" = '{ broken' ] || fail "the broken config was not kept"
 [ ! -e "$CFG.bad.1" ] || fail "the broken config was kept twice"
 
+# Linked dotfiles (stow, chezmoi): the setup writes through the links, keeps the mode,
+# and going back leaves the links. The file behind the theme did not exist before.
+DOTS="$T/dotfiles"
+mkdir -p "$DOTS"
+rm -f "$CFG" "$THEME"
+printf '%s' '{"mine": "preview"}' > "$DOTS/config.json"
+chmod 600 "$DOTS/config.json"
+printf '%s' '/* preview */' > "$DOTS/theme.css"
+ln -s "$DOTS/config.json" "$CFG"
+ln -s "$DOTS/theme.css" "$THEME"
+note 1 '{"mine": "before"}' '{"mine": "preview"}'
+start
+[ -L "$CFG" ] && [ "$(cat "$DOTS/config.json")" = '{"mine": "before"}' ] || fail "the config did not go back through its link"
+[ "$(stat -c %a "$DOTS/config.json")" = 600 ] || fail "the config lost its mode"
+[ -L "$THEME" ] && [ ! -e "$DOTS/theme.css" ] || fail "the theme behind the link stayed, or the link went"
+start --non-interactive --accent '#9141ac'
+[ -L "$CFG" ] && grep -q '9141ac' "$DOTS/config.json" || fail "the accent did not go through the link"
+
+# A loop stays as it is.
+ln -sfn "$CFG" "$CFG"
+gjs -m "$HERE/setup.js" --non-interactive --accent '#9141ac' > "$T/log" 2>&1 || true
+[ -L "$CFG" ] || fail "a link that leads nowhere was replaced"
+
 echo "undo: all checks passed"

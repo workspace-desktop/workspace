@@ -16,6 +16,7 @@ import Gio from 'gi://Gio';
 import { confirmDialog } from '../lib/dialog.js';
 import { page, group, row, dim, readFile, activeConfig, replaceConfig, addRow, clearCard, ROOT } from '../lib/widgets.js';
 import { PERSONAL_KEYS, arrangementToApply, workspaceModes } from '../../workspace-theme/profile-layout.js';
+import { settingsTarget, writeSettings } from '../../workspace-theme/config-path.js';
 import { listSnapshots, applySnapshot, takeSnapshot } from '../lib/snapshots.js';
 import { burstText, burstWhen, clockText, foldBursts, pointTime, reasonText, sentenceWhen } from '../lib/restore-points.js';
 import { trialApply } from '../lib/trial.js';
@@ -174,7 +175,8 @@ function applyProfileOnTrial(ctx, p) {
     });
 }
 
-function applyProfile(profile) {
+/** Write the files of `profile`. Returns an error string, or null. Exported for the tests. */
+export function applyProfile(profile) {
     // Validate BEFORE touching any file: a hand-edited profile must not be
     // able to corrupt config.json or wipe the theme.
     const cfg = profile.data?.config;
@@ -190,8 +192,7 @@ function applyProfile(profile) {
     const changeTheme = hasTheme && previousTheme !== profile.data.theme_css;
     if (changeTheme) {
         try {
-            GLib.mkdir_with_parents(GLib.path_get_dirname(THEME_TARGET), 0o755);
-            GLib.file_set_contents(THEME_TARGET, profile.data.theme_css);
+            writeSettings(THEME_TARGET, profile.data.theme_css);
         } catch (e) {
             return `Could not write the theme: ${e.message}`;
         }
@@ -202,8 +203,8 @@ function applyProfile(profile) {
     if (!replaceConfig((current) => arrangementToApply(current, cfg, name, { shipped, keepsTheme: !hasTheme }))) {
         if (changeTheme) {
             try {
-                if (previousTheme !== null) GLib.file_set_contents(THEME_TARGET, previousTheme);
-                else GLib.unlink(THEME_TARGET);
+                if (previousTheme !== null) writeSettings(THEME_TARGET, previousTheme);
+                else GLib.unlink(settingsTarget(THEME_TARGET));
             } catch (e) { /* best effort */ }
         }
         return 'Could not save. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.';

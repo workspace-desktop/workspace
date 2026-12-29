@@ -16,7 +16,7 @@ import Gio from 'gi://Gio';
 import { fadeWallpaper } from '../workspace-theme/style-switch.js';
 import { installUserTheme, readReducedAnimations } from '../workspace-theme/theme.js';
 import { swapTogether, windowSwap } from './swap.js';
-import { resolveConfigPath, userConfigPath, watchConfig } from '../workspace-theme/config-path.js';
+import { resolveConfigPath, userConfigPath, watchConfig, writeSettings } from '../workspace-theme/config-path.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
 let _colorScheme = null; // GSettings handle for the system light/dark preference
@@ -1014,14 +1014,13 @@ function appendBar(edge) {
     const target = userConfigPath();
     try {
         if (!GLib.file_test(target, GLib.FileTest.EXISTS)) {
-            GLib.mkdir_with_parents(GLib.path_get_dirname(target), 0o755);
             const src = resolveConfigPath();
             let json = '{\n  "version": 1,\n  "bars": []\n}\n';
             if (src && src !== target) {
                 const [ok, bytes] = GLib.file_get_contents(src);
                 if (ok) json = new TextDecoder().decode(bytes);
             }
-            GLib.file_set_contents(target, json);
+            writeSettings(target, json);
         }
         const before = fileMtime(target);
         const [ok, bytes] = GLib.file_get_contents(target);
@@ -1046,7 +1045,7 @@ function appendBar(edge) {
         // Another writer got in between the read and this write (the settings
         // app, the bar's editor): nothing is written, or their change is gone.
         if (fileMtime(target) !== before) throw new Error('config.json changed under us; not overwriting');
-        GLib.file_set_contents(target, `${JSON.stringify(raw, null, 2)}\n`);
+        writeSettings(target, `${JSON.stringify(raw, null, 2)}\n`);
         log(`workspace-wallpaper: added '${id}' (${edge}) to ${target}`);
     } catch (e) {
         logError(e, 'workspace-wallpaper: could not add a new bar');

@@ -36,6 +36,7 @@ import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
 import { holdClicks } from '../workspace-theme/clicks.js';
 import { changeLook, switchStyle } from '../workspace-theme/style-switch.js';
+import { settingsTarget, writeNext } from '../workspace-theme/config-path.js';
 import { installUserTheme } from '../workspace-theme/theme.js';
 import { labOn } from '../workspace-settings/lib/labs.js';
 import { segmentedControl } from '../workspace-settings/lib/widgets.js';
@@ -99,13 +100,19 @@ function readJson(path) {
  * GLib.file_set_contents writes in place, so a full disk or a crash mid-write leaves a
  * truncated config.json, and the next read treats truncation as "no config" and starts
  * over. Write a sibling temp file and rename: rename is atomic on the same filesystem,
- * so a reader sees either the old file or the new one.
+ * so a reader sees either the old file or the new one. A link is written through, and
+ * one that leads nowhere is left alone.
  */
 function writeAtomic(path, contents, expect) {
-    const tmp = `${path}.tmp-${new Date().getTime()}`;
+    const dest = settingsTarget(path);
+    if (dest === null) {
+        printerr(`workspace-setup: the links at ${path} lead nowhere; not writing`);
+        return false;
+    }
+    const tmp = `${dest}.tmp-${new Date().getTime()}`;
     try {
-        GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
-        if (!GLib.file_set_contents(tmp, contents)) return false;
+        GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
+        writeNext(tmp, dest, contents);
         // Re-checked HERE, immediately before the rename, rather than only before
         // composing. It shrinks the window in which another writer's edit can be lost
         // from "everything this wizard did" down to these two calls. It does not close
@@ -114,7 +121,7 @@ function writeAtomic(path, contents, expect) {
             GLib.unlink(tmp);
             return false;
         }
-        if (GLib.rename(tmp, path) !== 0) {
+        if (GLib.rename(tmp, dest) !== 0) {
             GLib.unlink(tmp);
             return false;
         }
@@ -384,7 +391,7 @@ function writeTheme(want) {
     const now = readBytes(themePath);
     if (!sameBytes(now, want)) {
         if (want === null) {
-            if (GLib.unlink(themePath) !== 0) return false;
+            if (GLib.unlink(settingsTarget(themePath)) !== 0) return false;
         } else if (!writeAtomic(themePath, want, now)) return false;
     }
     themeWritten = want;
@@ -648,7 +655,7 @@ function restore() {
         // config could be removed instead of ours; it does not close it. See the note
         // on writeAtomic: every writer of this file shares that limitation.
         if (!sameBytes(readBytes(configPath), lastWritten)) return true;
-        return GLib.unlink(configPath) === 0;
+        return GLib.unlink(settingsTarget(configPath)) === 0;
     }
     if (baselineBytes === null) return true;   // nothing to put back; leave it alone
     // Byte for byte, which also puts back a config that never parsed. When it fails

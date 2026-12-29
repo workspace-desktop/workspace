@@ -18,7 +18,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import LayerShell from 'gi://Gtk4LayerShell';
 import { restorePlaces, savePlaces } from '../workspace-widgets/lib/places.js';
-import { userConfigPath } from '../workspace-theme/config-path.js';
+import { userConfigPath, writeSettings } from '../workspace-theme/config-path.js';
 
 const RUNTIME_DIR = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'workspace']);
 const FLAG = GLib.build_filenamev([RUNTIME_DIR, 'edit-mode']);
@@ -134,15 +134,15 @@ function clearState() {
 
 // Leave edit mode restoring the entry-time config. The bars' config watcher
 // reconciles live, so the layout snaps back without any restart. Returns false,
-// and stays in edit mode, when the widgets could not go back.
-function cancelEdit() {
+// and stays in edit mode, when the widgets could not go back. Exported for the tests.
+export function cancelEdit() {
     const snap = readFile(SNAPSHOT);
     if (snap !== null) {
         try {
             JSON.parse(snap); // never restore a corrupt snapshot over a good config
-            GLib.file_set_contents(userConfigPath(), snap);
+            writeSettings(userConfigPath(), snap);
         } catch (e) {
-            logError(e, 'edit-mode: snapshot corrupt; keeping the current config');
+            logError(e, 'edit-mode: could not put the config back; keeping the current one');
         }
     }
     const widgets = readFile(WIDGETS);

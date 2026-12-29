@@ -337,6 +337,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/discovery.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/profile-apply.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/snapshot-restore.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/linked-files.test.js
           $AS_RUNNER dbus-run-session -- bash desktop/workspace-settings/tests/extensions-install.test.sh
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/security-model.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/tools/workspace-monitor/tests/procs.test.js
