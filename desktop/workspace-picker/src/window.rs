@@ -161,8 +161,7 @@ impl Picker {
             ne: 12,
             ..Default::default()
         };
-        let shade = Color32::from_black_alpha(31);
-        ui.painter().rect_filled(rect, round, shade);
+        ui.painter().rect_filled(rect, round, look.header);
         let line_below = Stroke::new(1.0, look.tint(0.08));
         ui.painter()
             .hline(rect.x_range(), rect.bottom() + 0.5, line_below);

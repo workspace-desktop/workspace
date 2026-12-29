@@ -16,6 +16,8 @@ use std::sync::{mpsc, Arc};
 pub struct Look {
     pub dark: bool,
     pub back: Color32,
+    /// The title bar, as in the apps that take the colors of the desktop.
+    pub header: Color32,
     pub view: Color32,
     pub raised: Color32,
     pub button: Color32,
@@ -50,6 +52,7 @@ impl Look {
         Self {
             dark,
             back: color("bg", 0x222226, 0xfafafb),
+            header: color("header", 0x2d2d31, 0xf1f1f2),
             view: color("view", 0x1c1c1f, 0xfefefe),
             raised: color("popover", 0x38383c, 0xfefeff),
             button: color("button", 0x434347, 0xe4e4e5),
@@ -560,6 +563,8 @@ mod tests {
             (look.back, look.text),
             (Color32::from_rgb(16, 32, 48), Color32::WHITE)
         );
+        // Without a color for the title bar it gets the usual one.
+        assert_eq!(look.header, Color32::from_rgb(0x2d, 0x2d, 0x31));
         assert_eq!(look.size, 48.0);
         assert!(!Look::new(&Value::Null).dark);
     }
