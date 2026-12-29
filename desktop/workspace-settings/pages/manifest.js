@@ -305,7 +305,8 @@ export const PAGE_META = [
         "label": "Style",
         "keywords": [
           "style",
-          "dark",
+          "dark mode",
+          "light mode",
           "css",
           "workspace",
           "garden",
@@ -751,6 +752,14 @@ export const PAGE_META = [
           "rows",
           "chill",
           "virtual desktop"
+        ]
+      },
+      {
+        "title": "Workspaces",
+        "keywords": [
+          "virtual desktops",
+          "dynamic",
+          "fixed"
         ]
       },
       {
