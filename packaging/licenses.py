@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / 'LICENSES.md'
 CREDITS = 'desktop/workspace-settings/credits.json'
-PROGRAMS = ['workspace-core', 'workspace-voice', 'workspace-scratch', 'workspace-storage', 'workspace-usage', 'workspace-resolver']
+PROGRAMS = ['workspace-core', 'workspace-voice', 'workspace-scratch', 'workspace-storage', 'workspace-usage', 'workspace-picker', 'workspace-resolver']
 TARGETS = ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']
 MEDIA = re.compile(r'\.(ttf|otf|woff2?|ogg|oga|opus|wav|flac|mp3)$', re.I)
 LICENSE_FILE = re.compile(r'(licen[sc]e|copying|copyright|notice|unlicense)', re.I)
@@ -78,6 +78,12 @@ def packages():
                 ['cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target,
                  '--manifest-path', str(ROOT / 'desktop' / program / 'Cargo.toml')],
                 check=True, stdout=subprocess.PIPE).stdout)
+            # The metadata also names optional packages that no feature turns on. The tree has none.
+            tree = subprocess.run(
+                ['cargo', 'tree', '--locked', '--edges', 'normal', '--prefix', 'none', '--format', '{p}',
+                 '--target', target, '--manifest-path', str(ROOT / 'desktop' / program / 'Cargo.toml')],
+                check=True, stdout=subprocess.PIPE, text=True).stdout
+            used = {tuple(line.split()[:2]) for line in tree.splitlines()}
             by_id = {p['id']: p for p in meta['packages']}
             nodes = {n['id']: n for n in meta['resolve']['nodes']}
             todo, seen = [meta['resolve']['root']], set()
@@ -89,7 +95,7 @@ def packages():
                 todo += [d['pkg'] for d in nodes[node]['deps']
                          if any(k['kind'] is None for k in d['dep_kinds'])]
                 package = by_id[node]
-                if package['source']:
+                if package['source'] and (package['name'], f"v{package['version']}") in used:
                     found[(package['name'], package['version'])] = package
     return [found[key] for key in sorted(found)]
 

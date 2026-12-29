@@ -21,6 +21,7 @@
 | `desktop/live-tree/`, `desktop/live-reflex/`, `desktop/workspace-chatgpt/` | Rust libraries that only Voice uses |
 | `desktop/workspace-assistant/` | Magic Cursor and the windows for T3 Code threads |
 | `desktop/workspace-scratch/`, `desktop/workspace-storage/`, `desktop/workspace-usage/` | Small Rust programs for scratch space clean-up, disk use, and the usage history |
+| `desktop/workspace-picker/` | The window that chooses files for apps, a Rust program that `workspace-portal` starts for each call |
 | `desktop/workspace-resolver/` | Optional Rust DNS daemon and privileged configuration helper |
 | `desktop/session/` | Installers, session wrappers, systemd units, update and recovery scripts |
 | `desktop/config/` | Defaults, presets, and example themes |

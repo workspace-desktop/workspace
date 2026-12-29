@@ -143,7 +143,7 @@ if [ "$BUILD" = 1 ]; then
     t0=$(date +%s)
     # nice: a full-core build on the machine running the shell starves the shell's
     # own callbacks, and its watchdogs used to blame extensions for that.
-    for crate in workspace-core workspace-resolver workspace-scratch workspace-storage workspace-usage workspace-voice; do
+    for crate in workspace-core workspace-resolver workspace-scratch workspace-storage workspace-usage workspace-picker workspace-voice; do
         if [ "$crate" = workspace-voice ] && [ ! -f "$DESKTOP/$crate/Cargo.toml" ]; then continue; fi
         ( cd "$DESKTOP/$crate" && nice -n 19 cargo build --release --locked )
     done
