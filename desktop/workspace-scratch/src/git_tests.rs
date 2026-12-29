@@ -1068,8 +1068,11 @@ fn git_that_hangs() {
         run.start -= Duration::from_secs(limit() - 8);
         let report = run.finish(&directory(&f.folder).unwrap()).unwrap();
         assert_eq!((report.resumed, report.ready, report.kept), (false, 2, 1));
+        for name in ["three", "four"] {
+            fs::remove_file(f.folder.join(format!("delete-me--{name}"))).unwrap();
+        }
         let mut run = f.run();
-        run.start -= Duration::from_secs(limit() - 8);
+        run.start -= Duration::from_secs(limit() - 16);
         assert!(run.finish(&directory(&f.folder).unwrap()).unwrap().resumed);
         assert_eq!(fs::read(&position).unwrap(), b"");
 
