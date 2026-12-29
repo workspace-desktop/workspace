@@ -14,6 +14,7 @@ const FILES = [
     'workspace-settings/style.css',
     'workspace-grid/grid.js',
     'tools/workspace-monitor/style.css',
+    'tools/workspace-check/style.css',
 ];
 // GNOME's blue and its hover shade, the older blues the bar and grid used, and
 // the orange Workspace Monitor had hardcoded.

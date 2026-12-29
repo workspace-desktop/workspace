@@ -17,7 +17,7 @@ All recipes call `stage.sh`, which puts the same files in the same places:
 | `/usr/lib/workspace` | programs and shell code |
 | `/usr/lib/systemd/user` | the session's units |
 | `/usr/bin/workspace-session` | started by the login screen |
-| `/usr/share/applications` | Settings, Workspace Monitor and the tour |
+| `/usr/share/applications` | Settings, Workspace Monitor, the hardware check and the tour |
 | `/usr/share/wayland-sessions/workspace.desktop` | the entry on the login screen |
 | `/etc/pam.d/workspace-lock` | who may unlock the screen, from `pam/` |
 

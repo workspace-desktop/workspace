@@ -20,6 +20,7 @@ optdepends=(
     'bluez-utils: Bluetooth settings'
     'bubblewrap: desktop widgets, and the apps Voice opens for itself'
     'ddcutil: brightness of external monitors'
+    'mesa-utils: graphics details in the hardware check'
     'gst-plugin-va: screen recording on the graphics card'
     'gst-plugins-bad: screen recording'
     'gst-plugins-good: screen recording and sounds in the welcome tour'

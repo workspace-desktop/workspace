@@ -146,7 +146,7 @@ for changed system files. The DNS resolver is installed but not enabled.
 | `~/.config/systemd/user/` | `workspace-*` services, sockets, timers, the widgets path unit and the session target, and the components' `root.conf` drop-ins |
 | `~/.local/share/workspace/` | Session guide, source checkout record, and a deferred root-step script when needed |
 | `~/.local/bin/` | Links to `workspace-update`, `workspace-widget` and `workspace-agent`, and the start script `workspace-ext` |
-| `~/.local/share/applications/` | `org.workspacedesktop.Settings.desktop`, `org.workspacedesktop.Monitor.desktop` and `org.workspacedesktop.Tour.desktop` |
+| `~/.local/share/applications/` | `org.workspacedesktop.Settings.desktop`, `org.workspacedesktop.Monitor.desktop`, `org.workspacedesktop.Check.desktop` and `org.workspacedesktop.Tour.desktop` |
 | `/usr/local/bin/workspace-systemd-session` | Session launcher |
 | `/usr/share/wayland-sessions/workspace-systemd.desktop` | Display-manager session entry |
 | `/usr/share/xdg-desktop-portal/` | `portals/workspace.portal` and `workspace-portals.conf` |
