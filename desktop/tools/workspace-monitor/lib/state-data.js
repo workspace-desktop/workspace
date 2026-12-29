@@ -102,7 +102,9 @@ export function buildComponentInventory(procs = [], busNames = [], { gridData = 
     const busSet = new Set(busNames);
     const byName = new Map();
     for (const p of procs) {
-        if (!p || p.isShared) continue;
+        // The Core's helpers live for a moment. They are no components, and a row
+        // that comes and goes would rebuild the card each time.
+        if (!p || p.isShared || p.helper) continue;
         const list = byName.get(p.name) ?? [];
         list.push(p);
         byName.set(p.name, list);

@@ -38,6 +38,16 @@ check('workspace-core agent worker with equals form is excluded',
     classify(['/home/test-user/.local/lib/workspace/workspace-core', '--agent-worker=run-123'], 'workspace-core') === null);
 check('workspace-core magic-request subreaper is excluded from compositor accounting',
     classify(['/home/test-user/.local/lib/workspace/workspace-core', '--magic-request'], 'workspace-core') === null);
+const helper = classify(['/proc/self/exe', '--workspace-icon-decode'], '', { parentComm: 'workspace-core' });
+check('an icon helper has its own name, under both ways to start it', helper?.name === 'icon helper' && helper.kind === 'rust'
+    && classify(['/home/test-user/.local/lib/workspace/workspace-core', '--workspace-icon-decode'], 'workspace-core')?.name === 'icon helper');
+check('the step that starts a file has its own name',
+    classify(['/proc/1735615/exe', '--workspace-run-file', '/home/x/A.AppImage'], '')?.name === 'file starter');
+check('helper flags count as the first argument only, and only for the Core',
+    classify(['/usr/lib/workspace/workspace-core', '--tty', '--workspace-icon-decode'], '')?.name === 'workspace-core'
+    && classify(['/proc/self/exe', '--type=renderer'], '') === null && classify(['/usr/bin/x', '--workspace-icon-decode'], '') === null);
+check('a child the compositor has just forked is not a second compositor',
+    classify(['/usr/lib/workspace/workspace-core', '--tty'], '', { parentComm: 'workspace-core' }) === null);
 const bar = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/workspace-bar/bar.js'], 'gjs');
 check('the bar is JS, named by component dir', bar?.kind === 'js' && bar.name === 'workspace-bar' && bar.role === 'component');
 const grid = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/workspace-grid/grid.js', '--start-hidden'], 'gjs');

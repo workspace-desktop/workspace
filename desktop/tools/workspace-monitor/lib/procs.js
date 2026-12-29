@@ -31,6 +31,24 @@ const NATIVE = new Map([
     ['Xwayland', { name: 'Xwayland', kind: 'x11', role: 'X server' }],
 ]);
 
+/**
+ * First arguments that make the Core's program something other than the compositor
+ * (workspace-core main.rs). It starts itself as /proc/self/exe or /proc/<pid>/exe,
+ * so neither the path nor comm names it. null: belongs to an AI workspace or a
+ * Magic Cursor request, not to the desktop.
+ */
+const CORE_HELPERS = new Map([
+    ['--workspace-icon-decode', { name: 'icon helper', kind: 'rust', role: 'decodes one icon', helper: true }],
+    ['--workspace-run-file', { name: 'file starter', kind: 'rust', role: 'starts one file', helper: true }],
+    ['--agent-worker', null],
+    ['--magic-request', null],
+]);
+
+const coreHelperFlag = (argv) => {
+    const flag = argv[1]?.split('=')[0];
+    return CORE_HELPERS.has(flag) ? flag : null;
+};
+
 // Expected CPU profile per component so an unexpectedly hot process (such as a
 // runaway extension inside workspace-bar) stands out immediately.
 const EXPECTED_BY_NAME = new Map([
@@ -63,6 +81,8 @@ const EXPECTED_BY_NAME = new Map([
     ['workspace-storage', { level: 'burst', warnCpu: 120 }],
     ['workspace-voice', { level: 'burst', warnCpu: 120 }],
     ['workspace-usage', { level: 'burst', warnCpu: 120 }],
+    ['icon helper', { level: 'burst', warnCpu: 120 }],
+    ['file starter', { level: 'burst', warnCpu: 120 }],
 ]);
 
 /**
@@ -76,10 +96,6 @@ export function expectedUsage(name) {
 
 const isAgentWorkerArgv = (args) => Array.isArray(args)
     && args.some((a) => a === '--agent-worker' || a.startsWith('--agent-worker='));
-
-const isExcludedCoreArgv = (args) => Array.isArray(args) && args.some((a) =>
-    a === '--agent-worker' || a.startsWith('--agent-worker=')
-    || a === '--magic-request' || a.startsWith('--magic-request='));
 
 const isAgentProxyArgv = (args) => Array.isArray(args) && args.some((a) =>
     a === '--agent-web' || a.startsWith('--agent-web=')
@@ -112,7 +128,7 @@ export function isAgentCgroup(cgroupText) {
  * the shell.
  * @param {string[]} argv  command line, NUL-split
  * @param {string} comm    /proc/<pid>/comm (15 chars max, kernel-truncated)
- * @returns {{name: string, kind: 'rust'|'js'|'x11'|'other', role: string}|null}
+ * @returns {{name: string, kind: 'rust'|'js'|'x11'|'other', role: string, helper?: boolean}|null}
  */
 export function classify(argv, comm, ctx = {}) {
     // Anything running inside a Workspace agent slice (including --agent-web
@@ -132,12 +148,14 @@ export function classify(argv, comm, ctx = {}) {
             }
         }
     }
+    if (base === 'exe' || native?.name === 'workspace-core') {
+        const flag = coreHelperFlag(argv);
+        if (flag) return CORE_HELPERS.get(flag);
+        // A child of the compositor with the compositor's own command line has only
+        // just forked and is about to become another program.
+        if (ctx.parentComm === 'workspace-core') return null;
+    }
     if (native) {
-        // Hidden agent workers and Magic Sheet subreaper wrappers reuse the
-        // workspace-core binary and are excluded from compositor accounting.
-        if (native.name === 'workspace-core' && isExcludedCoreArgv(argv)) {
-            return null;
-        }
         if (native.name === 'workspace-agent' && isAgentProxyArgv(argv)) {
             return null;
         }
@@ -379,7 +397,7 @@ export function scanShellProcesses() {
             const comm = (readText(`/proc/${pid}/comm`) ?? '').trim();
             const base = (argv[0] ?? '').split('/').pop() ?? '';
             const candidate = argv.some((a) => a.includes('/lib/workspace/') || a.includes('/desktop/'))
-                || NATIVE.has(base) || [...NATIVE.keys()].some((k) => comm.length >= 12 && k.startsWith(comm));
+                || NATIVE.has(base) || (base === 'exe' && coreHelperFlag(argv)) || [...NATIVE.keys()].some((k) => comm.length >= 12 && k.startsWith(comm));
             if (!candidate) continue;
             const statText = readText(`/proc/${pid}/stat`);
             const stat = statText ? parseStat(statText) : null;
