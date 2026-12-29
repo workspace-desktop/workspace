@@ -2319,7 +2319,7 @@ export default {
     keywords: ['theme', 'style', 'wallpaper', 'background', 'color', 'dark', 'css', 'desktop', 'icons', 'stacks',
         'blur', 'transparency', 'translucent', 'opacity', 'glass', 'intro', 'login', 'animation', 'motion', 'easing'],
     sections: [
-        { title: "Theme", label: "Style", keywords: ["style", "dark", "css", "workspace", "garden", "bouncepad"] },
+        { title: "Theme", label: "Style", keywords: ["style", "dark mode", "light mode", "css", "workspace", "garden", "bouncepad"] },
         { title: "Apply appearance to apps", keywords: ["accent", "gtk", "qt", "flatpak", "portal", "gnome", "apps"] },
         { title: "Other apps", keywords: ["gtk", "qt", "qt6ct", "kvantum", "libadwaita", "theme"] },
         { title: "Transparency and blur", keywords: ["blur", "transparent", "translucent", "opacity", "glass", "frosted"] },

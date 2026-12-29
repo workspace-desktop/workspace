@@ -59,6 +59,10 @@ async function run() {
     search.emit('activate');
     check('a page of that name comes before a setting', page() === 'Sound', page());
 
+    search.set_text('bluetooth');
+    check('a setting with the name of its page is not listed again', await until(() => rows(nav).some(([title]) => title === 'Bluetooth')
+        && !rows(results).some(([setting, on]) => setting === on)), JSON.stringify(rows(results)));
+
     search.set_text('qqq');
     check('a word that is nowhere lists nothing', await until(() => !results.get_visible() && !rows(nav).length));
 }

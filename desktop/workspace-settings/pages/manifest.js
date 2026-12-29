@@ -305,7 +305,8 @@ export const PAGE_META = [
         "label": "Style",
         "keywords": [
           "style",
-          "dark",
+          "dark mode",
+          "light mode",
           "css",
           "workspace",
           "garden",
