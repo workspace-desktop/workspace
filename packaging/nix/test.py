@@ -1,0 +1,208 @@
+# The test script of test.nix. It uses the desktop through the keyboard and the pointer,
+# and asks the Core what came of it. The pictures are in the output of the test.
+from typing import Any
+import shlex
+
+LIB = "/run/current-system/sw/lib/workspace"
+LOG = "/home/alice/.local/state/workspace/session.log"
+CORE = "org.workspacedesktop.Core"
+
+
+def user(command):
+    bus = "XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
+    return f"su - alice -c {shlex.quote(f'export {bus} WAYLAND_DISPLAY=wayland-0; {command}')}"
+
+
+def pause(seconds):
+    machine.succeed(f"sleep {seconds}")
+
+
+def core(path, name):
+    return machine.succeed(
+        user(f"busctl --user get-property {CORE} /org/workspacedesktop/{path} {CORE.replace('Core', path + '1')} {name}")
+    )
+
+
+def wait_window(title, there=True):
+    with machine.nested(f"waiting until '{title}' is {'open' if there else 'closed'}"):
+        for _ in range(60):
+            if (title in core("Windows", "Windows")) == there:
+                pause(2)
+                return
+            pause(0.5)
+        raise Exception(f"'{title}' did not {'open' if there else 'close'}: {core('Windows', 'Windows')}")
+
+
+def pointer(*events):
+    qemu: Any = machine.qmp_client
+    qemu.send("input-send-event", {"events": list(events)})
+
+
+def move(x, y):
+    at = {"x": round(x * 32767 / 1280), "y": round(y * 32767 / 800)}
+    pointer(*({"type": "abs", "data": {"axis": a, "value": v}} for a, v in at.items()))
+    pause(0.5)
+
+
+def press(button):
+    for down in (True, False):
+        pointer({"type": "btn", "data": {"down": down, "button": button}})
+        pause(0.1)
+
+
+def click(x, y):
+    move(x, y)
+    press("left")
+    pause(1)
+
+
+def launch(name, title):
+    machine.send_key("meta_l-spc")
+    pause(2)
+    machine.send_chars(name)
+    pause(2)
+    machine.send_key("ret")
+    wait_window(title)
+
+
+def logged_in():
+    # systemctl -M opens a session of its own, which can disturb a login that is not done.
+    machine.wait_until_succeeds("pgrep -u alice -x workspace-core")
+    machine.wait_until_succeeds("systemctl --user -M alice@ is-active workspace-session.target")
+    machine.wait_until_succeeds("systemctl --user -M alice@ is-active workspace-bar.service workspace-wallpaper.service")
+    machine.wait_until_succeeds(f"grep -q 'loaded workspace-switcher' {LOG}")
+    pause(5)
+
+
+def no_failures():
+    for manager in ("--system", "--user -M alice@"):
+        failed = machine.succeed(f"systemctl {manager} --failed --no-legend --plain")
+        assert failed.strip() == "", failed
+    bad = r"panicked|cannot open shared|JS ERROR|Typelib|No such file|command not found|\bERROR\b"
+    found = machine.execute(f"grep -E '{bad}' {LOG}")[1]
+    assert found == "", found
+
+
+start_all()
+
+with subtest("the login screen starts the session"):
+    logged_in()
+    wait_window("Set up Workspace")
+    machine.screenshot("01-first-login")
+    no_failures()
+    machine.send_key("esc")
+    wait_window("Set up Workspace", there=False)
+
+with subtest("the launcher starts a terminal and an X11 app"):
+    launch("foot", "foot")
+    machine.succeed("pgrep -x foot")
+    launch("xterm", "XTerm")
+    machine.succeed("pgrep -x Xwayland")
+    machine.screenshot("02-terminal-and-x11")
+    machine.send_key("meta_l")
+    pause(3)
+    machine.screenshot("03-overview")
+    machine.send_key("esc")
+    machine.succeed("pkill -x foot; pkill -f '[x]term'")
+    wait_window("XTerm", there=False)
+
+with subtest("the apps of Workspace open"):
+    launch("hardware check", "Hardware check")
+    machine.screenshot("04-hardware-check")
+    result = machine.succeed(user(f"{LIB}/tools/workspace-check/run-check.sh --cli"))
+    print(result)
+    # The machine has no graphics card.
+    problems = [line for line in result.splitlines() if line.startswith("Problem")]
+    assert all("Graphics" in line for line in problems), problems
+    machine.succeed("pkill -f '[w]orkspace-check/check.js'")
+    launch("workspace monitor", "Monitor")
+    machine.screenshot("05-monitor")
+    machine.succeed("pkill -f '[w]orkspace-monitor/'")
+    launch("workspace settings", "Settings")
+    machine.screenshot("06-settings")
+
+with subtest("only the shell controls the Core"):
+    assert core("Overview", "State").split()[1] == "0"
+    click(51, 24)
+    pause(2)
+    assert core("Overview", "State").split()[1] != "0", "the Core refused our own bar"
+    machine.send_key("esc")
+    pause(2)
+    # The same gjs with a script of another folder that has the name of ours.
+    machine.succeed("install -D -m 644 /etc/foreign.js /home/alice/workspace-bar/bar.js")
+    answer = machine.succeed(user(f"{LIB}/nix/gjs -m ~/workspace-bar/bar.js"))
+    assert "AccessDenied" in answer, answer
+
+with subtest("an app takes a screenshot through the portal"):
+    machine.succeed(user("portal-screenshot > /tmp/portal.txt 2>&1 &"))
+    pause(4)
+    machine.screenshot("07-portal-question")
+    click(785, 437)
+    machine.wait_until_succeeds("grep -q file:// /tmp/portal.txt")
+    machine.succeed("file $(sed -n 's|.*file://||p' /tmp/portal.txt) | grep 'PNG image data, 1280 x 800'")
+
+with subtest("a widget runs in its sandbox"):
+    machine.succeed("pkill -f '[w]orkspace-settings/'")
+    widget = "workspace-widget"
+    print(machine.succeed(user(f"{widget} new my-try && {widget} check my-try && {widget} add my-try")))
+    pause(6)
+    machine.screenshot("08-widget")
+    machine.succeed(user(f"{widget} remove my-try"))
+
+with subtest("the lock screen knows the password"):
+    session = machine.succeed("loginctl list-sessions --no-legend | awk '$4 == \"seat0\" {print $1}'").strip()
+    machine.succeed(f"loginctl lock-session {session}")
+    machine.wait_until_succeeds("pgrep -x workspace-lock")
+    pause(3)
+    machine.send_chars("wrong horse\n")
+    machine.wait_until_succeeds("journalctl -b -t workspace-lock | grep 'authentication failure'")
+    pause(2)
+    machine.screenshot("09-wrong-password")
+    machine.succeed("pgrep -x workspace-lock")
+    machine.send_chars("correct horse\n")
+    machine.wait_until_fails("pgrep -x workspace-lock")
+
+with subtest("the DNS resolver can be switched on and off"):
+    control = f"{LIB}/workspace-resolver-ctl"
+    status = user(f"{control} status")
+    assert '"installed":true,"enabled":false,"active":false' in machine.succeed(status)
+    config = '{"servers":[{"address":"9.9.9.9"}]}'
+    machine.succeed(f"echo '{config}' | {control} set-config && {control} enable")
+    assert '"enabled":true,"active":true' in machine.succeed(status)
+    machine.succeed("systemctl restart multi-user.target && systemctl is-active workspace-resolver")
+    machine.succeed(f"{control} disable")
+    assert '"enabled":false,"active":false' in machine.succeed(status)
+
+with subtest("Settings changes the accent, and a new login keeps it"):
+    machine.succeed(user(f"timeout 10 {LIB}/workspace-settings/run-settings.sh appearance"))
+    pause(5)
+    machine.screenshot("10-wallpapers")
+    move(876, 600)
+    for _ in range(8):
+        press("wheel-down")
+    pause(2)
+    click(1044, 285)
+    pause(2)
+    machine.screenshot("11-accent")
+    accent = "sed -n 's/.*\"accent\": *\"\\(#[0-9a-f]*\\)\".*/\\1/p' /home/alice/.config/workspace/config.json"
+    chosen = machine.succeed(accent).split()
+    assert chosen and chosen[0] != "#3584e4", chosen
+    no_failures()
+
+with subtest("a new version waits for the next login"):
+    before = machine.succeed("pgrep -x workspace-core").strip()
+    machine.succeed("/run/current-system/specialisation/next/bin/switch-to-configuration test >&2")
+    pause(3)
+    assert machine.succeed("pgrep -x workspace-core").strip() == before, "the update ended the session"
+    machine.send_key("meta_l-ctrl-alt-delete")
+    machine.wait_until_fails(f"kill -0 {before}")
+    machine.succeed(f"mv {LOG} {LOG}.before")
+    machine.succeed("systemctl restart display-manager.service")
+    logged_in()
+    exe = machine.succeed("readlink /proc/$(pgrep -x workspace-core)/exe").strip()
+    assert exe == machine.succeed(f"readlink -f {LIB}/workspace-core").strip(), exe
+    machine.succeed(f"grep -q commit=next {LIB}/BUILD-INFO")
+    assert machine.succeed(accent).split() == chosen
+    assert "Set up Workspace" not in core("Windows", "Windows")
+    machine.screenshot("12-next-login")
+    no_failures()
