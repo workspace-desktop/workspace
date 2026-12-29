@@ -860,13 +860,14 @@ impl Tiles {
 /// moves. It is where it was all the same.
 #[test]
 fn a_full_group_that_had_to_wait_stays_when_the_bar_starts_again() {
-    // What is left can be enough to look at the group, and not to move it.
-    for left in [0, 1, 9] {
+    // What is left can be enough to look at the group, and not to move it, or to move it, and not
+    // to look at it once more.
+    for left in [0, 1, 9, 10, 11, 20, 50, 100, 1000] {
         let (mut tiles, bar) = Tiles::full_group();
         let before = tiles.group_at();
         crate::layout::chill::spend_burst(Some(left));
         tiles.bar_goes(bar);
-        assert_eq!(tiles.group_at(), before, "{left}: it does not wait");
+        assert_eq!(tiles.group_at() == before, left < 10, "{left}: it waits");
         crate::layout::chill::spend_burst(None);
         tiles.settle();
         assert_ne!(tiles.group_at(), before, "{left}: the bar is no difference");

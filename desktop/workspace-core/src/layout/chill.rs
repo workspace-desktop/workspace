@@ -779,11 +779,13 @@ impl Chill {
     /// Remember which windows form the group on this screen now. A
     /// [`crowded`] workspace has no group: the list is emptied, so nothing
     /// recorded there acts on a close once the count is back under the cap.
-    fn note_members(&mut self, space: &Space<Window>, area: LayoutArea) {
+    ///
+    /// Returns `false` when the burst is spent, so the list is from before.
+    fn note_members(&mut self, space: &Space<Window>, area: LayoutArea) -> bool {
         // The window that the user has in hand is part of the group they took it from, at its old
         // place, until they drop it.
         if crate::grabs::interactive_grab_held() {
-            return;
+            return true;
         }
         if crowded(space) {
             self.members.clear();
@@ -791,10 +793,10 @@ impl Chill {
             self.away.clear();
             self.rows.clear();
             self.dropped = None;
-            return;
+            return true;
         }
         let Some(group) = group_on(space, area) else {
-            return;
+            return false;
         };
         if self.note_gone(space) {
             RECENTRE_WAITING.with(|w| w.set(true));
@@ -809,6 +811,7 @@ impl Chill {
         self.away.retain(|id| !group.contains_key(id));
         self.note_rows(rows, &group);
         self.members = group;
+        true
     }
 }
 
@@ -1163,9 +1166,8 @@ impl Layout for Chill {
                 }
             }
         }
-        self.note_members(space, area);
-        let waits = self.waits();
-        if let Some(change) = self.moved_for.as_mut().filter(|_| !waits) {
+        let noted = self.note_members(space, area) && !self.waits();
+        if let Some(change) = self.moved_for.as_mut().filter(|_| noted) {
             change.after.get_or_insert_with(|| self.members.clone());
         }
     }
