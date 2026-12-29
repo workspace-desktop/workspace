@@ -736,15 +736,6 @@ const CSS = `
 // Themes give every button a face of its own, which hides the one that is chosen.
 // Loaded above them, so the chosen one has the accent.
 const STYLE_CSS = `
-/* The window buttons of Settings: small circles in every state. */
-window.workspace-setup windowcontrols button, window.workspace-setup windowcontrols button:hover,
-window.workspace-setup windowcontrols button:active {
-  background: none; border: none; box-shadow: none; padding: 0; margin: 0 3px; min-width: 24px;
-}
-window.workspace-setup windowcontrols button image {
-  -gtk-icon-size: 16px; padding: 4px; border-radius: 99px; background: alpha(currentColor, 0.1);
-}
-window.workspace-setup windowcontrols button:hover image { background: alpha(currentColor, 0.18); }
 .workspace-setup .settings-segmented > button.settings-segment { background: alpha(currentColor, 0.09); border: none; box-shadow: none; border-radius: 9px; min-width: 76px; min-height: 26px; padding: 4px 16px; font-weight: 600; color: inherit; }
 .workspace-setup .settings-segmented > button.settings-segment:hover:not(:checked) { background: alpha(currentColor, 0.16); }
 .workspace-setup .settings-segmented > button.settings-segment:checked { background: @workspace_accent; color: @workspace_accent_text; }
@@ -1375,7 +1366,7 @@ if (!DRY_RUN && !await undoLeftover()) {
         const back = new Gtk.Button({ label: 'Back' });
         const next = new Gtk.Button();
         next.add_css_class('suggested-action');
-        const skip = new Gtk.Button({ label: 'Skip', tooltip_text: 'Close this and keep everything as it was' });
+        const skip = new Gtk.Button({ label: 'Skip', valign: Gtk.Align.CENTER, tooltip_text: 'Close this and keep everything as it was' });
         skip.add_css_class('flat');
         const dots = new Gtk.Box({ spacing: 7, valign: Gtk.Align.CENTER, accessible_role: Gtk.AccessibleRole.IMG });
         for (const _ of pages) {

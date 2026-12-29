@@ -106,11 +106,11 @@ window.tour .paper .soft { color: #66563f; }
 window.tour scrollbar { background: none; }
 window.tour scrollbar slider { background-color: alpha(${pal.ink}, .35); border-radius: 99px; min-width: ${r(0.4)}; min-height: ${r(2)}; margin: ${r(0.2)}; }
 
-window.tour-sample { background-color: #fbfbfd; }
+window.tour-sample { background-color: #fbfbfd; color: #26272f; }
 window.tour-sample .s-notes { background-color: #fdf0b8; padding: ${r(1.4)} ${r(1.6)}; }
 window.tour-sample .s-notes label { color: #3c3410; }
 window.tour-sample .s-music { padding: ${r(1.4)}; }
-window.tour-sample label { color: #26272f; font-size: ${r(1.05)}; }
+window.tour-sample label { color: #26272f; }
 window.tour-sample .s-head { color: #26272f; font-weight: 700; font-size: ${r(1.2)}; }
 window.tour-sample .s-notes .s-dim { color: #786a30; }
 window.tour-sample .s-dim { color: #5a5d6b; }

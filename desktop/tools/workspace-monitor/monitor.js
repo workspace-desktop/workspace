@@ -41,7 +41,7 @@ class CompactView {
         hb.add_css_class('monitor-overlay-handle');
         hb.append(new Gtk.Label({ label: 'Workspace', hexpand: true, xalign: 0 }));
         const expand = new Gtk.Button({ icon_name: 'view-fullscreen-symbolic', tooltip_text: 'Back to full window' });
-        expand.add_css_class('monitor-header-round');
+        expand.add_css_class('window-button');
         expand.connect('clicked', onExpand);
         hb.append(expand);
         handle.set_child(hb);
@@ -84,7 +84,6 @@ app.connect('activate', () => {
 
     win = new Gtk.ApplicationWindow({ application: app, title: 'Workspace Monitor', default_width: 1180, default_height: 780 });
     win.add_css_class('workspace-monitor');
-    try { const gs = Gtk.Settings.get_default(); if (gs) gs.gtk_decoration_layout = ':close'; } catch (e) { /* env decides */ }
     try {
         const provider = new Gtk.CssProvider();
         provider.load_from_path(GLib.build_filenamev([SELF_DIR, 'style.css']));
@@ -144,7 +143,7 @@ app.connect('activate', () => {
     header.set_title_widget(switcher);
 
     const compactBtn = new Gtk.Button({ icon_name: 'view-restore-symbolic', tooltip_text: 'Compact floating square' });
-    compactBtn.add_css_class('monitor-header-round');
+    compactBtn.add_css_class('window-button');
     header.pack_end(compactBtn);
     win.set_titlebar(header);
 

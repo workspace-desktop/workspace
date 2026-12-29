@@ -4,7 +4,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import { privateBuses } from './private-buses.js';
-import { THEMES, applyTheme, applyThemeAccent, currentThemeId, otherAppsGroup } from '../pages/appearance.js';
+import { THEMES, applyTheme, applyThemeAccent, currentThemeId, otherAppsGroup, titleBarRows } from '../pages/appearance.js';
 import { patchShell, replaceConfig, shellConfig } from '../lib/widgets.js';
 import { patchNightLight } from '../../workspace-theme/night-light-io.js';
 import { trialApply } from '../lib/trial.js';
@@ -38,6 +38,30 @@ async function expectColor(expected) {
             return GLib.SOURCE_REMOVE;
         }));
     }
+}
+
+// The title bar rows show GNOME's key, follow it, and write it only on a choice.
+{
+    const wm = Gio.Settings.new('org.gnome.desktop.wm.preferences');
+    const layout = () => wm.get_string('button-layout');
+    const closing = [];
+    wm.set_string('button-layout', 'appmenu:maximize,close');
+    const [buttons, side] = titleBarRows({ oops: (m) => { throw new Error(m); }, onTeardown: (fn) => closing.push(fn) });
+    const chosen = () => buttons._dropdown.selected;
+    const sideButton = (label) => {
+        for (let b = side.get_last_child().get_first_child(); b; b = b.get_next_sibling()) if (b.label === label) return b;
+        throw new Error(`No button ${label}`);
+    };
+    const expect = (ok, what) => { if (!ok) throw new Error(`${what}: ${layout()}, choice ${chosen()}`); };
+    expect(layout() === 'appmenu:maximize,close' && chosen() === 3, 'Another mix stays as it is');
+    wm.set_string('button-layout', 'appmenu:close');
+    expect(chosen() === 0 && buttons._dropdown.model.get_n_items() === 3 && sideButton('Right').active && layout() === 'appmenu:close', 'Close only');
+    buttons._dropdown.selected = 2;
+    expect(layout() === 'appmenu:minimize,maximize,close' && chosen() === 2, 'All three');
+    sideButton('Left').active = true;
+    expect(layout() === 'close,minimize,maximize,appmenu:' && chosen() === 2, 'On the left');
+    wm.reset('button-layout');
+    for (const fn of closing) fn();
 }
 
 // The page says which themes have one look only.

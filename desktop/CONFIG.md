@@ -2162,9 +2162,18 @@ screen. A change also moves windows that are maximised already and reach past th
 area. Others change the next time you maximise them. Settings sets it under
 Multitasking, Tiling, as "Keep the screen edge gap for maximised windows".
 
-Minimise needs no setting: a window's own minimise button hides it, the taskbar shows
-it dimmed, and clicking it there (or `Windows1.Activate`) brings it back to the
-workspace and screen it left, tiled or floating as it was.
+A window's own minimise button hides it, the taskbar shows it dimmed, and clicking it
+there (or `Windows1.Activate`) brings it back to the workspace and screen it left,
+tiled or floating as it was. The window switcher (Alt+Tab) lists it too. The overview
+does not.
+
+Which buttons a title bar has, and on which side, is not in `config.json`. Settings sets
+it under Appearance, Windows, in GNOME's key `org.gnome.desktop.wm.preferences`
+`button-layout`, which GTK apps, Firefox and Chromium read too. Shell windows show
+only close, minimise and maximise from that key, always show close, and follow a
+change while they are open. Settings writes the key only when you change one of the two
+rows, and leaves other words in it, such as `appmenu`, on their side. Without the key
+the rows are hidden and shell windows have a close button on the right.
 
 ## Keyboard shortcuts (`shortcuts`)
 
