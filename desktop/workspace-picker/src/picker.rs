@@ -60,6 +60,34 @@ pub enum Question {
     NewFolder(String),
 }
 
+/// How a person accepts.
+#[derive(Clone, Copy, Debug)]
+pub enum Way {
+    /// Also a double click on a file.
+    Button,
+    /// With the keyboard in this field, and whether Ctrl is held.
+    Enter(Option<Field>, bool),
+}
+
+/// What accepting does.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Nothing,
+    /// The window was only there to look.
+    Close,
+    /// Follow a path that was typed.
+    Follow(PathBuf),
+    /// Go into a folder of the list.
+    Open(PathBuf),
+    /// The app gets all that is chosen.
+    Chosen,
+    /// The app gets the folder that is shown.
+    Shown(PathBuf),
+    /// Save under the name in the field, in this folder.
+    Save(PathBuf),
+    SaveInto(PathBuf),
+}
+
 pub struct Picker {
     pub ask: Ask,
     pub look: Look,
@@ -273,30 +301,71 @@ impl Picker {
 
     /// Whether the button that accepts has something to do.
     pub fn ready(&self) -> bool {
+        self.next(Way::Button) != Next::Nothing
+    }
+
+    /// What accepting does now. Only this decides it, so that the app gets what the window shows
+    /// as chosen, whichever way somebody accepts.
+    fn next(&self, way: Way) -> Next {
+        let what = self.ask.what;
+        let (field, into) = match way {
+            Way::Button => (None, false),
+            Way::Enter(field, command) => (field, !command),
+        };
+        if self.question.is_some() {
+            return Next::Nothing;
+        }
+        if what == What::View && matches!(way, Way::Button) {
+            return Next::Close;
+        }
+        if let Some(typed) = &self.path {
+            if typed.trim().is_empty() {
+                return Next::Nothing;
+            }
+            let path = self.full(typed);
+            if field == Some(Field::Path) || self.folder() != Some(&path) {
+                return Next::Follow(path);
+            }
+        }
         // Before all chosen files are there again, the app would get only some of them, or the
         // folder that is shown.
-        let missing = match self.ask.what {
+        let missing = match what {
             What::View => false,
             What::Save => self.awaited.iter().any(|path| self.chosen.contains(path)),
             _ => !self.awaited.is_empty(),
         };
         if missing {
-            return false;
+            return Next::Nothing;
         }
-        match self.ask.what {
-            What::View => true,
-            What::File | What::Files => !self.chosen.is_empty(),
-            What::Folder | What::Folders => !self.chosen.is_empty() || self.folder().is_some(),
-            What::Save => self.folder().is_some() && !self.name.trim().is_empty(),
-            What::SaveInto => self.folder().is_some() || self.chosen.len() == 1,
+        // Enter goes into a folder, unless Ctrl says that it is the answer. Where no folder can be
+        // the answer, the button goes into it too.
+        let into = into || matches!(what, What::File | What::Files | What::Save);
+        if let Some(folder) = self.single().filter(|file| into && file.is_folder()) {
+            return Next::Open(folder.path.clone());
         }
-    }
-
-    /// The path in the field, if it leads to something else than the folder that is shown.
-    pub fn typed_path(&self) -> Option<&str> {
-        let typed = self.path.as_deref()?;
-        let counts = self.ask.what != What::View && !typed.trim().is_empty();
-        (counts && self.folder() != Some(&self.full(typed))).then_some(typed)
+        // Somebody who searches wants something from the list, and not the folder around it.
+        let searches = field == Some(Field::Search) || !self.query.trim().is_empty();
+        let shown = self.folder().map(Path::to_owned);
+        let next = match what {
+            What::View => Some(Next::Close),
+            What::File | What::Files | What::Folder | What::Folders if !self.chosen.is_empty() => {
+                Some(Next::Chosen)
+            }
+            What::File | What::Files => None,
+            What::Folder | What::Folders => shown.filter(|_| !searches).map(Next::Shown),
+            // The name is not from the list, so it also counts while the list shows results.
+            What::Save if field == Some(Field::Search) && self.chosen.is_empty() => None,
+            What::Save if self.name.trim().is_empty() => None,
+            // Starred and Recent are no folders. There it is the one of the chosen file.
+            What::Save => shown
+                .or_else(|| Some(self.single()?.path.parent()?.to_owned()))
+                .map(Next::Save),
+            What::SaveInto => {
+                let chosen = self.chosen.iter().next().cloned();
+                chosen.or(shown.filter(|_| !searches)).map(Next::SaveInto)
+            }
+        };
+        next.unwrap_or(Next::Nothing)
     }
 
     // ---- lists
@@ -413,6 +482,7 @@ impl Picker {
         self.refresh();
         self.chosen.clear();
         self.cursor = None;
+        self.anchor = None;
         if !query.is_empty() && !self.view.is_empty() {
             self.choose(0, Modifiers::NONE);
         }
@@ -503,7 +573,26 @@ impl Picker {
                 self.name = name;
             }
         }
+        self.keep_files(at);
         self.cursor = Some(at);
+    }
+
+    /// The app gets no folders here, so they are not chosen together with files. If there are only
+    /// folders, the one at `at` stays, to go into.
+    fn keep_files(&mut self, at: usize) {
+        if self.ask.what != What::Files || self.chosen.len() < 2 {
+            return;
+        }
+        for at in &self.view {
+            let file = &self.files[*at as usize];
+            if file.is_folder() {
+                self.chosen.remove(&file.path);
+            }
+        }
+        if self.chosen.is_empty() {
+            let folder = self.file(at).map(|file| file.path.clone());
+            self.chosen.extend(folder);
+        }
     }
 
     fn move_by(&mut self, step: isize, keys: Modifiers) {
@@ -538,7 +627,7 @@ impl Picker {
         }
     }
 
-    /// Double click, or Enter on a file.
+    /// Double click.
     pub fn open(&mut self, ctx: &Context, at: usize) {
         let Some(file) = self.file(at) else { return };
         if file.is_folder() {
@@ -546,65 +635,43 @@ impl Picker {
             self.go(ctx, Source::Folder(path));
         } else {
             self.choose(at, Modifiers::NONE);
-            self.accept(ctx);
+            self.accept(ctx, Way::Button);
         }
     }
 
-    /// The button that accepts. A path that was typed comes first, as with Enter. Otherwise the
-    /// app would get the folder that was there before.
-    pub fn accept_clicked(&mut self, ctx: &Context) {
-        match self.typed_path().map(str::to_owned) {
-            Some(typed) => {
-                self.go_to(ctx, &typed);
+    pub fn accept(&mut self, ctx: &Context, way: Way) {
+        self.note = None;
+        let next = self.next(way);
+        if !matches!(next, Next::Nothing | Next::Follow(_)) {
+            self.path = None;
+        }
+        match next {
+            Next::Nothing => {}
+            Next::Close => self.result = Some(None),
+            Next::Follow(path) => {
+                self.go_to(ctx, path);
+                // The button has taken the keyboard. The path stays, in case it leads nowhere.
                 focus(ctx, Field::Path);
             }
-            None => self.accept(ctx),
-        }
-    }
-
-    pub fn accept(&mut self, ctx: &Context) {
-        self.note = None;
-        if !self.ready() {
-            return;
-        }
-        match self.ask.what {
-            What::View => self.result = Some(None),
-            What::File | What::Files => {
+            Next::Open(folder) => self.go(ctx, Source::Folder(folder)),
+            Next::Chosen => {
                 let chosen = (0..self.len()).filter_map(|at| self.file(at));
-                let chosen: Vec<&Entry> = chosen
-                    .filter(|file| self.chosen.contains(&file.path))
-                    .collect();
-                let files: Vec<PathBuf> = chosen
-                    .iter()
-                    .filter(|f| !f.is_folder())
-                    .map(|f| f.path.clone())
-                    .collect();
-                match (files.is_empty(), chosen.first()) {
-                    (false, _) => self.finish(files),
-                    (true, Some(folder)) => self.go(ctx, Source::Folder(folder.path.clone())),
-                    _ => {}
-                }
+                let chosen = chosen.filter(|file| self.chosen.contains(&file.path));
+                self.finish(chosen.map(|file| file.path.clone()).collect());
             }
-            What::Folder | What::Folders => {
-                let mut folders: Vec<PathBuf> = self.chosen.iter().cloned().collect();
-                folders.sort();
-                if folders.is_empty() {
-                    folders.extend(self.folder().map(Path::to_owned));
-                }
-                self.finish(folders);
-            }
-            What::Save => self.save(ctx),
-            What::SaveInto => self.save_into(ctx),
+            Next::Shown(folder) => self.finish(vec![folder]),
+            Next::Save(folder) => self.save(ctx, &folder),
+            Next::SaveInto(folder) => self.save_into(ctx, folder),
         }
     }
 
-    fn save(&mut self, ctx: &Context) {
+    fn save(&mut self, ctx: &Context, folder: &Path) {
         let typed = self.name.trim().to_owned();
         // The name that is shown need not be the exact one, for example without a line break.
         let known = self.single().filter(|file| file.name == typed);
         let known = known.filter(|file| !file.is_folder());
         if known.is_none() && (typed == "~" || typed.contains('/')) {
-            return self.go_to(ctx, &typed);
+            return self.go_to(ctx, full_in(folder, &typed));
         }
         let name = ask::file_name(OsStr::new(&typed));
         // Neither need the name of the file that the app has open be text.
@@ -612,9 +679,9 @@ impl Picker {
         let name = theirs
             .filter(|raw| ask::proposed_name(&raw.to_string_lossy()) == typed)
             .or(name);
-        let path = match (known, self.folder(), name) {
-            (Some(file), ..) => file.path.clone(),
-            (_, Some(folder), Some(name)) => folder.join(name),
+        let path = match (known, name) {
+            (Some(file), _) => file.path.clone(),
+            (_, Some(name)) => folder.join(name),
             _ => {
                 self.note = Some("A file can't have this name.".into());
                 return;
@@ -633,11 +700,7 @@ impl Picker {
         });
     }
 
-    fn save_into(&mut self, ctx: &Context) {
-        let chosen = self.chosen.iter().next().cloned();
-        let Some(folder) = chosen.or_else(|| self.folder().map(Path::to_owned)) else {
-            return;
-        };
+    fn save_into(&mut self, ctx: &Context, folder: PathBuf) {
         let files = self.ask.files.clone();
         self.run(ctx, move || {
             // Two files of the same name get different ones, and none is replaced.
@@ -721,9 +784,14 @@ impl Picker {
         self.drop_check();
     }
 
+    /// The keyboard went somewhere else, so nobody wants to go to the path any more.
+    pub fn path_left(&mut self) {
+        self.drop_check();
+        self.path = None;
+    }
+
     /// Follow a path that was typed.
-    fn go_to(&mut self, ctx: &Context, typed: &str) {
-        let path = self.full(typed);
+    fn go_to(&mut self, ctx: &Context, path: PathBuf) {
         let saves = self.ask.what == What::Save;
         self.run(ctx, move || {
             let folder = path.is_dir();
@@ -752,17 +820,14 @@ impl Picker {
     }
 
     fn full(&self, typed: &str) -> PathBuf {
-        let typed = typed.trim();
-        if typed.starts_with("file:") {
-            return folders::path_of(typed).unwrap_or_default();
-        }
-        let base = self.folder().map_or_else(folders::home, Path::to_owned);
-        folders::tidy(&match typed.strip_prefix('~') {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-                folders::home().join(rest.trim_start_matches('/'))
+        // The field shows a name that is no text with other signs. What was not changed still means
+        // this folder.
+        if let (Some(folder), Some(shown)) = (self.folder(), self.shown_path()) {
+            if let Some(rest) = typed.strip_prefix(&shown) {
+                return folders::tidy(&folder.join(rest.trim().trim_start_matches('/')));
             }
-            _ => base.join(typed),
-        })
+        }
+        full_in(self.folder().unwrap_or(&folders::home()), typed)
     }
 
     /// Tab in the path field: add what is certain.
@@ -807,16 +872,19 @@ impl Picker {
         });
     }
 
+    /// The folder that is shown, as the field for a path has it at first.
+    fn shown_path(&self) -> Option<String> {
+        let path = self.folder()?.to_string_lossy();
+        Some(if path.ends_with('/') {
+            path.into_owned()
+        } else {
+            format!("{path}/")
+        })
+    }
+
     pub fn type_path(&mut self, ctx: &Context, start: Option<&str>) {
-        let here = self.folder().map(|path| {
-            let path = path.to_string_lossy();
-            if path.ends_with('/') {
-                path.into_owned()
-            } else {
-                format!("{path}/")
-            }
-        });
-        let text = start.map(str::to_owned).or(here).unwrap_or_default();
+        let start = start.map(str::to_owned);
+        let text = start.or_else(|| self.shown_path()).unwrap_or_default();
         place_cursor(ctx, Field::Path, text.chars().count(), text.chars().count());
         self.path = Some(text);
         focus(ctx, Field::Path);
@@ -1094,18 +1162,26 @@ impl Picker {
         let found: Vec<usize> = found.collect();
         let paths = found.iter().filter_map(|at| self.file(*at));
         let paths: Vec<PathBuf> = paths.map(|file| file.path.clone()).collect();
-        self.awaited.clear();
+        // One that is hidden since is not to be seen, so it is not chosen either.
+        let seen: HashSet<&PathBuf> = paths.iter().collect();
+        for path in std::mem::take(&mut self.awaited) {
+            if !seen.contains(&path) {
+                self.chosen.remove(&path);
+            }
+        }
         let Some(first) = found.first() else { return };
         self.cursor.get_or_insert(*first);
-        self.anchor = self.file(*first).map(|file| file.path.clone());
+        let first = *first;
+        self.anchor = self.file(first).map(|file| file.path.clone());
         self.reveal = true;
-        let folder = self.file(*first).is_some_and(Entry::is_folder);
+        let folder = self.file(first).is_some_and(Entry::is_folder);
         // In Save, the folder that somebody came up from is only shown. Enter saves here.
         if self.ask.what.several() || self.ask.what == What::View {
             self.chosen.extend(paths);
         } else if self.ask.what != What::Save || !folder || self.chosen.contains(&paths[0]) {
             self.chosen = paths.into_iter().take(1).collect();
         }
+        self.keep_files(first);
     }
 
     // ---- the keyboard
@@ -1200,20 +1276,7 @@ impl Picker {
                 leave_fields(ctx);
             }
             Key::Escape => self.result = Some(None),
-            Key::Enter if field == Some(Field::Path) => {
-                if let Some(path) = self.path.clone() {
-                    self.go_to(ctx, &path);
-                }
-            }
-            Key::Enter => match self
-                .single()
-                .filter(|file| file.is_folder())
-                .and(self.cursor)
-            {
-                // "Open" for a folder is to go into it, unless Ctrl says that it is the answer.
-                Some(at) if !keys.command => self.open(ctx, at),
-                _ => self.accept(ctx),
-            },
+            Key::Enter => self.accept(ctx, Way::Enter(field, keys.command)),
             Key::Tab => self.complete(ctx),
             Key::ArrowUp if keys.alt => self.up(ctx),
             Key::ArrowLeft if keys.alt => self.back(ctx),
@@ -1298,6 +1361,20 @@ fn ours(key: Key, keys: Modifiers, field: Option<Field>, button: bool) -> bool {
         Key::D | Key::F | Key::H | Key::L | Key::Num1 | Key::Num2 => keys.command,
         _ => false,
     }
+}
+
+/// The path that was typed while `folder` is shown.
+fn full_in(folder: &Path, typed: &str) -> PathBuf {
+    let typed = typed.trim();
+    if typed.starts_with("file:") {
+        return folders::path_of(typed).unwrap_or_default();
+    }
+    folders::tidy(&match typed.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            folders::home().join(rest.trim_start_matches('/'))
+        }
+        _ => folder.join(typed),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1391,6 +1468,8 @@ mod tests {
         ctx: Context,
         picker: Picker,
         folder: PathBuf,
+        /// Held in the next frame.
+        keys: Modifiers,
     }
 
     impl Desk {
@@ -1417,6 +1496,7 @@ mod tests {
                 picker: Picker::new(&ctx, ask, known, look, fonts),
                 ctx,
                 folder,
+                keys: Modifiers::NONE,
             };
             desk.picker.memory.icons = false;
             desk.picker.memory.hidden = false;
@@ -1437,6 +1517,7 @@ mod tests {
             let mut input = RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 600.0))),
                 events,
+                modifiers: std::mem::take(&mut self.keys),
                 ..Default::default()
             };
             self.picker.filter_input(&self.ctx, &mut input);
@@ -1866,7 +1947,7 @@ mod tests {
         desk.picker.again(&ctx);
         desk.picker.again(&ctx);
         assert!(!desk.picker.ready());
-        desk.picker.accept(&ctx);
+        desk.picker.accept(&ctx, Way::Button);
         assert!(!desk.asked());
         desk.until(|picker| !picker.loading);
         desk.press(Key::Enter);
@@ -1878,10 +1959,10 @@ mod tests {
         desk.picker.choose(0, Modifiers::NONE);
         let ctx = desk.ctx.clone();
         desk.picker.again(&ctx);
-        desk.picker.accept(&ctx);
+        desk.picker.accept(&ctx, Way::Button);
         assert!(!desk.asked());
         desk.until(|picker| !picker.loading);
-        desk.picker.accept(&ctx);
+        desk.picker.accept(&ctx, Way::Button);
         assert_eq!(desk.answer().unwrap(), ["sub"]);
         // One that is gone since is not waited for.
         std::fs::remove_dir(desk.folder.join("sub")).unwrap();
@@ -2238,5 +2319,314 @@ mod tests {
         assert!(desk.picker.loading && desk.picker.ready());
         desk.press(Key::Enter);
         assert_eq!(desk.answer().unwrap(), [""]);
+    }
+
+    const KINDS: [&str; 7] = ["file", "files", "folder", "folders", "save", "into", "view"];
+
+    /// What the app gets in each kind of call. `-` is nothing, `x` closes the window, `>in` goes
+    /// into that folder, `.` is the folder that is shown, and `a?` asks whether to replace `a`.
+    /// `b` is a file and `in` a folder. `new` is the name to save under, and `s` the file to save
+    /// into a folder.
+    #[rustfmt::skip]
+    const TABLE: &[(&str, &str, [&str; 7])] = &[
+        // state            way       file   files  folder folders save       into    view
+        ("nothing",         "enter",  ["-",   "-",   ".",   ".",   "new",     "s",    "x"]),
+        ("nothing",         "ctrl",   ["-",   "-",   ".",   ".",   "new",     "s",    "x"]),
+        ("nothing",         "search", ["-",   "-",   "-",   "-",   "-",       "-",    "x"]),
+        ("nothing",         "name",   ["",    "",    "",    "",    "new",     "",     ""]),
+        ("nothing",         "button", ["-",   "-",   ".",   ".",   "new",     "s",    "x"]),
+        ("file",            "enter",  ["b",   "b",   "",    "",    "b?",      "",     "x"]),
+        ("file",            "name",   ["",    "",    "",    "",    "b?",      "",     ""]),
+        ("file",            "button", ["b",   "b",   "",    "",    "b?",      "",     "x"]),
+        ("file",            "double", ["b",   "b",   "",    "",    "b?",      "",     "x"]),
+        ("folder",          "enter",  [">in", ">in", ">in", ">in", ">in",     ">in",  ">in"]),
+        ("folder",          "ctrl",   [">in", ">in", "in",  "in",  ">in",     "in/s", "x"]),
+        ("folder",          "name",   ["",    "",    "",    "",    ">in",     "",     ""]),
+        ("folder",          "button", [">in", ">in", "in",  "in",  ">in",     "in/s", "x"]),
+        ("folder",          "double", [">in", ">in", ">in", ">in", ">in",     ">in",  ">in"]),
+        ("folder and file", "enter",  ["",    "b",   "",    "",    "",        "",     ""]),
+        ("folder and file", "button", ["",    "b",   "",    "",    "",        "",     ""]),
+        ("two folders",     "enter",  ["",    ">up", "",    "in up", "",      "",     ""]),
+        ("two folders",     "button", ["",    ">up", "",    "in up", "",      "",     ""]),
+        ("found file",      "search", ["b",   "b",   "",    "",    "b?",      "",     "x"]),
+        ("found file",      "button", ["b",   "b",   "",    "",    "b?",      "",     "x"]),
+        ("found folder",    "search", [">in", ">in", ">in", ">in", ">in",     ">in",  ">in"]),
+        ("found folder",    "button", [">in", ">in", "in",  "in",  ">in",     "in/s", "x"]),
+        ("found nothing",   "enter",  ["-",   "-",   "-",   "-",   "new",     "-",    "x"]),
+        ("found nothing",   "search", ["-",   "-",   "-",   "-",   "-",       "-",    "x"]),
+        ("found nothing",   "name",   ["",    "",    "",    "",    "new",     "",     ""]),
+        ("found nothing",   "button", ["-",   "-",   "-",   "-",   "new",     "-",    "x"]),
+        ("search loads",    "search", ["-",   "-",   "-",   "-",   "-",       "-",    "x"]),
+        ("search loads",    "button", ["-",   "-",   "-",   "-",   "new",     "-",    "x"]),
+        ("folder loads",    "enter",  ["-",   "-",   ".",   ".",   "new",     "s",    "x"]),
+        ("folder loads",    "button", ["-",   "-",   ".",   ".",   "new",     "s",    "x"]),
+        ("chosen loads",    "enter",  ["-",   "-",   "-",   "-",   "-",       "-",    "x"]),
+        ("chosen loads",    "button", ["-",   "-",   "-",   "-",   "-",       "-",    "x"]),
+        ("starred",         "enter",  ["-",   "-",   "-",   "-",   "-",       "-",    "x"]),
+        ("starred",         "button", ["-",   "-",   "-",   "-",   "-",       "-",    "x"]),
+        ("starred file",    "enter",  ["b",   "b",   "",    "",    "b?",      "",     "x"]),
+        ("starred file",    "button", ["b",   "b",   "",    "",    "b?",      "",     "x"]),
+        ("starred file",    "double", ["b",   "b",   "",    "",    "b?",      "",     "x"]),
+        ("starred renamed", "name",   ["",    "",    "",    "",    "other",   "",     ""]),
+        ("starred renamed", "button", ["",    "",    "",    "",    "other",   "",     ""]),
+        ("starred folder",  "enter",  [">in", ">in", ">in", ">in", ">in",     ">in",  ">in"]),
+        ("starred folder",  "button", [">in", ">in", "in",  "in",  ">in",     "in/s", "x"]),
+        ("recent",          "enter",  ["-",   "-",   "-",   "-",   "-",       "-",    "x"]),
+        ("recent",          "button", ["-",   "-",   "-",   "-",   "-",       "-",    "x"]),
+        ("recent file",     "button", ["b",   "b",   "",    "",    "b?",      "",     "x"]),
+        ("typed folder",    "path",   [">in", ">in", ">in", ">in", ">in",     ">in",  ">in"]),
+        ("typed folder",    "button", [">in", ">in", ">in", ">in", ">in",     ">in",  "x"]),
+        ("typed nothing",   "path",   ["-",   "-",   "-",   "-",   "-",       "-",    "-"]),
+        ("typed nothing",   "button", ["-",   "-",   "-",   "-",   "-",       "-",    "x"]),
+        ("question",        "enter",  ["-",   "-",   "-",   "-",   "-",       "-",    "-"]),
+        ("question",        "button", ["-",   "-",   "-",   "-",   "-",       "-",    "-"]),
+    ];
+
+    fn call(kind: &str) -> Value {
+        match kind {
+            "file" => json!({"what": "open"}),
+            "files" => json!({"what": "open", "several": true}),
+            "folder" => json!({"what": "open", "folders": true}),
+            "folders" => json!({"what": "open", "folders": true, "several": true}),
+            "save" => json!({"what": "save", "name": "new"}),
+            "into" => json!({"what": "save-into", "files": ["s"]}),
+            _ => json!({"what": "view"}),
+        }
+    }
+
+    impl Desk {
+        fn pick(&mut self, name: &str, keys: Modifiers) {
+            let at = self.names().iter().position(|other| other == name);
+            self.picker.choose(at.expect(name), keys);
+        }
+
+        /// Bring the window into this state.
+        fn set(&mut self, state: &str) {
+            let ctx = self.ctx.clone();
+            let picker = &mut self.picker;
+            // The files stay as they are, because only the place of the list counts here.
+            if state.starts_with("starred") {
+                picker.source = Source::Starred;
+            } else if state.starts_with("recent") {
+                picker.source = Source::Recent;
+            }
+            match state.rsplit(' ').next().unwrap() {
+                "nothing" if state == "found nothing" => picker.search("zz"),
+                "nothing" if state == "typed nothing" => {
+                    picker.type_path(&ctx, Some(" "));
+                }
+                "nothing" | "starred" | "recent" => {}
+                "file" if state == "found file" => picker.search("b"),
+                "folder" if state == "found folder" => picker.search("in"),
+                "folder" if state == "typed folder" => picker.type_path(&ctx, Some("in")),
+                "file" if state == "folder and file" => {
+                    self.pick("in", Modifiers::NONE);
+                    self.pick("b", Modifiers::COMMAND);
+                }
+                "file" => self.pick("b", Modifiers::NONE),
+                "folder" => self.pick("in", Modifiers::NONE),
+                "folders" => {
+                    self.pick("in", Modifiers::NONE);
+                    self.pick("up", Modifiers::COMMAND);
+                }
+                "renamed" => {
+                    self.pick("b", Modifiers::NONE);
+                    self.picker.name = "other".into();
+                    self.picker.renamed();
+                }
+                "loads" => {
+                    if state == "chosen loads" {
+                        self.pick("in", Modifiers::NONE);
+                    }
+                    self.picker.again(&ctx);
+                    // Nothing more comes from this load.
+                    self.picker.load += 1;
+                    if state == "search loads" {
+                        self.picker.search("in");
+                    }
+                }
+                "question" => {
+                    self.picker.question = Some(Question::Replace {
+                        path: "/not/this".into(),
+                        dead_link: false,
+                    });
+                }
+                other => panic!("no state {other}"),
+            }
+        }
+
+        /// Accept in this way. The result is as in the table.
+        fn accept(&mut self, way: &str, state: &str) -> String {
+            let field = match way {
+                "search" => Some(Field::Search),
+                "name" => Some(Field::Name),
+                "path" => Some(Field::Path),
+                _ => None,
+            };
+            if way != "path" && way != "button" {
+                leave_fields(&self.ctx);
+            }
+            if let Some(field) = field {
+                focus(&self.ctx, field);
+            }
+            self.frame(vec![]);
+            match way {
+                "button" => {
+                    self.click(ACCEPT);
+                }
+                "double" => {
+                    let name = state.rsplit(' ').next().unwrap();
+                    let name = if name == "file" { "b" } else { "in" };
+                    self.picker.chosen.clear();
+                    let pos = self.place(name);
+                    self.click(pos);
+                    self.click(pos);
+                }
+                "ctrl" => self.key(Key::Enter, Modifiers::COMMAND),
+                _ => self.press(Key::Enter),
+            }
+            self.until(|picker| picker.busy.is_none());
+            if let Some(line) = self.picker.result.clone() {
+                if line.is_none() {
+                    return "x".into();
+                }
+                let names = self.answer().unwrap();
+                let names = names.iter().map(|name| match name.as_str() {
+                    "" => ".",
+                    name => name,
+                });
+                return names.collect::<Vec<_>>().join(" ");
+            }
+            if let (Some(Question::Replace { path, .. }), true) =
+                (&self.picker.question, state != "question")
+            {
+                let name = path.strip_prefix(&self.folder).unwrap();
+                return format!("{}?", name.display());
+            }
+            match self.picker.folder().map(|at| at.strip_prefix(&self.folder)) {
+                Some(Ok(at)) if at != Path::new("") => format!(">{}", at.display()),
+                _ => "-".into(),
+            }
+        }
+    }
+
+    /// Every kind of call, state and way to accept that can go together.
+    #[test]
+    fn the_app_gets_what_the_window_shows_as_chosen() {
+        let walk = |n: usize| {
+            let mut wrong = Vec::new();
+            for (state, way, wants) in TABLE.iter().filter(|row| !row.2[n].is_empty()) {
+                let kind = KINDS[n];
+                let test = format!("table-{kind}");
+                let mut desk = Desk::new(&test, &["in/", "up/", "b"], call(kind));
+                desk.picker.quiet = Some(Instant::now());
+                desk.frame(vec![]);
+                desk.set(state);
+                desk.frame(vec![]);
+                desk.frame(vec![]);
+                let on = desk.picker.ready();
+                let got = desk.accept(way, state);
+                if got != wants[n] || *way == "button" && on != (got != "-") {
+                    let want = wants[n];
+                    wrong.push(format!(
+                        "{kind}, {state}, {way}: {got}, not {want}, button {on}"
+                    ));
+                }
+                if kind == "save" && got == ">in" && desk.picker.name != "new" {
+                    wrong.push(format!("{state}, {way}: the name is gone"));
+                }
+            }
+            wrong
+        };
+        let wrong: Vec<String> = std::thread::scope(|all| {
+            let threads: Vec<_> = (0..KINDS.len())
+                .map(|n| all.spawn(move || walk(n)))
+                .collect();
+            let found = threads.into_iter().flat_map(|one| one.join().unwrap());
+            found.collect()
+        });
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn two_clicks_with_ctrl_choose_and_take_back() {
+        let call = json!({"what": "open", "several": true});
+        let mut desk = Desk::ready("ctrl-twice", &["a", "b"], call);
+        let pos = desk.place("b");
+        for chosen in [1, 0] {
+            for pressed in [true, false] {
+                desk.keys = Modifiers::COMMAND;
+                desk.frame(vec![Event::PointerMoved(pos), button(pos, pressed)]);
+            }
+            assert_eq!((desk.picker.chosen.len(), desk.asked()), (chosen, false));
+        }
+    }
+
+    #[test]
+    fn shift_does_not_start_from_an_old_search() {
+        let call = json!({"what": "open", "several": true});
+        let mut desk = Desk::ready("old-search", &["a", "b", "c", "d"], call);
+        desk.picker.search("c");
+        desk.picker.search("");
+        desk.picker.choose(1, Modifiers::SHIFT);
+        desk.press(Key::Enter);
+        assert_eq!(desk.answer().unwrap(), ["a", "b"]);
+    }
+
+    #[test]
+    fn an_unchanged_path_is_the_folder_that_is_shown() {
+        use std::os::unix::ffi::OsStrExt;
+        let call = json!({"what": "open", "folders": true});
+        let mut desk = Desk::ready("no-text", &[], call);
+        let odd = desk.folder.join(OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir_all(odd.join("in")).unwrap();
+        let ctx = desk.ctx.clone();
+        desk.picker.go(&ctx, Source::Folder(odd.clone()));
+        desk.until(|picker| !picker.loading);
+        desk.key(Key::L, Modifiers::COMMAND);
+        assert_eq!(desk.picker.next(Way::Button), Next::Shown(odd.clone()));
+        desk.type_in("in");
+        desk.press(Key::Enter);
+        desk.until(|picker| picker.folder() == Some(&odd.join("in")));
+    }
+
+    #[test]
+    fn leaving_the_path_ends_its_check() {
+        let mut desk = Desk::ready("left", &["a"], json!({"what": "open"}));
+        desk.key(Key::L, Modifiers::COMMAND);
+        slow_check(&mut desk);
+        desk.click(egui::pos2(600.0, 400.0));
+        assert!(desk.picker.path.is_none() && !desk.asked());
+        // The check for saving is not the one of the path.
+        let mut desk = Desk::ready("left-save", &[], json!({"what": "save", "name": "x"}));
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.click(ACCEPT);
+        assert_eq!(desk.answer().unwrap(), ["x"]);
+    }
+
+    #[test]
+    fn what_gets_hidden_while_the_folder_loads_is_not_chosen() {
+        let call = json!({"what": "open", "folders": true});
+        let mut desk = Desk::ready("hide", &[".in/"], call);
+        desk.key(Key::H, Modifiers::COMMAND);
+        desk.pick(".in", Modifiers::NONE);
+        let (ctx, files) = (desk.ctx.clone(), desk.picker.files.clone());
+        desk.picker.again(&ctx);
+        // Only this comes, and never the end of the list.
+        desk.picker.load += 1;
+        desk.key(Key::H, Modifiers::COMMAND);
+        let (load, letters) = (desk.picker.load, BTreeSet::new());
+        let news = News::Files {
+            load,
+            files,
+            letters,
+        };
+        desk.picker.tx.send(Message::News(news)).unwrap();
+        desk.frame(vec![]);
+        assert!(desk.picker.loading && desk.names().is_empty());
+        assert_eq!(
+            desk.picker.next(Way::Button),
+            Next::Shown(desk.folder.clone())
+        );
     }
 }

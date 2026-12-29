@@ -5,7 +5,7 @@ use crate::ask::{Choice, What};
 use crate::folders::Kind;
 use crate::list::{By, Entry, Look as Sort, Source};
 use crate::look::{self, Icon};
-use crate::picker::{Field, Picker, Question};
+use crate::picker::{Field, Picker, Question, Way};
 use crate::thumbs::fit;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Margin,
@@ -136,8 +136,8 @@ impl Picker {
         // Somebody who clicks somewhere else wants the folders back. The field loses the keyboard
         // when the button goes down, and "Choose" needs the path when it comes up again.
         let typing = ctx.memory(|memory| memory.has_focus(Field::Path.id()));
-        if !typing && !ctx.input(|input| input.pointer.any_down()) {
-            self.path = None;
+        if self.path.is_some() && !typing && !ctx.input(|input| input.pointer.any_down()) {
+            self.path_left();
         }
     }
 
@@ -155,7 +155,7 @@ impl Picker {
             Do::NewFolder => self.ask_new_folder(ctx),
             Do::Filter(number) => self.set_filter(number),
             Do::Clear => self.search(""),
-            Do::Accept => self.accept_clicked(ctx),
+            Do::Accept => self.accept(ctx, Way::Button),
             Do::Cancel => self.result = Some(None),
         }
     }
@@ -675,16 +675,19 @@ impl Picker {
         self.back_of_row(ui, back, self.chosen.contains(&file.path), true, &response);
         if response.clicked() {
             // egui also calls it a double click if another file was there for the first one.
-            let now = ui.input(|input| input.time);
+            let (now, keys) = ui.input(|input| (input.time, input.modifiers));
             let most = ui
                 .ctx()
                 .options(|options| options.input_options.max_double_click_delay);
             let before = self.clicked.take();
-            if before.is_some_and(|(path, then)| path == file.path && now - then < most) {
+            if keys.command || keys.shift {
+                // Two such clicks choose a file and take it back.
+                todo.push(Do::Choose(at, keys));
+            } else if before.is_some_and(|(path, then)| path == file.path && now - then < most) {
                 todo.push(Do::Open(at));
             } else {
                 self.clicked = Some((file.path.clone(), now));
-                todo.push(Do::Choose(at, ui.input(|input| input.modifiers)));
+                todo.push(Do::Choose(at, keys));
             }
         }
 
@@ -903,7 +906,7 @@ impl Picker {
             accept,
             Id::new("accept"),
             true,
-            self.ready() || self.typed_path().is_some(),
+            self.ready(),
         );
         if accept.clicked() {
             todo.push(Do::Accept);
