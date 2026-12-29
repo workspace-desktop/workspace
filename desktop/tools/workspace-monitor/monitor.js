@@ -108,13 +108,20 @@ app.connect('activate', () => {
     let isCompact = argv.includes('--compact');
     let latestSample = null;
 
-    const syncPageActivity = () => {
-        state.setActive(!isCompact && activePage === 'state');
-        configView.setActive(!isCompact && activePage === 'config');
-        if (!isCompact && activePage === 'processes' && latestSample) procs.render(latestSample);
-        if (!isCompact && activePage === 'logs') logs.recolour();
-        if (isCompact && latestSample) compact.update(latestSample, procs.hist);
+    /** Bring the page in view up to date. A window nobody can see draws and asks nothing. */
+    const drawPage = () => {
+        if (win.suspended) return;
+        if (isCompact) compact.update(latestSample, procs.hist);
+        else if (activePage === 'processes') procs.render(latestSample);
+        else if (activePage === 'logs') logs.recolour();
+        else if (activePage === 'config') configView.recolour();
     };
+    const syncPageActivity = () => {
+        state.setActive(!isCompact && activePage === 'state' && !win.suspended);
+        configView.setActive(!isCompact && activePage === 'config' && !win.suspended);
+        if (latestSample) drawPage();
+    };
+    const suspendedWatch = win.connect('notify::suspended', syncPageActivity);
 
     // Header: pill switcher + matching round compact toggle button
     const header = new Gtk.HeaderBar({ show_title_buttons: true });
@@ -175,15 +182,7 @@ app.connect('activate', () => {
         latestSample = sampler.tick();
         procs.recordHistory(latestSample);
         state.setProcessSample(latestSample);
-        if (isCompact) {
-            compact.update(latestSample, procs.hist);
-        } else if (activePage === 'processes') {
-            procs.render(latestSample);
-        } else if (activePage === 'logs') {
-            logs.recolour();
-        } else if (activePage === 'config') {
-            configView.recolour();
-        }
+        drawPage();
         return GLib.SOURCE_CONTINUE;
     };
     tick();
@@ -194,6 +193,7 @@ app.connect('activate', () => {
     win.connect('close-request', () => {
         GLib.source_remove(timer);
         if (shotTimer) { GLib.source_remove(shotTimer); shotTimer = 0; }
+        win.disconnect(suspendedWatch);
         logs.teardown();
         state.teardown();
         configView.teardown();
