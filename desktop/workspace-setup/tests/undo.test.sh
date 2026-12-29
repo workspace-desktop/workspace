@@ -122,6 +122,29 @@ start
 start --non-interactive --accent '#9141ac'
 [ -L "$CFG" ] && grep -q '9141ac' "$DOTS/config.json" || fail "the accent did not go through the link"
 
+# A link that points elsewhere since leads to a file of somebody else, also with the same text.
+printf '%s' '{"mine": "preview"}' > "$DOTS/theirs.json"
+printf '%s' '/* preview */' > "$DOTS/theirs.css"
+ln -sfn "$DOTS/theirs.css" "$THEME"
+for moved in theme both; do
+    printf '%s' '{"mine": "preview"}' > "$DOTS/config.json"
+    [ "$moved" = theme ] || ln -sfn "$DOTS/theirs.json" "$CFG"
+    note 1 '{"mine": "before"}' '{"mine": "preview"}'
+    sed -i "s|\"config\": {|&\"at\": \"$DOTS/config.json\", |; s|\"theme\": {|&\"at\": \"$DOTS/theme.css\", |" "$UNDO"
+    start
+    [ "$(cat "$DOTS/theirs.css")" = '/* preview */' ] && [ "$(cat "$DOTS/theirs.json")" = '{"mine": "preview"}' ] || fail "a file of somebody else was changed ($moved)"
+done
+[ "$(cat "$DOTS/config.json")" = '{"mine": "preview"}' ] || fail "a config that is not in use was changed"
+rm -f "$DOTS/theirs.json" "$DOTS/theirs.css"
+ln -sfn "$DOTS/config.json" "$CFG"
+ln -sfn "$DOTS/theme.css" "$THEME"
+
+# With $WORKSPACE_CONFIG the desktop reads that file, so the answers go there and nowhere else.
+printf '%s' '{"own": true}' > "$T/own.json"
+rm -f "$DOTS/config.json"
+WORKSPACE_CONFIG="$T/own.json" start --non-interactive --accent '#9141ac'
+grep -q '9141ac' "$T/own.json" && grep -q '"own"' "$T/own.json" && [ ! -e "$DOTS/config.json" ] || fail "the answers did not go to the config in use"
+
 # Without the file behind the link, the answers go on top of what the desktop runs on.
 rm -f "$DOTS/config.json"
 start --non-interactive --accent '#9141ac'

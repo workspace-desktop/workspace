@@ -69,6 +69,10 @@ const profile = { name: 'Work', data: { config: { version: 1, bars }, theme_css:
     }
     check('a folder may have one', settingsTarget(`${files}//./end`) === `${files}/end` && settingsTarget(`${files}/`) === files);
     GLib.mkdir_with_parents(`${dir}/deep/er`, 0o755);
+    if (!GLib.getenv('USER')?.startsWith('root')) {
+        GLib.mkdir_with_parents(`${dir}/closed`, 0o600);
+        check('nobody goes through a closed folder', settingsTarget(`${dir}/closed/../deep/x`) === null);
+    }
     link(`${files}/folder`, `${dir}/deep/er`);
     check('.. goes up from where a linked folder is', settingsTarget(`${files}/folder/../x`) === `${dir}/deep/x`);
 }
@@ -99,7 +103,16 @@ let editMode = null;
 try { editMode = await import('../../workspace-wallpaper/edit-mode.js'); } catch (e) { print(`skip - edit mode does not load here: ${e.message}`); }
 if (editMode) {
     GLib.file_set_contents(`${dir}/workspace/edit-snapshot.json`, '{"version":1,"before":true}');
+    const copy = `${dir}/workspace/edit-snapshot.json`;
+    GLib.file_set_contents(`${dir}/workspace/edit-config-place`, `${files}/config.json`);
     wrote('canceling edit mode', editMode.cancelEdit(), () => json(`${files}/config.json`).before === true);
+    GLib.file_set_contents(copy, '{"version":1,"before":true}');
+    GLib.file_set_contents(`${dir}/workspace/edit-config-place`, `${files}/config.json`);
+    GLib.file_set_contents(`${files}/theirs.json`, '{"theirs":true}');
+    link(config, '../dotfiles/theirs.json');
+    check('canceling writes to no other file, and keeps its copy', !editMode.cancelEdit() && json(`${files}/theirs.json`).theirs === true && exists(copy));
+    link(config, '../dotfiles/config.json');
+    check('and works again once the link is back', editMode.cancelEdit() && json(config).before === true && !exists(copy));
 }
 
 // Some writers sit in programs that no test can load. None may write the files directly.

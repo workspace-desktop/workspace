@@ -49,7 +49,7 @@ const partsOf = (p) => p.replace(/\/+$/, '/.').split('/').filter(Boolean);
 // watches those too. Bounded like the kernel, at most 40 links, so a loop
 // cannot hang. `ends` is false when the kernel would not get to `real`: a loop,
 // more links than that, one that cannot be read, or a `..` or `.` in something that is
-// no folder.
+// no folder or that this user may not go through.
 function resolvePath(path) {
     const links = [];
     let parts = partsOf(GLib.path_is_absolute(path) ? path : GLib.build_filenamev([GLib.get_current_dir(), path]));
@@ -58,7 +58,7 @@ function resolvePath(path) {
     while (parts.length) {
         const name = parts.shift();
         if (name === '..' || name === '.') {
-            if (!GLib.file_test(cur, GLib.FileTest.IS_DIR)) ends = false;
+            if (!GLib.file_test(cur, GLib.FileTest.IS_DIR) || !GLib.file_test(cur, GLib.FileTest.IS_EXECUTABLE)) ends = false;
             if (name === '..') cur = GLib.path_get_dirname(cur);
             continue;
         }

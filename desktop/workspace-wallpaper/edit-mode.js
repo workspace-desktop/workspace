@@ -18,11 +18,12 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import LayerShell from 'gi://Gtk4LayerShell';
 import { restorePlaces, savePlaces } from '../workspace-widgets/lib/places.js';
-import { userConfigPath, writeSettings } from '../workspace-theme/config-path.js';
+import { settingsTarget, userConfigPath, writeSettings } from '../workspace-theme/config-path.js';
 
 const RUNTIME_DIR = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'workspace']);
 const FLAG = GLib.build_filenamev([RUNTIME_DIR, 'edit-mode']);
 const SNAPSHOT = GLib.build_filenamev([RUNTIME_DIR, 'edit-snapshot.json']);
+const PLACE = GLib.build_filenamev([RUNTIME_DIR, 'edit-config-place']); // where config.json was behind its links
 const WIDGETS = GLib.build_filenamev([RUNTIME_DIR, 'edit-widgets.json']);
 const PROFILES_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace', 'profiles']);
 
@@ -32,6 +33,14 @@ function readFile(path) {
         return ok ? new TextDecoder().decode(bytes) : null;
     } catch (e) {
         return null;
+    }
+}
+
+function isJson(text) {
+    try {
+        return text !== null && JSON.parse(text) !== undefined;
+    } catch (e) {
+        return false;
     }
 }
 
@@ -124,7 +133,7 @@ function clearState() {
             return;
         }
     }
-    for (const path of [SNAPSHOT, WIDGETS]) {
+    for (const path of [SNAPSHOT, PLACE, WIDGETS]) {
         try {
             Gio.File.new_for_path(path).delete(null);
         } catch (e) { /* absent is fine */ }
@@ -134,15 +143,18 @@ function clearState() {
 
 // Leave edit mode restoring the entry-time config. The bars' config watcher
 // reconciles live, so the layout snaps back without any restart. Returns false,
-// and stays in edit mode, when the widgets could not go back. Exported for the tests.
+// and stays in edit mode with its copies, when something could not go back. Exported
+// for the tests.
 export function cancelEdit() {
     const snap = readFile(SNAPSHOT);
-    if (snap !== null) {
+    if (isJson(snap)) { // never restore a corrupt snapshot over a good config
+        const at = readFile(PLACE);
         try {
-            JSON.parse(snap); // never restore a corrupt snapshot over a good config
+            if (at !== null && at !== settingsTarget(userConfigPath())) throw new Error('config.json is a link that points elsewhere now');
             writeSettings(userConfigPath(), snap);
         } catch (e) {
-            logError(e, 'edit-mode: could not put the config back; keeping the current one');
+            logError(e, 'edit-mode: could not put the config back');
+            return false;
         }
     }
     const widgets = readFile(WIDGETS);
@@ -231,8 +243,8 @@ function buildHud(app) {
     save.connect('clicked', () => clearState());
     cancel.connect('clicked', () => {
         if (cancelEdit()) return;
-        // The saved places stay, so Cancel works again once the cause is gone.
-        err.set_label('The widgets could not go back to their places. Try again, or press "Save and exit" to keep them where they are.');
+        // The copies stay, so Cancel works again once the cause is gone.
+        err.set_label('Not everything could go back to how it was. Try again, or press "Save and exit" to keep it as it is now.');
         err.set_visible(true);
     });
     saveAs.connect('clicked', () => {
@@ -272,6 +284,7 @@ export function enterEditMode(app = null, monitor = null) {
                 return;
             }
             GLib.file_set_contents(SNAPSHOT, cfg);
+            GLib.file_set_contents(PLACE, settingsTarget(userConfigPath()) ?? '');
             GLib.file_set_contents(WIDGETS, JSON.stringify(savePlaces()));
         }
         GLib.file_set_contents(FLAG, '1\n');

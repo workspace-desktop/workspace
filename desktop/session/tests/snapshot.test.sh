@@ -45,22 +45,34 @@ restore "$point" || true
 rm -f "$DOTS/config.json"
 restore "$point" || true
 [ ! -e "$DOTS/config.json" ] && [ -L "$LIVE/config.json" ] || fail "a file was made that the desktop cannot reach"
-for to in later/../new none/; do
+# The last one ends in a line break, and names another file than the same without it.
+for to in later/../new none/ $'new\n'; do
     ln -sfn "../../dotfiles/$to" "$LIVE/config.json"
     restore "$point" || true
     [ ! -e "$DOTS/new" ] && [ ! -e "$DOTS/none" ] && [ -L "$LIVE/config.json" ] || fail "a link to $to was followed"
 done
+# A folder that nobody may go through. Root may.
+if [ "$(id -u)" != 0 ]; then
+    mkdir -m 600 "$DOTS/closed"
+    ln -sfn ../../dotfiles/closed/../new "$LIVE/config.json"
+    restore "$point" || true
+    [ ! -e "$DOTS/new" ] || fail "a way through a closed folder was followed"
+fi
 ln -sfn ../../dotfiles/deep/er/config.json "$LIVE/config.json"
 restore "$point" || fail "the restore failed: $(cat "$T/log")"
 [ -L "$LIVE/config.json" ] && [ "$(cat "$LIVE/config.json")" = 'config 1' ] || fail "the missing file behind the link was not made"
+printf 'mine' > "$DOTS/deep/er/config.json.restore-tmp"
+restore "$point" || fail "the restore failed: $(cat "$T/log")"
+[ "$(cat "$DOTS/deep/er/config.json.restore-tmp")" = 'mine' ] || fail "a file of somebody else was removed"
+rm -f "$DOTS/deep/er/config.json.restore-tmp"
 
 # What is behind a loop may be a file, so a point taken then does not call it absent.
 printf 'theme 2' > "$DOTS/theme.css"
 ln -sfn theme.css "$LIVE/theme.css"
 bash "$HERE/workspace-restore.sh" --snapshot > /dev/null
-looped="$(ls "$XDG_STATE_HOME/workspace/snapshots" | grep manual | tail -1)"
+looped="$(ls "$XDG_STATE_HOME/workspace/snapshots" | grep manual | grep -vx "$point")"
 ln -sfn ../../dotfiles/theme.css "$LIVE/theme.css"
-[ "$looped" != "$point" ] && restore "$looped" || fail "the restore failed: $(cat "$T/log")"
+[ -n "$looped" ] && restore "$looped" || fail "the restore failed: $(cat "$T/log")"
 [ "$(cat "$LIVE/theme.css")" = 'theme 2' ] || fail "a file was removed that the point did not know"
 
 # A chmod that cannot copy the mode, and a point that could not be saved first.
@@ -69,7 +81,7 @@ printf '#!/bin/sh\nexit 1\n' > "$T/bin/chmod"
 chmod 755 "$T/bin/chmod"
 printf 'config 4' > "$DOTS/deep/er/config.json"
 PATH="$T/bin:$PATH" restore "$point" || true
-[ "$(cat "$LIVE/config.json")" = 'config 4' ] && [ ! -e "$DOTS/deep/er/config.json.restore-tmp" ] || fail "a file was written without the mode it had"
+[ "$(cat "$LIVE/config.json")" = 'config 4' ] && [ "$(ls "$DOTS/deep/er")" = config.json ] || fail "a file was written without the mode it had"
 printf 'theme 3' > "$DOTS/theme.css"
 rm "$T/bin/chmod"
 printf '#!/bin/sh\ncase "$*" in *pre-restore*) exit 1 ;; esac\nexec %s "$@"\n' "$(command -v mkdir)" > "$T/bin/mkdir"

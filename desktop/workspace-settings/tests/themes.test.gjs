@@ -5,7 +5,8 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import { privateBuses } from './private-buses.js';
 import { THEMES, applyTheme, applyThemeAccent, currentThemeId, otherAppsGroup } from '../pages/appearance.js';
-import { patchShell, shellConfig } from '../lib/widgets.js';
+import { patchShell, replaceConfig, shellConfig } from '../lib/widgets.js';
+import { patchNightLight } from '../../workspace-theme/night-light-io.js';
 import { trialApply } from '../lib/trial.js';
 import { appPalette, libadwaitaCss } from '../../workspace-theme/app-styles.js';
 import { stylePaths } from '../../workspace-theme/app-styles-io.js';
@@ -86,6 +87,18 @@ for (const t of THEMES) {
     if (!complaint.includes('points elsewhere') || !there('theme.css') || !GLib.file_test(`${root}/mine.css`, GLib.FileTest.EXISTS))
         throw new Error(`Going back took a file of somebody else: ${complaint}`);
     for (const name of ['config.json', 'theme.css']) GLib.unlink(`${folder}/${name}`);
+    // A profile is all the files. What another program writes meanwhile stays, and without it the config goes.
+    for (const late of [true, false]) {
+        const said = trialApply({ oops: (m) => { complaint = m; } }, {
+            reason: 'pre-profile', what: 'the profile', apply: () => (replaceConfig(() => ({ version: 1, bars: [] })) ? null : 'failed'),
+        });
+        if (said) throw new Error(said);
+        complaint = '';
+        if (late && !patchNightLight({ enabled: true })) throw new Error('Night light was not saved');
+        Gtk.Window.list_toplevels().find((w) => w.has_css_class('workspace-trial'))._buttons[0].emit('clicked');
+        if (complaint || there('config.json') !== late) throw new Error(`Going back from a profile, ${late}: ${complaint}`);
+        GLib.unlink(`${folder}/config.json`);
+    }
 }
 
 // A theme with a color of its own puts it in the config. Going back and the next theme return the user's.
