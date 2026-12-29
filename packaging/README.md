@@ -69,7 +69,7 @@ packaging/debian/build-deb.sh 0.1.0-alpha.1 dist --bin target/release
 ```
 
 Neither has `xwayland-satellite`, the bridge for X11 apps. `build-xwayland-satellite.sh`
-makes its package. Add it to the same release or repository:
+makes its package and names what it needs. Add it to the same release or repository:
 
 ```sh
 packaging/debian/build-xwayland-satellite.sh dist
@@ -107,6 +107,21 @@ cd packaging/arch/git && makepkg -si
 
 A package runs only on systems whose C library is at least as new as the one it was
 built with. Build on the oldest system you want to support.
+
+## For a build service
+
+The openSUSE Build Service compiles for Arch, Fedora, openSUSE and Ubuntu and signs a
+repository for each, so new versions come with the updates of the system. It has no
+network while it builds. This makes source packages that hold every crate:
+
+```sh
+packaging/obs/prepare.sh 0.1.0-alpha.1 dist/obs
+```
+
+`dist/obs` gets three folders, one for each package of the project there. The service
+takes the RPM recipe for Fedora and openSUSE, the `.dsc` for Ubuntu and the `PKGBUILD`
+for Arch. Build `xwayland-satellite` only for Ubuntu and `gtk4-layer-shell` only for Leap.
+`arch/source-package.sh` and `debian/source-package.sh` make the parts for one system.
 
 ## Not supported
 

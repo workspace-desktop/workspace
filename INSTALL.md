@@ -79,7 +79,9 @@ out and choose your old desktop. To remove Workspace, remove its package:
 | openSUSE | `sudo zypper remove workspace-desktop` |
 | Ubuntu | `sudo apt remove workspace-desktop` |
 
-A package you built from source on Arch is called `workspace-desktop-git`.
+A package you built from source on Arch is called `workspace-desktop-git`. On Ubuntu,
+`sudo apt remove xwayland-satellite` removes the bridge for X11 apps too. On Leap, the two
+extra packages are `libgtk4-layer-shell0` and `typelib-1_0-Gtk4LayerShell-1_0`.
 
 Your settings stay in `~/.config/workspace`, logs and snapshots in
 `~/.local/state/workspace`, extensions and other downloads in `~/.local/share/workspace`,
