@@ -117,6 +117,9 @@ nix build            # the package
 nix flake check      # and a virtual machine that logs in and uses the desktop
 ```
 
+The machine needs `/dev/kvm`. GitHub runs it for every pull request that changes the recipe
+(`.github/workflows/nix-machine.yml`), so you do not have to.
+
 NixOS has nothing in `/usr`. Workspace starts some programs by their fixed path, so that no
 other program of the same name can take their place, and here the build gives it other
 fixed paths. `nix/paths.nix` is the table. A program that Workspace needs gets its path in

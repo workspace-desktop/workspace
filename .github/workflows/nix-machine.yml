@@ -1,0 +1,50 @@
+# Installs Workspace in a NixOS machine and uses it: login, bar, lock, portal, DNS switch and
+# an update while somebody is logged in (packaging/nix/test.py). It takes long, so it runs only
+# when the recipe for NixOS changes, once a week, and by hand.
+name: NixOS machine
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/nix-machine.yml'
+      - 'packaging/nix/**'
+      - 'flake.*'
+  schedule:
+    - cron: '50 4 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: nix-machine-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  machine:
+    name: Workspace in a NixOS machine
+    # Not vars.RUNNER: this needs /dev/kvm, and GitHub's own runners have it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # Two runs on one machine must not share a container.
+      NAME: nix-machine-${{ github.run_id }}-${{ github.run_attempt }}
+      # nixos/nix:2.36.1
+      IMAGE: nixos/nix@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Nix and everything it builds stay in this container. It sees the checkout read-only.
+      - name: Start Nix
+        run: |
+          docker run --detach --init --name "$NAME" --security-opt=no-new-privileges --device /dev/kvm \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            --env NIX_CONFIG='experimental-features = nix-command flakes' "$IMAGE" sleep infinity
+      - name: Build the package
+        run: docker exec "$NAME" nix build --no-link --print-build-logs path:/src
+      - name: Run the machine
+        run: docker exec "$NAME" nix build --no-link --print-build-logs path:/src#checks.x86_64-linux.desktop
+      - name: Stop Nix
+        if: always()
+        run: docker rm --force --volumes "$NAME"
