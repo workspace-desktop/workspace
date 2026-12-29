@@ -898,6 +898,29 @@ fn a_window_that_was_dropped_without_the_bar_is_not_below_it() {
     }
 }
 
+/// A monitor sleeps while the user looks at another workspace. They have let one of its tiles
+/// float before that. The others have the sizes that the user gave them.
+#[test]
+fn tiles_keep_their_sizes_when_one_floats_meanwhile() {
+    let play = |hidden: bool| {
+        let mut tiles = Tiles::on("DP-2", (1920.0, 400.0), "mixed", 4);
+        tiles.widen((1920.0, 400.0));
+        let gone = tiles.desk.screen_goes("DP-2", Some("DP-1"));
+        tiles.settle();
+        let last = tiles.windows[3].clone();
+        tiles.desk.focus(&last);
+        tiles.desk.state().toggle_focused_window_float();
+        tiles.settle();
+        tiles.back(&gone, hidden);
+        tiles.places().tiles
+    };
+    let tiles = play(false);
+    assert_eq!(tiles.len(), 3);
+    assert_ne!(tiles[0].1.size.w, tiles[1].1.size.w, "{tiles:?}");
+    let sizes = |tiles: Vec<(_, Rectangle<i32, Logical>)>| tiles.into_iter().map(|t| t.1);
+    assert!(sizes(play(true)).eq(sizes(tiles)));
+}
+
 impl Tiles {
     /// Four windows in two tiles, each with two tabs.
     fn tabs(name: &'static str, x: f64, mode: &str) -> Self {

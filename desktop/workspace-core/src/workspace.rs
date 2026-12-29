@@ -829,8 +829,8 @@ impl WorkspaceCore {
         let floats = layout::window_state(window)
             .is_some_and(|st| matches!(st.placement, layout::Placement::Floating));
         let layout = self.workspaces[idx].layout_mut_with(name, kind);
-        let filed = match spot {
-            Some(spot) => !floats && layout.put_back(id, spot, true),
+        let filed = match spot.filter(|_| !floats) {
+            Some(spot) => layout.put_back(id, spot, true),
             None => decided && floats && layout.keep_float(id),
         };
         if filed {
