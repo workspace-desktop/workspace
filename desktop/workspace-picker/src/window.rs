@@ -44,8 +44,8 @@ enum Do {
 }
 
 impl eframe::App for Picker {
-    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
-        self.filter_input(input);
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.filter_input(ctx, input);
     }
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
@@ -57,6 +57,14 @@ impl eframe::App for Picker {
         if ctx.input(|input| input.viewport().close_requested()) {
             self.result = Some(None);
         }
+        // The first frame is on the screen when the second one begins, so the graphics and the
+        // font work. After this, the portal no longer asks GTK if this program crashes.
+        match self.drawn {
+            0 => ctx.request_repaint(),
+            1 => crate::tell(crate::SHOWN),
+            _ => {}
+        }
+        self.drawn = (self.drawn + 1).min(2);
         self.update(&ctx);
         self.draw(ui);
         self.shown();
@@ -338,7 +346,10 @@ impl Picker {
         let label = line(ui, "Name", body(ui), self.look.text, 100.0);
         put(ui, pos2(rect.left() + 2.0, rect.center().y), &label);
         let rect = rect.with_min_x(rect.left() + label.size().x + 14.0);
-        text_field(ui, rect, Field::Name, &mut self.name, "", self.look.border);
+        let field = text_field(ui, rect, Field::Name, &mut self.name, "", self.look.border);
+        if field.changed() {
+            self.renamed();
+        }
     }
 
     fn bar(&mut self, ui: &mut Ui, rect: Rect, todo: &mut Vec<Do>) {
@@ -433,6 +444,9 @@ impl Picker {
     fn path_field(&mut self, ui: &mut Ui, rect: Rect, todo: &mut Vec<Do>) {
         if let Some(mut path) = self.path.take() {
             let field = text_field(ui, rect, Field::Path, &mut path, "Path", self.look.border);
+            if field.changed() {
+                self.path_changed();
+            }
             // Somebody who clicks somewhere else wants the folders back.
             if !field.lost_focus() {
                 self.path = Some(path);
@@ -1020,9 +1034,14 @@ impl Picker {
         modal.backdrop_color(Color32::TRANSPARENT).show(ctx, |ui| {
             ui.set_width(380.0);
             let (title, about, yes) = match &question {
-                Question::Replace(path) => {
+                Question::Replace { path, dead_link } => {
                     let name = crate::ask::plain(&path.file_name().unwrap_or_default().to_string_lossy(), 90);
-                    (format!("Replace \"{name}\"?"), "What is in this file now will be lost.", "Replace")
+                    let about = if *dead_link {
+                        "This is a link to a file that is gone."
+                    } else {
+                        "What is in this file now will be lost."
+                    };
+                    (format!("Replace \"{name}\"?"), about, "Replace")
                 }
                 Question::NewFolder(_) => ("New folder".to_owned(), "", "Create"),
             };
@@ -1038,9 +1057,13 @@ impl Picker {
                     crate::picker::focus(ctx, Field::NewFolder);
                 }
             }
+            let wrong = self.folder_name_is_wrong();
+            if wrong {
+                ui.label(RichText::new("A folder can't have this name.").color(self.look.muted));
+            }
             ui.add_space(8.0);
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR), Sense::HOVER);
-            let named = !matches!(&self.question, Some(Question::NewFolder(name)) if name.trim().is_empty());
+            let named = !wrong && !matches!(&self.question, Some(Question::NewFolder(name)) if name.trim().is_empty());
             let yes = self.button(ui, rect.right_top(), yes, Id::new("yes"), true, named);
             let no = self.button(ui, pos2(yes.rect.left() - 8.0, rect.top()), "Cancel", Id::new("no"), false, true);
             if yes.clicked() {
@@ -1050,9 +1073,9 @@ impl Picker {
             }
         });
         match (answer, question) {
-            (Some(true), Question::Replace(_)) => self.replace(),
+            (Some(true), Question::Replace { .. }) => self.replace(),
             (Some(true), Question::NewFolder(_)) => self.make_folder(ctx),
-            (Some(false), _) => self.question = None,
+            (Some(false), _) => self.close_question(ctx),
             _ => {}
         }
     }

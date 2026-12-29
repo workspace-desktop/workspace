@@ -8,11 +8,11 @@ follows this page. All of them read and write one file:
 ## Format
 
 One star is one line with a `file://` URI, and every line ends with a newline. The newest star
-is last. There is no header and no order to keep. An example:
+is last. There is no header. An example:
 
 ```
 file:///home/anna/Documents/Tax%202026
-file:///home/anna/Pictures/%FFold.jpg
+file:///home/anna/Pictures/%FFold.jpg color=blue
 ```
 
 - A name on Linux is a row of bytes and need not be UTF-8. Percent-encode the path byte by byte.
@@ -20,7 +20,12 @@ file:///home/anna/Pictures/%FFold.jpg
   becomes `%` and two capital hex digits. GLib writes the same.
 - The path is absolute, without `.` or `..`. A folder has no slash at its end. Links are not
   followed.
-- Two lines with the same path are one star.
+- Two lines with the same path are one star, and the first line counts.
+- After the URI, a line can have fields. Each has a space in front and is `name=value`, with the
+  value percent-encoded like the path. The URI has no space, so the first space ends it.
+- `color` is reserved for the color of the star. Without it, the star has the usual color. No
+  program writes it yet, and there is no list of colors yet.
+- Ignore fields that you do not know, and keep them when you write.
 - A line that is not a `file://` URI of this computer means nothing to the file picker. Do not
   show it, and keep it when you write.
 
@@ -35,7 +40,8 @@ itself.
    `flock` on it. The lock is on a file of its own because step 5 replaces `stars`. Never
    delete `stars.lock`.
 3. Read `stars` again. Another program may have changed it since you last read it.
-4. Change only the lines of the path in question. Keep all others byte for byte.
+4. Change only the lines of the path in question. Keep all others byte for byte. If the path has a
+   star already, giving it one again changes nothing: its line keeps its place and its fields.
 5. Write everything to a new file in the same folder and rename it over `stars`. If `stars` is a
    symbolic link, replace the file it points to.
 6. Release the lock.

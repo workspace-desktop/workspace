@@ -2,13 +2,14 @@
 
 use crate::ask::{self, plain, Ask, What};
 use crate::folders::{self, Memory, Place};
-use crate::list::{merge, By, Entry, Loader, News, Order, Source, Takes};
+use crate::list::{merge, By, Entry, Loader, News, Order, Source, Takes, STEPS};
 use crate::look::{Fonts, Look};
 use crate::stars::Stars;
 use crate::thumbs::Thumbs;
 use eframe::egui::{self, Context, Id, Key, Modifiers};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -23,6 +24,8 @@ enum Message {
     News(News),
     /// The end of a job on a thread, with its number.
     Done(u64, Then),
+    /// The stars as they are in the file after one was given or taken, and whether that worked.
+    Stars(Stars, bool),
     Drives(Vec<Place>),
 }
 
@@ -49,7 +52,11 @@ impl Field {
 /// A question in front of the window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Question {
-    Replace(PathBuf),
+    Replace {
+        path: PathBuf,
+        /// It is a link that leads nowhere, so there is nothing to lose.
+        dead_link: bool,
+    },
     NewFolder(String),
 }
 
@@ -97,14 +104,21 @@ pub struct Picker {
     pub path: Option<String>,
     pub name: String,
     pub question: Option<Question>,
+    /// A question has just closed.
+    closed: bool,
     /// Something that went wrong, until the next action.
     pub note: Option<String>,
     job: u64,
     pub busy: Option<Instant>,
+    /// One thread writes the stars, so that quick clicks stay in their order.
+    star_writer: Option<mpsc::Sender<(PathBuf, bool)>>,
+    stars_on_the_way: usize,
 
     quiet: Option<Instant>,
     had_focus: Option<bool>,
     pub grabbed: bool,
+    /// Frames that have been drawn, up to two.
+    pub drawn: u8,
     tx: mpsc::Sender<Message>,
     rx: mpsc::Receiver<Message>,
     /// The line for the app. `Some(None)` if the person cancelled.
@@ -186,12 +200,16 @@ impl Picker {
             query: String::new(),
             path: None,
             question: None,
+            closed: false,
             note: None,
             job: 0,
             busy: None,
+            star_writer: None,
+            stars_on_the_way: 0,
             quiet: None,
             had_focus: None,
             grabbed: false,
+            drawn: 0,
             tx,
             rx,
             result: None,
@@ -248,6 +266,16 @@ impl Picker {
 
     /// Whether the button that accepts has something to do.
     pub fn ready(&self) -> bool {
+        // Before all chosen files are there again, the app would get only some of them, or the
+        // folder that is shown.
+        let missing = match self.ask.what {
+            What::View => false,
+            What::Save => self.awaited.iter().any(|path| self.chosen.contains(path)),
+            _ => !self.awaited.is_empty(),
+        };
+        if missing {
+            return false;
+        }
         match self.ask.what {
             What::View => true,
             What::File | What::Files => !self.chosen.is_empty(),
@@ -296,6 +324,7 @@ impl Picker {
     }
 
     fn enter(&mut self, ctx: &Context, source: Source) {
+        self.drop_check();
         self.chosen.clear();
         self.awaited.clear();
         self.cursor = None;
@@ -329,7 +358,7 @@ impl Picker {
 
     /// Look again, for example after another program had the keyboard.
     fn again(&mut self, ctx: &Context) {
-        self.awaited = self.chosen.iter().cloned().collect();
+        self.awaited.extend(self.chosen.iter().cloned());
         self.show(ctx, self.source.clone());
         self.reveal = false;
     }
@@ -345,6 +374,7 @@ impl Picker {
     }
 
     pub fn set_filter(&mut self, number: usize) {
+        self.drop_check();
         self.ask.filter = number;
         self.takes = Takes::new(self.ask.filters.get(number));
         self.outdated();
@@ -362,6 +392,8 @@ impl Picker {
     }
 
     pub fn search(&mut self, query: &str) {
+        self.drop_check();
+        self.awaited.clear();
         self.query = query.to_owned();
         self.refresh();
         self.chosen.clear();
@@ -384,9 +416,11 @@ impl Picker {
             .split_whitespace()
             .map(str::to_owned)
             .collect();
-        let shown = |file: &Entry| {
+        let mut steps = STEPS;
+        let mut shown = |file: &Entry| {
             (self.memory.hidden || !file.is_hidden() || self.folder().is_none())
-                && (file.is_folder() || !self.ask.what.folders() && self.takes.takes(file))
+                && (file.is_folder()
+                    || !self.ask.what.folders() && self.takes.takes(file, &mut steps))
                 && file.matches(&words)
         };
         let mut view = Vec::with_capacity(self.files.len());
@@ -407,6 +441,14 @@ impl Picker {
             }
             view.push(n as u32);
         }
+        if self.loading {
+            // These may only not be there yet.
+            let awaited = self
+                .awaited
+                .iter()
+                .filter(|path| self.chosen.contains(*path));
+            chosen.extend(awaited.cloned());
+        }
         (self.view, self.cursor, self.chosen) = (view, cursor, chosen);
     }
 
@@ -416,8 +458,13 @@ impl Picker {
         let Some(file) = self.file(at) else { return };
         let (path, name, folder) = (file.path.clone(), file.name.clone(), file.is_folder());
         self.note = None;
-        // The person was faster than the drive.
-        self.awaited.clear();
+        self.drop_check();
+        if self.ask.what.several() && keys.command {
+            self.awaited.retain(|other| *other != path);
+        } else {
+            // The person was faster than the drive.
+            self.awaited.clear();
+        }
         if self.ask.what.several() && keys.shift {
             let from = self.anchor.min(self.len() - 1);
             let range = from.min(at)..=from.max(at);
@@ -529,6 +576,11 @@ impl Picker {
             return self.go_to(ctx, &typed);
         }
         let name = ask::file_name(OsStr::new(&typed));
+        // Neither need the name of the file that the app has open be text.
+        let theirs = self.ask.raw_name.clone();
+        let name = theirs
+            .filter(|raw| ask::proposed_name(&raw.to_string_lossy()) == typed)
+            .or(name);
         let path = match (known, self.folder(), name) {
             (Some(file), ..) => file.path.clone(),
             (_, Some(folder), Some(name)) => folder.join(name),
@@ -538,21 +590,14 @@ impl Picker {
             }
         };
         self.run(ctx, move || {
-            let there = path.symlink_metadata().is_ok();
-            if path.is_dir() {
-                return Box::new(|picker, _| {
-                    picker.note = Some("There is a folder with this name.".into());
-                });
-            }
-            let wrong = may_write(if there {
-                &path
-            } else {
-                path.parent().unwrap_or(&path)
-            });
-            Box::new(move |picker, _| match wrong {
-                Some(wrong) => picker.note = Some(wrong),
-                None if there => picker.ask_first(Question::Replace(path)),
-                None => picker.finish(vec![path]),
+            let found = look_at(&path);
+            Box::new(move |picker, _| match found {
+                Err(wrong) => picker.note = Some(wrong),
+                Ok(There::Nothing) => picker.finish(vec![path]),
+                Ok(there) => picker.ask_first(Question::Replace {
+                    path,
+                    dead_link: there == There::DeadLink,
+                }),
             })
         });
     }
@@ -564,20 +609,29 @@ impl Picker {
         };
         let files = self.ask.files.clone();
         self.run(ctx, move || {
-            let wrong = may_write(&folder);
             // Two files of the same name get different ones, and none is replaced.
-            let paths = ask::free_names(&folder, &files, |path| path.symlink_metadata().is_ok());
-            Box::new(move |picker, _| match wrong {
-                Some(wrong) => picker.note = Some(wrong),
-                None => picker.finish(paths),
+            let paths = may_write(&folder).map_or(Ok(()), Err).and_then(|()| {
+                let there = |path: &Path| metadata(path.symlink_metadata()).map(|m| m.is_some());
+                ask::free_names(&folder, &files, there)
+            });
+            Box::new(move |picker, _| match paths {
+                Err(wrong) => picker.note = Some(wrong),
+                Ok(paths) => picker.finish(paths),
             })
         });
     }
 
     pub fn replace(&mut self) {
-        if let Some(Question::Replace(path)) = self.question.take() {
+        if let Some(Question::Replace { path, .. }) = self.question.take() {
             self.finish(vec![path]);
         }
+    }
+
+    /// The person said no.
+    pub fn close_question(&mut self, ctx: &Context) {
+        self.question = None;
+        self.closed = true;
+        ctx.request_repaint();
     }
 
     fn ask_first(&mut self, question: Question) {
@@ -611,6 +665,27 @@ impl Picker {
             let _ = tx.send(Message::Done(job, work()));
             ctx.request_repaint();
         });
+    }
+
+    /// What a job finds out no longer counts, because it asked for something else.
+    fn drop_check(&mut self) {
+        self.job += 1;
+        self.busy = None;
+    }
+
+    /// The person typed in the field for the name.
+    pub fn renamed(&mut self) {
+        self.drop_check();
+        // Enter now saves and does not go into the folder that was chosen before.
+        self.awaited.clear();
+        if self.single().is_none_or(Entry::is_folder) {
+            self.chosen.clear();
+        }
+    }
+
+    /// The person typed in the field for the path.
+    pub fn path_changed(&mut self) {
+        self.drop_check();
     }
 
     /// Follow a path that was typed.
@@ -716,9 +791,16 @@ impl Picker {
 
     pub fn ask_new_folder(&mut self, ctx: &Context) {
         if self.ask.what.saves() || self.ask.what.folders() {
+            self.drop_check();
             self.question = Some(Question::NewFolder(String::new()));
             focus(ctx, Field::NewFolder);
         }
+    }
+
+    /// Whether no folder can have the name that was typed for a new one.
+    pub fn folder_name_is_wrong(&self) -> bool {
+        matches!(&self.question, Some(Question::NewFolder(name))
+            if !name.trim().is_empty() && ask::file_name(OsStr::new(name.trim())).is_none())
     }
 
     pub fn make_folder(&mut self, ctx: &Context) {
@@ -729,6 +811,9 @@ impl Picker {
         let (Some(folder), Some(name)) = (self.folder(), name) else {
             return;
         };
+        if self.busy.is_some() {
+            return; // Enter a second time
+        }
         let path = folder.join(name);
         self.run(ctx, move || {
             let made = std::fs::create_dir(&path);
@@ -752,22 +837,40 @@ impl Picker {
             return;
         }
         let on = !self.stars.has(path);
-        // Seen at once, written on a thread.
+        let writer = self.star_writer.get_or_insert_with(|| {
+            let (writer, clicks) = mpsc::channel::<(PathBuf, bool)>();
+            let (mut stars, tx, ctx) = (self.stars.clone(), self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                for (path, on) in clicks {
+                    let written = stars.set(&path, on).is_ok();
+                    if tx.send(Message::Stars(stars.clone(), written)).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+            writer
+        });
+        if writer.send((path.to_owned(), on)).is_ok() {
+            self.stars_on_the_way += 1;
+        }
+        // Seen at once, before it is written.
         if on {
             self.stars.own.push(path.to_owned());
         } else {
             self.stars.own.retain(|star| star != path);
         }
-        let (mut stars, path) = (self.stars.clone(), path.to_owned());
-        self.run(ctx, move || {
-            let written = stars.set(&path, on);
-            Box::new(move |picker, _| {
-                if written.is_err() {
-                    picker.note = Some("The star can't be saved.".into());
-                }
-                picker.stars = stars;
-            })
-        });
+    }
+
+    fn starred(&mut self, stars: Stars, written: bool) {
+        if !written {
+            self.note = Some("The star can't be saved.".into());
+        }
+        self.stars_on_the_way -= 1;
+        // A click that is still on the way is not in the file yet.
+        if self.stars_on_the_way == 0 {
+            self.stars = stars;
+        }
     }
 
     fn watch_drives(&self, ctx: &Context) {
@@ -797,9 +900,11 @@ impl Picker {
     // ---- each frame
 
     /// Before egui sees them: leave out keys and clicks that come too early.
-    pub fn filter_input(&mut self, input: &mut egui::RawInput) {
+    pub fn filter_input(&mut self, ctx: &Context, input: &mut egui::RawInput) {
         use egui::Event;
         let now = Instant::now();
+        let at = ctx.memory(|memory| memory.focused());
+        let names = self.question.is_none() && at == Some(Field::Name.id());
         input.events.retain(|event| {
             let press = match event {
                 Event::Key { pressed, .. } | Event::PointerButton { pressed, .. } => *pressed,
@@ -813,7 +918,16 @@ impl Picker {
                 Some(until) if now >= until => true,
                 _ => {
                     self.quiet = self.quiet.map(|_| now + QUIET);
-                    false
+                    // A new name can be typed at once, because that alone confirms nothing.
+                    names
+                        && !matches!(
+                            event,
+                            Event::PointerButton { .. }
+                                | Event::Key {
+                                    key: Key::Enter | Key::Escape | Key::Tab,
+                                    ..
+                                }
+                        )
                 }
             }
         });
@@ -856,6 +970,7 @@ impl Picker {
                     then(self, ctx);
                 }
                 Message::Done(..) => {}
+                Message::Stars(stars, written) => self.starred(stars, written),
                 Message::Drives(drives) => self.places[2] = drives,
             }
         }
@@ -869,6 +984,10 @@ impl Picker {
         } else {
             self.fonts.need(ctx, &mut self.letters);
         }
+        // In the frame in which a question closes, egui gives no field behind it the keyboard.
+        if std::mem::take(&mut self.closed) && self.ask.what == What::Save {
+            focus(ctx, Field::Name);
+        }
         self.keys(ctx);
     }
 
@@ -876,10 +995,12 @@ impl Picker {
         match news {
             News::Files {
                 load,
-                files,
+                mut files,
                 letters,
             } if load == self.load => {
                 self.outdated();
+                // The person may have changed the order after this was sorted.
+                files.sort_by(|a, b| self.order.compare(a, b));
                 merge(&mut self.files, files, self.order);
                 self.letters.extend(letters);
             }
@@ -911,13 +1032,16 @@ impl Picker {
         let paths: Vec<PathBuf> = paths.map(|file| file.path.clone()).collect();
         self.awaited.clear();
         let Some(first) = found.first() else { return };
-        let name = self.name.clone();
-        self.choose(*first, Modifiers::NONE);
-        self.name = name;
+        self.cursor.get_or_insert(*first);
+        self.anchor = *first;
+        self.reveal = true;
+        let folder = self.file(*first).is_some_and(Entry::is_folder);
+        // In Save, the folder that somebody came up from is only shown. Enter saves here.
         if self.ask.what.several() || self.ask.what == What::View {
             self.chosen.extend(paths);
+        } else if self.ask.what != What::Save || !folder || self.chosen.contains(&paths[0]) {
+            self.chosen = paths.into_iter().take(1).collect();
         }
-        self.reveal = true;
     }
 
     // ---- the keyboard
@@ -941,10 +1065,7 @@ impl Picker {
             });
             let new_folder = matches!(question, Question::NewFolder(_));
             if escape {
-                self.question = None;
-                if self.ask.what == What::Save {
-                    focus(ctx, Field::Name);
-                }
+                self.close_question(ctx);
             } else if enter && new_folder && !button {
                 self.make_folder(ctx);
             }
@@ -1010,6 +1131,7 @@ impl Picker {
             // A key that is held down must not go through one question after the other.
             Key::Escape | Key::Enter if repeat => {}
             Key::Escape if self.path.is_some() => {
+                self.drop_check();
                 self.path = None;
                 leave_fields(ctx);
             }
@@ -1079,6 +1201,39 @@ fn ours(key: Key, keys: Modifiers, field: Option<Field>, button: bool) -> bool {
         Key::D | Key::F | Key::H | Key::L | Key::Num1 | Key::Num2 => keys.command,
         _ => false,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum There {
+    Nothing,
+    File,
+    DeadLink,
+}
+
+/// Only "not found" means that nothing is there. Any other error means that nobody knows.
+fn metadata(found: std::io::Result<Metadata>) -> Result<Option<Metadata>, String> {
+    match found {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("This name can't be checked: {e}")),
+    }
+}
+
+/// What saving to `path` would replace, or why nothing can be saved there.
+fn look_at(path: &Path) -> Result<There, String> {
+    let there = match metadata(path.symlink_metadata())? {
+        None => There::Nothing,
+        Some(_) => match metadata(path.metadata())? {
+            None => There::DeadLink,
+            Some(meta) if meta.is_dir() => return Err("There is a folder with this name.".into()),
+            Some(_) => There::File,
+        },
+    };
+    let written = match there {
+        There::File => path,
+        _ => path.parent().unwrap_or(path),
+    };
+    may_write(written).map_or(Ok(there), Err)
 }
 
 fn may_write(path: &Path) -> Option<String> {
@@ -1187,7 +1342,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            self.picker.filter_input(&mut input);
+            self.picker.filter_input(&self.ctx, &mut input);
             let picker = &mut self.picker;
             let _ = self.ctx.run_ui(input, |ui| {
                 let ctx = ui.ctx().clone();
@@ -1281,6 +1436,25 @@ mod tests {
         std::thread::sleep(QUIET);
         desk.press(Key::Enter);
         assert_eq!(desk.answer().unwrap(), ["a.txt"]);
+    }
+
+    #[test]
+    fn a_name_can_be_typed_at_once() {
+        let mut desk = Desk::new("at-once", &[], json!({"what": "save", "name": "old.txt"}));
+        desk.type_in("ne");
+        desk.type_in("w");
+        assert_eq!(desk.picker.name, "new.txt");
+        // Enter may still be meant for another window.
+        desk.press(Key::Enter);
+        desk.press(Key::Escape);
+        assert!(!desk.asked());
+        std::thread::sleep(QUIET);
+        desk.press(Key::Enter);
+        assert_eq!(desk.answer().unwrap(), ["new.txt"]);
+        // Without the field for the name, the same keys do nothing.
+        let mut desk = Desk::new("not-at-once", &["a"], json!({"what": "open"}));
+        desk.type_in("a");
+        assert!(desk.picker.query.is_empty());
     }
 
     #[test]
@@ -1393,7 +1567,11 @@ mod tests {
         let path = desk.folder.join("old.txt");
         desk.press(Key::Enter);
         desk.until(|picker| picker.question.is_some());
-        assert_eq!(desk.picker.question, Some(Question::Replace(path)));
+        let question = |path| Question::Replace {
+            path,
+            dead_link: false,
+        };
+        assert_eq!(desk.picker.question, Some(question(path)));
         // Neither a second Enter at once nor one a moment later says yes.
         desk.press(Key::Enter);
         std::thread::sleep(QUIET);
@@ -1401,6 +1579,10 @@ mod tests {
         assert!(desk.picker.question.is_some() && !desk.asked());
         desk.press(Key::Escape);
         assert!(desk.picker.question.is_none() && !desk.asked());
+        // What is typed then is for the name.
+        desk.type_in("z");
+        assert!(desk.picker.query.is_empty() && desk.picker.name.contains('z'));
+        desk.picker.name = "old.txt".into();
         desk.press(Key::Enter);
         desk.until(|picker| picker.question.is_some());
         std::thread::sleep(QUIET);
@@ -1418,7 +1600,11 @@ mod tests {
         desk.press(Key::Enter);
         desk.until(|picker| picker.question.is_some());
         let path = desk.folder.join("a  b.txt");
-        assert_eq!(desk.picker.question, Some(Question::Replace(path)));
+        let question = Question::Replace {
+            path,
+            dead_link: false,
+        };
+        assert_eq!(desk.picker.question, Some(question));
         // Only `~` alone and `~/` are the home folder.
         let call = json!({"what": "save", "name": "~notes.txt"});
         let mut desk = Desk::ready("tilde", &[], call);
@@ -1464,7 +1650,14 @@ mod tests {
     fn a_new_folder() {
         let mut desk = Desk::ready("make", &["taken/"], json!({"what": "save", "name": "x"}));
         desk.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
-        desk.type_in("made");
+        for (name, wrong) in [("", false), ("..", true), ("a/b", true), ("made", false)] {
+            desk.picker.question = Some(Question::NewFolder(name.into()));
+            assert_eq!(desk.picker.folder_name_is_wrong(), wrong, "{name}");
+        }
+        desk.picker.question = Some(Question::NewFolder("..".into()));
+        desk.press(Key::Enter);
+        assert!(desk.picker.question.is_some() && !desk.asked());
+        desk.picker.question = Some(Question::NewFolder("made".into()));
         desk.press(Key::Enter);
         let made = desk.folder.join("made");
         desk.until(|picker| picker.folder() == Some(&made) && !picker.loading);
@@ -1485,5 +1678,204 @@ mod tests {
         desk.key(Key::ArrowLeft, Modifiers::ALT);
         desk.until(|picker| !picker.loading);
         assert_eq!(desk.names(), ["a"]);
+    }
+
+    /// A check on a drive that takes its time, which would then answer.
+    fn slow_check(desk: &mut Desk) {
+        let ctx = desk.ctx.clone();
+        desk.picker.run(&ctx, || {
+            std::thread::sleep(Duration::from_millis(150));
+            Box::new(|picker, _| picker.finish(vec!["/late".into()]))
+        });
+    }
+
+    #[test]
+    fn a_late_check_does_not_answer_for_something_else() {
+        type Act = fn(&mut Picker, &Context);
+        let acts: [(&str, Act); 5] = [
+            ("the folder", |picker, ctx| picker.up(ctx)),
+            ("the filter", |picker, _| picker.set_filter(1)),
+            ("the name", |picker, _| picker.renamed()),
+            ("another file", |picker, _| {
+                picker.choose(0, Modifiers::NONE)
+            }),
+            ("a new folder", |picker, ctx| picker.ask_new_folder(ctx)),
+        ];
+        let filter = json!({"label": "All", "rules": []});
+        let call = json!({"what": "save", "name": "x", "filters": [filter, filter]});
+        let mut desk = Desk::ready("late", &["a"], call);
+        for (what, act) in acts {
+            slow_check(&mut desk);
+            let ctx = desk.ctx.clone();
+            act(&mut desk.picker, &ctx);
+            assert!(desk.picker.busy.is_none(), "{what}: nobody waits any more");
+            std::thread::sleep(Duration::from_millis(200));
+            desk.frame(vec![]);
+            assert!(!desk.asked(), "{what}");
+        }
+        // Typing in the field does it too.
+        desk.picker.question = None;
+        desk.frame(vec![]);
+        focus(&desk.ctx, Field::Name);
+        desk.frame(vec![]);
+        slow_check(&mut desk);
+        desk.type_in("y");
+        assert!(desk.picker.busy.is_none() && desk.picker.name.contains('y'));
+        // Other things leave it alone.
+        slow_check(&mut desk);
+        desk.picker.sort(By::Size);
+        assert_eq!(desk.answer().unwrap(), ["/late"]);
+    }
+
+    #[test]
+    fn stars_are_written_in_order_and_do_not_stop_a_check() {
+        let mut desk = Desk::ready("stars", &["a", "b"], json!({"what": "open"}));
+        let file = desk.folder.join("data/stars");
+        desk.picker.stars = Stars::at(file.clone());
+        let ctx = desk.ctx.clone();
+        let (a, b) = (desk.folder.join("a"), desk.folder.join("b"));
+        slow_check(&mut desk);
+        for _ in 0..5 {
+            desk.picker.star(&ctx, &a);
+            desk.picker.star(&ctx, &b);
+        }
+        desk.picker.star(&ctx, &b);
+        assert!(desk.picker.stars.has(&a) && !desk.picker.stars.has(&b));
+        desk.until(|picker| picker.stars_on_the_way == 0);
+        assert_eq!(desk.picker.stars.own, [a.as_path()]);
+        assert_eq!(Stars::at(file.clone()).own, [a.as_path()]);
+        assert_eq!(desk.answer().unwrap(), ["/late"]);
+
+        // One that can't be written does not stay lit.
+        std::fs::remove_dir_all(desk.folder.join("data")).unwrap();
+        std::fs::write(desk.folder.join("data"), "").unwrap();
+        desk.picker.star(&ctx, &b);
+        assert!(desk.picker.stars.has(&b));
+        desk.until(|picker| picker.stars_on_the_way == 0);
+        assert!(!desk.picker.stars.has(&b) && desk.picker.stars.has(&a));
+        assert!(desk.picker.note.is_some());
+    }
+
+    #[test]
+    fn nothing_is_accepted_before_all_chosen_files_are_back() {
+        let call = json!({"what": "open", "several": true});
+        let mut desk = Desk::ready("back", &["a", "b", "c"], call);
+        desk.picker.choose(0, Modifiers::NONE);
+        desk.picker.choose(2, Modifiers::COMMAND);
+        let ctx = desk.ctx.clone();
+        // Twice, as if somebody went back and forth.
+        desk.picker.again(&ctx);
+        desk.picker.again(&ctx);
+        assert!(!desk.picker.ready());
+        desk.picker.accept(&ctx);
+        assert!(!desk.asked());
+        desk.until(|picker| !picker.loading);
+        desk.press(Key::Enter);
+        assert_eq!(desk.answer().unwrap(), ["a", "c"]);
+
+        // Without a chosen file, the answer would be the folder that is shown.
+        let call = json!({"what": "open", "folders": true});
+        let mut desk = Desk::ready("back-folder", &["sub/"], call);
+        desk.picker.choose(0, Modifiers::NONE);
+        let ctx = desk.ctx.clone();
+        desk.picker.again(&ctx);
+        desk.picker.accept(&ctx);
+        assert!(!desk.asked());
+        desk.until(|picker| !picker.loading);
+        desk.picker.accept(&ctx);
+        assert_eq!(desk.answer().unwrap(), ["sub"]);
+        // One that is gone since is not waited for.
+        std::fs::remove_dir(desk.folder.join("sub")).unwrap();
+        desk.picker.again(&ctx);
+        desk.until(|picker| !picker.loading);
+        assert!(desk.picker.chosen.is_empty() && desk.picker.ready());
+    }
+
+    #[test]
+    fn only_a_name_that_is_not_found_is_free() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let call = json!({"what": "save", "name": "dead"});
+        let mut desk = Desk::ready("free", &["shut/"], call);
+        symlink("nowhere", desk.folder.join("dead")).unwrap();
+        symlink("loop", desk.folder.join("loop")).unwrap();
+        desk.press(Key::Enter);
+        desk.until(|picker| picker.question.is_some());
+        let question = Question::Replace {
+            path: desk.folder.join("dead"),
+            dead_link: true,
+        };
+        assert_eq!(desk.picker.question, Some(question));
+        // The window takes no keys for a moment after a question.
+        std::thread::sleep(QUIET);
+        desk.press(Key::Escape);
+        desk.picker.name = "loop".into();
+        desk.press(Key::Enter);
+        desk.until(|picker| picker.note.is_some());
+        assert!(!desk.asked() && desk.picker.question.is_none());
+
+        // In a folder that may be listed but not entered, nobody knows what a name is.
+        let shut = desk.folder.join("shut");
+        let set = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&shut, mode).unwrap();
+        };
+        set(0o600);
+        let known = look_at(&shut.join("x"));
+        let names = ["x".into()];
+        let there = |path: &Path| metadata(path.symlink_metadata()).map(|m| m.is_some());
+        let several = ask::free_names(&shut, &names, there);
+        set(0o700);
+        // For root, no folder is shut.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(known.is_err() && several.is_err());
+        }
+        assert_eq!(look_at(&shut.join("x")), Ok(There::Nothing));
+    }
+
+    #[test]
+    fn enter_saves_after_the_name_was_typed() {
+        let call = json!({"what": "save", "name": "new"});
+        let mut desk = Desk::ready("rename", &["sub/"], call);
+        desk.picker.choose(0, Modifiers::NONE);
+        desk.type_in("er");
+        assert!(desk.picker.chosen.is_empty());
+        desk.press(Key::Enter);
+        assert_eq!(desk.answer().unwrap(), ["er"]);
+        // The folder that somebody comes up from is shown, but Enter does not go back into it.
+        let sub = desk.folder.join("sub");
+        let ctx = desk.ctx.clone();
+        desk.picker.go(&ctx, Source::Folder(sub));
+        desk.until(|picker| !picker.loading);
+        desk.key(Key::ArrowUp, Modifiers::ALT);
+        desk.until(|picker| !picker.loading);
+        assert_eq!(desk.picker.cursor, Some(0));
+        desk.press(Key::Enter);
+        assert_eq!(desk.answer().unwrap(), ["er"]);
+    }
+
+    #[test]
+    fn the_name_of_the_open_file_goes_back_as_it_was() {
+        use std::os::unix::ffi::OsStringExt;
+        let call = json!({"what": "save", "raw_name": "caf%E9"});
+        let mut desk = Desk::ready("bytes", &[], call);
+        desk.press(Key::Enter);
+        desk.until(|picker| picker.result.is_some());
+        let line = desk.picker.result.take().unwrap().unwrap();
+        let name = std::ffi::OsString::from_vec(b"caf\xe9".to_vec());
+        assert_eq!(
+            line,
+            desk.picker.ask.answer(&[desk.folder.join(name)]),
+            "not the sign that stands for it"
+        );
+    }
+
+    #[test]
+    fn another_order_while_the_files_still_come() {
+        let mut desk = Desk::ready("order", &["a", "b", "c"], json!({"what": "open"}));
+        let ctx = desk.ctx.clone();
+        desk.picker.again(&ctx);
+        desk.picker.sort(By::Name);
+        desk.until(|picker| !picker.loading);
+        assert_eq!(desk.names(), ["c", "b", "a"]);
     }
 }

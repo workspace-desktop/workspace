@@ -1,9 +1,9 @@
 # Development
 
 Install the [dependencies](../desktop/RUNNING-AS-A-SESSION.md#dependencies) first.
-Run the commands below from the repository root. The compositor declares Rust 1.89
-and the resolver Rust 1.88; CI currently uses Rust 1.96.0. Use CI's toolchain when
-reproducing its Clippy results.
+Run the commands below from the repository root. Building all of it
+needs Rust 1.92, for the file picker. The compositor alone needs 1.89 and the resolver 1.88.
+CI currently uses Rust 1.96.0. Use CI's toolchain when reproducing its Clippy results.
 
 ## A private bus
 
