@@ -902,9 +902,10 @@ pub trait Layout {
 
     /// `win` had its place at `spot`, left the workspace for one of its own and is back: gives
     /// it that place among the windows around it again, a tile its size too. What the user
-    /// looks at stays in view, a tab in front of it too. With `view` a strip scrolls to where
-    /// it was then. Returns false when the layout has no such place any more, or is another
-    /// one by now. The next arrange places the window.
+    /// looks at stays in view, a tab in front of it too. With `view` it is as it was then: a
+    /// strip scrolls to that place, and the tab that was in front is there again. Returns
+    /// false when the layout has no such place any more, or is another one by now. The next
+    /// arrange places the window.
     fn put_back(&mut self, _win: WinId, _spot: &Spot, _view: bool) -> bool {
         false
     }

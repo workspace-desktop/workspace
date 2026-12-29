@@ -3319,10 +3319,14 @@ impl WorkspaceCore {
             }
         }
         let w = window.clone();
+        let spot = spot.filter(|_| !was_floating);
+        // The user can have gone to another tab or lane meanwhile. That one is in view.
+        let typed_in = spot.and_then(|_| self.focused_window_id());
         self.with_layout_on(output_name, |layout, space, area| {
-            let spot = spot.filter(|_| !was_floating);
             if !spot.is_some_and(|spot| layout.put_back(id, spot, true)) {
                 layout.adopt(space, area, w, was_floating)
+            } else if let Some(id) = typed_in {
+                layout.focus(id);
             }
         });
         // A screen without workspaces has no home for it. One whose own screen is gone

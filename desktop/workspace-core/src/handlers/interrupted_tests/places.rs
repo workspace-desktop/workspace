@@ -884,6 +884,82 @@ impl Tiles {
     }
 }
 
+/// A monitor sleeps and is back. In each tile the tab is in front that was in front before, or
+/// the one with the keyboard: the last that the user has `gone_to` meanwhile.
+#[test]
+fn the_tab_in_front_is_there_again_when_its_monitor_is_back() {
+    for mode in ["tiled", "mixed"] {
+        for (name, other, x) in [("DP-1", "DP-2", 0.0), ("DP-2", "DP-1", 1280.0)] {
+            for (front, gone_to) in [
+                ([0, 2], &[][..]),
+                ([0, 3], &[]),
+                ([1, 2], &[]),
+                ([1, 3], &[]),
+                ([1, 3], &[0]),
+                ([0, 3], &[1]),
+                ([0, 2], &[3]),
+                // The tab behind the one in front was on top of it meanwhile.
+                ([0, 2], &[1, 2]),
+                ([1, 3], &[2, 0, 3]),
+            ] {
+                for hidden in [false, true] {
+                    let case = format!("{mode}, {name}, {front:?}, {gone_to:?}, hidden {hidden}");
+                    let mut tiles = Tiles::tabs(name, x, mode);
+                    for i in front {
+                        let window = tiles.windows[i].clone();
+                        tiles.desk.focus(&window);
+                        tiles.desk.state().space.raise_element(&window, true);
+                        tiles.settle();
+                    }
+                    assert_eq!(tiles.fronts(), front, "{case}");
+                    let gone = tiles.desk.screen_goes(name, Some(other));
+                    tiles.settle();
+                    let mut after = front;
+                    for i in gone_to {
+                        let window = tiles.windows[*i].clone();
+                        tiles.desk.focus(&window);
+                        tiles.desk.state().space.raise_element(&window, true);
+                    }
+                    if let Some(i) = gone_to.last() {
+                        after[i / 2] = *i;
+                    }
+                    let typed_in = tiles.desk.focused();
+                    tiles.back(&gone, hidden);
+                    assert_eq!(tiles.fronts(), after, "{case}");
+                    assert_eq!(tiles.desk.focused(), typed_in, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The user goes to another lane while the monitor of the strip sleeps. That one is in view.
+#[test]
+fn the_lane_with_the_keyboard_is_in_view_when_its_monitor_is_back() {
+    for mode in ["smeary", "smeary-vertical"] {
+        for (name, other, x) in [("DP-1", "DP-2", 0.0), ("DP-2", "DP-1", 1280.0)] {
+            for (from, to) in [(0, 3), (3, 0), (1, 1), (0, 1)] {
+                for hidden in [false, true] {
+                    let case = format!("{mode}, {name}, {from} to {to}, hidden {hidden}");
+                    let mut tiles = Tiles::on(name, (x + 640.0, 400.0), mode, 4);
+                    let first = tiles.windows[from].clone();
+                    tiles.desk.focus(&first);
+                    tiles.settle();
+                    let gone = tiles.desk.screen_goes(name, Some(other));
+                    tiles.settle();
+                    let window = tiles.windows[to].clone();
+                    tiles.desk.focus(&window);
+                    tiles.back(&gone, hidden);
+                    assert_eq!(tiles.desk.focused(), Some(tiles.id(to)), "{case}");
+                    let screen = Rectangle::new((x as i32, 0).into(), (1280, 800).into());
+                    let tile = tiles.places().tiles[to].1;
+                    assert!(screen.contains_rect(tile), "{case}: {tile:?}");
+                }
+            }
+        }
+    }
+}
+
 /// The windows were tabs, and the layout has no tabs any more: each has a tile of its own, in
 /// the same order.
 #[test]

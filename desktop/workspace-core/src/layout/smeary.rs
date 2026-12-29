@@ -1178,7 +1178,10 @@ impl Layout for Smeary {
             return false;
         };
         if self.view_len <= 0 {
-            self.active = i;
+            if self.active != i {
+                // The view is still the one of the other lane ([`Self::put_back`]).
+                (self.active, self.view_off) = (i, 0.0);
+            }
             return false;
         }
         let before = (self.active, self.current_off());

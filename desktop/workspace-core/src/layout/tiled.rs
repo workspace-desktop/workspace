@@ -168,6 +168,8 @@ enum Node {
 pub struct TileSpot {
     /// The other tabs of its tile.
     tabs: Beside<WinId>,
+    /// It was the tab in front of those.
+    front: bool,
     /// The splits around its tile, from the inside out.
     splits: Vec<SplitSpot>,
 }
@@ -411,11 +413,12 @@ impl Tree {
     /// Where `win` has its tile.
     fn spot(&self, win: WinId) -> Option<TileSpot> {
         let mut node = *self.leaves.get(&win)?;
-        let tabs = match self.nodes.get(&node)? {
-            Node::Stack { wins, .. } => {
-                Beside::of(wins.clone(), wins.iter().position(|w| *w == win)?)
+        let (tabs, front) = match self.nodes.get(&node)? {
+            Node::Stack { wins, active } => {
+                let at = wins.iter().position(|w| *w == win)?;
+                (Beside::of(wins.clone(), at), at == *active)
             }
-            _ => Beside::default(),
+            _ => Default::default(),
         };
         let mut splits = Vec::new();
         while let Some((split, at)) = self.parent_of(node) {
@@ -442,7 +445,11 @@ impl Tree {
             });
             node = split;
         }
-        Some(TileSpot { tabs, splits })
+        Some(TileSpot {
+            tabs,
+            front,
+            splits,
+        })
     }
 
     /// The windows at or below `node`, those behind a tab too, in the order of the tree.
@@ -488,8 +495,9 @@ impl Tree {
     }
 
     /// Puts `win` back to `spot`. Returns false when none of the windows around it is left, or
-    /// it is in the tree already. Without `stacks` it has a tile of its own next to its tabs.
-    fn put_back(&mut self, win: WinId, spot: &TileSpot, stacks: bool) -> bool {
+    /// it is in the tree already. With `view` it is in front of the other tabs if it was then.
+    /// Without `stacks` it has a tile of its own next to them.
+    fn put_back(&mut self, win: WinId, spot: &TileSpot, view: bool, stacks: bool) -> bool {
         if self.leaves.contains_key(&win) {
             return false;
         }
@@ -506,8 +514,12 @@ impl Tree {
         if let Some(((node, mut wins, active, at), after)) = tab.clone().filter(|_| stacks) {
             let at = if after { at } else { at + 1 };
             wins.insert(at, win);
-            // The tab in front stays there.
-            let active = if at <= active { active + 1 } else { active };
+            let active = match at <= active {
+                _ if view && spot.front => at,
+                // The tab in front stays there.
+                true => active + 1,
+                false => active,
+            };
             self.nodes.insert(node, Node::Stack { wins, active });
             self.leaves.insert(win, node);
             return true;
@@ -1532,7 +1544,7 @@ impl Layout for Tiled {
         let stacks = self.strategy == TilingStrategy::Bsp;
         for (other, spot) in away {
             if let Spot::Tile(spot) = spot {
-                tree.put_back(*other, spot, stacks);
+                tree.put_back(*other, spot, false, stacks);
             }
         }
         tree.spot(win).map(Spot::Tile)
@@ -1543,13 +1555,13 @@ impl Layout for Tiled {
         few.then(|| self.tree.spot(win).map(Spot::Tile)).flatten()
     }
 
-    fn put_back(&mut self, win: WinId, spot: &Spot, _view: bool) -> bool {
+    fn put_back(&mut self, win: WinId, spot: &Spot, view: bool) -> bool {
         let Spot::Tile(spot) = spot else {
             return false;
         };
         // Only BSP has stacks.
         let stacks = self.strategy == TilingStrategy::Bsp;
-        let back = self.tree.put_back(win, spot, stacks);
+        let back = self.tree.put_back(win, spot, view, stacks);
         if back {
             // `forget` took it from here if it was the last one to get a tile.
             self.last_focus.get_or_insert(win);
@@ -2082,7 +2094,7 @@ fn tab_needs_lift(wins: &[WinId], active: usize, remapped: &HashSet<WinId>) -> b
 /// picks that was above it (a member of the stack that is still fullscreen).
 /// Members above such a cover drop to just below the active entry instead, in
 /// their order. No change when the active entry is above every member.
-fn lift_above<T>(
+pub(crate) fn lift_above<T>(
     order: &mut Vec<T>,
     is_member: impl Fn(&T) -> bool,
     is_active: impl Fn(&T) -> bool,

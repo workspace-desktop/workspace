@@ -425,9 +425,10 @@ impl WorkspaceCore {
         }
         if std::mem::take(&mut self.workspaces[target].renewed) {
             // The first time, a layout raises its tiles in its own order.
-            let stack: Vec<Window> = self.space.elements().cloned().collect();
+            let mut stack: Vec<Window> = self.space.elements().cloned().collect();
             self.arrange_all();
             self.hold_tiles();
+            self.lift_tabs(&mut stack);
             for window in &stack {
                 self.space.raise_element(window, false);
             }
@@ -575,6 +576,20 @@ impl WorkspaceCore {
             });
         } else if !floats || !self.with_layout_on(&on, |layout, _, _| layout.keep_float(st.id)) {
             self.hand_window_to_output_as(window, &on, Some(false));
+        }
+    }
+
+    /// Moves each tab in front above the others of its tile, in a stacking order from bottom to
+    /// top: those had tiles of their own while their monitor was gone.
+    fn lift_tabs(&self, stack: &mut Vec<Window>) {
+        let layouts = self.workspaces[self.active_workspace].layouts.values();
+        for bar in layouts.flat_map(|l| l.tab_bars()) {
+            let is = |w: &Window, active| {
+                let id = layout::window_state(w).map(|s| s.id);
+                let mut tabs = bar.tabs.iter().filter(|tab| tab.active == active);
+                tabs.any(|tab| Some(tab.win) == id)
+            };
+            layout::tiled::lift_above(stack, |w| is(w, false), |w| is(w, true), |_| false);
         }
     }
 
