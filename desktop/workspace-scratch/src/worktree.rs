@@ -752,8 +752,17 @@ pub fn no_own_files(
             && first.is_some_and(|dir| hidden.contains(dir))
             && !path.ancestors().skip(1).any(|dir| tagged(&dir))
     };
+    // The first list leaves these to a later one, which an error can prevent.
+    let later = RefCell::new(vec![]);
+    let first_list = |name: &[u8]| {
+        if listed(name) && secret(name) && later.borrow().len() < 4 {
+            let path = display(Path::new(OsStr::from_bytes(name)));
+            later.borrow_mut().push(path);
+        }
+        !listed(name)
+    };
     let result = (|| {
-        list(&[standard], &mut names, &|name| !listed(name))?;
+        list(&[standard], &mut names, &first_list)?;
         list(&[standard, "--ignored", "--directory"], &mut keys, &ignored)?;
         list(&[standard, "--ignored"], &mut keys, &own)?;
         // The other lists have no limit.
@@ -767,6 +776,11 @@ pub fn no_own_files(
         check(few, "{} has too many ignored files to check.")
     })();
     // The user has to know what is on the lists, also when a later one failed.
+    if result.is_err() {
+        let mut later = later.into_inner();
+        later.retain(|name| !names.contains(name) && !keys.contains(name));
+        names.splice(0..0, later);
+    }
     problems.keep(files("an untracked file,", "untracked files:", &names))?;
     problems.keep(files(
         "an ignored file that can be the only copy,",

@@ -652,13 +652,14 @@ fn files() {
         let path = f.clone("error", &[]);
         put(&path.join("mine"), "mine");
         put(&path.join(".env"), "KEY=1");
+        put(&path.join("build/signing.key"), "KEY");
         let list = path.join(".git/info/exclude");
         put(&list, "");
         fs::set_permissions(&list, fs::Permissions::from_mode(0o000)).unwrap();
         f.mark("error");
         let (reason, offer) = f.kept("delete-me--error");
         for part in [
-            "an untracked file, mine.",
+            "untracked files: build/signing.key, mine.",
             "copy, .env.",
             "Permission denied",
         ] {
