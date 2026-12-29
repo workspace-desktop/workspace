@@ -488,8 +488,8 @@ impl Tree {
     }
 
     /// Puts `win` back to `spot`. Returns false when none of the windows around it is left, or
-    /// it is in the tree already.
-    fn put_back(&mut self, win: WinId, spot: &TileSpot) -> bool {
+    /// it is in the tree already. Without `stacks` it has a tile of its own next to its tabs.
+    fn put_back(&mut self, win: WinId, spot: &TileSpot, stacks: bool) -> bool {
         if self.leaves.contains_key(&win) {
             return false;
         }
@@ -502,7 +502,8 @@ impl Tree {
             let at = wins.iter().position(|w| w == mate)?;
             Some((node, wins, active, at))
         };
-        if let Some(((node, mut wins, active, at), after)) = spot.tabs.nearest(tab) {
+        let tab = spot.tabs.nearest(tab);
+        if let Some(((node, mut wins, active, at), after)) = tab.clone().filter(|_| stacks) {
             let at = if after { at } else { at + 1 };
             wins.insert(at, win);
             // The tab in front stays there.
@@ -516,13 +517,23 @@ impl Tree {
             let has = |split: &SplitSpot| split.parts.iter().any(|part| part.wins.contains(win));
             spot.splits.iter().position(has)
         };
-        let place = spot.splits.iter().enumerate().find_map(|(i, split)| {
+        let beside_tab = tab.map(|((node, ..), after)| {
+            let split = self.parent_of(node).and_then(|(up, _)| self.nodes.get(&up));
+            let runs = match split {
+                Some(Node::Split { orientation, .. }) => *orientation,
+                _ => DEFAULT_ORIENTATION,
+            };
+            (0, runs, ((node, 1.0), after))
+        });
+        let mut splits = spot.splits.iter().enumerate();
+        let in_split = |(i, split): (usize, &SplitSpot)| {
             let find = |part: &Part, after| {
                 let node = self.left_of(part, after, |win| shared(win).is_some())?;
                 Some((node, part.share))
             };
             Some((i, split.orientation, split.parts.nearest(find)?))
-        });
+        };
+        let place = beside_tab.or_else(|| splits.find_map(in_split));
         let Some((i, runs, ((part, share), after))) = place else {
             return false;
         };
@@ -1518,9 +1529,10 @@ impl Layout for Tiled {
         away: &[(WinId, &Spot)],
     ) -> Option<Spot> {
         let mut tree = self.tree.clone();
+        let stacks = self.strategy == TilingStrategy::Bsp;
         for (other, spot) in away {
             if let Spot::Tile(spot) = spot {
-                tree.put_back(*other, spot);
+                tree.put_back(*other, spot, stacks);
             }
         }
         tree.spot(win).map(Spot::Tile)
@@ -1535,7 +1547,9 @@ impl Layout for Tiled {
         let Spot::Tile(spot) = spot else {
             return false;
         };
-        let back = self.tree.put_back(win, spot);
+        // Only BSP has stacks.
+        let stacks = self.strategy == TilingStrategy::Bsp;
+        let back = self.tree.put_back(win, spot, stacks);
         if back {
             // `forget` took it from here if it was the last one to get a tile.
             self.last_focus.get_or_insert(win);

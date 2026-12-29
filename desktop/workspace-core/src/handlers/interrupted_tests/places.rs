@@ -825,3 +825,118 @@ fn a_full_group_stays_when_the_bar_starts_again() {
         assert_eq!(at(&tiles) == before, !moves, "{case}");
     }
 }
+
+impl Tiles {
+    /// Four windows in two tiles, each with two tabs.
+    fn tabs(name: &'static str, x: f64, mode: &str) -> Self {
+        let mut tiles = Self::on(name, (x + 640.0, 400.0), mode, 4);
+        for (dragged, onto) in [(1, 0), (3, 2)] {
+            let (id, window) = (tiles.id(onto), tiles.windows[dragged].clone());
+            let state = tiles.desk.state();
+            let tile = state.with_layout_on(name, |layout, _, _| layout.tile_of(id));
+            let tile = tile.unwrap().to_f64();
+            tiles.desk.drag(&window, tile.loc.into());
+            let middle = tile.loc + Point::from((tile.size.w / 2.0, tile.size.h / 2.0));
+            tiles.desk.point((middle.x, middle.y));
+            tiles.desk.button(ButtonState::Released);
+            tiles.settle();
+        }
+        assert_eq!(tiles.fronts().len(), 2, "{mode}");
+        tiles
+    }
+
+    /// The window in front in each tile with tabs, which lies over the others.
+    fn fronts(&mut self) -> Vec<usize> {
+        let screen = self.screen;
+        let number = |id| (0..self.windows.len()).find(|i| self.id(*i) == id).unwrap();
+        let layout = self.desk.data.state.workspaces[0].layout(screen).unwrap();
+        let stacks = layout.tab_bars().iter().map(|bar| {
+            let front = bar.tabs.iter().find(|tab| tab.active).unwrap().win;
+            let order = self.desk.data.state.space.elements();
+            let order: Vec<_> = order.map(|w| window_state(w).unwrap().id).collect();
+            let height = |id| order.iter().position(|o| *o == id);
+            let mut tabs = bar.tabs.iter();
+            assert!(
+                tabs.all(|tab| height(tab.win) <= height(front)),
+                "{order:?}"
+            );
+            number(front)
+        });
+        let mut stacks: Vec<_> = stacks.collect();
+        stacks.sort_unstable();
+        stacks
+    }
+
+    /// The monitor that went is back. `hidden`: the user looks at another workspace meanwhile.
+    fn back(&mut self, gone: &Output, hidden: bool) {
+        if hidden {
+            self.desk.state().activate_workspace(1);
+            self.settle();
+        }
+        let state = self.desk.state();
+        state.displays.primary = Some("DP-1".into());
+        state.space.map_output(gone, gone.current_location());
+        state.return_away();
+        state.arrange_all();
+        self.desk.pump();
+        self.desk.state().activate_workspace(0);
+        self.settle();
+    }
+}
+
+/// The windows were tabs, and the layout has no tabs any more: each has a tile of its own, in
+/// the same order.
+#[test]
+fn tabs_are_tiles_in_a_layout_without_tabs() {
+    let play = |kind: &str, hidden: bool, reclaimed: bool| {
+        let case = format!("{kind}, hidden {hidden}, reclaimed {reclaimed}");
+        let mut tiles = Tiles::tabs("DP-2", 1280.0, "tiled");
+        let to = LayoutKind::from_mode(kind).unwrap();
+        if reclaimed {
+            // The other workspace has this layout, and only the main screen has workspaces now.
+            tiles.desk.state().set_workspace_layout(1, to);
+            tiles.desk.state().activate_workspace(1);
+            tiles.settle();
+            let config = serde_json::json!({ "workspacesOnlyOnPrimary": true });
+            crate::state::change_test_layout(config);
+            tiles.desk.state().arrange_all();
+            tiles.desk.pump();
+        } else {
+            let gone = tiles.desk.screen_goes("DP-2", Some("DP-1"));
+            tiles.settle();
+            tiles.desk.state().set_workspace_layout(0, to);
+            tiles.settle();
+            tiles.back(&gone, hidden);
+        }
+        tiles.settle();
+        let ids = [0, 1, 2, 3].map(|i| tiles.id(i));
+        let state = tiles.desk.state();
+        let order = state.with_layout_on("DP-2", |layout, space, _| {
+            assert_eq!(layout.tiles().len(), 4, "{case}");
+            let items = layout.snapshot(space).items;
+            items.iter().map(|(id, ..)| *id).collect::<Vec<_>>()
+        });
+        assert_eq!(order, ids, "{case}");
+        let on: Vec<_> = {
+            let space = &tiles.desk.data.state.space;
+            let rects = tiles
+                .windows
+                .iter()
+                .map(|w| space.element_geometry(w).unwrap());
+            rects.collect()
+        };
+        for (i, one) in on.iter().enumerate() {
+            assert!(one.loc.x >= 1280, "{case}, window {i}: {one:?}");
+            let mut others = on[..i].iter();
+            let apart = others.all(|other| !other.overlaps(*one));
+            assert!(kind == "stack" || apart, "{case}, window {i}: {on:?}");
+        }
+    };
+    for kind in ["rows", "spiral", "dwindle", "stack", "mixed-rows"] {
+        for (hidden, reclaimed) in [(false, false), (true, false), (false, true)] {
+            crate::state::with_test_layout(serde_json::json!({}), || {
+                play(kind, hidden, reclaimed);
+            });
+        }
+    }
+}
