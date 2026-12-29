@@ -306,7 +306,8 @@ When you override a warning for a worktree, its Git registration stays.
 A deletion that stops in the middle puts the names back, and you can go on
 with **Delete anyway** at once. What the cleanup itself changed does not start
 the wait again. It keeps a list of that in
-`~/.local/state/workspace/scratch/changed-<number>`.
+`~/.local/state/workspace/scratch/changed-<space>`. `<space>` is the `identity`
+of the space in the settings file, such as `drive-...` for a whole drive.
 Timers and **Clean up now** never override a warning.
 
 Cleanup checks each Git clone and worktree in a marked item, also in the

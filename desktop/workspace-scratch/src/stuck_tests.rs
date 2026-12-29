@@ -513,6 +513,40 @@ fn own_changes_do_not_start_the_wait() {
 }
 
 #[test]
+fn list_of_own_changes() {
+    in_home("sweep::tests::stuck::list_of_own_changes", || {
+        let f = Fixture::new();
+        let top = f.folder.join("delete-me--file");
+        put(&top, "data");
+        let mut st = rustix::fs::stat(&top).unwrap();
+        let (file, at) = (
+            (st.st_dev, st.st_ino),
+            (0, 0, st.st_ctime, st.st_ctime_nsec),
+        );
+        let list = settings::state().join(format!("changed-{}", f.cfg.identity));
+        let known = |text: Value| {
+            fs::write(&list, text.to_string()).unwrap();
+            let mut run = f.run();
+            run.changed.borrow_mut().clear();
+            run.cutoff = 0;
+            run.recall();
+            run
+        };
+        let run = f.run();
+        run.own(&st);
+        run.remember();
+        let saved: Value = serde_json::from_slice(&fs::read(&list).unwrap()).unwrap();
+        assert_eq!(saved, json!([[file, at]]));
+        // Before, the list had only the inode.
+        assert!(!known(json!([[st.st_ino, at]])).own_change(&st));
+        let run = known(saved);
+        assert!(run.own_change(&st));
+        st.st_dev += 1;
+        assert!(!run.own_change(&st));
+    });
+}
+
+#[test]
 fn late_head_preserves_submodules() {
     in_home(
         "sweep::tests::stuck::late_head_preserves_submodules",

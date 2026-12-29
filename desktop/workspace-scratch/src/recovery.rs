@@ -162,6 +162,9 @@ pub fn rest_of_registration(fd: &File, path: &Path) -> Result<bool> {
 /// because no cleanup writes to one.
 pub(super) type Times = (i64, u64, i64, u64);
 
+/// The device and the inode. Every drive counts its inodes from the start.
+pub(super) type FileId = (u64, u64);
+
 fn times(st: &fs::Stat) -> Times {
     let dir = fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Directory;
     let (date, nanos) = if dir {
@@ -172,25 +175,32 @@ fn times(st: &fs::Stat) -> Times {
     (date, nanos, st.st_ctime, st.st_ctime_nsec)
 }
 
+fn list_of(cfg: &Settings) -> PathBuf {
+    settings::state().join(format!("changed-{}", cfg.identity))
+}
+
+/// A list that is damaged or from an older version says nothing.
+fn own_changes(cfg: &Settings) -> Vec<(FileId, Times)> {
+    let list = crate::read_small(&list_of(cfg), 8 << 20).unwrap_or_default();
+    serde_json::from_slice(&list).unwrap_or_default()
+}
+
 impl Run<'_> {
     pub(super) fn own(&self, st: &fs::Stat) {
-        self.changed.borrow_mut().insert(st.st_ino, times(st));
+        self.changed
+            .borrow_mut()
+            .insert((st.st_dev, st.st_ino), times(st));
     }
 
     /// Did a cleanup of this space make the last change to it?
     pub(super) fn own_change(&self, st: &fs::Stat) -> bool {
-        self.changed.borrow().get(&st.st_ino) == Some(&times(st))
-    }
-
-    fn own_changes(&self) -> PathBuf {
-        settings::state().join(format!("changed-{}", self.cfg.identity))
+        self.changed.borrow().get(&(st.st_dev, st.st_ino)) == Some(&times(st))
     }
 
     /// Changes by an earlier cleanup do not start the wait again. Older ones no longer matter.
     pub(super) fn recall(&mut self) {
-        let list = crate::read_small(&self.own_changes(), 4 << 20).unwrap_or_default();
-        let list: Vec<(u64, Times)> = serde_json::from_slice(&list).unwrap_or_default();
-        let new = list.into_iter().filter(|(_, at)| at.2 >= self.cutoff);
+        let new = own_changes(self.cfg).into_iter();
+        let new = new.filter(|(_, at)| at.2 >= self.cutoff);
         self.changed.borrow_mut().extend(new);
     }
 
@@ -201,10 +211,10 @@ impl Run<'_> {
             .borrow()
             .iter()
             .take(50_000)
-            .map(|(&ino, &at)| (ino, at))
+            .map(|(&file, &at)| (file, at))
             .collect();
         if let Ok(bytes) = serde_json::to_vec(&list) {
-            let _ = settings::replace(&self.own_changes(), &bytes);
+            let _ = settings::replace(&list_of(self.cfg), &bytes);
         }
     }
 

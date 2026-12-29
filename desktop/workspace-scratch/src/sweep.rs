@@ -326,7 +326,7 @@ struct Run<'a> {
     uses_at: Instant,
     report: Report,
     /// What this space's own cleanups changed and then had to leave.
-    changed: RefCell<HashMap<u64, recovery::Times>>,
+    changed: RefCell<HashMap<recovery::FileId, recovery::Times>>,
     journal: Option<File>,
     /// Putting names back, which is also fine in a folder that is off.
     restoring: Cell<bool>,
