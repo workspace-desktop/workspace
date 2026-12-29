@@ -33,6 +33,11 @@ const CONFIG_NAME: &str = "resolver.json";
 const CONFIG_FILE: &str = "/etc/workspace/resolver.json";
 const UNIT: &str = "workspace-resolver.service";
 
+/// The name of a file in [`CONFIG_DIR`] that says whether the resolver starts with the
+/// system, for one where `systemctl enable` has nowhere to write. The unit has to check
+/// for it. `packaging/nix` sets this at build time. Everywhere else it is None.
+const SWITCH: Option<&str> = option_env!("WORKSPACE_RESOLVER_SWITCH");
+
 /// Where the installer puts this binary, and the only place it does privileged
 /// work from. pkexec elevates whatever path it is handed, and a copy in a
 /// user's build tree is a copy that user — or anything running as them — can
@@ -64,8 +69,14 @@ fn main() -> ExitCode {
     match verb {
         "status" => status(),
         "set-config" => set_config(),
-        "enable" => unit_action(&["enable", "--now"]),
-        "disable" => unit_action(&["disable", "--now"]),
+        "enable" => match SWITCH {
+            Some(name) => switch_on(name),
+            None => unit_action(&["enable", "--now"]),
+        },
+        "disable" => match SWITCH {
+            Some(name) => switch_off(name),
+            None => unit_action(&["disable", "--now"]),
+        },
         "" => {
             eprintln!("usage: workspace-resolver-ctl status|set-config|enable|disable");
             ExitCode::FAILURE
@@ -122,9 +133,12 @@ fn status() -> ExitCode {
     let unit_exists = systemctl(&["cat", UNIT])
         .map(|o| o.status.success())
         .unwrap_or(false);
-    let enabled = systemctl(&["is-enabled", UNIT])
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled")
-        .unwrap_or(false);
+    let enabled = match SWITCH {
+        Some(name) => Path::new(CONFIG_DIR).join(name).exists(),
+        None => systemctl(&["is-enabled", UNIT])
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled")
+            .unwrap_or(false),
+    };
     let active = systemctl(&["is-active", UNIT])
         .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
         .unwrap_or(false);
@@ -316,6 +330,29 @@ fn write_config(dir: &Path, name: &str, contents: &[u8], owner: u32) -> Result<(
         );
     }
     Ok(())
+}
+
+fn switch_on(name: &str) -> ExitCode {
+    if let Err(e) = write_config(Path::new(CONFIG_DIR), name, b"", 0) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    unit_action(&["start"])
+}
+
+fn switch_off(name: &str) -> ExitCode {
+    // Stop first. If that fails, the resolver still starts with the system.
+    let stopped = unit_action(&["stop"]);
+    if stopped != ExitCode::SUCCESS {
+        return stopped;
+    }
+    match std::fs::remove_file(Path::new(CONFIG_DIR).join(name)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!("could not remove {CONFIG_DIR}/{name}: {e}");
+            ExitCode::FAILURE
+        }
+        _ => stopped,
+    }
 }
 
 fn unit_action(args: &[&str]) -> ExitCode {
