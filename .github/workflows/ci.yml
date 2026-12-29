@@ -292,6 +292,7 @@ jobs:
           $AS_RUNNER node desktop/workspace-theme/tests/search-field.test.js
           $AS_RUNNER node desktop/workspace-theme/tests/tooltip.test.js
           $AS_RUNNER node desktop/workspace-theme/tests/translucency.test.js
+          $AS_RUNNER node desktop/workspace-theme/tests/window-buttons.test.js
           $AS_RUNNER node desktop/workspace-grid/tests/lifecycle.test.js
           $AS_RUNNER node desktop/workspace-grid/tests/app-cache.test.js
           $AS_RUNNER node desktop/workspace-search/tests/actions.test.js
@@ -436,6 +437,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/search-index.test.gjs
           $AS_RUNNER python3 -B desktop/workspace-settings/tests/private-buses.py --broadway gjs -m desktop/workspace-settings/tests/storage.test.gjs
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/themes.test.gjs"
+          $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/title-bars.test.gjs"
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/pages-build.test.gjs"
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/controls.test.gjs"
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/users-privacy-controls.test.gjs"

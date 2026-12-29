@@ -52,7 +52,7 @@ Root surfaces (target a whole component):
 | `.bar-surface` | a bar's visible body: background, radius (`radius` config adds `.bar-radius-<n>`; a bar with its own `transparency` or `blur` adds `.bar-alpha-<percent>`, which sits above your theme and sets the whole `background`, so a gradient gives way to a flat color on that bar) |
 | `.workspace-grid` | the app grid's icon area below the workspace row (the window itself stays see-through over the overview's backdrop and row) |
 | `.workspace-launcher` | the launcher window (background: `--workspace-surface-bg`) |
-| `.workspace-settings` / `.workspace-trial` / `.titlebar` | Settings, its keep-or-revert dialog and their title bars |
+| `.workspace-settings` / `.workspace-trial` / `.titlebar` | Settings, its keep-or-revert dialog and the title bar of every shell window |
 | `.prompt-card` / `.prompt-title` / `.prompt-body` | the card and text of a system prompt |
 | `.settings-dialog` / `.workspace-setup` / `.workspace-placeholder` | Settings dialogs, Setup and the new window chooser |
 | `.workspace-monitor` / `.monitor-switcher` / `.monitor-tile` / `.monitor-level` | Workspace Monitor, its tabs, summary and log filter |
@@ -210,6 +210,15 @@ suggested-action buttons, selected rows and focus rings take the accent in
 every shell component, as do the shell's own highlights (quick settings
 toggles, today in the calendar, the dock's focused-app mark, which reads the
 color of `.dock-indicator`).
+
+Every shell window has the same title bar: 42 px high with a line of 1 px below it,
+and window buttons that are circles of 24 px with a glyph of 16 px. A theme can set
+the `background`, `color` and `border-bottom` of `.titlebar`, and the `color` of
+`.titlebar button image`, which colors the glyph and its circle. Without them a bar is
+a little darker than its window. The size, the shape and the red of the close button
+load above the theme, so a rule for all buttons in a window does not change them.
+`workspace-settings/tests/title-bars.test.gjs` measures the windows in every bundled
+theme.
 
 The shell draws every control and tooltip on GTK's built-in theme, whatever GTK
 theme the apps use. Boxes, rings, tracks and lists that are off take the text

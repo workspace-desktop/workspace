@@ -10,82 +10,6 @@ window.workspace-settings {
   color: @workspace_panel_fg;
 }
 
-/* Integrated dark headerbar — the stock light GTK titlebar on a dark app was
- * the single biggest "not GNOME" tell. */
-window.workspace-settings headerbar,
-window.workspace-settings .titlebar {
-  background: #19191d;
-  color: @workspace_panel_fg;
-  border-bottom: 1px solid alpha(currentColor, 0.08);
-  box-shadow: none;
-  min-height: 42px;
-}
-
-/* Window controls: a soft CIRCLE at all times — not a bare square that only
- * rounds on hover. GNOME's close button is a permanent filled circle.
- *
- * The circle is painted on the IMAGE node, not the button: wides like WhiteSur
- * stretch the button to the full headerbar height (30x42 measured), and a 99px
- * radius on that box renders a tall capsule (user report from the native
- * session). The image is a fixed 14px icon that stays valign-centered under
- * every theme, so a circle painted there is a circle everywhere. */
-window.workspace-settings headerbar windowcontrols button {
-  color: @workspace_panel_fg;
-  /* Kill the widget theme's own button drawing (Adwaita/Yaru/WhiteSur
-   * background-image, borders) — the stock asset showing through was the
-   * square/pill close button. */
-  background: none;
-  background-image: none;
-  border: none;
-  box-shadow: none;
-  padding: 0;
-  margin: 0 3px;
-}
-/* The generic `window.workspace-settings button:hover` rule below outranks the
- * rule above (a pseudo-class counts like a class), so on hover it filled the
- * stretched button box and drew a tall grey capsule behind the circle. These
- * states name the button again, so they win back. */
-window.workspace-settings headerbar windowcontrols button:hover,
-window.workspace-settings headerbar windowcontrols button:active,
-window.workspace-settings headerbar windowcontrols button:checked,
-window.workspace-settings headerbar windowcontrols button:backdrop {
-  background: none;
-  background-image: none;
-  border: none;
-  box-shadow: none;
-}
-window.workspace-settings headerbar windowcontrols {
-  margin: 0;
-}
-
-window.workspace-settings headerbar windowcontrols button image {
-  -gtk-icon-size: 16px;
-  color: @workspace_panel_fg;
-  background: alpha(currentColor, 0.1);
-  border-radius: 99px;
-  padding: 4px; /* 16px glyph + 2x4 = a 24px circle */
-}
-
-window.workspace-settings headerbar windowcontrols button:hover image {
-  background: alpha(currentColor, 0.2);
-}
-
-window.workspace-settings headerbar windowcontrols button:active image {
-  background: alpha(currentColor, 0.3);
-}
-
-/* Close turns red with a white X under the pointer, like the overview's
- * window close buttons. */
-window.workspace-settings headerbar windowcontrols button.close:hover image {
-  background: #d6303a;
-  color: #ffffff;
-}
-
-window.workspace-settings headerbar windowcontrols button.close:active image {
-  background: #a8232b;
-  color: #ffffff;
-}
-
 /* --- sidebar ---------------------------------------------------------------- */
 
 .settings-sidebar {
@@ -609,11 +533,6 @@ window.workspace-settings .dim-label {
 window.workspace-settings.settings-dialog {
   background: #26262b;
   border-radius: 16px;
-}
-window.workspace-settings.settings-dialog headerbar,
-window.workspace-settings.settings-dialog .titlebar {
-  background: transparent;
-  border-bottom: none;
 }
 window.settings-question windowhandle > box {
   padding: 24px 22px 20px 24px;
