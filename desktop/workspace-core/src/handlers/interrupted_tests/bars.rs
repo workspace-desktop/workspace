@@ -1,21 +1,11 @@
 //! What a bar gets while a fullscreen window covers it.
 use super::*;
-use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Anchor;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
 impl Desk {
-    /// A bar on the main screen that reserves 32 pixels.
-    fn bar(&mut self) -> (WlSurface, ZwlrLayerSurfaceV1) {
-        let q = self.queue.handle();
-        let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
-        let shell = self.app.layers.as_ref().unwrap();
-        let name = "workspace-bar:top".into();
-        let layer = shell.get_layer_surface(&surface, None, Layer::Top, name, &q, ());
-        layer.set_anchor(Anchor::Top | Anchor::Left | Anchor::Right);
-        layer.set_size(0, 32);
-        layer.set_exclusive_zone(32);
-        surface.commit();
-        self.pump();
+    /// A bar of 32 pixels that has asked when it may draw again.
+    fn drawn_bar(&mut self) -> (WlSurface, ZwlrLayerSurfaceV1) {
+        let (surface, layer) = self.bar(32);
         self.draw_bar(&surface);
         (surface, layer)
     }
@@ -55,7 +45,7 @@ impl Desk {
 #[test]
 fn a_covered_bar_waits_for_its_next_frame_until_it_shows() {
     let mut desk = Desk::new("floating");
-    let (bar, layer) = desk.bar();
+    let (bar, layer) = desk.drawn_bar();
     assert_eq!(desk.frame(), 1);
     assert!(desk.draw_bar(&bar));
     assert_eq!(desk.frame(), 1);
@@ -125,11 +115,11 @@ fn a_covered_bar_waits_for_its_next_frame_until_it_shows() {
 fn a_covered_bar_that_moves_what_shows_repaints_the_screen() {
     let mut desk = Desk::new("floating");
     // Keeps out of the way of bars, and shows in front of everything.
-    let (note, front) = desk.bar();
+    let (note, front) = desk.drawn_bar();
     front.set_layer(Layer::Overlay);
     front.set_exclusive_zone(0);
     desk.draw_bar(&note);
-    let (bar, layer) = desk.bar();
+    let (bar, layer) = desk.drawn_bar();
     layer.set_exclusive_zone(-1);
     desk.draw_bar(&bar);
     let (slot, _) = desk.open();
