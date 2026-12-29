@@ -1,6 +1,6 @@
 # Builds Workspace from the newest commit on develop.
 pkgname=workspace-desktop-git
-pkgver=0.1.0.r0.g0000000
+pkgver=1alpha.r0.g0000000
 pkgrel=1
 pkgdesc='Wayland desktop with a Rust compositor and a GTK shell'
 arch=(x86_64 aarch64)
@@ -46,7 +46,7 @@ _crates=(workspace-core workspace-voice workspace-scratch workspace-storage work
 
 pkgver() {
     cd workspace
-    printf '0.1.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+    printf '1alpha.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
 }
 
 prepare() {

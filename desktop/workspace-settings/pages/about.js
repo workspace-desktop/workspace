@@ -26,6 +26,11 @@ function memTotal() {
     return m ? gb(parseInt(m[1], 10) * 1024) : 'Unknown';
 }
 
+// "1 Alpha 2" for the release 1-alpha.2. Every other build keeps its label.
+const releaseName = (version) => version.replace(/^v(?=\d+(\.\d+)?$)/, '')
+    .replace(/^v?(\d+)-(alpha|beta)(?:\.(\d+))?$/, (_all, number, stage, again) =>
+        [number, stage === 'alpha' ? 'Alpha' : 'Beta', again].filter(Boolean).join(' '));
+
 // The version line for a BUILD-INFO file: key=value lines that the installer and
 // the release packaging write. null when the file names neither version nor commit.
 export function buildInfoLabel(text) {
@@ -35,7 +40,7 @@ export function buildInfoLabel(text) {
         if (eq > 0) info[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
     }
     const known = (v) => (v && v !== 'unknown' ? v : '');
-    const version = known(info.version);
+    const version = releaseName(known(info.version));
     const commit = known(info.commit).slice(0, 7);
     if (!version) return commit ? `commit ${commit}` : null;
     return commit && !version.includes(commit) ? `${version} (${commit})` : version;

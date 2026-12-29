@@ -435,6 +435,7 @@ jobs:
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m desktop/tools/workspace-check/tests/window.test.gjs
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m desktop/workspace-grid/tests/live-inspect.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/search-index.test.gjs
+          $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/search-field.test.gjs"
           $AS_RUNNER python3 -B desktop/workspace-settings/tests/private-buses.py --broadway gjs -m desktop/workspace-settings/tests/storage.test.gjs
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/themes.test.gjs"
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/pages-build.test.gjs"

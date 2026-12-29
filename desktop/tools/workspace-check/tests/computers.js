@@ -28,7 +28,7 @@ export function computer(spec) {
         '/etc/os-release': OS(...spec.os), '/proc/sys/kernel/osrelease': `${spec.kernel}\n`, '/proc/cpuinfo': CPU(...spec.cpu),
         '/proc/meminfo': `MemTotal: ${spec.memory * 1024 ** 2} kB\n`, '/etc/hostname': 'marla-thinkpad', '/etc/machine-id': 'deadbeefcafe4711deadbeefcafe4711',
         '/proc/bus/input/devices': spec.laptop ? 'N: Name="Lid Switch"\n' : '',
-        [`${spec.root}/BUILD-INFO`]: 'version=0.9.0-alpha.1\ncommit=abc\n',
+        [`${spec.root}/BUILD-INFO`]: 'version=9-alpha.2\ncommit=abc\n',
         ...spec.files,
     };
     const links = {};
