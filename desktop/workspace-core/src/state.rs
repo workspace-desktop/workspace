@@ -2683,22 +2683,9 @@ impl WorkspaceCore {
             .map(|o| o.name())
     }
 
-    /// The screen whose layout takes `window`. A large one can reach past the edge of a
-    /// smaller screen with its middle. Then it is the one that has its top left corner, which
-    /// stays on a screen when a monitor goes (`udev::shifted_into`). One that fills its screen
-    /// always goes by that corner, as in `crate::screenfit`.
+    /// The screen whose layout takes `window`, see [`Self::screen_at`].
     pub(crate) fn screen_to_join(&self, window: &Window) -> Option<String> {
-        let by_middle = || self.output_under_window(window);
-        let by_corner = || {
-            let corner = self.space.element_location(window)?.to_f64();
-            let mirrors = &self.displays.mirrors;
-            let mut screens = self.space.output_under(corner).map(|o| o.name());
-            screens.find(|name| !mirrors.contains_key(name))
-        };
-        if crate::screenfit::fill_of(window).is_some() {
-            return by_corner().or_else(by_middle);
-        }
-        by_middle().or_else(by_corner)
+        self.screen_at(window, self.space.element_location(window)?)
     }
 
     /// The live screen whose strip has `window` in a lane at `loc`
@@ -2925,7 +2912,11 @@ impl WorkspaceCore {
         self.reclaim_side_screen_stashes();
         self.leave_side_screen_homes();
         let rebuilt = self.refresh_screen_kinds(in_callback);
-        if !waiting.is_empty() {
+        if !waiting.is_empty() || rebuilt {
+            let mut waiting = waiting;
+            if rebuilt {
+                waiting.extend(self.left_out(&waiting));
+            }
             let waiting: Vec<_> = waiting
                 .into_iter()
                 .filter(|(w, _, _)| {
@@ -3031,6 +3022,7 @@ impl WorkspaceCore {
         self.update_preferred_scales();
         self.note_windows_placed();
         if rebuilt {
+            self.hold_tiles();
             self.note_new_layouts();
         }
         // Windows moved under a pointer that did not: the next click must go to what is
@@ -3123,13 +3115,16 @@ impl WorkspaceCore {
     /// output of its own, so ownership is decided the same way as for live windows: the
     /// screen whose strip it is in, or the one its centre lands on. One in
     /// `reconcile_exempt` was put there for a size it has not drawn yet, and goes by that.
-    /// One that fills its screen goes by its corner, as in `crate::screenfit`.
     pub fn stash_screen(&self, window: &Window, loc: Point<i32, Logical>) -> String {
         self.screen_at(window, loc)
             .unwrap_or_else(|| self.layout_output_name())
     }
 
-    /// [`Self::stash_screen`], or `None` if `window` is on no screen at `loc`.
+    /// The screen `window` belongs to at `loc`, or `None` if it is on none there. A large one
+    /// can reach past the edge of a smaller screen with its middle. Then it is the one that
+    /// has its top left corner, which stays on a screen when a monitor goes
+    /// (`udev::shifted_into`). One that fills its screen always goes by that corner, as in
+    /// `crate::screenfit`.
     pub(crate) fn screen_at(&self, window: &Window, loc: Point<i32, Logical>) -> Option<String> {
         if let Some(name) = self.strip_screen(window, loc) {
             return Some(name.to_string());
@@ -3147,11 +3142,10 @@ impl WorkspaceCore {
         };
         let held = crate::layout::held_size(&self.reconcile_exempt, window);
         let size = held.unwrap_or_else(|| crate::layout::chill::size_ahead(window));
+        let middle = loc + Point::from((size.w / 2, size.h / 2));
         let fills = crate::screenfit::fill_of(window).is_some();
-        fills
-            .then(|| on(loc))
-            .flatten()
-            .or_else(|| on(loc + Point::from((size.w / 2, size.h / 2))))
+        let (first, then) = if fills { (loc, middle) } else { (middle, loc) };
+        on(first).or_else(|| on(then))
     }
 
     /// Who gets the keyboard for `window`: itself, or the one above it in `stack` that is
@@ -3455,6 +3449,25 @@ impl WorkspaceCore {
         if let Some(window) = window.filter(|w| crate::screenfit::fill_of(w).is_none()) {
             self.space.map_element(window, at, false);
         }
+    }
+
+    /// The windows that no layout has after screens got new ones, besides `waiting`: the middle of
+    /// a large window can be on no screen. Each with the screen it belongs to, and whether it
+    /// floats there.
+    fn left_out(&self, waiting: &[(Window, String, bool)]) -> Vec<(Window, String, bool)> {
+        let ws = &self.workspaces[self.active_workspace];
+        let new = self.space.elements().filter_map(|w| {
+            let id = crate::layout::window_state(w)?.id;
+            if ws.layouts.values().any(|l| l.tracks(id)) || waiting.iter().any(|(o, ..)| o == w) {
+                return None;
+            }
+            let on = self.screen_to_join(w)?;
+            let parked = self.fullscreen_origins.contains_key(&id);
+            let floats = crate::layout::undecided_floats(parked, Some(w));
+            let kind = self.kind_for_output(self.active_workspace, ws.kind, &on);
+            kind.tracks_windows().then(|| (w.clone(), on, floats))
+        });
+        new.collect()
     }
 
     /// Put every window in the layout of the screen it is actually ON.

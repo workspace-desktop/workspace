@@ -14,7 +14,7 @@
 
 use smithay::desktop::Window;
 use smithay::reexports::wayland_server::Resource;
-use smithay::utils::IsAlive;
+use smithay::utils::{IsAlive, Rectangle};
 
 use crate::bus::{BusSignal, WinRecord};
 use crate::layout;
@@ -614,7 +614,7 @@ impl WorkspaceCore {
         let id = st.id;
         let output = self
             .snap_home_screen(window)
-            .or_else(|| self.output_under_window(window))
+            .or_else(|| self.screen_to_join(window))
             .unwrap_or_default();
         let idx = self.active_workspace;
         let floating = self.workspaces[idx]
@@ -789,7 +789,19 @@ impl WorkspaceCore {
         let on = if home {
             on
         } else {
-            self.screen_at(&m.window, loc).unwrap_or(on)
+            let there = self.screen_at(&m.window, loc);
+            let screen = self.space.outputs().find(|o| o.name() == on);
+            let screen = screen.and_then(|o| self.space.output_geometry(o));
+            let place = Rectangle::new(loc, layout::chill::size_ahead(&m.window));
+            match screen.filter(|s| !clamp && s.overlaps(place)) {
+                // Its app has made it larger since, and the middle went over the next screen.
+                Some(screen) if there.as_ref() != Some(&on) => {
+                    loc = crate::screenfit::moved_inside(place, screen).loc;
+                    self.space.map_element(m.window.clone(), loc, true);
+                    on
+                }
+                _ => there.unwrap_or(on),
+            }
         };
         let w = m.window.clone();
         let floating = m.floating;

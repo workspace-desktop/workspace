@@ -427,11 +427,14 @@ impl WorkspaceCore {
             // The first time, a layout raises its tiles in its own order.
             let stack: Vec<Window> = self.space.elements().cloned().collect();
             self.arrange_all();
+            self.hold_tiles();
             for window in &stack {
                 self.space.raise_element(window, false);
             }
         }
         self.arrange_all();
+        // It can have got another layout while it was hidden.
+        self.hold_tiles();
 
         // Activate the topmost restored window (space.elements() yields
         // back-to-front z-order, so the last element is on top), or the one that is
@@ -600,7 +603,7 @@ impl WorkspaceCore {
     }
 
     /// Holds each tile that [`Self::hold_picture`] is for.
-    fn hold_tiles(&mut self) {
+    pub(crate) fn hold_tiles(&mut self) {
         let mut windows: Vec<Window> = self.space.elements().cloned().collect();
         windows.retain(|w| self.is_tile(w));
         for window in &windows {

@@ -1,7 +1,11 @@
 //! Which screen a window belongs to when its middle does not say so.
-use super::screens::Opened;
+use super::restore::drops_on;
+use super::screens::{rect, Opened};
 use super::*;
+use crate::layout::Settled;
 use crate::state::{change_test_layout, with_test_layout};
+
+const FULL: (f64, (i32, i32)) = (1.0, (1280, 0));
 
 fn settle(desk: &mut Desk) {
     desk.state().arrange_all();
@@ -14,6 +18,129 @@ fn held_by(desk: &Desk, ws: usize, it: &Opened) -> Vec<(String, bool)> {
     let layouts = desk.data.state.workspaces[ws].layouts.iter();
     let has = layouts.filter(|(_, l)| l.tracks(id));
     has.map(|(name, l)| (name.clone(), l.floats(id))).collect()
+}
+
+fn names(held: Vec<(String, bool)>) -> Vec<String> {
+    held.into_iter().map(|(name, _)| name).collect()
+}
+
+/// A window on the second screen that is so tall that its middle is below all screens.
+fn tall(desk: &mut Desk) -> Opened {
+    desk.point((1900.0, 400.0));
+    let it = desk.float((700, 1700), (1400, 100));
+    assert_eq!(desk.data.state.output_under_window(&it.1), None);
+    it
+}
+
+/// Its screen gets another layout, in Settings or while its workspace is hidden.
+#[test]
+fn a_tall_window_is_in_the_new_layout_of_its_screen() {
+    let floats = serde_json::json!({"outputs": {"DP-2": "floating"}});
+    with_test_layout(floats, || {
+        let mut desk = Desk::new("mixed");
+        let it = tall(&mut desk);
+        change_test_layout(serde_json::json!({"outputs": {"DP-2": "mixed"}}));
+        settle(&mut desk);
+        assert_eq!(names(held_by(&desk, 0, &it)), ["DP-2"], "in Settings");
+    });
+    let mut desk = Desk::new("floating");
+    let it = tall(&mut desk);
+    desk.state().activate_workspace(1);
+    desk.state()
+        .set_workspace_layout(0, LayoutKind::from_mode("mixed").unwrap());
+    assert_eq!(names(held_by(&desk, 0, &it)), ["DP-2"], "hidden");
+    desk.state().activate_workspace(0);
+    desk.pump();
+    assert_eq!(names(held_by(&desk, 0, &it)), ["DP-2"], "open again");
+}
+
+#[test]
+fn a_tall_window_comes_back_on_its_screen() {
+    for (mode, hidden) in [("floating", false), ("mixed", false), ("mixed", true)] {
+        let case = format!("{mode}, hidden {hidden}");
+        let mut desk = Desk::new(mode);
+        let it = tall(&mut desk);
+        if hidden {
+            desk.state().activate_workspace(1);
+            assert!(desk.state().minimize_stashed(&it.1), "{case}");
+        } else {
+            assert!(desk.state().minimize_window(&it.1), "{case}");
+        }
+        let id = desk.id(&it) as u32;
+        assert!(desk.state().restore_window_by_id(id), "{case}");
+        settle(&mut desk);
+        let at = desk.at(&it.1).unwrap();
+        assert!(rect(1280, 0, 1280, 800).contains(at), "{case}: {at:?}");
+    }
+}
+
+/// The user drops it there. The group on the other screen has nothing to do with it.
+#[test]
+fn a_tall_window_makes_room_on_its_own_screen() {
+    let mut desk = Desk::new("chill");
+    let left = desk.tile();
+    let before = desk.rect(&left);
+    let it = tall(&mut desk);
+    desk.state().make_room_around(&it.1, Settled::Dropped);
+    settle(&mut desk);
+    let at = desk.at(&it.1).unwrap();
+    assert!(rect(1280, 0, 1280, 800).contains(at), "{at:?}");
+    assert_eq!(desk.rect(&left), before);
+}
+
+/// Two wide windows get a layout with tiles while their workspace is hidden. Their apps have
+/// not drawn the new size when it opens, and the picture of the second one reaches far over
+/// the next screen.
+#[test]
+fn a_tile_stays_on_its_screen_when_its_workspace_opens() {
+    for mode in ["tiled", "mixed"] {
+        let mut desk = Desk::new("floating");
+        let wide = [0, 1].map(|_| desk.float((1200, 700), (8, 50)));
+        for it in &wide {
+            desk.draw_as(it.0, (1400, 700));
+            assert_eq!(desk.screen(&it.1).as_deref(), Some("DP-1"), "{mode}");
+        }
+        desk.state().activate_workspace(1);
+        let kind = LayoutKind::from_mode(mode).unwrap();
+        desk.state().set_workspace_layout(0, kind);
+        desk.state().activate_workspace(0);
+        desk.pump();
+        // The apps take note of the size.
+        for it in &wide {
+            desk.windows[it.0].0.commit();
+        }
+        desk.pump();
+        for drawn in [false, true] {
+            settle(&mut desk);
+            settle(&mut desk);
+            for it in &wide {
+                let held = held_by(&desk, 0, it);
+                assert_eq!(names(held), ["DP-1"], "{mode}, drawn {drawn}");
+                desk.draw(it.0);
+            }
+        }
+    }
+}
+
+/// It was sent to a smaller screen and minimised before its app drew the lower height. The app
+/// then makes it wider, and its middle goes over the next screen.
+#[test]
+fn a_minimised_window_that_gets_wider_comes_back_on_its_screen() {
+    for mode in ["floating", "chill", "mixed"] {
+        let mut desk = Desk::new(mode);
+        desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
+        let it = desk.float((300, 700), (1080, 50));
+        drops_on(&mut desk, &it.1, 1, "DP-1");
+        let id = desk.id(&it) as u32;
+        assert!(desk.state().minimize_stashed(&it.1), "{mode}");
+        desk.pump();
+        desk.draw_as(it.0, (900, 380));
+        assert!(desk.state().restore_window_by_id(id), "{mode}");
+        settle(&mut desk);
+        desk.draw(it.0);
+        settle(&mut desk);
+        assert_eq!(desk.screen(&it.1).as_deref(), Some("DP-1"), "{mode}");
+    }
 }
 
 /// Every window of the second screen floats. While that sleeps, it gets a layout with tiles.
@@ -65,4 +192,42 @@ fn a_tile_that_was_seen_meanwhile_has_a_layout_when_its_monitor_is_back() {
             assert_eq!(desk.rect(&it), before, "{mode}");
         });
     }
+}
+
+/// In one change the first screen goes off, and the second one stops being a copy of it.
+#[test]
+fn windows_go_to_the_copy_of_their_screen() {
+    let mut desk = Desk::new("floating");
+    let it = desk.float((400, 300), (440, 250));
+    let state = desk.state();
+    let copy = ("DP-2".to_string(), "DP-1".to_string());
+    state.displays.mirrors.insert(copy.0, copy.1);
+    crate::udev::sync_mirror_positions(state);
+    settle(&mut desk);
+    let mut first = None;
+    crate::udev::with_windows(desk.state(), |state| {
+        state.displays.mirrors.clear();
+        first = Some(unplug(state, "DP-1", Some("DP-2")));
+        crate::udev::sync_mirror_positions(state);
+    });
+    settle(&mut desk);
+    assert_eq!(desk.rect(&it), rect(440, 250, 400, 300));
+    assert_eq!(desk.screen(&it.1).as_deref(), Some("DP-2"));
+    desk.change(&[("DP-2", 1.0, (1280, 0))]);
+    desk.screen_returns(&first.unwrap());
+    assert_eq!(desk.rect(&it), rect(440, 250, 400, 300));
+}
+
+/// The second screen takes the place of the first one in the change that turns that off.
+#[test]
+fn windows_find_their_screens_after_one_takes_the_place_of_the_other() {
+    let mut desk = Desk::new("floating");
+    let first = desk.data.state.space.outputs().next().unwrap().clone();
+    let one = desk.float((400, 300), (440, 250));
+    let two = desk.float((400, 300), (1300, 40));
+    let before = [&one, &two].map(|it| desk.rect(it));
+    desk.apply(&first, None, (1.0, (0, 0)));
+    assert_eq!(desk.rect(&two), rect(20, 40, 400, 300));
+    desk.apply(&first, Some(1.0), FULL);
+    assert_eq!([&one, &two].map(|it| desk.rect(it)), before);
 }
