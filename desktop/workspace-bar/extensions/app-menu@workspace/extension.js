@@ -1,4 +1,5 @@
 import { MENU_GAP, barPopover, positionAway } from '../../popover.js';
+import { powerMenu } from '../../power-menu.js';
 import { isClosedError } from '../../subprocess.js';
 
 // Application Launcher, a start menu on a bar button. Four styles, chosen per
@@ -18,8 +19,9 @@ import { isClosedError } from '../../subprocess.js';
 //    apps with a button for the full list and a search field, and beside them the
 //    user's folders, Settings and Search. Log out and Shut down are at the bottom.
 //
-// Sleep runs at once; Restart, Shut down and Log out confirm on the secure system modal,
-// the same flow as system-control.
+// Restart, Shut down and Log out confirm on the secure system modal, and so does Sleep
+// while an app blocks it. A note in the menu names that app before the click. The same
+// flow as system-control, see power-menu.js.
 //
 // Per-placement settings (items[].settings):
 //   { "style": "kickoff" | "tiles" | "centered" | "columns",
@@ -318,24 +320,14 @@ export function enable(ctx) {
         for (let c = w.get_first_child(); c; c = w.get_first_child()) w.remove(c);
     };
 
-    const logind = (action) => {
-        Gio.DBus.system.call(
-            'org.freedesktop.login1', '/org/freedesktop/login1',
-            'org.freedesktop.login1.Manager', action,
-            new GLib.Variant('(b)', [true]), null, Gio.DBusCallFlags.NONE, -1, null,
-            (conn, res) => {
-                try {
-                    conn.call_finish(res);
-                } catch (err) {
-                    ctx.logError(err, `app-menu: logind ${action} failed`);
-                }
-            });
-    };
-    // [label, icon, logind method, confirm text ('' = no confirmation)]
+    const powers = powerMenu(ctx);
+    // For a note under entries that sit at the right.
+    const underEnd = { halign: Gtk.Align.END, xalign: 1, justify: Gtk.Justification.RIGHT };
+    // [label, icon, id in power-menu.js]
     const POWER = [
-        ['Sleep', 'weather-clear-night-symbolic', 'Suspend', ''],
-        ['Restart', 'view-refresh-symbolic', 'Reboot', 'Restart the computer.'],
-        ['Shut down', 'system-shutdown-symbolic', 'PowerOff', 'Shut down the computer.'],
+        ['Sleep', 'weather-clear-night-symbolic', 'suspend'],
+        ['Restart', 'view-refresh-symbolic', 'restart'],
+        ['Shut down', 'system-shutdown-symbolic', 'power-off'],
     ];
     const confirmThen = (label, body, run) => {
         try {
@@ -350,10 +342,6 @@ export function enable(ctx) {
         } catch (e) {
             ctx.logError(e, `app-menu: Confirm(${label}) threw`);
         }
-    };
-    const runPower = ([label, , action, confirmBody]) => {
-        if (confirmBody) confirmThen(label, confirmBody, () => logind(action));
-        else logind(action);
     };
     const logOut = () => confirmThen('Log out', 'End your session and return to the login screen.', () => {
         // The Core ends before it can answer, so a closed connection is the success.
@@ -511,22 +499,23 @@ export function enable(ctx) {
 
         // ---- bottom: session/power row (system-control's confirm flow) -------------
         const powerRow = new Gtk.Box({ spacing: 6 });
-        for (const entry of POWER) {
-            const b = new Gtk.Button();
+        for (const [label, icon, id] of POWER) {
+            const b = powers.button(id, new Gtk.Button());
             b.add_css_class('flat');
             b.add_css_class('kickoff-power');
             const h = new Gtk.Box({ spacing: 6 });
-            h.append(new Gtk.Image({ icon_name: entry[1], pixel_size: 14 }));
-            h.append(new Gtk.Label({ label: entry[0] }));
+            h.append(new Gtk.Image({ icon_name: icon, pixel_size: 14 }));
+            h.append(new Gtk.Label({ label }));
             b.set_child(h);
             ctx.connect(b, 'clicked', () => {
                 pop.popdown();
-                runPower(entry);
+                powers.run(id, label);
             });
             powerRow.append(b);
         }
         powerRow.set_halign(Gtk.Align.END);
         v.append(powerRow);
+        v.append(powers.note(undefined, underEnd));
 
         return {
             child: v,
@@ -540,16 +529,16 @@ export function enable(ctx) {
         };
     };
 
+    const powerButton = ([label, icon, id]) => powers.button(id, iconButton(icon, label, () => {
+        pop.popdown();
+        powers.run(id, label);
+    }, true));
+
     // The power choices, hidden until the Power button opens them inline. A
     // nested popover would need a popup on a popup; an inline row needs nothing.
     const powerChoices = (orientation) => {
         const box = new Gtk.Box({ orientation, spacing: 2, visible: false });
-        for (const entry of POWER) {
-            box.append(iconButton(entry[1], entry[0], () => {
-                pop.popdown();
-                runPower(entry);
-            }, true));
-        }
+        for (const entry of POWER) box.append(powerButton(entry));
         return box;
     };
 
@@ -645,6 +634,8 @@ export function enable(ctx) {
     };
 
     const buildTiles = () => {
+        // The note is there before Power opens the choices, so opening them moves nothing.
+        const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
         const h = new Gtk.Box({ spacing: 8 });
         h.set_size_request(640, 520);
 
@@ -720,8 +711,11 @@ export function enable(ctx) {
             }
         };
 
+        v.append(h);
+        v.append(powers.note());
+
         return {
-            child: h,
+            child: v,
             focus: search,
             onOpen: () => {
                 power.set_visible(false);
@@ -789,6 +783,7 @@ export function enable(ctx) {
         }));
         footer.append(iconButton('system-shutdown-symbolic', 'Power', () => power.set_visible(!power.get_visible())));
         v.append(footer);
+        v.append(powers.note(undefined, underEnd));
 
         const cell = (a) => {
             const b = new Gtk.Button();
@@ -1127,14 +1122,15 @@ export function enable(ctx) {
 
         const footer = new Gtk.Box({ spacing: 8, halign: Gtk.Align.FILL });
         footer.add_css_class('start-footer');
-        footer.append(new Gtk.Box({ hexpand: true }));
+        const beside = new Gtk.Box({ hexpand: true });
+        beside.append(powers.note(undefined, { max_width_chars: 30, valign: Gtk.Align.CENTER }));
+        footer.append(beside);
         const closing = (run) => () => {
             pop.popdown();
             run();
         };
         footer.append(iconButton('system-log-out-symbolic', 'Log out', closing(logOut), true));
-        const shutDown = POWER.find(([label]) => label === 'Shut down');
-        footer.append(iconButton(shutDown[1], shutDown[0], closing(() => runPower(shutDown)), true));
+        footer.append(powerButton(POWER.find(([label]) => label === 'Shut down')));
         v.append(footer);
 
         ctx.connect(search, 'search-changed', () => {
@@ -1240,14 +1236,17 @@ export function enable(ctx) {
             pop.popdown();
             return;
         }
-        rescan();
-        panel.onOpen();
-        if (style !== 'kickoff') pop.set_position(positionAway(Gtk, ctx.barEdge));
-        if (style === 'centered') centerOnScreen();
-        if (style === 'columns') sitOnBar();
-        pop.popup();
-        syncAccentSub();
-        panel.focus.grab_focus();
+        powers.open(() => {
+            if (!btn.get_mapped()) return;
+            rescan();
+            panel.onOpen();
+            if (style !== 'kickoff') pop.set_position(positionAway(Gtk, ctx.barEdge));
+            if (style === 'centered') centerOnScreen();
+            if (style === 'columns') sitOnBar();
+            pop.popup();
+            syncAccentSub();
+            panel.focus.grab_focus();
+        });
     });
     ctx.onCleanup(() => {
         if (stopAccent) {
@@ -1336,6 +1335,7 @@ export function enable(ctx) {
                 spop.popdown();
                 return;
             }
+            powers.cancel();
             rescan();
             entry.set_text('');
             fill();

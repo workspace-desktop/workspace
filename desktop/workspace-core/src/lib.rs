@@ -79,6 +79,7 @@ mod perf;
 mod pictures;
 mod popupfocus;
 mod popuporder;
+mod power_action;
 mod recording;
 mod rio;
 pub mod runfile;

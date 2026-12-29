@@ -1270,6 +1270,10 @@ function installHandleCss() {
             '.workspace-menu .qs-power-title { font-weight: 700; font-size: 1.1em; }' +
             '.workspace-menu .qs-power-row { background: transparent; border-radius: 8px; padding: 8px 12px; }' +
             '.workspace-menu .qs-power-row:hover { background: alpha(currentColor, 0.08); }' +
+            // What blocks Sleep, Restart or Shut down (power-menu.js), in every power menu.
+            '.workspace-menu .power-entry:disabled { opacity: 0.45; }' +
+            '.workspace-menu .power-note { font-size: 0.88em; opacity: 0.85; padding: 0 12px 4px 12px; }' +
+            '.workspace-menu .start-footer .power-note { padding: 0; }' +
             '.quick-settings .qs-round:hover { background: alpha(currentColor, 0.18); }' +
             // Uniform pill height: subtitle pills (Power Mode) must not be taller
             // than plain ones — a fixed content min-height fits the two-line case
