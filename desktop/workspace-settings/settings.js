@@ -11,7 +11,7 @@ import { installUserTheme } from '../workspace-theme/theme.js';
 import { holdClicks } from '../workspace-theme/clicks.js';
 
 import { PAGES } from './pages/index.js';
-import { findRows } from './lib/find-rows.js';
+import { bestFit, findRows } from './lib/find-rows.js';
 import { labOn } from './lib/labs.js';
 import { activeConfig, clearCard } from './lib/widgets.js';
 import { gamepadKnown, watchGamepads } from './lib/gamepads.js';
@@ -295,8 +295,7 @@ app.connect('activate', () => {
     search.add_css_class('settings-search');
     sidebar.append(search);
 
-    // Deep-search results: individual SETTINGS inside pages (from each page's
-    // static `sections` index), GNOME-style — "Refresh Rate · Displays".
+    // The settings that fit, from search-index.json, each with the page it is on.
     const results = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.NONE, visible: false });
     results.add_css_class('settings-search-results');
     sidebar.append(results);
@@ -376,6 +375,7 @@ app.connect('activate', () => {
             row.set_header(null);
         }
     });
+    let searched = [];   // The pages the search looks through, with their rows.
     let matches = [];
     nav.set_filter_func((row) => {
         const q = search.get_text().trim().toLowerCase();
@@ -388,11 +388,11 @@ app.connect('activate', () => {
             matches.some((m) => m.page === p);
     });
     const find = () => {
-        const pages = PAGES.filter((p) => !p.lab || shown(p)).map((page) => ({
+        searched = PAGES.filter((p) => !p.lab || shown(p)).map((page) => ({
             page,
             rows: [...(knownRows().get(page.id)?.values() ?? [])].filter((r) => !r.requires || GLib.find_program_in_path(r.requires)),
         }));
-        matches = findRows(pages, search.get_text().trim().toLowerCase());
+        matches = findRows(searched, search.get_text().trim().toLowerCase());
         nav.invalidate_filter();
         nav.invalidate_headers();
         clearCard(results);
@@ -418,11 +418,9 @@ app.connect('activate', () => {
     search.connect('search-changed', find);
     search.connect('activate', () => {
         find();   // Enter can come before the list has followed the last letters.
-        const q = search.get_text().trim().toLowerCase();
-        // A page of that name first, then the best setting, then a page with that keyword.
-        const byName = PAGES.some((p) => p.title.toLowerCase().includes(q) && (!p.lab || shown(p)));
-        if (q && !byName && matches.length) {
-            selectPageById(matches[0].page.id, matches[0].row.id);
+        const best = bestFit(searched, matches, search.get_text().trim().toLowerCase());
+        if (best) {
+            selectPageById(best.page.id, best.row?.id);
             return;
         }
         for (let i = 0; i < PAGES.length; i++) {

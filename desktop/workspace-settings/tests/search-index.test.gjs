@@ -10,7 +10,7 @@ import System from 'system';
 import { currentIndexText, formatManifest, loadAllPages, INDEX_PATH, MANIFEST_PATH } from '../tools/gen-search-index.js';
 import { PAGES } from '../pages/index.js';
 import { rowTitles, sectionLabel, slug } from '../lib/search-index.js';
-import { findRows } from '../lib/find-rows.js';
+import { bestFit, findRows } from '../lib/find-rows.js';
 
 let failures = 0;
 const check = (name, ok, detail = '') => {
@@ -44,6 +44,12 @@ const first = (q) => { const m = findRows(all, q)[0]; return m && `${m.page}/${m
 for (const [q, want] of [['scale', 'displays/scale'], ['tailscale', 'network/tailscale'], ['night light', 'displays/night-light'], ['currency', 'search/currency']])
     check(`"${q}" finds ${want} first, not ${first(q)}`, first(q) === want);
 check('every setting is found by its own title', all.every(({ rows }) => rows.every((r) => findRows(all, r.title.toLowerCase()).some((m) => m.row === r))));
+check('words from the title and the keywords fit together', ['battery charge', 'touchpad gesture'].every((q) => findRows(all, q).length));
+const pages = PAGES.map((page) => ({ page, rows: index.pages.find((p) => p.id === page.id).rows }));
+const enter = (q) => { const b = bestFit(pages, findRows(pages, q), q); return b && [b.page.id, b.row?.id].filter(Boolean).join('/'); };
+for (const p of PAGES) check(`Enter on "${p.title}" opens that page`, enter(p.title.toLowerCase()) === p.id, enter(p.title.toLowerCase()));
+for (const [q, want] of [['power', 'power'], ['apps', 'apps'], ['audio', 'sound'], ['scale', 'displays/scale'], ['', null], ['qqq', null]])
+    check(`Enter on "${q}" opens ${want}`, enter(q) === want, enter(q));
 check('nothing is found without a word, or for one that is nowhere', !findRows(all, '').length && !findRows(all, 'qqq').length);
 const scratch = PAGES.find((p) => p.id === 'scratch');
 for (const q of ['temp', 'tmp', 'cache', 'build', 'disk full', 'AI agent', 'clean up'])

@@ -50,9 +50,10 @@ async function run() {
     search.emit('activate');
     check('Enter opens the page of the best setting', page() === 'Search', page());
 
-    search.set_text('network');
+    // Notifications has "Notification sounds" and comes first in the list on the left.
+    search.set_text('sound');
     search.emit('activate');
-    check('a page of that name comes before a setting', page() === 'Network', page());
+    check('a page of that name comes before a setting', page() === 'Sound', page());
 
     search.set_text('qqq');
     check('a word that is nowhere lists nothing', await until(() => !results.get_visible() && !rows(nav).length));
