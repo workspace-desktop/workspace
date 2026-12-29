@@ -12,14 +12,27 @@ An installed Workspace has it in `~/.local/lib/workspace/tools/workspace-check`,
 
 ## What it does
 
-The checks only read: files in `/proc`, `/sys` and `/run/udev`, a few services that already run, and what
-`eglinfo`, `pw-dump`, `systemctl` and GStreamer print. They need no root and change nothing. The
-recording check encodes one second of a test picture and throws it away. Each check runs in a process of
-its own and ends after 5 seconds, the recording check after 10. A check that hangs or crashes says "Not tested".
+The checks only read. They need no root, change nothing and start no service. This is what they look at:
 
-"Drawing speed" is measured while the bar in the window moves. The compositor gives the average and the
-slowest frame, not the 95th percentile, so the check reports a problem when the average is over 16 ms.
-`--cli` and `--json` move nothing on the screen. On a still screen they say "Not tested" there.
+- files in `/proc`, `/sys` and `/run/udev`, `/etc/os-release`, and the file names in `/usr/lib` and
+  `/usr/lib64`, where the version of Mesa is
+- `BUILD-INFO` of Workspace, and its settings file, only to see if AI workspaces are on
+- services that already run: Workspace, the portal, the login service and the power profiles
+- what `eglinfo`, `pw-dump` and `systemctl` print
+- `workspace-shot/run-recorder.sh --probe`, with which the screen recorder picks its encoder. It encodes
+  two small test pictures and throws them away
+
+Each check runs in a process of its own and ends after 5 seconds, the recording check after 10 and the
+drawing speed after 13. A check that hangs or crashes says "Not tested", and so does one whose helper
+is missing or gives no answer. Closing the window ends the check that runs and every program it started.
+
+"Drawing speed" is measured while the bar in the window moves, so keep the window in view. There are two
+reasons for a problem. Either fewer pictures come than two thirds of what the slowest screen can show, or
+the processor needs more than 16 ms for each on average. The compositor averages its last 240 pictures.
+The check waits until all of them are new, and says "Not tested" when they take too long.
+`--cli` and `--json` move nothing on the screen, so they never judge the number of pictures.
+
+With two graphics cards the check does not say which one draws, because Workspace does not tell.
 
 The exit code is 0 when the check itself ran, also when it found problems.
 

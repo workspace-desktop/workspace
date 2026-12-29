@@ -2,15 +2,15 @@
 // copied over: a value that does not fit its shape becomes null, and a field that is
 // not in the list cannot get in. Pure code, see tests/checks.test.js.
 
-import { STATES, UNITS } from './checks.js';
+import { ENCODERS, STATES, UNITS } from './checks.js';
 
 export const NOTE_MAX = 500;
 export const REPORT_MAX_BYTES = 16 * 1024;
 
 /** The questions only a person can answer. `fits` gets the data of the checks. */
 export const QUESTIONS = [
-    { id: 'sound', title: 'Sound', hint: 'Press the button. Do you hear it?', fits: (d) => d.sound?.outputs > 0 },
-    { id: 'microphone', title: 'Microphone', hint: 'Can others hear you in a call or a recording?', fits: (d) => d.sound?.inputs > 0 },
+    { id: 'sound', title: 'Sound', hint: 'Press the button. Do you hear it?', fits: (d) => d.sound?.outputs !== 0 },
+    { id: 'microphone', title: 'Microphone', hint: 'Can others hear you in a call or a recording?', fits: (d) => d.sound?.inputs !== 0 },
     { id: 'flicker', title: 'Picture', hint: 'Is it calm, without flicker or torn lines when windows move?' },
     { id: 'lock', title: 'Lock and unlock', hint: 'Lock the screen and come back.' },
     { id: 'sleep', title: 'Sleep and wake up', hint: 'Do the picture, the sound and the network come back?', fits: (d) => !['no', 'na', null, undefined].includes(d.power?.sleep) },
@@ -64,12 +64,12 @@ const SYSTEM = {
 
 const CHECK_DATA = {
     graphics: { cards: list(object({ vendor: pci, device: pci, driver }), 4), mesa: version, nvidia: version, renderer: oneOf(['hardware', 'software', 'unknown']) },
-    drawing: { fps: number(10000), average_ms: number(10000, 1), slowest_ms: number(10000, 1) },
+    drawing: { moving: bool, frames: number(1e6), fps: number(10000), average_ms: number(10000, 1), slowest_ms: number(10000, 1) },
     screens: {
         connectors: few,
         screens: list(object({ width: number(65536), height: number(65536), hz: number(2000, 1), scale: number(10, 2), rotation: text(/^[a-z0-9-]{1,16}$/) }), 8),
     },
-    recording: { hardware: driver, processor: driver, encodes: bool },
+    recording: { encoder: oneOf(ENCODERS) },
     sound: { answers: bool, outputs: few, inputs: few },
     network: { adapters: list(object({ kind: oneOf(['wifi', 'cable']), driver }), 8), undriven: few },
     bluetooth: { adapters: few, driver },
@@ -79,7 +79,7 @@ const CHECK_DATA = {
     },
     input: { keyboards: few, mice: few, touchpads: few, touchscreens: few, pens: few, controllers: few },
     x11: { installed: bool, unit: oneOf(['active', 'inactive', 'activating', 'deactivating', 'reloading', 'failed']) },
-    portals: { answers: bool, missing: list(oneOf(['ScreenCast', 'Screenshot', 'FileChooser', 'Settings']), 4) },
+    portals: { answers: bool, missing: list(oneOf(['ScreenCast', 'Screenshot', 'FileChooser', 'Settings']), 4), screen_sources: few },
     shell: {
         memory_mb: number(1e6), swapped_mb: number(1e6), unread: few,
         parts: list(object({ name: oneOf(UNITS), state: oneOf(['active', 'inactive', 'activating', 'deactivating', 'reloading', 'failed']), restarts: number(1e6) }), UNITS.length),

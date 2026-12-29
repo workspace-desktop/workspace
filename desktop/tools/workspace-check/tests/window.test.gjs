@@ -108,7 +108,7 @@ button('Works').set_active(true);
 button('Problem', 1).set_active(true);
 press('Next');
 narrow('The result');
-check(says('You chose Problem.') && says('7 fine, 5 with a problem, 1 not tested'), 'The result names the problems');
+check(says('You chose Problem.') && says('7 fine, 4 with a problem, 1 not there, 1 not tested'), 'The result names the problems');
 
 const note = now().find((w) => w instanceof Gtk.TextView);
 note.buffer.text = 'It hums.';

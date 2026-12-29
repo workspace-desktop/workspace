@@ -20,7 +20,10 @@ const VENDORS = {
     '1002': 'AMD', '8086': 'Intel', '10de': 'NVIDIA', '1af4': 'Virtual', '15ad': 'VMware',
     '80ee': 'VirtualBox', '1234': 'QEMU', '1b36': 'QEMU',
 };
-const VIRTUAL = /^(virtio|vmwgfx|vboxvideo|qxl|bochs|cirrus)/;
+// The longest look at the drawing speed. A screen with 30 pictures a second fills the 240 of Workspace in it.
+const DRAWING_MS = 8500;
+// The parts inside a check must fit into its limit together.
+export const CALL_MS = 1200;
 const SOFTWARE = /llvmpipe|softpipe|swrast|swiftshader|software/i;
 
 async function graphics(io) {
@@ -34,12 +37,14 @@ async function graphics(io) {
     const mesa = ['/usr/lib', '/usr/lib64', '/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu']
         .flatMap((dir) => io.list(dir)).map((f) => /^libgallium-(\d[\d.]*\d)/.exec(f)?.[1]).find(Boolean) ?? null;
     const nvidia = io.read('/sys/module/nvidia/version')?.trim() ?? null;
-    // eglinfo names the renderer, where it is installed. Its first platform is the one the desktop uses.
-    const egl = io.has('eglinfo') ? (await io.run(['eglinfo', '-B'], 3000)).stdout : '';
-    const name = /^GBM platform:\n(?:.+\n)*?.*renderer: *(.+)$/m.exec(egl)?.[1] ?? '';
-    let renderer = 'hardware';
-    if (SOFTWARE.test(name) || !names.some((n) => n.startsWith('renderD'))) renderer = 'software';
-    else if (!name && cards.every((c) => VIRTUAL.test(c.driver ?? ''))) renderer = 'unknown';
+    // Without a render node nothing draws in 3D. With one, only eglinfo can tell. It looks at
+    // the first card alone, so with two cards its answer could be about the wrong one.
+    let renderer = names.some((n) => n.startsWith('renderD')) ? 'unknown' : 'software';
+    if (renderer === 'unknown' && cards.length === 1) {
+        const egl = await io.run(['eglinfo', '-B', '-p', 'gbm'], 3000);
+        const name = egl.ok && /^GBM platform:\n(?:.+\n)*?.*renderer: *(.+)$/m.exec(egl.stdout)?.[1];
+        if (name) renderer = SOFTWARE.test(name) ? 'software' : 'hardware';
+    }
 
     const data = { cards, mesa, nvidia, renderer };
     if (!cards.length) return problem('No graphics card found', data);
@@ -48,33 +53,52 @@ async function graphics(io) {
         .filter(Boolean).join(', ')).join('. ');
     if (cards.some((c) => !c.driver)) return problem(text, data);
     if (renderer === 'software') return problem(`${text}. The processor draws everything, which is slow`, data);
-    if (renderer === 'unknown') return untested(`${text}. Install eglinfo to see if it draws in 3D`, data);
+    if (cards.length > 1) return untested(`${text}. The check cannot see which of them draws`, data);
+    if (renderer === 'unknown') return untested(`${text}. ${io.has('eglinfo') ? 'eglinfo gave no answer' : 'eglinfo is not installed'}, so the check cannot tell if the card or the processor draws`, data);
     return works(text, data);
 }
 
+const outputs = async (io) => JSON.parse(await io.call('session', CORE, '/org/workspacedesktop/Outputs', 'org.workspacedesktop.Outputs1', 'GetState'))
+    .outputs.filter((o) => o.enabled);
+
+// Workspace gives the pictures a second over the last two seconds, all screens together, and
+// the time over the last `window_frames` pictures, which can be old ones.
 async function drawing(io) {
     const stats = async () => JSON.parse(await io.call('session', CORE, '/org/workspacedesktop/Diagnostics', 'org.workspacedesktop.Diagnostics1', 'GetStats'));
-    let before;
-    try { before = await stats(); } catch (e) { return untested('Workspace is not running'); }
-    await io.sleep(3000);
-    const after = await stats();
-    // Workspace draws only when something moves. These figures would be from before.
-    if (after.frames_total - before.frames_total < 60) return untested('The screen was still, so there was nothing to measure');
-    const data = { fps: after.fps, average_ms: after.frame_ms_avg, slowest_ms: after.frame_ms_max };
-    const text = `${Math.round(data.fps)} pictures a second on all screens together, ${data.average_ms.toFixed(1)} ms each, the slowest ${data.slowest_ms.toFixed(1)} ms`;
-    // Workspace gives no 95th percentile. Over 16 ms on average is a problem for certain.
-    return data.average_ms > 16 ? problem(`${text}. It should stay below 16 ms`, data) : works(text, data);
+    let before, rates;
+    try {
+        before = await stats();
+        rates = (await outputs(io)).map((o) => (o.current_mode?.refresh_mhz ?? 0) / 1000).filter((hz) => hz > 0);
+    } catch (e) {
+        return untested('Workspace is not running');
+    }
+    let after = before;
+    let waited = 0;
+    const frames = () => after.frames_total - before.frames_total;
+    do {
+        await io.sleep(waited ? 500 : 2500);
+        waited += waited ? 500 : 2500;
+        after = await stats();
+        // Go on while the old pictures can still drop out in time.
+    } while (frames() < after.window_frames && waited < DRAWING_MS && (waited < 4000 || frames() / waited * DRAWING_MS >= after.window_frames));
+
+    const data = { moving: io.moving, frames: frames(), fps: frames() ? after.fps : 0, average_ms: after.frame_ms_avg, slowest_ms: after.frame_ms_max };
+    // The window can be on any screen, so the slowest one says what has to come at least.
+    const hz = rates.length ? Math.min(...rates) : 60;
+    const fps = Math.round(data.fps);
+    if (io.moving && data.fps < hz * 2 / 3) return problem(`Only ${count(fps, 'picture')} a second while the bar in this window moved. The screen can show ${Math.round(hz)}`, data);
+    if (data.frames < after.window_frames) return untested(`Only ${count(data.frames, 'new picture')}, too few to measure${io.moving ? '' : '. The window of the check moves a bar for this'}`, data);
+    const text = `${count(fps, 'picture')} a second on all screens together. The processor needs ${data.average_ms.toFixed(1)} ms for each, ${data.slowest_ms.toFixed(1)} ms for the slowest`;
+    return data.average_ms > 16 ? problem(`${text}. The average should stay below 16 ms`, data) : works(text, data);
 }
 
 async function screens(io) {
     const connectors = io.list('/sys/class/drm').filter((n) => /^card\d+-(?!Writeback|Virtual)/.test(n)).length;
-    let outputs;
-    try {
-        outputs = JSON.parse(await io.call('session', CORE, '/org/workspacedesktop/Outputs', 'org.workspacedesktop.Outputs1', 'GetState')).outputs;
-    } catch (e) {
+    let on;
+    try { on = await outputs(io); } catch (e) {
         return untested('Workspace is not running', { connectors });
     }
-    const list = outputs.filter((o) => o.enabled).map((o) => ({
+    const list = on.map((o) => ({
         width: o.current_mode?.width, height: o.current_mode?.height,
         hz: Math.round((o.current_mode?.refresh_mhz ?? 0) / 100) / 10,
         scale: o.scale, rotation: o.orientation,
@@ -85,30 +109,29 @@ async function screens(io) {
         + (s.rotation === 'normal' ? '' : ', rotated')).join('. '), data);
 }
 
-// The screen recorder uses the first one. The others show what a card could do.
-const HARDWARE = ['vah264enc', 'vah264lpenc', 'nvh264enc', 'vulkanh264enc', 'qsvh264enc', 'amfh264enc', 'v4l2h264enc'];
-const PROCESSOR = ['x264enc', 'openh264enc', 'vp9enc', 'vp8enc'];
+/** What the screen recorder can use, best first. Only the first one is the graphics card. */
+export const ENCODERS = ['vah264enc', 'x264enc', 'openh264enc', 'vp9enc', 'vp8enc'];
 
 async function recording(io) {
-    if (!io.has('gst-launch-1.0')) return missing('GStreamer is not installed, so the screen cannot be recorded', {});
-    const all = (await io.run(['gst-inspect-1.0'], 6000)).stdout;
-    const find = (names) => names.find((n) => all.includes(` ${n}:`)) ?? null;
-    const data = { hardware: find(HARDWARE), processor: find(PROCESSOR), encodes: null };
-    const other = data.processor ? `Recordings use the processor (${data.processor})` : 'The screen cannot be recorded';
-    if (!data.hardware) return (data.processor ? missing : problem)(`No video encoder for the graphics card. ${other}`, data);
-    // One second of video.
-    data.encodes = (await io.run(['gst-launch-1.0', '-q', '-f', 'videotestsrc', 'num-buffers=60', '!',
-        'video/x-raw,format=NV12,width=1280,height=720,framerate=60/1', '!', data.hardware, '!', 'fakesink'], 6000)).ok;
-    if (!data.encodes) return problem(`The graphics card's video encoder (${data.hardware}) failed. ${other}`, data);
-    if (data.hardware !== HARDWARE[0]) return works(`The encoder ${data.hardware} works, but Workspace does not use it yet. ${other}`, data);
-    return works('The graphics card encodes the video', data);
+    // The recorder tries its encoders itself, with two small test pictures.
+    const probe = (await io.run([`${io.root}/workspace-shot/run-recorder.sh`, '--probe'], 8500)).stdout.trim();
+    const encoder = ENCODERS.find((e) => e === probe) ?? null;
+    if (encoder === ENCODERS[0]) return works('Workspace can record the screen. The graphics card encodes the video', { encoder });
+    if (encoder) return works(`Workspace can record the screen. The processor encodes the video (${encoder})`, { encoder });
+    const reason = /^none: (.+)$/.exec(probe)?.[1];
+    if (!reason) return untested('Recording could not be tested, because the recorder gave no answer', { encoder });
+    return (reason.includes('not installed') ? missing : problem)(`The screen cannot be recorded. The recorder says: ${reason}`, { encoder });
 }
 
 async function sound(io) {
-    if (!io.has('pw-dump')) return untested('pw-dump is not installed');
-    const dump = await io.run(['pw-dump'], 4000);
+    // pw-dump would start PipeWire if only its socket was there.
+    const service = (await io.run(['systemctl', '--user', 'show', '-p', 'ActiveState', '--value', 'pipewire.service'], 1500)).stdout.trim();
+    if (service === 'failed') return problem('The sound service (PipeWire) stopped with an error', { answers: false });
+    if (service !== 'active') return untested('The sound service (PipeWire) does not run, and the check does not start it');
+    if (!io.has('pw-dump')) return untested('The sound devices could not be listed, because pw-dump is not installed');
+    const dump = await io.run(['pw-dump'], 3000);
     let nodes;
-    try { nodes = JSON.parse(dump.stdout); } catch (e) { return problem('PipeWire does not answer', { answers: false }); }
+    try { nodes = JSON.parse(dump.stdout); } catch (e) { return untested('The sound devices could not be listed, because pw-dump gave no answer', { answers: false }); }
     const props = nodes.map((n) => n.info?.props ?? {}).filter((p) => p['node.name'] !== 'auto_null');
     const number = (kind) => props.filter((p) => [`Audio/${kind}`, 'Audio/Duplex'].includes(p['media.class'])).length;
     const data = { answers: true, outputs: number('Sink'), inputs: number('Source') };
@@ -139,15 +162,16 @@ async function bluetooth(io) {
 
 async function power(io) {
     const login = (method) => io.call('system', 'org.freedesktop.login1', '/org/freedesktop/login1', 'org.freedesktop.login1.Manager', method).catch(() => null);
-    const profiles = await io.call('system', 'net.hadess.PowerProfiles', '/net/hadess/PowerProfiles', 'org.freedesktop.DBus.Properties', 'Get',
-        ['net.hadess.PowerProfiles', 'Profiles']).catch(() => []);
+    // Newer versions of the service use the first name, older ones only the second.
+    const profiles = (name) => io.call('system', name, `/${name.replaceAll('.', '/')}`, 'org.freedesktop.DBus.Properties', 'Get', [name, 'Profiles']);
+    const known = await profiles('org.freedesktop.UPower.PowerProfiles').catch(() => profiles('net.hadess.PowerProfiles')).catch(() => []);
     const supply = (n, file) => io.read(`/sys/class/power_supply/${n}/${file}`)?.trim();
     const data = {
         // A wireless mouse has a battery too, with the scope Device.
         battery: io.list('/sys/class/power_supply').some((n) => supply(n, 'type') === 'Battery' && supply(n, 'scope') !== 'Device'),
         brightness: io.list('/sys/class/backlight').length > 0,
         lid: /Name="Lid Switch"/.test(io.read('/proc/bus/input/devices') ?? ''),
-        profiles: profiles.map((p) => p.Profile),
+        profiles: known.map((p) => p.Profile),
         sleep: await login('CanSuspend'),
         hibernate: await login('CanHibernate'),
     };
@@ -191,19 +215,26 @@ async function input(io) {
 // The parts Workspace installs. Other units carry numbers of their own in the name.
 export const UNITS = ['compositor', 'bar', 'wallpaper', 'widgets', 'notifications', 'xwayland', 'xsettings', 'x11-hold', 'recover', 'trash-cleanup'];
 
+/** The parts that are installed, or null when systemd gives no answer. */
 async function units(io) {
     const show = await io.run(['systemctl', '--user', 'show', '-p', 'Id,LoadState,ActiveState,NRestarts', ...UNITS.map((u) => `workspace-${u}.service`)], 4000);
+    if (!show.ok) return null;
     return show.stdout.split('\n\n').map((block) => Object.fromEntries(block.trim().split('\n').map((l) => l.split('='))))
         .filter((u) => u.LoadState === 'loaded')
         .map((u) => ({ name: u.Id.replace(/^workspace-|\.service$/g, ''), state: u.ActiveState, restarts: Number(u.NRestarts) || 0 }));
 }
 
+const noSession = (parts) => (parts ? 'Workspace does not run as a session' : 'The parts of Workspace could not be listed, because systemctl gave no answer');
+
 async function x11(io) {
     const installed = io.has('xwayland-satellite');
-    const unit = (await units(io)).find((u) => u.name === 'xwayland')?.state ?? null;
+    const parts = await units(io);
+    const state = (name) => parts?.find((u) => u.name === name)?.state ?? null;
+    const unit = state('xwayland');
     const data = { installed, unit };
     if (!installed) return missing('xwayland-satellite is not installed, so older apps cannot open', data);
-    if (unit === null) return untested('Installed, but Workspace does not run as a session', data);
+    // The units are installed too while another desktop runs. The bridge is off then.
+    if (state('compositor') !== 'active') return untested(noSession(parts), data);
     return unit === 'active' ? works('The bridge for older apps runs', data) : problem('The bridge for older apps does not run', data);
 }
 
@@ -221,14 +252,18 @@ async function portals(io) {
             : problem('The service that gives apps files and screens is not installed or does not answer', data);
     }
     const gone = Object.keys(PORTALS).filter((p) => !xml.includes(`"org.freedesktop.portal.${p}"`));
-    const data = { answers: true, missing: gone };
+    // It can offer screen sharing and still have no screen to give.
+    const sources = await io.call('session', 'org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop', 'org.freedesktop.DBus.Properties', 'Get',
+        ['org.freedesktop.portal.ScreenCast', 'AvailableSourceTypes']).catch(() => null);
+    const data = { answers: true, missing: gone, screen_sources: sources };
+    if (sources === 0 && !gone.length) return problem('Apps cannot share the screen, because the service has no screen to offer', data);
     return gone.length ? problem(`Apps have to do without ${gone.map((p) => PORTALS[p]).join(', ')}`, data)
         : works('Apps can share the screen, take screenshots, open files and read the style', data);
 }
 
 async function shell(io) {
     const parts = await units(io);
-    if (parts.find((u) => u.name === 'compositor')?.state !== 'active') return untested('Workspace does not run as a session', { parts });
+    if (parts?.find((u) => u.name === 'compositor')?.state !== 'active') return untested(noSession(parts), { parts });
     // One entry for each program, null when its memory cannot be read.
     const memory = io.shellMemory();
     const mb = (field) => Math.round(memory.reduce((kb, m) => kb + (m?.[field] ?? 0), 0) / 1024);
@@ -250,7 +285,7 @@ async function agents(io) {
 
 /** In the order they run. Drawing goes first, before the others keep the computer busy. */
 export const CHECKS = [
-    { id: 'drawing', title: 'Drawing speed', run: drawing },
+    { id: 'drawing', title: 'Drawing speed', run: drawing, ms: 13_000 },
     { id: 'graphics', title: 'Graphics', run: graphics },
     { id: 'screens', title: 'Screens', run: screens },
     { id: 'recording', title: 'Screen recording', run: recording, ms: 10_000 },

@@ -1,6 +1,8 @@
 // Made-up computers for the tests: an `io` like lib/io.js, over a table of files.
 // Every one of them also holds private facts, which must never reach a report.
 
+import { CALL_MS } from '../lib/checks.js';
+
 export const PRIVATE = [
     'marla', 'marla-thinkpad', '/home/marla', 'SN-4711-SECRET', 'a4:c3:f0:12:34:56', 'a4c3f0123456', '192.168.7.23', 'fe80::1c2d',
     'MarlasWifi', 'Marlas Headphones', 'DELL U2720Q', 'GSM', 'firefox', 'deadbeefcafe4711deadbeefcafe4711', 'wlxa4c3f0123456',
@@ -9,19 +11,19 @@ export const PRIVATE = [
 const OS = (id, version) => `NAME="Some Linux"\nID=${id}\nVERSION_ID="${version}"\n`;
 const CPU = (model, cores, threads) => Array.from({ length: threads },
     (_, i) => `processor\t: ${i}\nmodel name\t: ${model}\nphysical id\t: 0\ncore id\t\t: ${i % cores}\n`).join('\n');
-const gst = (...names) => names.map((n) => `plug:  ${n}: An encoder`).join('\n');
+const EGL = (renderer) => `GBM platform:\nEGL API version: 1.5\nOpenGL core profile renderer: ${renderer}\n\n`;
 const output = (extra) => ({
     name: 'DP-1', make: 'GSM', model: 'DELL U2720Q', serial: 'SN-4711-SECRET', enabled: true, orientation: 'normal', scale: 1,
     current_mode: { width: 2560, height: 1440, refresh_mhz: 143998 }, ...extra,
 });
-const unit = (name, state = 'active', restarts = 0) => `Id=workspace-${name}.service\nLoadState=loaded\nActiveState=${state}\nNRestarts=${restarts}`;
+export const unit = (name, state = 'active', restarts = 0) => `Id=workspace-${name}.service\nLoadState=loaded\nActiveState=${state}\nNRestarts=${restarts}`;
 const audio = (kind, name) => ({ info: { props: { 'media.class': `Audio/${kind}`, 'node.name': name, 'node.description': 'Marlas Headphones' } } });
 
 const PORTAL = ['ScreenCast', 'Screenshot', 'FileChooser', 'Settings'].map((p) => `<interface name="org.freedesktop.portal.${p}">`).join('');
 const INPUT = (kinds, phys, uniq = '') => ({ kinds, phys, uniq });
 
 /** `spec` describes the computer in a few words, the result answers like lib/io.js. */
-function computer(spec) {
+export function computer(spec) {
     const files = {
         '/etc/os-release': OS(...spec.os), '/proc/sys/kernel/osrelease': `${spec.kernel}\n`, '/proc/cpuinfo': CPU(...spec.cpu),
         '/proc/meminfo': `MemTotal: ${spec.memory * 1024 ** 2} kB\n`, '/etc/hostname': 'marla-thinkpad', '/etc/machine-id': 'deadbeefcafe4711deadbeefcafe4711',
@@ -61,27 +63,37 @@ function computer(spec) {
         });
         links[dir] = `../../devices/${phys}/input/event${i}`;
     });
-    let frames = 1000;
-    const programs = { 'pw-dump': JSON.stringify(spec.audio), eglinfo: spec.egl, 'gst-inspect-1.0': spec.gst, systemctl: spec.units?.join('\n\n') };
+    let at = 0;
+    const frames = () => Math.round(1000 + at * (spec.stats?.fps ?? 0) / 1000);
+    const spent = { ms: 0 };
+    const programs = { 'pw-dump': JSON.stringify(spec.audio), eglinfo: spec.egl, 'run-recorder.sh': spec.recorder ?? 'vah264enc\n' };
     return {
         root: spec.root,
         read: (path) => files[path] ?? null,
         list: (path) => [...new Set([...Object.keys(files), ...Object.keys(links)].filter((f) => f.startsWith(`${path}/`))
             .map((f) => f.slice(path.length + 1).split('/')[0]))].sort(),
         link: (path) => links[path] ?? null,
-        has: (name) => (name === 'gst-launch-1.0' ? spec.gst !== undefined : name === 'xwayland-satellite' ? spec.x11 !== false : programs[name] !== undefined),
-        run: async ([name]) => (name === 'gst-launch-1.0' ? { ok: spec.encodes !== false, stdout: '' }
-            : { ok: programs[name] !== undefined, stdout: programs[name] ?? '' }),
-        sleep: async () => { frames += spec.still ? 3 : 400; },
-        call: async (_bus, _name, _path, iface, method) => {
+        moving: spec.moving !== false,
+        spent,
+        // `silent` helpers are installed and hang until their limit.
+        has: (name) => (name === 'xwayland-satellite' ? spec.x11 !== false : programs[name] !== undefined),
+        run: async (argv, ms) => {
+            spent.ms += ms;
+            const name = argv[0].split('/').pop();
+            const stdout = name !== 'systemctl' ? programs[name] : argv.includes('--value') ? `${spec.pipewire ?? 'active'}\n` : spec.units?.join('\n\n');
+            return spec.silent || stdout === undefined ? { ok: false, stdout: '', timedOut: !!spec.silent } : { ok: true, stdout };
+        },
+        sleep: async (ms) => { at += ms; spent.ms += ms; },
+        call: async (_bus, _name, _path, iface, method, args = []) => {
+            spent.ms += CALL_MS;
             const answer = {
-                GetStats: spec.stats && JSON.stringify({ frames_total: frames, ...spec.stats }),
+                GetStats: spec.stats && JSON.stringify({ frames_total: frames(), window_frames: 240, ...spec.stats }),
                 GetState: spec.outputs && JSON.stringify({ backend: 'drm', outputs: spec.outputs }),
                 CanSuspend: spec.sleep ?? 'yes', CanHibernate: 'na',
-                Get: [{ Profile: 'balanced', Driver: 'multiple' }, { Profile: 'MarlasWifi' }],
+                Get: args[1] === 'AvailableSourceTypes' ? spec.sources ?? 1 : [{ Profile: 'balanced', Driver: 'multiple' }, { Profile: 'MarlasWifi' }],
                 Introspect: spec.portal ?? PORTAL,
             }[method];
-            if (!answer) throw new Error(`${iface}.${method} does not answer`);
+            if (answer === undefined) throw new Error(`${iface}.${method} does not answer`);
             return answer;
         },
         shellMemory: () => spec.memoryKb ?? [{ pssKb: 200_000, swapPssKb: 0 }, { pssKb: 56_000, swapPssKb: 0 }],
@@ -96,20 +108,20 @@ const MOUSE = [INPUT(['MOUSE'], 'usb-2/input0', 'SN-4711-SECRET'), INPUT(['KEYBO
 const SOUND = [audio('Sink', 'alsa_output.a4c3f0123456'), audio('Source', 'alsa_input.x')];
 
 export const COMPUTERS = {
-    desktop: () => computer({
+    desktop: (extra) => computer({
         root: '/usr/lib/workspace', os: ['fedora', '44'], kernel: '7.2.4-200.fc44.x86_64', cpu: ['AMD Ryzen 5 5600X 6-Core Processor', 6, 12], memory: 31.3,
         cards: [['1002', '73df', 'amdgpu']], connectors: ['card0-DP-1', 'card0-HDMI-A-1', 'card0-Writeback-1'], mesa: '26.1.2', lib: '/usr/lib64',
         stats: { fps: 143.8, frame_ms_avg: 1.24, frame_ms_max: 6.9 }, outputs: [output({}), output({ enabled: false })],
-        gst: gst('vah264enc', 'x264enc'), audio: [...SOUND, audio('Sink', 'auto_null')],
+        egl: EGL('AMD Radeon RX 6700 XT (radeonsi, navi22)'), audio: [...SOUND, audio('Sink', 'auto_null')],
         net: [['enp5s0', 'cable', 'r8169'], ['wlxa4c3f0123456', 'wifi', 'mt7921e'], ['docker0', 'cable', null]], bluetooth: 'btusb',
-        input: [KEYBOARD, ...MOUSE, INPUT(['JOYSTICK'], 'a4:c3:f0:12:34:56', 'a4:c3:f0:12:34:56')], units: RUNNING,
+        input: [KEYBOARD, ...MOUSE, INPUT(['JOYSTICK'], 'a4:c3:f0:12:34:56', 'a4:c3:f0:12:34:56')], units: RUNNING, ...extra,
     }),
     laptop: () => computer({
         root: '/home/marla/.local/lib/workspace', os: ['ubuntu', '26.04'], kernel: '7.0.0-marla-thinkpad', cpu: ['Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz', 4, 8], memory: 7.6,
         laptop: true, cards: [['8086', '5917', 'i915']], connectors: ['card0-eDP-1', 'card0-HDMI-A-1'], mesa: '26.0.3', lib: '/usr/lib/x86_64-linux-gnu',
-        egl: 'GBM platform:\nEGL API version: 1.5\nOpenGL core profile renderer: Mesa Intel(R) UHD Graphics 620\n\n',
-        stats: { fps: 58.2, frame_ms_avg: 18.4, frame_ms_max: 41.7 }, outputs: [output({ scale: 1.25, orientation: '90' })],
-        gst: gst('vah264enc', 'openh264enc'), encodes: false, audio: SOUND, net: [['wlp2s0', 'wifi', 'iwlwifi']], bluetooth: 'btusb',
+        egl: EGL('Mesa Intel(R) UHD Graphics 620 (KBL GT2)'),
+        stats: { fps: 58.2, frame_ms_avg: 18.4, frame_ms_max: 41.7 }, outputs: [output({ scale: 1.25, orientation: '90', current_mode: { width: 1920, height: 1080, refresh_mhz: 60008 } })],
+        recorder: 'none: the GStreamer gdp plugin is not installed (gst-plugins-bad)\n', audio: SOUND, net: [['wlp2s0', 'wifi', 'iwlwifi']], bluetooth: 'btusb',
         input: [INPUT(['KEYBOARD'], 'isa0060/serio0/input0'), INPUT(['TOUCHPAD'], 'i2c-1'), INPUT(['MOUSE'], 'i2c-1'), INPUT(['KEYBOARD'], 'virtual/ydotool')],
         units: [...RUNNING.slice(0, 4), unit('xwayland', 'failed', 5)], portal: PORTAL.replace('portal.ScreenCast', 'portal.Camera'),
         memoryKb: [{ pssKb: 300_000, swapPssKb: 51_200 }, null],
@@ -117,20 +129,20 @@ export const COMPUTERS = {
     nvidia: () => computer({
         root: '/usr/lib/workspace', os: ['arch', undefined], kernel: '7.2.0-arch1-1', cpu: ['AMD Ryzen 7 7800X3D 8-Core Processor', 8, 16], memory: 62,
         cards: [['10de', '2684', 'nvidia']], connectors: ['card0-DP-1'], files: { '/sys/module/nvidia/version': '610.42.01\n', '/etc/os-release': 'ID=arch\nBUILD_ID=rolling\n' },
-        stats: { fps: 60, frame_ms_avg: 2, frame_ms_max: 9 }, outputs: [output({})], gst: gst('nvh264enc', 'x264enc'), audio: SOUND,
+        stats: { fps: 60, frame_ms_avg: 2, frame_ms_max: 9 }, outputs: [output({ current_mode: { width: 3840, height: 2160, refresh_mhz: 60000 } })], recorder: 'x264enc\n', audio: SOUND,
         net: [['enp5s0', 'cable', 'igc']], input: [KEYBOARD, ...MOUSE], units: RUNNING,
     }),
     virtual: () => computer({
         root: '/usr/lib/workspace', os: ['debian', '13'], kernel: '6.12.0', cpu: ['QEMU Virtual CPU version 2.5+', 2, 2], memory: 4,
         cards: [['15ad', '0405', 'vmwgfx']], connectors: ['card0-Virtual-1'], mesa: '25.0.7',
-        egl: 'Device platform:\nrenderer: whatever\n\nGBM platform:\nEGL API version: 1.5\nOpenGL core profile renderer: llvmpipe (LLVM 19.1.7, 256 bits)\n\n',
-        still: true, stats: { fps: 0, frame_ms_avg: 0, frame_ms_max: 0 }, outputs: [output({})], audio: [], sleep: 'na', x11: false,
+        egl: EGL('llvmpipe (LLVM 19.1.7, 256 bits)'),
+        moving: false, stats: { fps: 0, frame_ms_avg: 0, frame_ms_max: 0 }, outputs: [output({})], audio: [], sleep: 'na', x11: false,
         net: [['enp0s3', 'cable', 'e1000']], input: [KEYBOARD, INPUT(['MOUSE'], 'virtual-mouse')], units: RUNNING,
     }),
     two: () => computer({
         root: '/usr/lib/workspace', os: ['arch', '1'], kernel: '7.2.0', cpu: ['Intel(R) Core(TM) Ultra 7 155H', 16, 22], memory: 32, laptop: true,
         cards: [['8086', '7d55', 'xe'], ['10de', '28a0', 'nouveau']], connectors: ['card0-eDP-1', 'card1-HDMI-A-1'], mesa: '26.2.5',
-        stats: { fps: 120, frame_ms_avg: 1, frame_ms_max: 3 }, outputs: [output({})], gst: gst('vah264enc'), audio: SOUND,
+        stats: { fps: 120, frame_ms_avg: 1, frame_ms_max: 3 }, outputs: [output({})], egl: EGL('Mesa Intel(R) Arc(tm) Graphics (MTL)'), audio: SOUND,
         files: { '/sys/bus/pci/devices/0000:01:00.0/class': '0x028000\n' }, input: [KEYBOARD], units: RUNNING,
     }),
 };

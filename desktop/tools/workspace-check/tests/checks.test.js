@@ -2,12 +2,12 @@
 // Run: node desktop/tools/workspace-check/tests/checks.test.js
 import assert from 'node:assert/strict';
 
-import { CHECKS, STATES, system } from '../lib/checks.js';
+import { CHECKS, STATES, limitOf, system } from '../lib/checks.js';
 import { NOTE_MAX, QUESTIONS, REPORT_MAX_BYTES, buildReport, cleanNote, questionsFor, reportText } from '../lib/report.js';
-import { COMPUTERS, PRIVATE } from './computers.js';
+import { COMPUTERS, PRIVATE, unit } from './computers.js';
 
-async function look(name) {
-    const io = COMPUTERS[name]();
+async function look(name, extra) {
+    const io = COMPUTERS[name](extra);
     const results = Object.fromEntries(await Promise.all(CHECKS.map(async (c) => [c.id, await c.run(io)])));
     for (const [id, r] of Object.entries(results)) {
         assert.ok(r.state in STATES && r.detail && r.data, `${name}: ${id} answers in full`);
@@ -40,12 +40,15 @@ assert.equal(desktop.report.checks.shell.memory_mb, 250);
 assert.ok(!desktop.asked.includes('gestures') && desktop.asked.includes('game') && desktop.asked.includes('second_screen'));
 
 const laptop = await look('laptop');
-for (const id of ['drawing', 'recording', 'x11', 'portals', 'shell']) assert.equal(laptop.states[id], 'problem', id);
+for (const id of ['drawing', 'x11', 'portals', 'shell']) assert.equal(laptop.states[id], 'problem', id);
+assert.equal(laptop.states.recording, 'missing', 'no encoder helps without the rest the recorder needs');
+assert.match(laptop.results.recording.detail, /cannot be recorded.*gdp plugin/);
 assert.equal(laptop.report.system.kernel, '7.0.0', 'the name of a home-made kernel stays out');
 assert.equal(laptop.report.system.install, 'home');
 assert.deepEqual(laptop.report.checks.power.profiles, ['balanced', null], 'only the known profiles have a name');
 assert.deepEqual(laptop.report.checks.portals.missing, ['ScreenCast']);
-assert.equal(laptop.report.checks.recording.encodes, false);
+assert.equal(laptop.report.checks.recording.encoder, null);
+assert.equal(laptop.report.system.processor, 'Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz');
 assert.deepEqual([laptop.report.checks.input.keyboards, laptop.report.checks.input.mice, laptop.report.checks.input.touchpads], [1, 0, 1]);
 assert.deepEqual([laptop.report.checks.shell.swapped_mb, laptop.report.checks.shell.unread], [50, 1]);
 assert.ok(laptop.asked.includes('gestures'));
@@ -53,10 +56,12 @@ assert.ok(laptop.asked.includes('gestures'));
 const nvidia = await look('nvidia');
 assert.equal(nvidia.report.checks.graphics.nvidia, '610.42.01');
 assert.match(nvidia.results.graphics.detail, /NVIDIA 610\.42\.01/);
-assert.match(nvidia.results.recording.detail, /does not use it yet/);
+assert.deepEqual([nvidia.states.recording, nvidia.report.checks.recording.encoder], ['works', 'x264enc']);
+assert.match(nvidia.results.recording.detail, /The processor encodes/);
+assert.deepEqual([nvidia.states.graphics, nvidia.report.checks.graphics.renderer], ['untested', 'unknown'], 'a render node alone proves nothing');
 
 const virtual = await look('virtual');
-assert.equal(virtual.report.checks.graphics.renderer, 'software', 'the renderer of the desktop counts');
+assert.equal(virtual.report.checks.graphics.renderer, 'software', 'the processor draws');
 assert.equal(virtual.states.graphics, 'problem');
 assert.equal(virtual.states.drawing, 'untested', 'a still screen measures nothing');
 assert.equal(virtual.states.sound, 'problem');
@@ -65,17 +70,77 @@ assert.deepEqual(['game', 'sound', 'sleep', 'x11'].filter((q) => virtual.asked.i
 
 const two = await look('two');
 assert.deepEqual(two.report.checks.graphics.cards.map((c) => c.driver), ['xe', 'nouveau']);
+assert.deepEqual([two.states.graphics, two.report.checks.graphics.renderer], ['untested', 'unknown'], 'nobody knows which of two cards draws');
 assert.equal(two.states.network, 'problem', 'a network card without a driver');
 
 // Outside Workspace the Core does not answer. That is no fault of the computer.
 const elsewhere = COMPUTERS.desktop();
 elsewhere.call = async () => { throw new Error('nobody there'); };
-elsewhere.run = async () => ({ ok: false, stdout: '' });
-for (const id of ['drawing', 'screens', 'x11', 'shell']) assert.equal((await CHECKS.find((c) => c.id === id).run(elsewhere)).state, 'untested', id);
+const only = (id, io) => CHECKS.find((c) => c.id === id).run(io);
+for (const id of ['drawing', 'screens']) assert.equal((await only(id, elsewhere)).state, 'untested', id);
+// The units stay loaded while another desktop runs.
+const other = COMPUTERS.desktop({ units: ['compositor', 'bar', 'xwayland'].map((n) => unit(n, 'inactive')) });
+for (const id of ['x11', 'shell']) assert.match((await only(id, other)).detail, /does not run as a session/, id);
+assert.equal((await only('x11', COMPUTERS.desktop({ units: [unit('compositor'), unit('xwayland', 'inactive')] }))).state, 'problem');
 const portal = CHECKS.find((c) => c.id === 'portals');
 assert.equal((await portal.run(elsewhere)).state, 'problem');
 elsewhere.call = async (...a) => { if (a[4] !== 'ListActivatableNames') throw new Error('not running'); return ['org.freedesktop.portal.Desktop']; };
 assert.equal((await portal.run(elsewhere)).state, 'untested', 'a service that starts on demand is no problem');
+
+// Helpers that are there and hang. No answer is no result.
+const silent = await look('desktop', { silent: true });
+for (const id of ['graphics', 'recording', 'sound', 'x11', 'shell']) assert.equal(silent.states[id], 'untested', id);
+assert.equal(silent.report.checks.graphics.renderer, 'unknown');
+assert.match(silent.results.graphics.detail, /eglinfo gave no answer/);
+
+// Drawing speed. One figure hides the other: few pictures, or each of them slow.
+const draw = async (stats, extra = {}) => {
+    const io = COMPUTERS.desktop({ stats: { fps: 144, frame_ms_avg: 1, frame_ms_max: 2, ...stats }, ...extra });
+    const { state, detail, data } = await only('drawing', io);
+    assert.ok(['fps', 'average_ms', 'slowest_ms', 'frames'].every((k) => typeof data[k] === 'number'), 'the figures stay in the data');
+    return { state, detail, ms: io.spent.ms };
+};
+const twelve = await draw({ fps: 12, frame_ms_avg: 80 });
+assert.equal(twelve.state, 'problem');
+assert.match(twelve.detail, /Only 12 pictures a second .* can show 144/);
+assert.equal((await draw({ fps: 25 })).state, 'problem', '25 pictures a second, 1 ms of the processor for each');
+assert.equal((await draw({ fps: 0 })).state, 'problem', 'a picture that stands still while the bar moves');
+assert.equal((await draw({ fps: 144, frame_ms_avg: 17 })).state, 'problem');
+assert.equal((await draw({ fps: 144 })).state, 'works');
+const slowScreen = (hz) => ({ outputs: [144000, hz * 1000].map((refresh_mhz) => ({ enabled: true, orientation: 'normal', scale: 1, current_mode: { width: 1, height: 1, refresh_mhz } })) });
+assert.equal((await draw({ fps: 60 }, slowScreen(60))).state, 'works', 'the window can be on the slowest screen');
+assert.equal((await draw({ fps: 30 }, slowScreen(30))).state, 'works', 'the limit is long enough for 30 pictures a second');
+const few = await draw({ fps: 24 }, slowScreen(24));
+assert.equal(few.state, 'untested', 'old pictures would still count');
+assert.match(few.detail, /too few to measure/);
+assert.equal((await draw({ fps: 12 }, { moving: false })).state, 'untested', 'without the window nothing has to move');
+
+// What the desktop can do without.
+for (const name of ['org.freedesktop.UPower.PowerProfiles', 'net.hadess.PowerProfiles']) {
+    const io = COMPUTERS.desktop();
+    const { call } = io;
+    io.call = (...a) => (a[4] === 'Get' && (a[1] !== name || a[2] !== `/${name.replaceAll('.', '/')}` || a[5][0] !== name) ? Promise.reject(new Error('no such name')) : call(...a));
+    assert.equal((await only('power', io)).data.profiles[0], 'balanced', name);
+}
+const sources = await look('desktop', { sources: 0 });
+assert.deepEqual([sources.states.portals, sources.report.checks.portals.screen_sources], ['problem', 0]);
+for (const [pipewire, state] of [['inactive', 'untested'], ['failed', 'problem']]) {
+    const io = COMPUTERS.desktop({ pipewire });
+    const { run } = io;
+    io.run = (argv, ms) => { assert.notEqual(argv[0], 'pw-dump', 'pw-dump would start PipeWire'); return run(argv, ms); };
+    assert.equal((await only('sound', io)).state, state, pipewire);
+}
+
+// All that a check waits for fits into its limit, also when nothing answers.
+for (const c of CHECKS) {
+    for (const extra of [{}, { silent: true }, { stats: { fps: 24, frame_ms_avg: 1, frame_ms_max: 1 }, ...slowScreen(24) }]) {
+        const io = COMPUTERS.desktop(extra);
+        await c.run(io);
+        // The answers between two looks at the drawing speed take no time worth counting.
+        const most = c.id === 'drawing' ? Math.min(io.spent.ms, 13_000) : io.spent.ms;
+        assert.ok(most <= limitOf(c), `${c.id}: ${most} ms`);
+    }
+}
 
 // Private facts, in every place that a check or a person could put them.
 const quiet = (report) => {

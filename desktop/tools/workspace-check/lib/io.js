@@ -6,7 +6,7 @@ import GLib from 'gi://GLib';
 
 import { parseSmapsRollup, scanShellProcesses } from '../../workspace-monitor/lib/procs.js';
 import { resolveConfigPath } from '../../../workspace-theme/config-path.js';
-import { CHECKS, limitOf, untested } from './checks.js';
+import { CALL_MS, CHECKS, limitOf, untested } from './checks.js';
 
 const TOOL = GLib.path_get_dirname(GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]));
 export const ROOT = GLib.path_get_dirname(GLib.path_get_dirname(TOOL));
@@ -101,11 +101,12 @@ export const io = {
     call: (bus, name, path, iface, method, args = []) => new Promise((resolve, reject) => {
         const params = args.length ? new GLib.Variant(`(${'s'.repeat(args.length)})`, args) : null;
         (bus === 'system' ? Gio.DBus.system : Gio.DBus.session).call(name, path, iface, method, params, null,
-            Gio.DBusCallFlags.NO_AUTO_START, 4000, null, (conn, res) => {
+            Gio.DBusCallFlags.NO_AUTO_START, CALL_MS, null, (conn, res) => {
                 try { resolve(conn.call_finish(res).recursiveUnpack()[0]); } catch (e) { reject(e); }
             });
     }),
-    shellMemory: () => scanShellProcesses().filter((p) => p.name !== 'workspace-check')
+    // Without the windows somebody opened.
+    shellMemory: () => scanShellProcesses().filter((p) => !['workspace-check', 'workspace-monitor', 'workspace-settings'].includes(p.name))
         .map((p) => parseSmapsRollup(read(`/proc/${p.pid}/smaps_rollup`) ?? '')),
     agentInstalled: () => GLib.file_test(`${ROOT}/workspace-agent`, GLib.FileTest.IS_EXECUTABLE) || GLib.find_program_in_path('workspace-agent') !== null,
     config: () => {
