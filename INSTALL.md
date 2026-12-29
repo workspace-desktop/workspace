@@ -15,7 +15,7 @@ There is no package repository yet, so a new version is a new download.
 | Fedora 44 | `sudo dnf install ./workspace-desktop-*.fc44.x86_64.rpm` |
 | openSUSE Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./workspace-desktop-*.tw.x86_64.rpm` |
 | openSUSE Leap 16.1 | three files, see below |
-| Ubuntu 26.04 | `sudo apt install ./workspace-desktop_*_amd64.deb` |
+| Ubuntu 26.04 | `sudo apt install ./workspace-desktop_*_amd64.deb ./xwayland-satellite_*_amd64.deb` |
 
 Each package is tried in a virtual machine before a release. Arch is also in daily use.
 
@@ -26,6 +26,9 @@ all three files and install them together:
 sudo zypper install --allow-unsigned-rpm ./workspace-desktop-*.lp161.x86_64.rpm \
     ./libgtk4-layer-shell0-*.rpm ./typelib-1_0-Gtk4LayerShell-*.rpm
 ```
+
+Ubuntu has no `xwayland-satellite`, which X11 apps need, so its package is on the releases
+page too.
 
 Debian 13 has Rust 1.85 and Workspace needs 1.89, so there is no package. With a newer
 Rust from [rustup.rs](https://rustup.rs) you can build it yourself.
@@ -58,10 +61,9 @@ Workspace starts without these. Without one, only the part in the table is missi
 | `ddcutil` | brightness of external screens |
 | `eglinfo` | whether the graphics card or the processor draws, in the Hardware check |
 
-dnf, zypper and apt install them with Workspace, except `ddcutil`. Ubuntu has no
-`xwayland-satellite`, so X11 apps do not start there yet. pacman does not install them. It
-lists them with their Arch names after the installation. PipeWire itself comes with the
-package, and every Arch system has `openssl`.
+dnf, zypper and apt install them with Workspace, except `ddcutil`. pacman does not install
+them. It lists them with their Arch names after the installation. PipeWire itself comes
+with the package, and every Arch system has `openssl`.
 
 ## Go back
 
