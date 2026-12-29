@@ -520,6 +520,10 @@ fn files() {
         let path = f.folder.join("many");
         put(&path.join(".git/info/exclude"), "/vendor/my.key\n");
         put(&path.join("vendor/my.key"), "KEY");
+        let most = f.clone("most", &[]).join("ignored");
+        for i in 0..1001 {
+            put(&most.join(i.to_string()), "");
+        }
         // A cache does not count. The files around it do.
         let cached = f.clone("cached", &[]).join("ignored");
         for i in 0..1000 {
@@ -611,7 +615,8 @@ fn files() {
             ("lone", "can be the only copy, vendor/app/deep/.env."),
             ("cached", ""),
             ("behind", "can be the only copy, ignored/c/.env."),
-            ("many", "This clone has too many ignored files to check."),
+            ("many", "can be the only copy, vendor/my.key."),
+            ("most", "This clone has too many ignored files to check."),
             ("user", "an untracked file, mine."),
             ("hidden", CHANGES),
             ("skipped", CHANGES),
@@ -623,6 +628,24 @@ fn files() {
             ("sparse", ""),
             ("lazy", CHANGES),
         ]);
+
+        // The lists that Git made before an error count too.
+        let path = f.clone("error", &[]);
+        put(&path.join("mine"), "mine");
+        put(&path.join(".env"), "KEY=1");
+        let list = path.join(".git/info/exclude");
+        put(&list, "");
+        fs::set_permissions(&list, fs::Permissions::from_mode(0o000)).unwrap();
+        f.mark("error");
+        let (reason, offer) = f.kept("delete-me--error");
+        for part in [
+            "an untracked file, mine.",
+            "copy, .env.",
+            "Permission denied",
+        ] {
+            assert!(reason.contains(part), "{part}: {reason}");
+        }
+        assert!(offer.unwrap().git);
 
         // The same with the button. It names the key, and a key after the preview is new.
         let many = f.folder.join("delete-me--many");

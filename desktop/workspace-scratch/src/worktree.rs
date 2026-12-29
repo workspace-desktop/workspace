@@ -63,8 +63,16 @@ impl Problems {
 
     /// Go on after a problem when all of them count.
     pub fn note(&mut self, result: Result<()>) -> Result<()> {
+        if Instant::now() >= self.end {
+            return result;
+        }
+        self.keep(result)
+    }
+
+    /// The same for what Git found before the time was up.
+    fn keep(&mut self, result: Result<()>) -> Result<()> {
         match result {
-            Err(e) if self.all && Instant::now() < self.end => {
+            Err(e) if self.all => {
                 let last = self.list.last().map(Error::to_string);
                 if last != Some(e.to_string()) {
                     self.list.push(e);
@@ -214,14 +222,18 @@ pub fn first(
 ) -> Result<Option<Vec<u8>>> {
     let mut process = cmd.stdout(Stdio::piped()).spawn()?;
     let pipe = process.stdout.take().ok_or_else(|| Error::other(UNKNOWN))?;
+    let mut pipe = BufReader::new(pipe);
     let mut found = None;
-    for entry in BufReader::new(pipe).split(end) {
-        let entry = entry?;
+    let mut entry = vec![];
+    // The last one has no end when something stopped Git.
+    while pipe.read_until(end, &mut entry)? > 0 && entry.pop() == Some(end) {
         if wanted(&entry) {
             found = Some(entry);
             break;
         }
+        entry.clear();
     }
+    drop(pipe);
     // Git stops at the closed pipe when the rest of the list is not needed.
     let status = process.wait()?;
     check(found.is_some() || status.success(), UNKNOWN)?;
@@ -673,8 +685,9 @@ pub fn no_own_files(
     };
     let mut names = vec![];
     if !marked {
-        list(&[], &mut names, &|_| true)?;
-        return problems.note(check(names.is_empty(), DIRTY));
+        let result = list(&[], &mut names, &|_| true);
+        problems.keep(check(names.is_empty(), DIRTY))?;
+        return result.map(drop);
     }
     // `info/exclude` is a list that only this repository has. People put their own files
     // there, so what it names is untracked. Only builds and repositories in there are not.
@@ -683,9 +696,7 @@ pub fn no_own_files(
         name.ends_with(b"/") || folder.is_some_and(|folder| folder.iter().any(built))
     };
     let standard = "--exclude-standard";
-    list(&[standard], &mut names, &|name| !listed(name))?;
     let mut keys = vec![];
-    list(&[standard, "--ignored", "--directory"], &mut keys, &secret)?;
     // The same in folders that Git ignores as a whole.
     let tagged =
         |dir: &&Path| child(fd, dir, OFlags::PATH | OFlags::DIRECTORY).is_ok_and(|dir| cache(&dir));
@@ -712,24 +723,30 @@ pub fn no_own_files(
         left.set(left.get() - 1);
         secret(name)
     };
-    list(&[standard, "--ignored"], &mut keys, &own)?;
-    // The other lists have no limit.
-    let few = left.replace(1) > 0;
-    problems.note(check(few, "{} has too many ignored files to check."))?;
-    copy(common, temp.path(), "info/exclude")?;
-    list(&[standard], &mut names, &listed)?;
-    // A key next to tracked files in a build folder is on neither list yet.
+    // A key next to tracked files in a build folder is not on the first lists.
     let key = |name: &[u8]| listed(name) && secret(name);
-    list(&[standard, "--ignored", "--directory"], &mut keys, &key)?;
-    problems.note(files("an untracked file,", "untracked files:", &names))?;
-    problems.note(files(
+    let result = (|| {
+        list(&[standard], &mut names, &|name| !listed(name))?;
+        list(&[standard, "--ignored", "--directory"], &mut keys, &secret)?;
+        list(&[standard, "--ignored"], &mut keys, &own)?;
+        // The other lists have no limit.
+        let few = left.replace(1) > 0;
+        copy(common, temp.path(), "info/exclude")?;
+        list(&[standard], &mut names, &listed)?;
+        list(&[standard, "--ignored", "--directory"], &mut keys, &key)?;
+        check(few, "{} has too many ignored files to check.")
+    })();
+    // The user has to know what is on the lists, also when a later one failed.
+    problems.keep(files("an untracked file,", "untracked files:", &names))?;
+    problems.keep(files(
         "an ignored file that can be the only copy,",
         "ignored files that can be the only copy:",
         &keys,
     ))?;
+    problems.note(result)?;
     // Git does not list files in the folder of a submodule that nobody fetched.
     let mut names = vec![];
-    first(cmd().args(["ls-files", "--stage", "-z"]), 0, |entry| {
+    let result = first(cmd().args(["ls-files", "--stage", "-z"]), 0, |entry| {
         let path = entry
             .strip_prefix(b"160000 ")
             .and_then(|entry| entry.splitn(2, |b| *b == b'\t').nth(1));
@@ -744,12 +761,13 @@ pub fn no_own_files(
             names.push(display(path));
         }
         names.len() > 3
-    })?;
-    problems.note(files(
+    });
+    problems.keep(files(
         "untracked files in the submodule",
         "untracked files in the submodules",
         &names,
-    ))
+    ))?;
+    result.map(drop)
 }
 
 /// A cleanup that somebody stopped can leave a part of a `.git` folder.
@@ -956,6 +974,29 @@ fn private_registration(dir: &File, depth: u8) -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[test]
+fn half_an_entry() {
+    let mut list = Command::new("printf");
+    let mut seen = vec![];
+    let see = |entry: &[u8]| {
+        seen.push(entry.to_vec());
+        false
+    };
+    first(list.arg("a\\0b\\0half"), 0, see).unwrap();
+    assert_eq!(seen, [b"a", b"b"]);
+}
+
+#[test]
+fn found_before_the_end() {
+    let mut problems = Problems::new(true);
+    assert!(problems.note(Err(Error::other("late"))).is_err());
+    assert!(problems.keep(Err(Error::other("found"))).is_ok());
+    assert_eq!(problems.list.len(), 1);
+    assert!(Problems::new(false)
+        .keep(Err(Error::other("found")))
+        .is_err());
 }
 
 #[test]
