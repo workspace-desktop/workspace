@@ -187,12 +187,17 @@ export function checkWindow(app, services = {}) {
         const full = () => {
             const bad = CHECKS.filter((c) => results[c.id].state === 'problem').length;
             heading.set_label(bad ? `${plural(bad, 'problem')} found` : 'No problems found');
-            below.set_label(questions.length ? 'The computer cannot see or hear what you do. That is what the questions are for.' : 'There is nothing to ask you.');
+            below.set_label(questions.length ? 'Next come a few questions about what only you can see and hear.' : 'There is nothing to ask you.');
             next.child.get_last_child().set_label(questions.length ? `Answer ${plural(questions.length, 'question')}` : 'To the report');
             next.set_visible(true);
-            frame({ back: () => home(SLIDE_RIGHT), forward: () => ask(0, SLIDE_LEFT), fraction: 0 });
+            frame({ back: () => home(SLIDE_RIGHT), forward: () => ask(0, SLIDE_LEFT), fraction: 1 / (questions.length + 1) });
         };
-        const top = box([box([heading, below], { spacing: 2, hexpand: true }), next], { orientation: Gtk.Orientation.HORIZONTAL, spacing: 16 });
+        const words = box([heading, below], { spacing: 2 });
+        // As wide as the last tile next to it, and below the words in a narrow window.
+        words._span = [3, 1];
+        next._span = [1, 1];
+        const top = box([words, next]);
+        top.set_layout_manager(new Bento());
         return { tiles, next, full, widget: page(box([top, grid], { spacing: 14 })) };
     }
 
@@ -244,7 +249,7 @@ export function checkWindow(app, services = {}) {
             choices,
         ]), transition);
         frame({
-            name: `Question ${n + 1} of ${questions.length}`, fraction: (n + 1) / questions.length, questions: true,
+            name: `Question ${n + 1} of ${questions.length}`, fraction: (n + 2) / (questions.length + 1), questions: true,
             back: () => (n ? ask(n - 1, SLIDE_RIGHT) : showChecks()), forward: () => ask(n + 1, SLIDE_LEFT),
         });
     }
@@ -352,7 +357,7 @@ export function checkWindow(app, services = {}) {
             sendButton.set_sensitive(true);
             return say(answer === 'closed' ? 'Reports are not open yet. Copy the report or save it instead.'
                 : 'The report could not be sent. Try again, or copy or save it.');
-        }, ['suggested-action'], 'mail-send-symbolic');
+        }, ['suggested-action']);
         show(page(halves), transition);
         frame({ name: 'Your report', back: () => (questions.length ? ask(questions.length - 1, SLIDE_RIGHT) : showChecks()), main: sendButton });
     }

@@ -13,9 +13,12 @@
 .problem .check-mark, .check-bubble.problem { background: alpha(#f66151, 0.26); color: mix(@workspace_panel_fg, #e03c3c, 0.45); }
 .check-bubble { border-radius: 99px; padding: 20px; background: alpha(currentColor, 0.09); }
 .check-status { padding: 10px 24px; border-top: 1px solid alpha(currentColor, 0.08); }
-.check-progress { margin: 0 24px 16px; }
+.check-progress { margin: 10px 24px 16px; }
 .check-progress > trough, .check-progress > trough > progress { min-height: 8px; border-radius: 99px; }
-.check-start { padding: 10px 36px; margin-top: 6px; }
+window.workspace-check .check-start { padding: 10px 44px; margin-top: 6px; font-weight: 700; }
+/* The title bar stays as high as in every other window. */
+window.workspace-check headerbar button.check-button, window.workspace-check headerbar button.check-arrow { min-height: 28px; padding: 0 12px; margin: 7px 0; }
+window.workspace-check headerbar button.check-arrow { min-width: 28px; padding: 0; }
 .check-button { min-height: 24px; padding: 6px 16px; }
 .check-answer { padding: 14px 16px; }
 window.workspace-check .check-answer.chosen { background: alpha(@workspace_accent, 0.35); }

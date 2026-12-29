@@ -94,7 +94,7 @@ const now = () => [...walk(win.titlebar), ...walk(stack.visible_child), ...walk(
 const button = (label) => now().find((w) => w instanceof Gtk.Button && w.visible && (w.tooltip_text === label || [...walk(w)].some((l) => l instanceof Gtk.Label && l.label === label)));
 const says = (text) => now().some((w) => w instanceof Gtk.Label && w.visible && w.label.includes(text));
 const press = (label) => button(label).emit('clicked');
-const narrow = (name) => { const need = Math.max(win.titlebar.measure(Gtk.Orientation.HORIZONTAL, -1)[0], win.child.measure(Gtk.Orientation.HORIZONTAL, -1)[0]); check(need <= 420, `${name} fits 420 px (${need})`); };
+const narrow = (name) => { const need = [win.titlebar, win.child].map((w) => w.measure(Gtk.Orientation.HORIZONTAL, -1)[0]); check(Math.max(...need) <= 420, `${name} fits 420 px (${need})`); };
 const bar = now().find((w) => w instanceof Gtk.ProgressBar);
 
 narrow('The start');
@@ -111,7 +111,7 @@ check(says('What works on this computer?') && button('Check again') && !button('
 press('Forward');
 
 // The grid folds up, and no tile lies on another one.
-const grid = now().find((w) => w.layout_manager?.constructor.name.includes('Bento'));
+const grid = now().find((w) => w.layout_manager?.constructor.name.includes('Bento') && w.observe_children().get_n_items() === CHECKS.length);
 for (const [width, columns] of [[1032, 4], [600, 2], [372, 1]]) {
     const [height] = grid.measure(Gtk.Orientation.VERTICAL, width);
     grid.size_allocate(new Gdk.Rectangle({ width, height }), -1);
@@ -133,7 +133,7 @@ press('Back');
 press('Back');
 check(says('4 problems found') && says('Intel UHD Graphics 620'), 'Back leads to the tiles again');
 press('Forward');
-check(button('Yes').has_css_class('chosen') && bar.fraction === 0.1, 'and the answer is still there');
+check(button('Yes').has_css_class('chosen') && Math.abs(bar.fraction - 2 / 11) < 1e-6, 'and the answer is still there');
 press('Forward');
 press('Back');
 check(button('Yes').has_css_class('chosen'), 'The arrows change no answer');
