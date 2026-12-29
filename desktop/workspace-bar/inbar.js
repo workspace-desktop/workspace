@@ -30,6 +30,7 @@ import {
 } from './items.js';
 import { makeChoiceRow } from './editor.js';
 import { menuItem, menuChoices, menuTitle, appendSeparator } from './menuitem.js';
+import { entryNow } from './menuentry.js';
 import { inEditMode } from './edit-flag.js';
 import { attachInsert } from './insert.js';
 import { spawnArgvOnCore, spawnOnCore } from '../workspace-launcher/apps.js';
@@ -301,25 +302,7 @@ export function attachInbar({ app, LayerShell, window, overlay, slots, packed, s
             // been torn down while the menu sat open — the captured activate
             // would run a RETIRED instance against its disposed ctx and leak
             // every resource it acquires.
-            //
-            // Matched on the entry's own id when it has one, because a label is
-            // not an identity. Every app's entry in the taskbar is called "Pin
-            // to Dock", so if the icons re-rendered while the menu sat open —
-            // a window opening is enough — position i at the same coordinates
-            // could be a DIFFERENT app whose entry passes a label check, and
-            // the click pinned an app the user never picked.
-            const freshEntry = (item, i) => {
-                const fresh = host.contextMenuFor(hit.uuid, lx, ly)[i];
-                if (!fresh) return null;
-                const sameEntry = item.id || fresh.id
-                    ? fresh.id === item.id
-                    : fresh.label === item.label;
-                // A setting that changed while the menu sat open (another program
-                // wrote it) must not be flipped the other way from what the menu
-                // showed: the shown state has to still hold.
-                const sameState = fresh.checked === item.checked && fresh.value === item.value;
-                return sameEntry && sameState ? fresh : null;
-            };
+            const freshEntry = (item, i) => entryNow(host.contextMenuFor(hit.uuid, lx, ly), item, i);
             const run = (fn, what) => {
                 insert.closeTray(); // what the entry opens could come up behind the tray
                 try {

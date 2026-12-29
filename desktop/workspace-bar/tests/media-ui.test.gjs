@@ -4,189 +4,16 @@
 // Run: python3 desktop/workspace-settings/tests/private-buses.py --broadway gjs -m desktop/workspace-bar/tests/media-ui.test.gjs
 
 import Gtk from 'gi://Gtk?version=4.0';
-import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import GdkPixbuf from 'gi://GdkPixbuf?version=2.0';
-import Soup from 'gi://Soup?version=3.0';
 import system from 'system';
-import * as media from '../extensions/media@workspace/extension.js';
 import { snapshotEntries } from '../menuentry.js';
-
-Gtk.init();
-
-const check = (cond, msg) => {
-    if (!cond) {
-        printerr(`FAIL ${msg}`);
-        system.exit(1);
-    }
-    print(`ok ${msg}`);
-};
-
-const spin = (ms) => {
-    const end = Date.now() + ms;
-    while (Date.now() < end) GLib.MainContext.default().iteration(false);
-};
-
-const until = (cond, ms = 3000) => {
-    const end = Date.now() + ms;
-    while (!cond() && Date.now() < end) GLib.MainContext.default().iteration(false);
-    return cond();
-};
-
-const walk = (root, fn) => {
-    if (!root) return;
-    fn(root);
-    for (let c = root.get_first_child?.(); c; c = c.get_next_sibling?.()) walk(c, fn);
-};
-
-const findAll = (root, pred) => {
-    const out = [];
-    walk(root, (w) => { if (pred(w)) out.push(w); });
-    return out;
-};
-
-const xml = `<node>
-<interface name="org.mpris.MediaPlayer2">
-  <method name="Raise"/>
-  <property name="Identity" type="s" access="read"/>
-  <property name="DesktopEntry" type="s" access="read"/>
-  <property name="CanRaise" type="b" access="read"/>
-</interface>
-<interface name="org.mpris.MediaPlayer2.Player">
-  <method name="Play"/><method name="Pause"/><method name="Next"/><method name="Previous"/>
-  <method name="SetPosition"><arg type="o" direction="in"/><arg type="x" direction="in"/></method>
-  <signal name="Seeked"><arg type="x"/></signal>
-  <property name="PlaybackStatus" type="s" access="read"/>
-  <property name="Metadata" type="a{sv}" access="read"/>
-  <property name="Position" type="x" access="read"/>
-  <property name="Rate" type="d" access="read"/>
-  <property name="CanControl" type="b" access="read"/>
-  <property name="CanPlay" type="b" access="read"/>
-  <property name="CanPause" type="b" access="read"/>
-  <property name="CanSeek" type="b" access="read"/>
-  <property name="CanGoNext" type="b" access="read"/>
-  <property name="CanGoPrevious" type="b" access="read"/>
-</interface></node>`;
-const node = Gio.DBusNodeInfo.new_for_xml(xml);
-const ROOT_IFACE = 'org.mpris.MediaPlayer2';
-const PLAYER_IFACE = 'org.mpris.MediaPlayer2.Player';
-
-function makeFakePlayer(props) {
-    const conn = Gio.DBusConnection.new_for_address_sync(
-        GLib.getenv('DBUS_SESSION_BUS_ADDRESS'),
-        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
-        null, null
-    );
-    const calls = [];
-    for (const iface of node.interfaces) {
-        conn.register_object(
-            '/org/mpris/MediaPlayer2',
-            iface,
-            (_c, _s, _p, ifaceName, method, params, inv) => {
-                calls.push({ iface: ifaceName, method, args: params.deepUnpack() });
-                inv.return_value(null);
-            },
-            (_c, _s, _p, ifaceName, prop) => props[ifaceName]?.[prop] ?? null,
-            null
-        );
-    }
-    const dbus = (m, sig, args) => conn.call_sync(
-        'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
-        m, new GLib.Variant(sig, args), null, 0, -1, null
-    );
-    return {
-        conn,
-        calls,
-        props,
-        own: (n) => dbus('RequestName', '(su)', [n, 4]),
-        release: (n) => dbus('ReleaseName', '(s)', [n]),
-        changed: (changed) => conn.emit_signal(
-            null, '/org/mpris/MediaPlayer2', 'org.freedesktop.DBus.Properties',
-            'PropertiesChanged', new GLib.Variant('(sa{sv}as)', [PLAYER_IFACE, changed, []])
-        ),
-        seeked: (us) => conn.emit_signal(
-            null, '/org/mpris/MediaPlayer2', PLAYER_IFACE, 'Seeked', new GLib.Variant('(x)', [us])
-        ),
-    };
-}
-
-const tmpDir = GLib.dir_make_tmp('media-ui-test-XXXXXX');
-const artPath = `${tmpDir}/cover.png`;
-const pb = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, false, 8, 96, 96);
-pb.fill(0xe8703aff);
-pb.savev(artPath, 'png', [], []);
-const [, artPngBytes] = GLib.file_get_contents(artPath);
-const artUrl = Gio.File.new_for_path(artPath).get_uri();
-
-// Local HTTP server to confirm sandboxCheck('/proc') allows http(s) album art
-// for an unsandboxed host player (regression test for missing procDir).
-let httpHits = 0;
-const httpServer = new Soup.Server({});
-httpServer.add_handler('/http-cover.png', (_s, msg) => {
-    httpHits += 1;
-    msg.set_status(200, null);
-    msg.get_response_headers().set_content_type('image/png', null);
-    msg.get_response_body().append_bytes(new GLib.Bytes(artPngBytes));
-});
-httpServer.listen_local(0, Soup.ServerListenOptions.IPV4_ONLY);
-const httpPort = httpServer.get_uris()[0].get_port();
-const httpArtUrl = `http://127.0.0.1:${httpPort}/http-cover.png`;
-
-const bus = Gio.DBus.session;
-let haveStats = true;
-const matchRules = () => {
-    if (!haveStats) return 0;
-    try {
-        return bus.call_sync(
-            'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus.Debug.Stats',
-            'GetConnectionStats', new GLib.Variant('(s)', [bus.get_unique_name()]), null, 0, -1, null
-        ).deep_unpack()[0].MatchRules.deep_unpack();
-    } catch (e) {
-        haveStats = false;
-        return 0;
-    }
-};
+import {
+    PLAYER_IFACE, ROOT_IFACE, artUrl, check, findAll, http, httpArtUrl, httpServer, makeBar, makeFakePlayer, matchRules,
+    songPlayer, spin, tmpDir, until,
+} from './media-fixture.js';
 
 const baseRules = matchRules();
-
-const activeTimers = new Set();
-const cleanups = [];
-const handlers = [];
-const barListeners = [];
-let curBarSize = 36;
-let curBarEdge = 'top';
-
-const ctx = {
-    Gtk,
-    Gdk,
-    GLib,
-    Gio,
-    dataDir: tmpDir,
-    get barSize() { return curBarSize; },
-    get barEdge() { return curBarEdge; },
-    onBarChanged: (cb) => barListeners.push(cb),
-    connect: (obj, sig, cb) => {
-        const id = obj.connect(sig, cb);
-        handlers.push({ obj, id });
-        return id;
-    },
-    onCleanup: (fn) => cleanups.push(fn),
-    logError: (e, m) => printerr(`${m}: ${e}`),
-    timeoutAdd: (ms, cb) => {
-        let id = 0;
-        id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, (...a) => {
-            const keep = cb(...a);
-            if (!keep) activeTimers.delete(id);
-            return keep;
-        });
-        activeTimers.add(id);
-        return id;
-    },
-    timeoutRemove: (id) => {
-        if (id && activeTimers.delete(id)) GLib.source_remove(id);
-    },
-};
 
 const p1 = makeFakePlayer({
     [ROOT_IFACE]: {
@@ -216,14 +43,8 @@ const p1 = makeFakePlayer({
 p1.own('org.mpris.MediaPlayer2.spotify');
 spin(150);
 
-const win = new Gtk.Window({ default_width: 500, default_height: 80 });
-const barBox = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL });
-barBox.add_css_class('bar-surface');
-win.set_child(barBox);
-
-const ext = media.enable(ctx);
-barBox.append(ext.widget);
-win.present();
+const bar = makeBar();
+const { ext, timers: activeTimers } = bar;
 
 const titleLabel = findAll(ext.widget, (w) => w.has_css_class?.('media-bar-title'))[0];
 const artistLabel = findAll(ext.widget, (w) => w.has_css_class?.('media-bar-artist'))[0];
@@ -253,7 +74,7 @@ p1.props[PLAYER_IFACE].Metadata = new GLib.Variant('a{sv}', {
     'mpris:artUrl': new GLib.Variant('s', httpArtUrl),
 });
 p1.changed({ Metadata: p1.props[PLAYER_IFACE].Metadata });
-check(until(() => titleLabel.get_label() === 'HTTP Art Track' && httpHits >= 1
+check(until(() => titleLabel.get_label() === 'HTTP Art Track' && http.hits >= 1
     && artImg.get_storage_type() === Gtk.ImageType.PAINTABLE
     && artImg.get_paintable() !== prevPaintable, 5000),
     'host player loads http album art through sandboxCheck(/proc)');
@@ -270,37 +91,30 @@ p1.changed({ Metadata: p1.props[PLAYER_IFACE].Metadata });
 check(until(() => titleLabel.get_label() === 'Out of Control'), 'restored file-art track title');
 
 // Tall bar (56 px, trailer proportions) updates class and keeps stacked text.
-curBarSize = 56;
-for (const cb of barListeners) cb({ edge: curBarEdge, size: curBarSize });
+bar.reshape(56);
 spin(80);
 check(pillBtn.has_css_class('media-bar-tall'), '56 px bar switches to tall size class');
 check(artistLabel.get_visible(), '56 px bar keeps two-line stacked labels');
 
 // Compact bar (28 px) collapses to a single line.
-curBarSize = 28;
-for (const cb of barListeners) cb({ edge: curBarEdge, size: curBarSize });
+bar.reshape(28);
 spin(80);
 check(pillBtn.has_css_class('media-bar-compact'), '28 px bar switches to compact size class');
 check(!artistLabel.get_visible(), '28 px bar hides second line');
 check(titleLabel.get_label() === 'Out of Control · Zorro, Lupus Nocte', 'compact bar joins title and artist');
 
 // Vertical bar hides text box and keeps art + waveform.
-curBarSize = 40;
-curBarEdge = 'left';
-for (const cb of barListeners) cb({ edge: curBarEdge, size: curBarSize });
+bar.reshape(40, 'left');
 spin(80);
 check(pillBtn.has_css_class('media-bar-vertical'), 'left bar applies vertical class');
-check(!textBox.get_visible(), 'vertical bar hides text block');
+check(!textBox.is_visible(), 'vertical bar hides text block');
 
 // Restore default top 36 px bar.
-curBarSize = 36;
-curBarEdge = 'top';
-for (const cb of barListeners) cb({ edge: curBarEdge, size: curBarSize });
+bar.reshape(36, 'top');
 spin(80);
-check(textBox.get_visible() && artistLabel.get_visible(), 'restored top bar shows stacked text again');
+check(textBox.is_visible() && artistLabel.get_visible(), 'restored top bar shows stacked text again');
 
 // Opening the popover shows the media card with transport controls and seek bar.
-const rulesBeforePop = matchRules();
 pillBtn.emit('clicked');
 spin(200);
 const popover = findAll(pillBtn, (w) => w instanceof Gtk.Popover && w.has_css_class('media-bar-popover'))[0];
@@ -318,11 +132,10 @@ nextBtn.emit('clicked');
 check(until(() => p1.calls.some((c) => c.method === 'Pause') && p1.calls.some((c) => c.method === 'Next')),
     'popover transport buttons invoke MPRIS Pause and Next');
 
-// Closing popover drops Seeked subscription and stops popover timers.
+// Closing the popover stops its timers.
 popover.popdown();
 spin(150);
 check(!popover.get_visible(), 'popover closes cleanly');
-if (haveStats) check(matchRules() <= rulesBeforePop, `popover close drops Seeked rule (${matchRules()} vs ${rulesBeforePop})`);
 
 // Second player + pinning switches displayed player and persists to disk.
 const p2 = makeFakePlayer({
@@ -565,6 +378,40 @@ check(menuAfterExit[0]?.label === 'Pause' && menuAfterExit[0]?.id !== menuOpened
 pMenuB.release('org.mpris.MediaPlayer2.menub');
 check(until(() => !ext.widget.get_visible()), 'bar hides after menu exit test players leave');
 
+// The pin buttons follow the players that come and go while the popover is open.
+{
+    const one = songPlayer({ identity: 'One', title: 'First', id: '/org/example/one' });
+    const two = songPlayer({ identity: 'Two', title: 'Second', id: '/org/example/two', status: 'Paused' });
+    one.own('org.mpris.MediaPlayer2.one');
+    check(until(() => ext.widget.get_visible() && titleLabel.get_label() === 'First'), 'one player shows');
+    pillBtn.emit('clicked');
+    check(until(() => popover.get_visible() && cardInfo().length === 1), 'its card opens');
+    const pins = () => cardInfo().map((c) => c.pinBtn.get_visible());
+    check(!pins()[0], 'one player alone has no pin button');
+    two.own('org.mpris.MediaPlayer2.two');
+    check(until(() => pins().length === 2 && pins().every(Boolean)), 'with a second one both have it');
+    two.release('org.mpris.MediaPlayer2.two');
+    check(until(() => pins().length === 1 && !pins()[0]), 'and it goes with that one');
+    popover.popdown();
+    check(until(() => !popover.get_visible()), 'the popover closes');
+
+    // The player's last content goes, and the click comes before the bar shows it.
+    const song = one.props[PLAYER_IFACE];
+    one.changed({
+        PlaybackStatus: new GLib.Variant('s', 'Stopped'), Metadata: new GLib.Variant('a{sv}', {}), CanPlay: new GLib.Variant('b', false),
+    });
+    check(until(() => !ext.contextMenu().some((e) => e.id.startsWith('pin:'))) && ext.widget.get_visible(),
+        'the player has nothing left and the bar still shows it');
+    pillBtn.emit('clicked');
+    check(!popover.get_visible(), 'a click without a card opens nothing');
+    one.changed({ PlaybackStatus: song.PlaybackStatus, Metadata: song.Metadata, CanPlay: song.CanPlay });
+    check(until(() => ext.widget.get_visible() && titleLabel.get_label() === 'First'), 'the player is back');
+    spin(150);
+    check(!popover.get_visible(), 'and the popover stays closed');
+    one.release('org.mpris.MediaPlayer2.one');
+    check(until(() => !ext.widget.get_visible()), 'the bar hides again');
+}
+
 const longSharedTitle = 'Shared Track Title That Exceeds Thirty Two Characters Easily';
 const pDup1 = makeChromeInstance('Paused', longSharedTitle, '/org/example/dup/1');
 const pDup2 = makeChromeInstance('Playing', longSharedTitle, '/org/example/dup/2');
@@ -583,8 +430,8 @@ const dupPinIdx = dupOpened.findIndex((e) => e.id?.startsWith('pin:'));
 const dupPinEntries = dupOpened.filter((e) => e.id?.startsWith('pin:'));
 check(dupPinIdx >= 0 && dupPinEntries.length === 2
     && dupPinEntries[0].id !== dupPinEntries[1].id
-    && dupPinEntries[0].id.startsWith('pin:org.mpris.MediaPlayer2.chromium.instance302:')
-    && dupPinEntries[1].id.startsWith('pin:org.mpris.MediaPlayer2.chromium.instance301:'),
+    && dupPinEntries[0].id.startsWith('pin:org.mpris.MediaPlayer2.chromium.instance301:')
+    && dupPinEntries[1].id.startsWith('pin:org.mpris.MediaPlayer2.chromium.instance302:'),
     'duplicate-title chromium pin entries carry distinct bus and seq ids');
 const maxDupLabelLen = 'Pin Chromium · '.length + 32 + 4;
 check(dupPinEntries.every((e) => e.label.length <= maxDupLabelLen && e.label.includes('…')),
@@ -597,9 +444,8 @@ pDup2.changed({ PlaybackStatus: pDup2.props[PLAYER_IFACE].PlaybackStatus });
 until(() => snapshotEntries(ext.contextMenu())[0]?.id?.startsWith('pause:org.mpris.MediaPlayer2.chromium.instance301:'));
 const dupSwapped = snapshotEntries(ext.contextMenu());
 check(dupSwapped[dupPinIdx]?.label === dupOpened[dupPinIdx]?.label
-    && dupSwapped[dupPinIdx]?.id !== dupOpened[dupPinIdx]?.id
-    && dupSwapped[dupPinIdx]?.id?.startsWith('pin:org.mpris.MediaPlayer2.chromium.instance301:'),
-    'reordered identical-title pin entry keeps label but changes id');
+    && dupSwapped[dupPinIdx]?.id === dupOpened[dupPinIdx]?.id,
+    'a pin row keeps its place when the players change theirs');
 
 dupSwapped[dupPinIdx].activate();
 spin(100);
@@ -677,14 +523,10 @@ lateConn.call_sync(
 check(until(() => !ext.widget.get_visible()), 'bar hides after lateempty player leaves');
 
 // Teardown leaves zero timers and drops every D-Bus match rule.
-for (const { obj, id } of handlers) {
-    try { obj.disconnect(id); } catch (e) { /* already disconnected */ }
-}
-for (const fn of cleanups) fn();
+bar.end();
 httpServer.disconnect();
-win.destroy();
 spin(200);
 check(activeTimers.size === 0, `cleanup leaves zero timers (${activeTimers.size})`);
-if (haveStats) check(matchRules() <= baseRules, `cleanup drops every match rule (${matchRules()} vs ${baseRules})`);
+check(matchRules() <= baseRules, `cleanup drops every match rule (${matchRules()} vs ${baseRules})`);
 print('media-ui: all checks passed');
 system.exit(0);

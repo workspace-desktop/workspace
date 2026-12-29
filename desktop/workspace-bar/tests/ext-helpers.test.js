@@ -16,6 +16,9 @@ import {
     parseDdcDisplays,
     netKind,
     pwMonGraphEvents,
+    LruCache,
+} from '../extensions/system-control@workspace/extension.js';
+import {
     fmtMediaTime,
     artUrlScheme,
     artAddressClass,
@@ -29,9 +32,8 @@ import {
     extrapolatePosition,
     sniffImageSize,
     artDecodeSize,
-    LruCache,
     ART_MAX_PIXELS,
-} from '../extensions/system-control@workspace/extension.js';
+} from '../media-core.js';
 import { lineSplitter, MAX_LINE_BYTES } from '../subprocess.js';
 import { msToNextMinute } from '../extensions/clock@workspace/extension.js';
 import { mediaBarMetrics, waveformLevels } from '../extensions/media@workspace/extension.js';
@@ -537,11 +539,12 @@ const here = dirname(fileURLToPath(import.meta.url));
     assert.equal(side.vertical, true);
     assert.equal(side.stacked, false);
     assert.equal(side.sizeClass, 'media-bar-vertical');
-    assert.equal(side.artPx, 30);
+    assert.equal(side.artPx, 32);
+    assert.equal(mediaBarMetrics(16, 'left').artPx, 10, 'the cover fits the thinnest side bar');
 
-    // Invalid or zero bar sizes fall back to default 36 px.
-    assert.deepEqual(mediaBarMetrics(0, 'top'), def);
-    assert.deepEqual(mediaBarMetrics(NaN, 'top'), def);
+    // Invalid or zero bar sizes fall back to the default of 32 px.
+    assert.deepEqual(mediaBarMetrics(0, 'top'), mediaBarMetrics(32, 'top'));
+    assert.deepEqual(mediaBarMetrics(NaN, 'top'), mediaBarMetrics(32, 'top'));
 
     const paused = waveformLevels(1.5, false, false);
     assert.equal(paused.length, 4);

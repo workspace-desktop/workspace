@@ -2,7 +2,7 @@
 // Run: node desktop/workspace-bar/tests/menuentry.test.js
 import assert from 'node:assert/strict';
 
-import { normalizeEntry, snapshotEntries, MAX_CHOICES, MAX_ENTRIES } from '../menuentry.js';
+import { entryNow, normalizeEntry, snapshotEntries, MAX_CHOICES, MAX_ENTRIES } from '../menuentry.js';
 
 const noop = () => {};
 
@@ -70,5 +70,18 @@ assert.deepEqual(normalizeEntry({ label: 'x', value: '' }), { label: 'x', ...pla
 assert.deepEqual(normalizeEntry({ label: 42, value: 7, checked: 'yes' }), { label: '', ...plain });
 assert.deepEqual(normalizeEntry(null), { label: '', ...plain });
 assert.deepEqual(normalizeEntry({ label: 'x', choices: [] }), { label: 'x', ...plain });
+
+// The entry a click means after the menu's contents changed underneath it.
+{
+    const menu = (...rows) => snapshotEntries(rows.map(([id, label, checked]) => ({ id, label, checked, activate: () => {} })));
+    const shown = menu(['pause:a', 'Pause'], ['next:a', 'Next track'], ['pin:a', 'Pin A'], [null, 'Mute', true]);
+    const now = menu(['play:b', 'Play'], ['pin:a', 'Pin A'], [null, 'Mute', true]);
+    assert.equal(entryNow(now, shown[2], 2), now[1], 'an entry with an id is found where it is now');
+    assert.equal(entryNow(now, shown[0], 0), null, 'another entry at its place is not taken for it');
+    assert.equal(entryNow(shown, shown[3], 3), shown[3]);
+    assert.equal(entryNow(now, shown[3], 3), null, 'one without an id has only its place');
+    assert.equal(entryNow(menu(['x', 'Mute', true]), shown[3], 0), null);
+    assert.equal(entryNow(menu([null, 'Mute', false]), shown[3], 0), null, 'what it showed no longer holds');
+}
 
 console.log('menuentry: ok');

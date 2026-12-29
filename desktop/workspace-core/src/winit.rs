@@ -520,12 +520,7 @@ pub fn init_winit(
                         });
                         // Flip and Flow draw some windows the loop above skips.
                         state.send_switcher_card_frames(&output, now);
-                        for layer in smithay::desktop::layer_map_for_output(&output).layers() {
-                            if state.reveal.suppress_frame(layer) {
-                                continue;
-                            }
-                            layer.send_frame(&output, now, throttle, |_, _| Some(output.clone()));
-                        }
+                        crate::barhide::send_frames(state, &output, now, throttle);
                         // Xwayland waits for this callback before it will update
                         // the cursor image in a pointer-inclusive capture.
                         for surface in state.pointer_surfaces() {

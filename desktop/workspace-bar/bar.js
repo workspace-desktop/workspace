@@ -1378,7 +1378,7 @@ function installHandleCss() {
             '.bar-surface button.media-bar-btn { padding: 2px 10px 2px 4px; border-radius: 12px; }' +
             '.bar-surface button.media-bar-btn.media-bar-compact { padding: 2px 8px 2px 3px; border-radius: 10px; }' +
             '.bar-surface button.media-bar-btn.media-bar-tall { padding: 4px 12px 4px 6px; border-radius: 14px; }' +
-            '.bar-surface button.media-bar-btn.media-bar-vertical { padding: 4px 3px; border-radius: 10px; }' +
+            '.bar-surface button.media-bar-btn.media-bar-vertical { min-width: 0; padding: 4px 3px; border-radius: 10px; }' +
             '.bar-surface .media-bar-art { border-radius: 7px; }' +
             '.bar-surface .media-bar-compact .media-bar-art { border-radius: 5px; }' +
             '.bar-surface .media-bar-tall .media-bar-art { border-radius: 9px; }' +

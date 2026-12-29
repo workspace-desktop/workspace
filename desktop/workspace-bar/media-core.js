@@ -5,16 +5,16 @@
 import { currentAccentName, desktopAppIconWith, onAccentChange } from '../workspace-theme/accent.js';
 import { Lru as LruCache } from './dash-model.js';
 
-const PROPS_IFACE = 'org.freedesktop.DBus.Properties';
+export const PROPS_IFACE = 'org.freedesktop.DBus.Properties';
 const PROBE_RETRY_MS = [1000, 2000, 4000, 8000];
 
-function sectionHeading(ctx, text) {
+export function sectionHeading(ctx, text) {
     const l = new ctx.Gtk.Label({ label: text, xalign: 0 });
     l.add_css_class('dim-label');
     return l;
 }
 
-function section(ctx) {
+export function section(ctx) {
     return new ctx.Gtk.Box({ orientation: ctx.Gtk.Orientation.VERTICAL, spacing: 6, visible: false });
 }
 
@@ -25,15 +25,15 @@ function section(ctx) {
 // one is type checked before use and a wrong type falls back to a default.
 
 export const MPRIS_PREFIX = 'org.mpris.MediaPlayer2.';
-export const MPRIS_NS = 'org.mpris.MediaPlayer2'; // arg0 namespace match (NO trailing dot)
-export const MPRIS_PATH = '/org/mpris/MediaPlayer2';
-export const ROOT_IFACE = 'org.mpris.MediaPlayer2';
-export const PLAYER_IFACE = 'org.mpris.MediaPlayer2.Player';
-export const NO_TRACK = '/org/mpris/MediaPlayer2/TrackList/NoTrack';
-export const MPRIS_CALL_MS = 5000;
+const MPRIS_NS = 'org.mpris.MediaPlayer2'; // arg0 namespace match (NO trailing dot)
+const MPRIS_PATH = '/org/mpris/MediaPlayer2';
+const ROOT_IFACE = 'org.mpris.MediaPlayer2';
+const PLAYER_IFACE = 'org.mpris.MediaPlayer2.Player';
+const NO_TRACK = '/org/mpris/MediaPlayer2/TrackList/NoTrack';
+const MPRIS_CALL_MS = 5000;
 
 // Any app can own any number of org.mpris names. Past MAX_PLAYERS the rest wait
-// for a free slot, so a flood of names cannot grow the panel or the proxy count.
+// for a free slot, so a flood of names cannot grow the panel or the match rules.
 export const MAX_PLAYERS = 8;
 const MAX_WAITING = 64;
 const NAME_COALESCE_MS = 50;
@@ -228,17 +228,17 @@ export function webArtAllowed({ pid, pidAfter, root, ownRoot, mntNs, ownMntNs, n
     return typeof cgroup === 'string' && !cgroupIsSnap(cgroup) && !cgroupIsFlatpak(cgroup);
 }
 
-// playerctld relays the metadata of other players from a host process, so a
-// sandboxed player's URL would pass its check.
+// playerctld repeats another player from a host process: it would show as a second
+// one, and a sandboxed player's URL would pass its check.
 const MPRIS_RELAY = 'org.mpris.MediaPlayer2.playerctld';
+const isRelay = (busName) => busName === MPRIS_RELAY || !!busName?.startsWith?.(`${MPRIS_RELAY}.`);
 
 // The art URL a card may load for player p: file art always, http(s) art only
 // once the sandbox check said yes for this player, and never through a relay.
 export function mediaArtUrl(p) {
     const scheme = artUrlScheme(p.artUrl);
     if (scheme === 'file') return p.artUrl;
-    const relay = p.busName === MPRIS_RELAY || (typeof p.busName === 'string' && p.busName.startsWith(`${MPRIS_RELAY}.`));
-    return scheme === 'http' && p.webArt === true && !relay ? p.artUrl : '';
+    return scheme === 'http' && p.webArt === true && !isRelay(p.busName) ? p.artUrl : '';
 }
 
 // Playing players first, then paused ones, then the rest, each group in the
@@ -373,19 +373,26 @@ export function clampText(s) {
 }
 
 const NUMERIC_TYPES = new Set(['x', 't', 'i', 'u', 'n', 'q', 'd']);
-export function variantNumber(v) {
+function variantNumber(v) {
     if (!v || !NUMERIC_TYPES.has(v.get_type_string())) return null;
     let n = v.unpack();
     if (typeof n === 'bigint') n = Number(n);
     return typeof n === 'number' && Number.isFinite(n) ? n : null;
 }
 
-// The Player interface properties from a proxy's cache. A missing or mistyped
-// value takes a default: controls on (the old panel always showed them),
-// seeking off.
-export function readPlayerPropsFromLookup(GLib, lookup) {
+// The Player interface properties a player handle is made from. Position is not
+// one of them: it does not signal its changes (see watchMpris).
+const PLAYER_PROPS = new Set([
+    'PlaybackStatus', 'Metadata', 'Rate', 'CanControl',
+    'CanPlay', 'CanPause', 'CanGoNext', 'CanGoPrevious', 'CanSeek',
+]);
+
+// The fields of a handle from `props`, a Map of name to Variant. A missing or
+// mistyped value takes a default: controls on (the old panel always showed
+// them), seeking off.
+function readPlayerProps(GLib, props) {
     const get = (name, type) => {
-        const v = lookup(name);
+        const v = props.get(name);
         return v && v.get_type_string() === type ? v : null;
     };
     const bool = (name, dflt) => {
@@ -393,7 +400,7 @@ export function readPlayerPropsFromLookup(GLib, lookup) {
         return v ? v.get_boolean() : dflt;
     };
     const st = get('PlaybackStatus', 's')?.get_string()[0];
-    const rate = variantNumber(lookup('Rate'));
+    const rate = variantNumber(props.get('Rate'));
     const meta = get('Metadata', 'a{sv}');
     const field = (key) => meta?.lookup_value(key, null) ?? null;
     const text = (key) => {
@@ -434,10 +441,6 @@ export function readPlayerPropsFromLookup(GLib, lookup) {
         canGoPrevious: canControl && bool('CanGoPrevious', true),
         canSeek: canControl && bool('CanSeek', false),
     };
-}
-
-function readPlayerProps(GLib, proxy) {
-    return readPlayerPropsFromLookup(GLib, (name) => proxy.get_cached_property(name));
 }
 
 // A Promise for one Gio async call: start(cb) begins it, and cb(finish) makes
@@ -546,10 +549,10 @@ export function sandboxCheck(ctx, life, procDir = '/proc') {
 // state (see readPlayerProps, plus identity, desktopEntry and canRaise from the
 // root interface) and the actions call, activate, raise, seekTo and refreshPosition.
 //
-// Each player costs one Gio.DBusProxy on the Player interface. The root
-// interface is read with GetAll, so it adds no match rule. Handlers are
-// connected directly and disconnected when the player leaves: ctx.connect
-// would keep the proxy and its match rules until the next reload.
+// A player is added once it answered or its first read failed, so one that never
+// answers takes a slot but shows nothing. Signals come through plain bus
+// subscriptions on its connection: a Gio.DBusProxy would keep its match rules until
+// the garbage collector takes it, and browsers use a new bus name for every launch.
 //
 // MPRIS does not signal Position. p.position() extrapolates from the last read
 // and the rate; refreshPosition() reads it again. The view calls that when the
@@ -562,7 +565,7 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
     const conn = Gio.DBus.session;
     const notSandboxed = sandboxCheck(ctx, life, procDir);
     const players = new Map(); // busName -> handle
-    const pending = new Map(); // busName -> token while its proxy is being made
+    const pending = new Map(); // busName -> the same, before its first answer
     const waiting = new Set(); // names past MAX_PLAYERS, oldest first
     const queued = new Set(); // NameOwnerChanged additions waiting out a burst
     let queueId = 0;
@@ -572,24 +575,43 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
         try {
             fn();
         } catch (e) {
-            ctx.logError(e, `[system-control] MPRIS ${what}`);
+            ctx.logError(e, `MPRIS ${what}`);
         }
     };
+    const V = (type, value) => new GLib.Variant(type, value);
+    // Calls `method` and then done(reply, or null, and the error) while the widget lives.
+    const ask = (to, path, iface, method, params, type, done) => conn.call(to, path, iface, method, params,
+        type && new GLib.VariantType(type), Gio.DBusCallFlags.NO_AUTO_START, MPRIS_CALL_MS, life.cancel, (c, res) => {
+            let reply = null;
+            let error = null;
+            try {
+                reply = c.call_finish(res);
+            } catch (e) {
+                error = e;
+            }
+            if (life.alive()) safe(() => done(reply, error), method);
+        });
+    const askBus = (method, params, type, done) =>
+        ask('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', method, params, type, done);
     const timingChanged = (a, b) => a.status !== b.status || a.rate !== b.rate;
     // A new trackid or title is a new track. A length alone can arrive late for the same one.
     const trackChanged = (a, b) => a.trackId !== b.trackId || a.title !== b.title;
 
-    const makeHandle = (busName, proxy) => {
-        const hids = [];
-        const owner = proxy.get_name_owner();
+    // `owner` is the connection behind busName. A new owner gets a new handle.
+    const makeHandle = (busName, owner) => {
+        const props = new Map(); // name -> Variant, what the player said last
+        let newer = null; // what it changed while a read of all of them runs
+        let fetched = false; // it answered with properties
+        let fetching = false;
+        let fetchAgain = false;
+        let fetches = 0;
+        let retries = 0;
         let retryId = 0;
         let rootReady = false;
-        let propsReady = !!proxy.get_cached_property_names()?.length;
-        const stopRetry = () => {
-            if (!retryId) return;
-            GLib.source_remove(retryId);
-            retryId = 0;
-        };
+        const askPlayer = (iface, method, params, type, done) => ask(owner, MPRIS_PATH, iface, method, params, type,
+            (reply, error) => {
+                if (!p.gone) done(reply, error);
+            });
         const p = {
             busName,
             seq: ++seq,
@@ -598,13 +620,16 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
             desktopEntry: '',
             canRaise: false,
             webArt: null,
-            ...readPlayerProps(GLib, proxy),
+            ...readPlayerProps(GLib, props),
             pos: 0,
             at: now(),
             posKnown: false, // false until a Position read or a Seeked
             posGen: 0,
             posBusy: false,
             posAgain: false,
+        };
+        const changed = () => {
+            if (players.get(busName) === p) on.changed(p);
         };
         const setPos = (us, known = p.posKnown) => {
             p.pos = us;
@@ -622,65 +647,39 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
             }
             p.posBusy = true;
             const gen = p.posGen;
-            conn.call(busName, MPRIS_PATH, PROPS_IFACE, 'Get', new GLib.Variant('(ss)', [PLAYER_IFACE, 'Position']),
-                new GLib.VariantType('(v)'), Gio.DBusCallFlags.NO_AUTO_START, MPRIS_CALL_MS, life.cancel, (c, res) => {
-                    if (!life.alive() || p.gone) return;
-                    p.posBusy = false;
-                    let v = null;
-                    try {
-                        v = variantNumber(c.call_finish(res).get_child_value(0).get_variant());
-                    } catch (e) {
-                        v = null; // no Position (allowed) or the player left
-                    }
-                    // A Seeked or a status change since the request is newer than this answer.
-                    if (v !== null && p.posGen === gen) {
-                        setPos(Math.max(0, v), true);
-                        safe(() => on.changed(p), 'position');
-                    }
-                    if (p.posAgain) {
-                        p.posAgain = false;
-                        p.refreshPosition();
-                    }
-                });
+            askPlayer(PROPS_IFACE, 'Get', V('(ss)', [PLAYER_IFACE, 'Position']), '(v)', (reply) => {
+                p.posBusy = false;
+                // No reply: no Position (allowed), or the player left.
+                const v = variantNumber(reply?.get_child_value(0).get_variant());
+                // A Seeked or a status change since the request is newer than this answer.
+                if (v !== null && p.posGen === gen) {
+                    setPos(Math.max(0, v), true);
+                    changed();
+                }
+                if (p.posAgain) {
+                    p.posAgain = false;
+                    p.refreshPosition();
+                }
+            });
         };
         // `onError` runs when the call fails.
-        p.call = (method, params = null, onError = null) => {
+        p.call = (method, params = null, onError = null, iface = PLAYER_IFACE) => {
             if (p.gone) return;
-            const failed = (e) => {
-                ctx.logError(e, `MPRIS ${method}`);
-                if (onError) safe(onError, method);
-            };
-            try {
-                proxy.call(method, params, Gio.DBusCallFlags.NO_AUTO_START, MPRIS_CALL_MS, life.cancel, (px, res) => {
-                    if (!life.alive()) return;
-                    try {
-                        px.call_finish(res);
-                    } catch (e) {
-                        failed(e);
-                    }
-                });
-            } catch (e) {
-                failed(e);
-            }
+            ask(owner, MPRIS_PATH, iface, method, params, null, (_reply, error) => {
+                if (!error) return;
+                ctx.logError(error, `MPRIS ${method}`);
+                onError?.();
+            });
         };
         p.raise = () => {
-            if (p.gone || !p.canRaise || !owner) return;
-            conn.call(owner, MPRIS_PATH, ROOT_IFACE, 'Raise', null, null, Gio.DBusCallFlags.NO_AUTO_START,
-                MPRIS_CALL_MS, life.cancel, (c, res) => {
-                    if (!life.alive()) return;
-                    try {
-                        c.call_finish(res);
-                    } catch (e) {
-                        ctx.logError(e, 'MPRIS Raise');
-                    }
-                });
+            if (p.canRaise) p.call('Raise', null, null, ROOT_IFACE);
         };
         p.activate = async () => {
-            if (p.gone || !owner) return;
+            if (p.gone) return;
             try {
                 if (await focusPlayerWindow(ctx, life, p, owner)) return;
             } catch (e) { /* The compositor may not be available. */ }
-            if (life.alive() && !p.gone) p.raise();
+            if (life.alive()) p.raise();
         };
         // SetPosition names the track, so a seek cannot land in the next one.
         // Without a usable trackid there is no seeking: a relative Seek could
@@ -691,102 +690,120 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
             const target = Math.round(Math.min(Math.max(0, us), p.length));
             setPos(target, true);
             const gen = p.posGen;
-            p.call('SetPosition', new GLib.Variant('(ox)', [p.trackId, target]), () => {
-                if (!p.gone && p.posGen === gen) p.refreshPosition();
+            p.call('SetPosition', V('(ox)', [p.trackId, target]), () => {
+                if (p.posGen === gen) p.refreshPosition();
             });
         };
 
-        const update = () => {
-            if (p.gone) return;
-            const wasWaiting = !propsReady && !!proxy.get_cached_property_names()?.length;
-            if (wasWaiting) {
-                propsReady = true;
-                stopRetry();
-                if (!rootReady && owner) readRoot();
+        // Keeps the properties of `dict` that make a handle. Returns whether there were any.
+        const take = (dict) => {
+            let any = false;
+            for (let i = 0; i < dict.n_children(); i++) {
+                const entry = dict.get_child_value(i);
+                const key = entry.get_child_value(0).get_string()[0];
+                if (!PLAYER_PROPS.has(key)) continue;
+                const value = entry.get_child_value(1).get_variant();
+                props.set(key, value);
+                newer?.set(key, value);
+                any = true;
             }
+            return any;
+        };
+        const update = () => {
             const before = { status: p.status, rate: p.rate, trackId: p.trackId, title: p.title, length: p.length };
-            const next = readPlayerProps(GLib, proxy);
+            const next = readPlayerProps(GLib, props);
             // Re-base at the moment of the change, so a pause stops the bar where it was.
             if (timingChanged(before, next)) setPos(p.position());
             Object.assign(p, next);
             if (trackChanged(before, next)) setPos(0, false);
             const reread = timingChanged(before, next) || trackChanged(before, next) || before.length !== next.length;
-            if ((reread && life.isOpen()) || (wasWaiting && !p.posBusy)) p.refreshPosition();
-            on.changed(p);
+            if (reread && life.isOpen()) p.refreshPosition();
+            changed();
         };
-        hids.push(proxy.connect('g-properties-changed', () => safe(update, 'update')));
-        hids.push(proxy.connect('g-signal', (_px, _sender, name, params) => safe(() => {
-            if (p.gone || name !== 'Seeked' || params?.get_type_string() !== '(x)') return;
-            const v = variantNumber(params.get_child_value(0));
-            if (v === null) return;
-            setPos(Math.max(0, v), true);
-            on.changed(p);
-        }, 'Seeked')));
+        // The root interface: the app name, its desktop file id and whether it can raise.
+        const readRoot = () => askPlayer(PROPS_IFACE, 'GetAll', V('(s)', [ROOT_IFACE]), '(a{sv})', (reply) => {
+            const all = reply?.get_child_value(0);
+            if (!all) return; // no root interface: keep the defaults
+            rootReady = all.n_children() > 0;
+            const str = (k) => clampText(all.lookup_value(k, new GLib.VariantType('s'))?.get_string()[0]);
+            p.identity = str('Identity');
+            p.desktopEntry = str('DesktopEntry');
+            p.canRaise = all.lookup_value('CanRaise', new GLib.VariantType('b'))?.get_boolean() ?? false;
+            changed();
+        });
+        const stopRetry = () => {
+            if (retryId) GLib.source_remove(retryId);
+            retryId = 0;
+        };
+        // Reads every property, one call at a time. A name can appear before the
+        // player has any, so an empty answer or none is asked for again for a few
+        // seconds: it may never send a signal. The same goes for a player that said
+        // something changed and then gave no answer. `again` is such another try.
+        const fetch = (again = false) => {
+            stopRetry();
+            if (!again) retries = 0;
+            if (fetching) {
+                fetchAgain = true;
+                return;
+            }
+            fetching = true;
+            newer = new Map();
+            fetches++;
+            askPlayer(PROPS_IFACE, 'GetAll', V('(s)', [PLAYER_IFACE]), '(a{sv})', (reply) => {
+                fetching = false;
+                const late = newer;
+                newer = null;
+                const all = reply?.get_child_value(0);
+                const read = !!all && (fetched || all.n_children() > 0);
+                if (read) {
+                    props.clear();
+                    take(all);
+                    for (const [k, v] of late) props.set(k, v);
+                    const first = !fetched;
+                    fetched = true;
+                    update();
+                    if (first && fetches > 1 && !rootReady) readRoot();
+                    if (first && !p.posBusy) p.refreshPosition();
+                }
+                if (pending.delete(busName)) {
+                    players.set(busName, p);
+                    on.added(p);
+                }
+                if (fetchAgain) {
+                    fetchAgain = false;
+                    fetch();
+                } else if (!read && retries < retryDelays.length) {
+                    retryId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, retryDelays[retries++], () => {
+                        retryId = 0;
+                        if (life.alive()) fetch(true);
+                        return GLib.SOURCE_REMOVE;
+                    });
+                }
+            });
+        };
+        // Subscribed before the first read, so no change between the two is lost.
+        const subs = [[PROPS_IFACE, 'PropertiesChanged', PLAYER_IFACE, '(sa{sv}as)', (params) => {
+            if (take(params.get_child_value(1))) update();
+            const stale = params.get_child_value(2).get_strv().some((k) => PLAYER_PROPS.has(k));
+            if (stale || !fetched) fetch();
+        }], [PLAYER_IFACE, 'Seeked', null, '(x)', (params) => {
+            setPos(Math.max(0, variantNumber(params.get_child_value(0))), true);
+            changed();
+        }]].map(([iface, signal, arg0, type, got]) => conn.signal_subscribe(owner, iface, signal, MPRIS_PATH, arg0,
+            Gio.DBusSignalFlags.NONE, (_c, _s, _p, _i, _m, params) => {
+                if (!p.gone && params?.get_type_string() === type) safe(() => got(params), signal);
+            }));
         p.dispose = () => {
             p.gone = true;
             stopRetry();
-            for (const id of hids) {
-                try {
-                    proxy.disconnect(id);
-                } catch (e) { /* already gone */ }
-            }
-            hids.length = 0;
+            for (const id of subs) conn.signal_unsubscribe(id);
         };
-
-        // The root interface: the app name, its desktop file id and whether it can raise.
-        const readRoot = () => conn.call(owner, MPRIS_PATH, PROPS_IFACE, 'GetAll', new GLib.Variant('(s)', [ROOT_IFACE]),
-            new GLib.VariantType('(a{sv})'), Gio.DBusCallFlags.NO_AUTO_START, MPRIS_CALL_MS, life.cancel, (c, res) => {
-                if (!life.alive() || p.gone) return;
-                let all = null;
-                try {
-                    all = c.call_finish(res).get_child_value(0);
-                } catch (e) {
-                    return; // no root interface: keep the defaults
-                }
-                safe(() => {
-                    rootReady = all.n_children() > 0;
-                    const str = (k) => clampText(all.lookup_value(k, new GLib.VariantType('s'))?.get_string()[0]);
-                    p.identity = str('Identity');
-                    p.desktopEntry = str('DesktopEntry');
-                    p.canRaise = all.lookup_value('CanRaise', new GLib.VariantType('b'))?.get_boolean() ?? false;
-                    on.changed(p);
-                }, 'root properties');
-            });
-        // A name can appear before GetAll has any properties. Try again for a
-        // few seconds so a player can become visible without a later signal.
-        const retryProperties = (attempt) => {
-            if (attempt >= retryDelays.length || propsReady) return;
-            retryId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, retryDelays[attempt], () => {
-                retryId = 0;
-                if (!life.alive() || p.gone || propsReady) return GLib.SOURCE_REMOVE;
-                conn.call(owner, MPRIS_PATH, PROPS_IFACE, 'GetAll', new GLib.Variant('(s)', [PLAYER_IFACE]),
-                    new GLib.VariantType('(a{sv})'), Gio.DBusCallFlags.NO_AUTO_START, MPRIS_CALL_MS, life.cancel, (c, res) => {
-                        if (!life.alive() || p.gone || propsReady) return;
-                        let props;
-                        try {
-                            [props] = c.call_finish(res).deepUnpack();
-                        } catch (e) { /* the object may still be missing */ }
-                        for (const [k, v] of Object.entries(props ?? {})) {
-                            if (!proxy.get_cached_property(k)) proxy.set_cached_property(k, v);
-                        }
-                        if (!proxy.get_cached_property_names()?.length) {
-                            retryProperties(attempt + 1);
-                            return;
-                        }
-                        safe(update, 'initial properties');
-                    });
-                return GLib.SOURCE_REMOVE;
-            });
-        };
-        if (owner) {
-            readRoot();
-            if (propsReady) p.refreshPosition();
-            else retryProperties(0);
-        }
+        readRoot();
+        fetch();
         notSandboxed(owner).catch(() => false).then((yes) => {
             if (!life.alive() || p.gone) return;
             p.webArt = yes === true;
-            safe(() => on.changed(p), 'sandbox check');
+            safe(changed, 'sandbox check');
         });
         return p;
     };
@@ -799,64 +816,28 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
         }
     };
     const add = (busName) => {
-        queued.delete(busName);
         if (players.has(busName) || pending.has(busName)) return;
         if (players.size + pending.size >= MAX_PLAYERS) {
             if (waiting.size < MAX_WAITING) waiting.add(busName);
             return;
         }
-        // Its own Cancellable, so a name that leaves mid-creation stops the proxy too.
-        const token = new Gio.Cancellable();
-        const onReload = life.cancel.connect(() => token.cancel());
-        pending.set(busName, token);
-        Gio.DBusProxy.new(conn, Gio.DBusProxyFlags.DO_NOT_AUTO_START | Gio.DBusProxyFlags.GET_INVALIDATED_PROPERTIES,
-            null, busName, MPRIS_PATH, PLAYER_IFACE, token, (o, res) => {
-                life.cancel.disconnect(onReload);
-                // Finish first, as GIO expects even for a cancelled call; a stale
-                // answer (the name left, or a newer creation replaced this one)
-                // then just drops the proxy.
-                let proxy = null;
-                try {
-                    proxy = Gio.DBusProxy.new_finish(res);
-                } catch (e) {
-                    proxy = null;
-                }
-                if (!life.alive() || pending.get(busName) !== token) return;
-                pending.delete(busName);
-                let owner = null;
-                try {
-                    owner = proxy?.get_name_owner() ?? null;
-                } catch (e) {
-                    owner = null;
-                }
-                if (!owner) {
-                    promote();
-                    return;
-                }
-                let p = null;
-                try {
-                    p = makeHandle(busName, proxy);
-                } catch (e) {
-                    p = null;
-                }
-                if (!p) {
-                    promote();
-                    return;
-                }
-                players.set(busName, p);
-                safe(() => on.added(p), 'add');
-            });
+        const slot = { dispose: () => {} };
+        pending.set(busName, slot);
+        askBus('GetNameOwner', V('(s)', [busName]), '(s)', (reply) => {
+            if (pending.get(busName) !== slot) return; // the name left meanwhile
+            pending.delete(busName);
+            if (reply) pending.set(busName, makeHandle(busName, reply.get_child_value(0).get_string()[0]));
+            else promote();
+        });
     };
     const flushQueued = () => {
         queueId = 0;
-        if (!life.alive()) return GLib.SOURCE_REMOVE;
         const names = [...queued];
         queued.clear();
-        for (const n of names) add(n);
+        if (life.alive()) for (const n of names) add(n);
         return GLib.SOURCE_REMOVE;
     };
     const queueAdd = (busName) => {
-        if (players.has(busName) || pending.has(busName) || queued.has(busName)) return;
         if (queued.size >= MAX_PLAYERS + MAX_WAITING) return;
         queued.add(busName);
         if (!queueId) queueId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, NAME_COALESCE_MS, flushQueued);
@@ -864,21 +845,15 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
     const remove = (busName) => {
         queued.delete(busName);
         waiting.delete(busName);
-        const making = pending.get(busName);
-        if (making) {
-            pending.delete(busName);
-            making.cancel();
-            promote();
-            return;
-        }
-        const p = players.get(busName);
+        const p = players.get(busName) ?? pending.get(busName);
         if (!p) return;
-        players.delete(busName);
         p.dispose();
-        safe(() => on.removed(p), 'remove');
+        pending.delete(busName);
+        if (players.delete(busName)) safe(() => on.removed(p), 'remove');
         promote();
     };
 
+    const isPlayer = (name) => name.startsWith(MPRIS_PREFIX) && !isRelay(name);
     // Subscribe first, then list, so a player that appears in between is not missed.
     const watchId = conn.signal_subscribe(
         'org.freedesktop.DBus',
@@ -890,33 +865,34 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
         (_c, _sender, _path, _iface, _signal, params) => safe(() => {
             if (!life.alive() || params?.get_type_string() !== '(sss)') return;
             const [name, oldOwner, newOwner] = params.deepUnpack();
-            if (!name.startsWith(MPRIS_PREFIX)) return; // the bare 'org.mpris.MediaPlayer2'
+            if (!isPlayer(name)) return;
             if (oldOwner) remove(name); // gone, or a new process took the name: start fresh
             if (newOwner) queueAdd(name);
         }, 'NameOwnerChanged')
     );
-    conn.call('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'ListNames', null,
-        new GLib.VariantType('(as)'), Gio.DBusCallFlags.NONE, -1, life.cancel, (c, res) => {
-            if (!life.alive()) return;
-            try {
-                const [names] = c.call_finish(res).deepUnpack();
-                for (const n of names) if (n.startsWith(MPRIS_PREFIX)) add(n);
-            } catch (e) {
-                ctx.logError(e, 'MPRIS ListNames');
-            }
+    let listRetryId = 0;
+    const listNames = (attempt) => askBus('ListNames', null, '(as)', (reply, error) => {
+        if (!error) {
+            for (const n of reply.deepUnpack()[0]) if (isPlayer(n)) add(n);
+            return;
+        }
+        ctx.logError(error, 'MPRIS ListNames');
+        if (attempt >= retryDelays.length) return;
+        listRetryId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, retryDelays[attempt], () => {
+            listRetryId = 0;
+            listNames(attempt + 1);
+            return GLib.SOURCE_REMOVE;
         });
+    });
+    listNames(0);
     life.onCleanup(() => {
-        try {
-            conn.signal_unsubscribe(watchId);
-        } catch (e) { /* connection gone */ }
+        conn.signal_unsubscribe(watchId);
+        if (listRetryId) GLib.source_remove(listRetryId);
+        listRetryId = 0;
         if (queueId) GLib.source_remove(queueId);
         queueId = 0;
-        queued.clear();
-        for (const p of players.values()) p.dispose();
-        players.clear();
-        for (const c of pending.values()) c.cancel();
-        pending.clear();
-        waiting.clear();
+        for (const p of [...players.values(), ...pending.values()]) p.dispose();
+        for (const names of [players, pending, waiting, queued]) names.clear();
     });
     return {
         players,
@@ -931,13 +907,14 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
 // checked against ART_MAX_PIXELS before a decoder runs. The decoder may build
 // the whole image before it scales to the thumbnail, so one image decodes at a
 // time. The last ART_CACHE_ENTRIES results (a failure caches as null) are kept
-// per URL and scale. Soup is loaded with the first http(s) URL; without
+// under the key the caller gives. Soup is loaded with the first http(s) URL; without
 // libsoup 3, http(s) art falls back to the app icon. Exported for the tests;
 // `remoteConnectable` sends every connection to one address and
 // `proxyResolver` replaces the system one, for the tests only.
 export function artLoader(ctx, life, { remoteConnectable = null, proxyResolver = null } = {}) {
     const { Gio, GLib, Gdk } = ctx;
     const cache = new LruCache(ART_CACHE_ENTRIES);
+    const madeFor = new WeakMap(); // texture -> the `px` it was loaded for
     const loads = new Set(); // Cancellables of the loads in flight
     const dropped = new WeakSet(); // cancelled loads whose card went away or hid
     let Soup = null;
@@ -1274,17 +1251,23 @@ export function artLoader(ctx, life, { remoteConnectable = null, proxyResolver =
                 if (!life.alive()) return;
                 // A finished decode is kept on panel close so a quick reopen
                 // finds it, but dropped when the card hid or went away.
-                if (tex && !dropped.has(cancel)) cache.set(key, tex);
+                if (tex) madeFor.set(tex, px);
+                const sharper = (madeFor.get(cache.get(key)) ?? 0) > px; // a later load, done first
+                if (tex && !sharper && !dropped.has(cancel)) cache.set(key, tex);
                 // The card moved on. A deadline that fires after the cancel
                 // must not answer it either: a newer load may own the key.
                 if (callerGone) return;
-                // A timeout may be a slow network, so it is not remembered. A
-                // failure never replaces a texture another load put there.
-                if (!tex && !timedOut && !cache.get(key)) cache.set(key, null);
+                // Another texture of the same cover has to do then. A timeout may be a
+                // slow network, so it is not remembered, and the next load tries again.
+                if (!tex) {
+                    tex = cache.get(key);
+                    if (!timedOut && !tex) cache.set(key, null);
+                    else if (!timedOut && !sharper) madeFor.set(tex, px);
+                }
                 try {
                     done(tex || null);
                 } catch (e) {
-                    ctx.logError(e, '[system-control] media art');
+                    ctx.logError(e, 'media art');
                 }
             });
         return cancel;
@@ -1294,21 +1277,100 @@ export function artLoader(ctx, life, { remoteConnectable = null, proxyResolver =
         dropped.add(cancel);
         cancel.cancel();
     };
-    return { cache, load, drop };
+    return { cache, madeFor, load, drop };
 }
+
+// The one art loader of this process: every Media widget, its popover and the
+// quick settings show the same few covers. A cover is kept under its address
+// and loaded again only for a sharper screen. It ends with the last `life` that uses it.
+let shared = null;
+export function sharedArt({ Gio, GLib, Gdk }, life) {
+    shared ??= startSharedArt({ Gio, GLib, Gdk });
+    const art = shared;
+    art.users++;
+    life.onCleanup(() => {
+        if (--art.users > 0) return;
+        shared = null;
+        art.end();
+    });
+    return art;
+}
+
+function startSharedArt({ Gio, GLib, Gdk }) {
+    const cancel = new Gio.Cancellable();
+    const cleanups = [];
+    const timers = new Set();
+    let alive = true;
+    const loader = artLoader({
+        Gio, GLib, Gdk, logError,
+        timeoutAdd: (ms, cb) => {
+            const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+                timers.delete(id);
+                return cb();
+            });
+            timers.add(id);
+            return id;
+        },
+        timeoutRemove: (id) => {
+            if (timers.delete(id)) GLib.source_remove(id);
+        },
+    }, { cancel, alive: () => alive, onCleanup: (fn) => cleanups.push(fn) });
+    const jobs = new Map(); // address -> the load in flight: { px, waiting, cancel }
+    const covers = new Set(); // every playerCover
+    return {
+        users: 0,
+        covers,
+        // The texture of `url`, null for one that failed, undefined for one to load.
+        get: (url, px) => {
+            const tex = loader.cache.get(url);
+            return tex && loader.madeFor.get(tex) < px ? undefined : tex;
+        },
+        // Calls done(texture or null). Returns stop(drop): with `drop`, a cover that
+        // nobody else waits for is not kept either when it still arrives.
+        load: (url, px, done) => {
+            let job = jobs.get(url);
+            if (!job || job.px < px) {
+                const mine = { px, waiting: new Set() };
+                mine.cancel = loader.load(url, px, url, (tex) => {
+                    if (jobs.get(url) === mine) jobs.delete(url);
+                    for (const fn of [...mine.waiting]) fn(tex);
+                    if (tex) for (const c of covers) c.arrived(url, tex);
+                });
+                jobs.set(url, mine);
+                job = mine;
+            }
+            job.waiting.add(done);
+            return (drop = false) => {
+                if (!job.waiting.delete(done) || job.waiting.size) return;
+                if (jobs.get(url) === job) jobs.delete(url);
+                if (drop) loader.drop(job.cancel);
+                else job.cancel.cancel();
+            };
+        },
+        // Forgets the covers that no widget shows or waits for.
+        free: (...urls) => {
+            for (const url of urls) if (url && ![...covers].some((c) => c.uses(url))) loader.cache.delete(url);
+        },
+        end: () => {
+            alive = false;
+            cancel.cancel();
+            for (const fn of cleanups) fn();
+            for (const id of timers) GLib.source_remove(id);
+            timers.clear();
+        },
+    };
+}
+
 
 export function playerBusId(p) {
     return p.busName.slice(MPRIS_PREFIX.length).replace(/\.instance[-_]?\d+$/, '');
 }
 
-export function playerAppInfo({ Gio }, p, cache = null) {
-    let store = cache;
+export function playerAppInfo({ Gio }, p) {
+    let store = desktopInfoCaches.get(Gio);
     if (!store) {
-        store = desktopInfoCaches.get(Gio);
-        if (!store) {
-            store = new LruCache(DESKTOP_INFO_CACHE_ENTRIES);
-            desktopInfoCaches.set(Gio, store);
-        }
+        store = new LruCache(DESKTOP_INFO_CACHE_ENTRIES);
+        desktopInfoCaches.set(Gio, store);
     }
     // Keep the full reverse-DNS id for Flatpaks with no DesktopEntry.
     const busId = playerBusId(p);
@@ -1334,9 +1396,14 @@ export function playerAppInfo({ Gio }, p, cache = null) {
     return null;
 }
 
+// The name to show for a player: that of its desktop file, else what it calls itself.
+export function playerName(ctx, p) {
+    return clampText(playerAppInfo(ctx, p)?.get_display_name()) || p.identity || playerBusId(p);
+}
+
 // Read the compositor's window list on click. Only focus windows from the
 // player's bus PID. DesktopEntry alone lets any player name another app.
-export async function focusPlayerWindow(ctx, life, p, owner) {
+async function focusPlayerWindow(ctx, life, p, owner) {
     const { Gio, GLib } = ctx;
     const path = '/org/workspacedesktop/Windows';
     const iface = 'org.workspacedesktop.Windows1';
@@ -1369,6 +1436,107 @@ export async function focusPlayerWindow(ctx, life, p, owner) {
     return true;
 }
 
+// The cover of a player in `image`, or its app icon while there is none. `side()`
+// is the size of the cover and iconSide(own) that of the icon, `own` for one of the app's.
+// The old cover stays up while the next one loads, so a track change does not
+// flash the icon; a load for a previous track never reaches the image.
+export function playerCover(ctx, art, { image, frame, side, iconSide }) {
+    let player = null;
+    let wanted = null; // the address asked for last, '' for a player without one
+    let wantedPx = 0;
+    let shown = ''; // the address of the cover in the image
+    let stopLoad = null;
+    let failed = false; // the last load ran out of time
+    let icon = null;
+    let iconOf = '';
+    let drawn = ''; // the icon and size in the image
+    const showIcon = () => {
+        const of = `${player.desktopEntry}|${playerBusId(player)}|${currentAccentName()}`;
+        if (of !== iconOf) {
+            iconOf = of;
+            icon = desktopAppIconWith(ctx.Gio, playerAppInfo(ctx, player), currentAccentName()) ?? null;
+        }
+        const size = iconSide(!!icon);
+        if (drawn === `${of}|${size}`) return;
+        drawn = `${of}|${size}`;
+        shown = '';
+        if (icon) image.set_from_gicon(icon);
+        else image.set_from_icon_name('audio-x-generic-symbolic');
+        image.set_pixel_size(size);
+        frame.add_css_class('fallback');
+    };
+    const show = (tex, url) => {
+        shown = url;
+        drawn = '';
+        image.set_from_paintable(tex);
+        image.set_pixel_size(side());
+        frame.remove_css_class('fallback');
+    };
+    const halt = (drop) => {
+        stopLoad?.(drop);
+        stopLoad = null;
+        failed = false;
+    };
+    const cover = {
+        uses: (url) => wanted === url || shown === url,
+        // `url` arrived for another cover. This one's own load, for a screen with
+        // another scale, may have failed before that.
+        arrived: (url, tex) => {
+            if (wanted !== url || shown === url || stopLoad) return;
+            failed = false;
+            show(tex, url);
+        },
+        // `retry` asks again for a cover whose last load ran out of time.
+        load: (p, retry = false) => {
+            player = p;
+            const url = mediaArtUrl(p);
+            // Bar and popover share one texture, so it has the size of the larger one.
+            const px = ART_SIZE * Math.min(4, Math.max(1, image.get_scale_factor() || 1));
+            if (url === wanted && px === wantedPx && !(retry && failed)) {
+                if (shown) image.set_pixel_size(side());
+                else showIcon();
+                return;
+            }
+            halt();
+            wanted = url;
+            wantedPx = px;
+            const have = url ? art.get(url, px) : null;
+            if (have) show(have, url);
+            else if (have === null || !shown) showIcon();
+            if (have !== undefined) return;
+            stopLoad = art.load(url, px, (tex) => {
+                stopLoad = null;
+                failed = art.get(url, px) === undefined;
+                if (tex) show(tex, url);
+                else if (shown !== url) showIcon();
+            });
+        },
+        // Stops a load in flight, and forgets an answer that was not cached.
+        // The next load starts again.
+        stop: () => {
+            if (!stopLoad && !failed) return;
+            halt();
+            wanted = null;
+        },
+        // Empties the image, and frees a cover that nothing else shows.
+        clear: () => {
+            halt(true);
+            const urls = [wanted, shown];
+            wanted = null;
+            shown = '';
+            drawn = '';
+            image.clear();
+            art.free(...urls);
+        },
+        dispose: () => {
+            cover.clear();
+            art.covers.delete(cover);
+        },
+    };
+    art.covers.add(cover);
+    return cover;
+}
+
 function setLabelText(Gtk, label, s) {
     if (label instanceof Gtk.Inscription) {
         if (label.get_text() !== s) label.set_text(s);
@@ -1381,7 +1549,8 @@ function makeTextLabel(Gtk, cls) {
     return l;
 }
 
-export function buildMediaCard(ctx, life, p, { art, appInfoCache, dropUnusedArt, logTag = '[system-control]', pinAction = null }) {
+// The card of one player. `pin` gives it a pin button (see mediaCards).
+function buildMediaCard(ctx, life, p, { art, pin }) {
     const { Gtk, GLib } = ctx;
     // Direct connections, disconnected when the card goes (see watchMpris).
     const hids = [];
@@ -1391,7 +1560,7 @@ export function buildMediaCard(ctx, life, p, { art, appInfoCache, dropUnusedArt,
             try {
                 return cb(...a);
             } catch (e) {
-                ctx.logError(e, `${logTag} media card`);
+                ctx.logError(e, 'media card');
                 return false;
             }
         }),
@@ -1424,7 +1593,7 @@ export function buildMediaCard(ctx, life, p, { art, appInfoCache, dropUnusedArt,
     head.set_child(headBox);
 
     let pinBtn = null;
-    if (pinAction) {
+    if (pin) {
         const headRow = new Gtk.Box({ spacing: 4, valign: Gtk.Align.CENTER });
         headRow.add_css_class('qs-media-head-row');
         head.set_hexpand(true);
@@ -1435,7 +1604,7 @@ export function buildMediaCard(ctx, life, p, { art, appInfoCache, dropUnusedArt,
             visible: false,
         });
         pinBtn.add_css_class('qs-media-pin');
-        wire(pinBtn, 'clicked', () => pinAction.toggle());
+        wire(pinBtn, 'clicked', () => pin.toggle(p));
         headRow.append(head);
         headRow.append(pinBtn);
         card.append(headRow);
@@ -1513,78 +1682,10 @@ export function buildMediaCard(ctx, life, p, { art, appInfoCache, dropUnusedArt,
     wire(next, 'clicked', () => p.call('Next'));
     wire(play, 'clicked', () => p.call(p.status === 'Playing' ? 'Pause' : 'Play'));
 
-    // Artwork. The old image stays up while the next one loads, so a track
-    // change does not flash the icon; a load for a previous track is
-    // cancelled and its result never reaches this card.
-    let artKey = null;
-    let shownArtKey = null;
-    let artCancel = null;
-    let artRetry = false; // the last answer was null and not cached
-    let desktopEntry = null;
-    let shownAccent = null;
-    let desktopName = '';
-    let appIcon = null;
-    const showIcon = () => {
-        shownArtKey = null;
-        if (appIcon) image.set_from_gicon(appIcon);
-        else image.set_from_icon_name('audio-x-generic-symbolic');
-        image.set_pixel_size(appIcon ? 36 : 24);
-        frame.add_css_class('fallback');
-    };
-    const showArt = (tex, key) => {
-        shownArtKey = key;
-        image.set_from_paintable(tex);
-        image.set_pixel_size(ART_SIZE);
-        frame.remove_css_class('fallback');
-    };
+    const cover = playerCover(ctx, art, { image, frame, side: () => ART_SIZE, iconSide: (own) => (own ? 36 : 24) });
+    // A hidden card loads nothing.
     const loadArt = () => {
-        if (!card.get_visible()) return; // a hidden card loads nothing
-        const sf = Math.min(4, Math.max(1, card.get_scale_factor() || 1));
-        const url = mediaArtUrl(p);
-        const key = url ? `${sf}|${url}` : '';
-        if (key === artKey) return;
-        artCancel?.cancel();
-        artCancel = null;
-        artKey = key;
-        artRetry = false;
-        const cached = key ? art.cache.get(key) : null;
-        if (cached) {
-            showArt(cached, key);
-            return;
-        }
-        if (!key || cached === null) {
-            showIcon();
-            return;
-        }
-        if (image.get_storage_type() !== Gtk.ImageType.PAINTABLE) showIcon();
-        artCancel = art.load(url, ART_SIZE * sf, key, (tex) => {
-            if (artKey !== key || p.gone) return;
-            artCancel = null;
-            // A timeout is not cached; the next panel open tries again.
-            artRetry = !tex && art.cache.get(key) === undefined;
-            if (tex) showArt(tex, key);
-            else showIcon();
-        });
-    };
-    // Stops a load in flight, and forgets an answer that was not cached.
-    // The next loadArt starts the load again.
-    const stopArt = () => {
-        if (!artCancel && !artRetry) return;
-        artCancel?.cancel();
-        artCancel = null;
-        artRetry = false;
-        artKey = null;
-    };
-    // Releases the paintable and drops unshared art when the card hides or leaves.
-    const clearArt = () => {
-        const keys = [artKey, shownArtKey];
-        art.drop(artCancel);
-        artCancel = null;
-        artRetry = false;
-        artKey = null;
-        shownArtKey = null;
-        image.clear();
-        dropUnusedArt(...keys);
+        if (card.get_visible()) cover.load(p);
     };
     wire(card, 'notify::scale-factor', () => {
         if (life.isOpen()) loadArt();
@@ -1601,16 +1702,7 @@ export function buildMediaCard(ctx, life, p, { art, appInfoCache, dropUnusedArt,
     const render = () => {
         shownTrack = p.trackId;
         shownTitle = p.title;
-        const accent = currentAccentName();
-        if (desktopEntry !== p.desktopEntry || shownAccent !== accent) {
-            desktopEntry = p.desktopEntry;
-            shownAccent = accent;
-            const info = playerAppInfo(ctx, p, appInfoCache);
-            desktopName = clampText(info?.get_display_name());
-            appIcon = desktopAppIconWith(ctx.Gio, info, accent);
-            if (image.get_storage_type() !== Gtk.ImageType.PAINTABLE) showIcon();
-        }
-        const name = desktopName || p.identity || playerBusId(p);
+        const name = playerName(ctx, p);
         setText(title, p.title || name);
         setText(artist, p.artists);
         artist.set_visible(!!p.artists);
@@ -1619,8 +1711,8 @@ export function buildMediaCard(ctx, life, p, { art, appInfoCache, dropUnusedArt,
         head.set_tooltip_text(`Show ${name}`);
 
         if (pinBtn) {
-            const pinned = pinAction.isPinned();
-            pinBtn.set_visible(pinAction.visible());
+            const pinned = pin.busName() === p.busName;
+            pinBtn.set_visible(pinned || pin.offered());
             const tip = pinned ? 'Unpin player' : 'Pin player';
             if (pinBtn.get_tooltip_text() !== tip) {
                 pinBtn.set_tooltip_text(tip);
@@ -1663,7 +1755,7 @@ export function buildMediaCard(ctx, life, p, { art, appInfoCache, dropUnusedArt,
         card.set_visible(playerHasContent(p));
         // Art loads only while someone can see it; opening the panel or
         // showing the card again catches up.
-        if (!card.get_visible()) clearArt();
+        if (!card.get_visible()) cover.clear();
         else if (life.isOpen()) loadArt();
     };
     const ticking = () => {
@@ -1683,29 +1775,27 @@ export function buildMediaCard(ctx, life, p, { art, appInfoCache, dropUnusedArt,
             } catch (e) { /* already gone */ }
         }
         hids.length = 0;
-        clearArt();
+        cover.dispose();
     };
     if (life.isOpen()) render();
-    return {
-        p, widget: card, render, tick, ticking, loadArt, stopArt, dispose,
-        usesArt: (key) => artKey === key || shownArtKey === key,
-    };
+    return { p, widget: card, render, tick, ticking, stopArt: cover.stop, dispose };
 }
 
-export function buildMedia(ctx, life) {
+// A scrolling list with one card per player, for the quick settings and the
+// Media widget's popover. The cards render while life.isOpen(). `order` sorts
+// them, `pin` ({ busName(), offered(), toggle(p) }) adds pin buttons, and
+// laidOut(any) hears after each change whether a card shows.
+export function mediaCards(ctx, life, { height, order = orderPlayers, pin = null, laidOut }) {
     const { Gtk, GLib } = ctx;
-    const box = section(ctx);
-    box.append(sectionHeading(ctx, 'Media'));
     const stack = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8 });
     // Up to MAX_PLAYERS cards: past about two and a half they scroll, so the
     // controls of the lower ones stay reachable on a short screen.
     const scroll = new Gtk.ScrolledWindow({ hscrollbar_policy: Gtk.PolicyType.NEVER, propagate_natural_height: true,
-        max_content_height: 380, child: stack });
-    box.append(scroll);
-    const art = artLoader(ctx, life);
-    const appInfoCache = new LruCache(DESKTOP_INFO_CACHE_ENTRIES);
+        max_content_height: height, child: stack });
+    const art = sharedArt(ctx, life);
     const cards = new Map(); // busName -> card
-    let order = '';
+    let placed = '';
+    let pinned = null; // what the pin buttons show
     let tickId = 0;
     const dirty = new Set(); // busNames with a change not rendered yet
     let flushId = 0;
@@ -1714,19 +1804,6 @@ export function buildMedia(ctx, life) {
         if (flushId) ctx.timeoutRemove(flushId);
         flushId = 0;
         dirty.clear();
-    };
-    const dropUnusedArt = (...keys) => {
-        for (const key of keys) {
-            if (!key) continue;
-            let shared = false;
-            for (const o of cards.values()) {
-                if (o.usesArt(key)) {
-                    shared = true;
-                    break;
-                }
-            }
-            if (!shared) art.cache.delete(key);
-        }
     };
     const anyTicking = () => {
         for (const c of cards.values()) if (c.ticking()) return true;
@@ -1744,7 +1821,7 @@ export function buildMedia(ctx, life) {
                         if (anyTicking()) return GLib.SOURCE_CONTINUE;
                     }
                 } catch (e) {
-                    ctx.logError(e, '[system-control] media tick');
+                    ctx.logError(e, 'media tick');
                 }
                 tickId = 0;
                 return GLib.SOURCE_REMOVE;
@@ -1755,36 +1832,59 @@ export function buildMedia(ctx, life) {
         }
     };
     const relayout = () => {
-        const sorted = orderPlayers([...cards.values()].map((c) => c.p));
+        if (!life.isOpen()) return; // opening places every card
+        // One player that comes, goes or gets a pin changes the buttons of the others.
+        const pins = pin ? `${pin.offered()} ${pin.busName()}` : '';
+        if (pins !== pinned) {
+            pinned = pins;
+            for (const c of cards.values()) c.render();
+        }
+        const sorted = order([...cards.values()].map((c) => c.p));
         const key = sorted.map((p) => p.busName).join('\n');
-        if (key !== order) {
+        if (key !== placed) {
             let prev = null;
             for (const p of sorted) {
                 const w = cards.get(p.busName).widget;
                 stack.reorder_child_after(w, prev);
                 prev = w;
             }
-            order = key;
+            placed = key;
         }
-        box.set_visible(sorted.some((p) => playerHasContent(p)));
+        laidOut(sorted.some((p) => playerHasContent(p)));
         syncTick();
     };
-
-    const buildCard = (p) => buildMediaCard(ctx, life, p, { art, appInfoCache, dropUnusedArt });
-
-    const watch = watchMpris(ctx, life, {
-        added: (p) => {
-            const c = buildCard(p);
+    const renderAll = () => {
+        pinned = null;
+        relayout();
+    };
+    life.onOpen(renderAll);
+    life.onClose(() => {
+        stopFlush();
+        for (const c of cards.values()) c.stopArt();
+        syncTick();
+    });
+    life.onCleanup(() => {
+        stopFlush();
+        if (tickId) ctx.timeoutRemove(tickId);
+        tickId = 0;
+        for (const c of cards.values()) c.dispose();
+        cards.clear();
+    });
+    return {
+        widget: scroll,
+        renderAll,
+        add: (p) => {
+            const c = buildMediaCard(ctx, life, p, { art, pin });
             cards.set(p.busName, c);
             stack.append(c.widget);
-            if (life.isOpen()) relayout();
-            else order = '';
+            placed = '';
+            relayout();
         },
         // Nothing renders while the panel is closed (opening renders every
         // card), and while open the changes of one main loop pass coalesce
         // into one render, so a player that floods PropertiesChanged costs a
         // render per 50 ms at most.
-        changed: (p) => {
+        change: (p) => {
             if (!cards.has(p.busName) || !life.isOpen()) return;
             dirty.add(p.busName);
             if (flushId) return;
@@ -1797,44 +1897,70 @@ export function buildMedia(ctx, life) {
                     for (const n of names) cards.get(n)?.render();
                     relayout();
                 } catch (e) {
-                    ctx.logError(e, '[system-control] media render');
+                    ctx.logError(e, 'media render');
                 }
                 return GLib.SOURCE_REMOVE;
             });
         },
-        removed: (p) => {
+        remove: (p) => {
             const c = cards.get(p.busName);
             if (!c) return;
             cards.delete(p.busName);
             c.dispose();
             stack.remove(c.widget);
-            if (life.isOpen()) relayout();
-            else order = '';
+            placed = '';
+            relayout();
         },
-    });
-    life.onOpen(() => {
-        watch.refreshPositions();
-        for (const c of cards.values()) {
-            c.render();
-            c.loadArt();
-        }
-        relayout();
-    });
-    life.onClose(() => {
-        stopFlush();
-        for (const c of cards.values()) c.stopArt();
-        syncTick();
-    });
-    life.onCleanup(() => {
-        stopFlush();
-        if (tickId) ctx.timeoutRemove(tickId);
-        tickId = 0;
-        for (const c of cards.values()) c.dispose();
-        cards.clear();
-        appInfoCache.clear();
-    });
+    };
+}
 
+// The media section of the quick settings.
+export function buildMedia(ctx, life) {
+    const box = section(ctx);
+    box.append(sectionHeading(ctx, 'Media'));
+    const cards = mediaCards(ctx, life, { height: 380, laidOut: (any) => box.set_visible(any) });
+    box.append(cards.widget);
+    const watch = watchMpris(ctx, life, { added: cards.add, changed: cards.change, removed: cards.remove });
+    life.onOpen(watch.refreshPositions);
     return box;
 }
 
-export { PROPS_IFACE };
+// The player the user pinned, one choice for every Media widget of the process and
+// kept in `file`. `busName` is the exact player, null once it is gone; `id` its app.
+const pin = { id: null, busName: null, users: new Set() };
+export function sharedPin({ GLib }, life, file, changed) {
+    if (!pin.users.size) {
+        pin.id = pin.busName = null;
+        try {
+            pin.id = new TextDecoder().decode(GLib.file_get_contents(file)[1]).trim() || null;
+        } catch (e) { /* no pin */ }
+    }
+    pin.users.add(changed);
+    life.onCleanup(() => pin.users.delete(changed));
+    // The pinned player among `players`: the one chosen, else the best of the same app.
+    const find = (players) => {
+        const ready = players.filter(playerHasContent);
+        return ready.find((p) => p.busName === pin.busName)
+            ?? orderPlayers(ready.filter((p) => playerBusId(p) === pin.id))[0] ?? null;
+    };
+    return {
+        find,
+        // orderPlayers with the pinned one first.
+        order: (players) => {
+            const first = find(players);
+            const rest = orderPlayers(players);
+            return first ? [first, ...rest.filter((p) => p !== first)] : rest;
+        },
+        set: (p) => {
+            pin.id = p ? playerBusId(p) : null;
+            pin.busName = p?.busName ?? null;
+            try {
+                GLib.file_set_contents(file, pin.id ?? '');
+            } catch (e) { /* it holds until the next login */ }
+            for (const fn of [...pin.users]) fn();
+        },
+        left: (p) => {
+            if (pin.busName === p.busName) pin.busName = null;
+        },
+    };
+}
