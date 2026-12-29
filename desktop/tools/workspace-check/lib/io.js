@@ -37,6 +37,7 @@ function endSession(sid) {
  * With `all`, the programs it started itself end with it.
  */
 export const run = (argv, ms, all = false) => new Promise((resolve) => {
+    if (stopped) { resolve({ ok: false, stdout: '', timedOut: false }); return; }
     let proc;
     let timer = 0;
     let pid;
@@ -164,9 +165,11 @@ export const io = {
     /** The time a connection to each server takes in milliseconds, or null, and whether IPv6 and looking up a name work. */
     internet: async (servers) => {
         const from = GLib.get_monotonic_time();
-        const found = limited(2500, (resolve) => Gio.Resolver.get_default().lookup_by_name_async('dns.quad9.net', null, (r, res) => {
+        const look = (name) => new Promise((resolve) => Gio.Resolver.get_default().lookup_by_name_async(name, null, (r, res) => {
             try { resolve(r.lookup_by_name_finish(res).length ? (GLib.get_monotonic_time() - from) / 1000 : null); } catch (e) { resolve(null); }
         }));
+        // Some filters block the names of other name servers.
+        const found = limited(2500, async (resolve) => resolve(await look('dns.quad9.net') ?? await look('example.com')));
         const [times, ipv6, names_ms] = await Promise.all([Promise.all(servers.map((s) => reach(s, 443, 2500))), reach('2606:4700:4700::1111', 443, 2500), found]);
         return { times, ipv6: ipv6 !== null, names: names_ms !== null, names_ms };
     },
@@ -174,6 +177,8 @@ export const io = {
     shellMemory: () => scanShellProcesses().filter((p) => !['workspace-check', 'workspace-monitor', 'workspace-settings'].includes(p.name))
         .map((p) => parseSmapsRollup(read(`/proc/${p.pid}/smaps_rollup`) ?? '')),
     agentInstalled: () => GLib.file_test(`${ROOT}/workspace-agent`, GLib.FileTest.IS_EXECUTABLE) || GLib.find_program_in_path('workspace-agent') !== null,
+    // The names that a person can have given to things.
+    owner: () => ({ people: [GLib.get_user_name(), GLib.get_real_name()].filter((n) => n !== 'Unknown'), host: GLib.get_host_name() }),
     config: () => {
         try { return JSON.parse(read(resolveConfigPath())); } catch (e) { return null; }
     },

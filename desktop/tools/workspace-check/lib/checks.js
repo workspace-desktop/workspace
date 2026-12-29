@@ -220,13 +220,14 @@ async function network(io) {
     // The time until each server answers in milliseconds, or null.
     const [{ times, ipv6, names, names_ms = null }, router_ms] = await Promise.all([io.internet(Object.values(SERVERS)), address && io.answers(address)]);
     const answered = times.filter((t) => t !== null);
+    const online = ipv6 || answered.length > 0;
     // A router can keep quiet and still be there. Then the computer knows its hardware address.
     const there = router_ms !== null || (io.read('/proc/net/arp') ?? '').split('\n').some((l) => { const [ip, , flags] = l.split(/\s+/); return ip === address && flags === '0x2'; });
     const data = { adapters, undriven, router: address ? there : null, router_ms, answered: answered.length, fastest_ms: answered.length ? Math.min(...answered) : null, ipv6, names,
         local: { adapters: found, router: address, dns: nameServers(io), names_ms, servers: Object.fromEntries(Object.keys(SERVERS).map((n, i) => [n, times[i]])) } };
     const text = adapters.map((a) => `${a.kind === 'wifi' ? 'Wi-Fi' : 'Cable'}, driver ${a.driver}`).join('. ');
     if (undriven) return problem(`${count(undriven, 'network card')} without a driver`, text, 'Look for its driver in the packages of your distribution', data);
-    if (!answered.length) {
+    if (!online) {
         if (!adapters.length) return missing('No network adapter', data);
         if (!adapters.some((a) => a.up)) return untested(`${text}. Not connected, so the internet could not be tested`, data);
         // This computer does its part. The router, the provider or a firewall does not.
@@ -238,6 +239,7 @@ async function network(io) {
         return problem('No connection to the internet', `The computer is connected to a network without a router, and ${NAMES} do not answer`, 'Look at the network settings, then check again', data);
     }
     if (!names) return problem('Websites cannot be found by name', 'The internet answers, but the service that looks up names (DNS) does not', 'Restart the router, or enter another DNS server in the network settings', data);
+    if (!answered.length) return works(`${text && `${text}. `}Only the servers with IPv6 answer`, data);
     return works(`${text && `${text}. `}${answered.length} of ${times.length} servers answered (${NAMES}), the first after ${Math.round(data.fastest_ms)} ms. IPv6 ${ipv6 ? 'works' : 'gives no answer'}`, data);
 }
 
@@ -427,7 +429,7 @@ async function shell(io) {
 
 export const when = (at) => new Date(at).toLocaleString('en-GB', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
 
-/** The sessions in the log, the oldest first. The session script writes one line at a start, a crash and an end. */
+/** The sessions in the log, the oldest first. The session script writes one line at a start, a crash and an end. It says there too when it gave up. */
 function sessions(log) {
     const list = [];
     for (const [, what, at, facts] of log.matchAll(/^=== workspace session (start|crash|end): (\S+) (boot=.*) ===$/gm)) {
@@ -436,13 +438,11 @@ function sessions(log) {
         // The next login can start before the last one has ended.
         const own = list.findLast((s) => s.boot === fact.boot && s.pid === fact.pid);
         if (what === 'crash') own?.crashes.push({ result: fact.result, status: Number(fact.status) });
-        if (what === 'end' && own) own.end = Number(fact.rc);
+        if (what === 'end' && own) Object.assign(own, { end: Number(fact.rc), gaveUp: fact.gave_up === '1' });
     }
     return list;
 }
 
-// After that many crashes in a row the session script gives up.
-const GIVES_UP = 5;
 const RECENT = 5;
 
 async function starts(io) {
@@ -452,7 +452,7 @@ async function starts(io) {
     const boot = io.read('/proc/sys/kernel/random/boot_id')?.replaceAll('-', '').slice(0, 8);
     const last = all.slice(-RECENT);
     const kind = (s) => {
-        if (s.end || s.crashes.length >= GIVES_UP) return 'failed';
+        if (s.end || s.gaveUp) return 'failed';
         if (s.end === null && !(s.boot === boot && io.read(`/proc/${s.pid}/stat`) !== null)) return s.boot === boot ? 'killed' : 'stopped';
         return s.crashes.length ? 'crashed' : 'fine';
     };
@@ -480,7 +480,7 @@ const MAKERS = [['ASUS', /^asus/i], ['Lenovo', /^lenovo/i], ['Dell', /^(dell|ali
     ['Minisforum', /^(minisforum|micro computer)/i], ['Panasonic', /^panasonic/i], ['VirtualBox', /^(innotek|oracle)/i], ['QEMU', /^qemu/i], ['VMware', /^vmware/i]];
 export const MAKER_NAMES = MAKERS.map(([name]) => name);
 // What a maker leaves in when nobody filled in the name.
-const EMPTY = /^(to be filled|system product|system version|default string|not applicable|not specified|none|o\.?e\.?m\.?|invalid|undefined|x\.x|1\.0|\W*$)/i;
+const EMPTY = /^(to be filled|system product|system version|default string|not applicable|not specified|none|o\.?e\.?m\.?|invalid|undefined|x\.x$|1\.0$|\W*$)/i;
 
 /** What the BIOS tells and how it is set, as far as Linux shows it to everybody. */
 async function firmware(io) {
@@ -579,6 +579,8 @@ export async function system(io) {
         install,
         // For the window alone, like the name.
         build: source?.build ?? (/^20\d\d-\d\d-\d\d/.test(info.built) ? { day: info.built.slice(0, 10) } : null),
+        // So that the report can leave them out.
+        owner: io.owner?.() ?? {},
         // The name is for the window. The report takes only the ID.
         name: os.PRETTY_NAME ?? os.NAME ?? null,
         distribution: os.ID ?? null,

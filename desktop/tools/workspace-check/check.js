@@ -20,12 +20,13 @@ import { forgetSleep, lastSleep } from './lib/try.js';
 
 /** The report without the window, with a sleep test in it that never ended. */
 async function reportOf(results, asleep = lastSleep()) {
-    return reportText(buildReport({ facts: await system(io), results, answers: asleep ? { sleep: 'problem' } : {},
+    return reportText(buildReport({ facts: await system(io), results, answers: asleep?.result === 'no wake' ? { sleep: 'problem' } : {},
         tests: asleep ? { sleep: { result: asleep.result } } : {} }));
 }
 
 /** The checks as text. In a terminal it also offers to send the report. */
 async function text() {
+    print('This takes about ten seconds. To test the network, it asks whether your router and servers of Cloudflare, Quad9 and Google answer.\n');
     const width = Math.max(...CHECKS.map((c) => c.title.length));
     const results = await runAll((check, r) => {
         print(`${STATES[r.state].padEnd(10)}  ${check.title.padEnd(width)}  ${r.detail}`);

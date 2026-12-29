@@ -180,6 +180,22 @@ assert.equal(details('shell', desktop).Bar, 'Running, 1 hour, 1.0 % of one core,
     assert.deepEqual([rows.Slot, rows.Memory, rows['Maker and number']], ['PCIe 1.0 x16 right now, PCIe 4.0 x16 at most', '24 GB, 300 MB in use', 'AMD, 1002:73df'], 'a card that saves power');
 }
 
+// Servers with IPv6 are the internet too.
+{
+    const { states, results } = await look('desktop', { only6: true });
+    assert.equal(states.network, 'works');
+    assert.equal(wordsOf(TILES.find((t) => t.id === 'network'), results.network)[1], 'Cable and Wi-Fi, over IPv6');
+}
+
+// The sleep test tells only what it saw.
+for (const [found, words] of [
+    [{ seconds: 38, by_itself: true, lost: [], back: ['network', 'sound', 'screens'] }, 'It slept for 38 seconds. The picture, the sound and the network are back.'],
+    [{ seconds: 1, by_itself: false, lost: [], back: ['network'] }, 'It slept for 1 second, until somebody woke it. The network is back.'],
+    [{ seconds: 38, by_itself: true, lost: [], back: [] }, 'It slept for 38 seconds.'],
+    [{ seconds: 38, by_itself: true, lost: ['network', 'screens'], back: ['sound'] }, 'It slept for 38 seconds. Not back yet: a screen and the network.']]) {
+    assert.equal(sleepWords({ result: 'woke', ...found }), words);
+}
+
 // Who keeps the computer awake.
 const agents = ['sleep', 'T3 Code', 'Agents are\u202e working', 'block', 1000, 5];
 const film = ['idle:sleep', 'VLC', '', 'block', 1000, 6];
@@ -211,13 +227,23 @@ assert.deepEqual([laptop.report.checks.firmware.model, laptop.report.checks.firm
 assert.equal(virtual.states.firmware, 'missing', 'a computer that tells nothing');
 const model = (name) => buildReport({ results: { firmware: { state: 'works', data: { model: name } } } }).checks.firmware.model;
 for (const name of ['XPS 13 9310', 'HP EliteBook 840 G8 Notebook PC', 'Laptop 13 (AMD Ryzen 7040Series)', 'MacBookPro12,1', 'MS-7C91', 'Swift SF314-43']) assert.equal(model(name), name);
-for (const secret of ['a4c3f0123456', 'deadbeefcafe4711deadbeefcafe4711', '4c4c4544-0042-4b10-8052-b4c04f4d5132', 'PF1234567', 'x'.repeat(70), '/home/marla', 'a\nb']) assert.equal(model(secret), null, secret);
+for (const secret of ['a4c3f0123456', 'deadbeefcafe4711deadbeefcafe4711', '4c4c4544-0042-4b10-8052-b4c04f4d5132', 'PF1234567', 'x'.repeat(70), '/home/marla', 'a\nb',
+    'SN-4711-SECRET', 'Box S/N 4711', 'Serial 4711', '192.168.7.23', '10.0.0.2']) assert.equal(model(secret), null, secret);
+// A name that the person gave to a part, or to the computer.
+const owned = (name, people, host) => buildReport({ facts: { owner: { people, host } }, results: { firmware: { state: 'works', data: { model: name } } } }).checks.firmware.model;
+for (const [name, people, host, shown] of [
+    ['Marlas Box', ['marla', 'Marla Example'], 'pc', true], ['Box of Marla', ['marla'], 'pc', false], ['EXAMPLE-PC', ['marla', 'Marla Example'], 'pc', false], ['Marla-ThinkPad', ['root'], 'marla-thinkpad', false],
+    ['ThinkPad T480', ['marla'], 'thinkpad', true], ['ThinkPad T480', ['marla'], 'marla-thinkpad', true], ['Tower', ['marla'], 'tower', false], ['MS-7C91', ['ms'], '', true]]) {
+    assert.equal(owned(name, people, host), shown ? name : null, `${name} of ${people}`);
+}
 
 // Starts and crashes, from the lines of the session script.
 const day = (n) => `2026-12-${n}T12:00:00Z`;
 for (const [log, state, words, data] of [
     [[...login('fine', day(20)), ...login('running', day(21), 7)], 'works', /No crash in the last 2 logins/, { sessions: 2 }],
     [login('failed', day(22)), 'problem', /^Workspace could not start\. On 22 December.*ended the login/, { failed: 1, crashes: 5, result: 'core-dump', status: 11 }],
+    // Five crashes over a long day are not a start that failed.
+    [login('failed', day(22)).map((l) => l.replace(' gave_up=1', '')), 'problem', /^Workspace crashed\./, { failed: 0, crashes: 5 }],
     [login('fine', day(22)).map((l) => l.replace('rc=0', 'rc=1')), 'problem', /^Workspace could not start/, { failed: 1, crashes: 0 }],
     [[...login('crashed', day(22)), ...login('fine', day(23))], 'problem', /^Workspace crashed\. The login of 22 December.* had 1 crash\. /, { crashes: 1, status: 11 }],
     [[...login('stopped', day(24)), ...login('running', day(25), 7)], 'problem', /^The computer stopped while Workspace ran\. The login of 24 December/, { stopped: 1 }],
@@ -289,11 +315,13 @@ const poison = (value, secret) => {
     if (value && typeof value === 'object') return { ...Object.fromEntries(Object.entries(value).map(([k, v]) => [k, poison(v, secret)])), hostname: secret, extra: { secret } };
     return typeof value === 'string' ? `${secret} ${value}` : secret;
 };
+const OTHERS = ['MarlasWifi', 'Marlas Headphones', 'DELL U2720Q', 'GSM', 'firefox'];
 for (const secret of PRIVATE) {
     const results = poison(laptop.results, secret);
-    // The one thing a maker writes freely is the name of the computer, the board and the BIOS.
-    for (const name of ['model', 'board', 'bios']) delete results.firmware.data[name];
-    const report = buildReport({ facts: poison(await system(COMPUTERS.laptop()), secret), results, tests: { microphone: { result: secret, loudest_percent: secret }, sleep: { result: secret, lost: [secret], at: secret }, [secret]: {} }, answers: { sound: secret, lock: 'works', [secret]: 'works' } });
+    // The names of the computer, the board and the BIOS are the only ones a maker writes freely. What the person named stays out.
+    if (OTHERS.includes(secret)) for (const name of ['model', 'board', 'bios']) delete results.firmware.data[name];
+    const facts = await system(COMPUTERS.laptop());
+    const report = buildReport({ facts: { ...poison(facts, secret), owner: facts.owner }, results, tests: { microphone: { result: secret, loudest_percent: secret }, sleep: { result: secret, lost: [secret], at: secret }, [secret]: {} }, answers: { sound: secret, lock: 'works', [secret]: 'works' } });
     quiet(report);
     assert.deepEqual(report.answers, { lock: 'works' });
     assert.deepEqual(report.tests, { microphone: { result: null, loudest_percent: null }, sleep: { result: null, by_itself: null, seconds: null, lost: [null] } });

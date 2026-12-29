@@ -20,11 +20,11 @@ export const unit = (name, state = 'active', restarts = 0) => `Id=workspace-${na
     // One hour, 36 seconds of processor time and 100 MB, or nothing for a part that does not run.
     + (state === 'active' ? 'ActiveEnterTimestampMonotonic=1000000\nCPUUsageNSec=36000000000\nMemoryPeak=104857600' : 'ActiveEnterTimestampMonotonic=0\nCPUUsageNSec=[not set]\nMemoryPeak=[not set]');
 export const BOOT = '0a1b2c3d';
-/** The lines of one login in the session log. `how` is fine, crashed, failed, stopped or running. */
+/** The lines of one login in the session log. `how` is fine, crashed, failed, stopped, killed or running. */
 export const login = (how, at = '2026-12-29T12:00:00Z', pid = 100) => {
     const line = (what, facts = '') => `=== workspace session ${what}: ${at} boot=${['stopped'].includes(how) ? '99999999' : BOOT} pid=${pid}${facts} ===`;
     const crash = line('crash', ' result=core-dump status=11');
-    return [line('start'), ...Array(how === 'failed' ? 5 : how === 'crashed' ? 1 : 0).fill(crash), ...(['stopped', 'running', 'killed'].includes(how) ? [] : [line('end', ' rc=0')])];
+    return [line('start'), ...Array(how === 'failed' ? 5 : how === 'crashed' ? 1 : 0).fill(crash), ...(['stopped', 'running', 'killed'].includes(how) ? [] : [line('end', ` rc=0${how === 'failed' ? ' gave_up=1' : ''}`)])];
 };
 const audio = (kind, name) => ({ info: { props: { 'media.class': `Audio/${kind}`, 'node.name': name, 'node.description': 'Marlas Headphones' } } });
 
@@ -104,7 +104,7 @@ export function computer(spec) {
         internet: async (servers) => {
             spent.ms += 2500;
             const names = spec.names !== false && spec.online !== false;
-            return { times: servers.map((_, i) => (spec.online === false ? null : 11.4 + i)), ipv6: spec.online !== false, names, names_ms: names ? 12.6 : null };
+            return { times: servers.map((_, i) => (spec.online === false || spec.only6 ? null : 11.4 + i)), ipv6: spec.online !== false, names, names_ms: names ? 12.6 : null };
         },
         answers: async (address) => {
             spent.ms += 1500;
@@ -136,6 +136,7 @@ export function computer(spec) {
         },
         shellMemory: () => spec.memoryKb ?? [{ pssKb: 200_000, swapPssKb: 0 }, { pssKb: 56_000, swapPssKb: 0 }],
         agentInstalled: () => true,
+        owner: () => ({ people: ['marla', 'Marla Example'], host: 'marla-thinkpad' }),
         config: () => ({ agentWorkspaces: { enabled: false }, user: 'marla' }),
     };
 }

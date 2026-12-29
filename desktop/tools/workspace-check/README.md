@@ -39,7 +39,7 @@ They only read. They need no root, change nothing and start no service. This is 
 
 One of them uses the internet. "Network" opens a connection to the name servers of Cloudflare (1.1.1.1),
 Quad9 (9.9.9.9) and Google (8.8.8.8), closes it again and sends nothing. It also looks up the name
-`dns.quad9.net` and tries one address with IPv6. Before that it asks the router the same way. When the router
+`dns.quad9.net`, or `example.com` when a filter blocks that, and tries one address with IPv6. Before that it asks the router the same way. When the router
 answers and the internet does not, the fault is behind the router, so the check says that and calls it "Not
 tested". Only a router that does not answer is a problem of this computer.
 
@@ -57,7 +57,7 @@ when they take too long. `--cli` and `--json` move nothing on the screen, so the
 pictures.
 
 "Starts and crashes" looks at the last five logins. The session script writes a line to the log at every
-start, crash and end. A login without an end tells of a computer that froze, lost power or was turned off
+start, crash and end, and says there when it gave up after five crashes. A login without an end tells of a computer that froze, lost power or was turned off
 with its button, or of something that ended the login.
 
 With two graphics cards the check does not say which one draws, because Workspace does not tell.
@@ -87,8 +87,8 @@ The window says so, and the report too.
 machine, a home-made system or a tag in git can give a processor, a distribution and a version any name. So
 only the maker, the series and the model number of the processor and the graphics card are read, a
 distribution that is not in the list is "other", and the version has to look like one of ours. The names of
-the computer, the board and the BIOS are taken as their maker wrote them, except those with a long number,
-which can be a serial number.
+the computer, the board and the BIOS are taken as their maker wrote them. One that looks like a serial number
+or an address is left out, and so is one with the name of the person or of the computer in it.
 
 The report holds:
 

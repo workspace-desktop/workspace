@@ -81,7 +81,8 @@ const SYSTEM = {
 };
 
 // The names a maker gave the computer, the board and the BIOS. Seven digits in a row look like a serial number.
-const named = (v) => (typeof v === 'string' && /^[A-Za-z0-9][\w +.,()/&-]{0,59}$/.test(v) && !/\d{7}|[0-9a-f]{12}/i.test(v) ? v : null);
+const named = (v) => (typeof v === 'string' && /^[A-Za-z0-9][\w +.,()/&-]{0,59}$/.test(v) && !/\d{7}|[0-9a-f]{12}|\bs\/?n\b|serial|\b(10|100|127|169|172|192)(\.\d{1,3}){3}\b/i.test(v) ? v : null);
+const WRITTEN = ['model', 'board', 'bios'];
 const maker = oneOf(MAKER_NAMES);
 
 const CHECK_DATA = {
@@ -120,6 +121,17 @@ const TESTS = {
     sleep: { result: oneOf(SLEEP_RESULTS), by_itself: bool, seconds: number(1e6), lost: list(oneOf(['network', 'sound', 'screens']), 3) },
 };
 
+/**
+ * Whether the name of a part is one that the owner gave it: it has a word of the name of the
+ * person in it, or the name of the computer. A computer called "thinkpad" does not count.
+ */
+function personal(name, { people = [], host = '' } = {}) {
+    const words = (text) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+    const has = (part) => ` ${words(name).join(' ')} `.includes(` ${words(part).join(' ')} `);
+    const own = words(host);
+    return people.flatMap(words).some((w) => w.length > 2 && has(w)) || (own.length > 1 ? has(host) : own.length === 1 && words(name).join('') === own[0]);
+}
+
 /** What a person typed: one paragraph per line, no control characters. */
 export const cleanNote = (note) => [...String(note ?? '').replace(/[\ud800-\udfff]/gu, '').replace(/[^\P{C}\n]/gu, '')]
     .slice(0, NOTE_MAX).join('').trim();
@@ -127,10 +139,10 @@ export const cleanNote = (note) => [...String(note ?? '').replace(/[\ud800-\udff
 /**
  * The object that Send, Copy, Save and --json give. `facts` is checks.js system(),
  * `results` the checks by id, `answers` the answers by question id, `tests` what the
- * microphone and the sleep test found.
+ * microphone and the sleep test found. `facts.owner` is only there to keep it out.
  */
 export function buildReport({ facts, results, answers = {}, tests = {}, note = '' }) {
-    return {
+    const report = {
         schema: 1,
         workspace: ourVersion(facts?.workspace),
         system: object(SYSTEM)(facts),
@@ -140,6 +152,9 @@ export function buildReport({ facts, results, answers = {}, tests = {}, note = '
         tests: Object.fromEntries(Object.entries(TESTS).filter(([id]) => tests[id]).map(([id, fields]) => [id, object(fields)(tests[id])])),
         note: cleanNote(note),
     };
+    const { firmware } = report.checks;
+    for (const name of WRITTEN) if (firmware[name] && personal(firmware[name], facts?.owner)) firmware[name] = null;
+    return report;
 }
 
 export const reportText = (report) => `${JSON.stringify(report, null, 2)}\n`;

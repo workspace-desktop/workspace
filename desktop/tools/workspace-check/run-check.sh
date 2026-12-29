@@ -3,10 +3,15 @@
 set -euo pipefail
 export GSK_RENDERER="${GSK_RENDERER:-gl}"
 display="${CORE_WAYLAND_DISPLAY:-${WAYLAND_DISPLAY:-}}"
-if [ -n "$display" ]; then
+case "$display" in /*) socket="$display" ;; *) socket="${XDG_RUNTIME_DIR:-}/$display" ;; esac
+# A login of Workspace that failed can leave its display behind, without the socket.
+if [ -n "$display" ] && [ -S "$socket" ]; then
     export WAYLAND_DISPLAY="$display" GDK_BACKEND=wayland
-elif [ -z "${DISPLAY:-}" ] && [ $# = 0 ]; then
-    # Nothing can show a window, for example after a login that failed.
+elif [ -n "${DISPLAY:-}" ]; then
+    unset WAYLAND_DISPLAY
+    export GDK_BACKEND=x11
+elif [ $# = 0 ]; then
+    # Nothing can show a window.
     set -- --cli
 fi
 exec gjs -m "$(dirname "$(readlink -f "$0")")/check.js" "$@"

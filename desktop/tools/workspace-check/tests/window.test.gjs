@@ -9,7 +9,7 @@ import Soup from 'gi://Soup?version=3.0';
 import { CHECKS, system } from '../lib/checks.js';
 import { STATE, run, runAll, runCheck, stopAll } from '../lib/io.js';
 import { sendReport } from '../lib/send.js';
-import { forgetSleep, lastSleep, playBack, record } from '../lib/try.js';
+import { Trial, forgetSleep, lastSleep, playBack, record } from '../lib/try.js';
 import { checkWindow } from '../lib/window.js';
 import { COMPUTERS } from './computers.js';
 
@@ -81,14 +81,21 @@ GLib.setenv('PATH', `${temp}:${path}`, true);
 program('pw-record', `yes '' | tr '\\n' '\\100' | tr '\\100' '@'`);
 program('pw-play', `cat > ${temp}/played`);
 const levels = [];
-const voice = await record(1, (level) => levels.push(level));
+const voice = await record(1, (level) => levels.push(level), new Trial());
 check(voice.sound.length === 32000 && voice.loudest > 0.49 && voice.loudest < 0.52 && levels.length >= 10, `It records a second (${voice.sound.length} bytes, ${voice.loudest})`);
-check(await playBack(voice.sound), 'and plays it');
+check(await playBack(voice.sound, new Trial()), 'and plays it');
 check(GLib.file_get_contents(`${temp}/played`)[1].length === 32000, 'as long as it was');
 program('pw-record', 'exec sleep 60');
-check((await record(0.1)).sound === null, 'A microphone that gives nothing ends');
+check((await record(0.1, () => {}, new Trial())).sound === null, 'A microphone that gives nothing ends');
 program('pw-record', 'exit 1');
-check((await record(0.1)).sound === null, 'and so does a program that fails');
+check((await record(0.1, () => {}, new Trial())).sound === null, 'and so does a program that fails');
+program('pw-record', `echo $$ > ${temp}/recorder; exec sleep 60`);
+const left = new Trial();
+const cut = record(60, () => {}, left);
+await until(() => text(`${temp}/recorder`), 'It records');
+left.stop();
+check((await cut).sound === null, 'and ends when the person leaves the page');
+await until(() => !GLib.file_test(`/proc/${text(`${temp}/recorder`)}`, GLib.FileTest.EXISTS), 'together with its program');
 GLib.setenv('PATH', path, true);
 
 // The note of a sleep test that never ended.
@@ -110,11 +117,15 @@ const io = COMPUTERS.laptop();
 let played = 0;
 let opened = null;
 let forgotten = 0;
-let slept = { result: 'woke', by_itself: true, seconds: 38, lost: [] };
+let slept = { result: 'woke', by_itself: true, seconds: 38, lost: [], back: ['network', 'sound', 'screens'] };
+// Holds a test until it is let go.
+let hold = null;
+let mine = null;
 let heard = { sound: new Uint8Array(4), loudest: 0.4 };
 let locked = 0;
 const services = {
-    hear: async (_s, level) => { level(0.4); return heard; }, back: async () => true, lock: async () => { locked++; return true; }, sleep: async () => slept,
+    hear: async (_s, level, trial) => { mine = trial; level(0.4); await hold; return heard; }, back: async () => { played++; return true; }, lock: async () => { locked++; return true; },
+    sleep: async (tell, trial) => { mine = trial; tell('awake'); await hold; return slept; },
     unfinished: () => null, forget: () => { forgotten++; }, elsewhere: false,
     facts: () => system(io), play: async () => { played++; return true; }, open: (uri) => { opened = uri; }, send: (text) => sendReport(text, url),
     all: async (each) => {
@@ -127,7 +138,7 @@ let win = checkWindow(app, services);
 win.present();
 let stack = [...walk(win)].find((w) => w instanceof Gtk.Stack);
 // The page and what is around it.
-const now = () => [...walk(win.titlebar), ...walk(stack.visible_child), ...walk(win.child).filter((w) => !w.is_ancestor(stack))];
+const now = () => [...walk(win.titlebar), ...walk(stack.visible_child), ...[...walk(win.child)].filter((w) => !w.is_ancestor(stack))];
 const find = (label) => now().find((w) => w instanceof Gtk.Button && w.visible && (w.tooltip_text === label || [...walk(w)].some((l) => l instanceof Gtk.Label && l.label === label)));
 const says = (text) => now().some((w) => w instanceof Gtk.Label && w.visible && w.label.includes(text));
 const button = find;
@@ -200,7 +211,20 @@ check(still.split(' ')[0] === sound.split(' ')[0], `with the answers in the same
 press('Record');
 await until(() => says('Did you hear yourself?'), 'It records and plays back');
 check(places() === still, `and nothing moves (${still}, ${places()})`);
-check(!button('Record again').has_css_class('suggested-action'), 'and the test is not the next step any more');
+check(!button('Record again').has_css_class('suggested-action') && mine.over, 'and the test is not the next step any more');
+// Somebody who goes on in the middle of a test.
+let go;
+hold = new Promise((resolve) => { go = resolve; });
+const [times, first3] = [played, mine];
+press('Record again');
+check(mine !== first3 && !mine.over && !button('Record again').sensitive, 'It records again');
+press('Forward');
+check(mine.over, 'Another page ends the recording');
+hold = null;
+go();
+press('Back');
+await until(() => says('Does the microphone work?'), 'Back to the microphone');
+check(played === times && button('Record again').sensitive, 'and nothing is played');
 heard = { sound: new Uint8Array(4), loudest: 0 };
 press('Record again');
 await until(() => says('only silence'), 'It tells when a microphone is muted');
@@ -218,6 +242,7 @@ press('No');
 press('Skip all');
 await until(() => says('6 problems found'), 'The result');
 check(!button('Forward').sensitive && !button('Skip all') && bar.fraction === 1, 'The result is the end');
+check(button('Send report') && !button('Send report').is_ancestor(win.titlebar), 'and the way to send it is on the page');
 narrow('The result');
 check(says('The microphone does not work') && says('This was your answer.') && says('Tell us more under "What went wrong?".') && says('it does not run.') && says('When you are done here, log out and in again.') && says('5 checks and 1 answer show a problem. 9 checks are fine. You answered 2 of 10 questions.'), 'It names the problems');
 check(says('What went wrong?') && button('Get help on GitHub'), 'It offers help');
@@ -295,15 +320,25 @@ await until(() => locked === 1, 'locks it');
 press('Yes');
 await until(() => says('Does it wake up well after sleep?') && says('had to be started again'), 'The question about sleep knows what happened');
 still = places();
+hold = new Promise((resolve) => { go = resolve; });
 press('Try it again');
-await until(() => says('It slept for 38 seconds. The screens, the sound and the network are back.'), 'It can be tried again');
+await until(() => says('It is awake again.'), 'It says when the computer is awake again');
+check(places() === still, 'and nothing moves');
+press('Back');
+check(mine.over, 'Another page ends the test');
+press('Forward');
+hold = null;
+go();
+await until(() => says('It slept for 38 seconds.') || says('The computer had to be started again'), 'The page is there again');
+press('Try it again');
+await until(() => says('It slept for 38 seconds. The picture, the sound and the network are back.'), 'It can be tried again');
 slept = { result: 'held off', by: [{ who: 'T3 Code', why: 'Agents are working' }], by_itself: null, seconds: null, lost: [] };
 press('Try it again');
 await until(() => says('T3 Code keeps this computer awake: "Agents are working".'), 'It names the app that keeps the computer awake');
 check(places() === still, 'and nothing moves');
 slept = { result: 'woke', by_itself: false, seconds: 95, lost: ['network', 'screens'] };
 press('Try it again');
-await until(() => says('It slept for 95 seconds, until somebody woke it. Not back yet: the network and a screen.'), 'It tells what is not back');
+await until(() => says('It slept for 95 seconds, until somebody woke it. Not back yet: a screen and the network.'), 'It tells what is not back');
 press('No');
 press('Skip all');
 await until(() => says('6 problems found') && says('It does not wake up well'), 'It is one of the problems');

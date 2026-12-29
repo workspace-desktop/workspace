@@ -328,7 +328,10 @@ cleanup_units() {
 # socket and every component survived the logout. The next login then found
 # workspace-session.target already active, started nothing, and adopted the old
 # VT-switched-away compositor: a desktop that could never draw again.
-trap 'rc=$?; _log_session end "rc=$rc"; cleanup_units; exit $rc' EXIT
+#
+# The HUP comes right after the TERM, while the clean-up runs, so that ignores both.
+_gave_up=""
+trap 'rc=$?; trap "" INT TERM HUP; _log_session end "rc=$rc" $_gave_up; cleanup_units; exit $rc' EXIT
 trap 'exit 0' INT TERM HUP
 
 # Never inherit a previous session. The trap above is the first line of defence,
@@ -574,7 +577,8 @@ status=%s
 when=%s
 '             "$result" "$status" "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"             > "$_sd/last-crash" 2>/dev/null || true
     }
-    _log_session crash "result=$result" "status=$status"
+    # Without an answer the user manager is gone, as in a shutdown, and that is no crash.
+    [ -z "$result" ] || _log_session crash "result=$result" "status=$status"
     crashes=$((crashes + 1))
 
     # THE WAY OUT. Three crashes in a row is not bad luck, and by far the likeliest
@@ -609,10 +613,11 @@ when=%s
     # user lands back at the greeter instead of an invisible flapping session.
     if [ "$crashes" -ge 5 ]; then
         echo "workspace: compositor crashed $crashes times; ending the session" >&2
+        _gave_up=gave_up=1
         break
     fi
     # The next start replaces a compositor that crashed: no intro over the
     # desktop the user was already using.
-    mark_relaunch 1 "cannot restart safely, returning to login" || break
+    mark_relaunch 1 "cannot restart safely, returning to login" || { _gave_up=gave_up=1; break; }
     sleep 0.3
 done

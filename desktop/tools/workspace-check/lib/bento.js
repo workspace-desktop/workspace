@@ -1,6 +1,5 @@
 // Tiles of different sizes in as many columns as fit: four, two or one. A tile says how
-// many columns and rows it takes in `_span`. Each one goes to the first free place. In a
-// narrow window the ones with `_urgent` come first, because not all of them are in view.
+// many columns and rows it takes in `_span`. Each one goes to the first free place.
 // `_widest` is the most a tile takes when there is something beside it.
 //
 // Below that, the layout of a question page.
@@ -27,7 +26,6 @@ export const Bento = GObject.registerClass(class WorkspaceBento extends Gtk.Layo
         const tiles = [];
         const children = [];
         for (let c = box.get_first_child(); c; c = c.get_next_sibling()) if (c.should_layout()) children.push(c);
-        if (columns < 4) children.sort((a, b) => !!b._urgent - !!a._urgent);
         for (const child of children) {
             const t = { child, x: 0, y: 0, w: Math.min(child._span[0], columns), h: columns === 1 ? 1 : child._span[1] };
             while (t.x + t.w > columns || cells(t).some((c) => taken.has(c))) {

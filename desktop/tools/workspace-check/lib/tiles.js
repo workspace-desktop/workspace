@@ -24,7 +24,7 @@ export const stop = (text) => text && text.replace(/\.?$/, '.');
 export const listed = (names) => names.join(', ').replace(/, ([^,]+)$/, ' and $1');
 
 /** What the sleep test found, in words. */
-export function sleepWords({ result, by = [], by_itself, seconds, lost }) {
+export function sleepWords({ result, by = [], by_itself, seconds, lost, back = [] }) {
     if (result === 'held off') {
         const [first, second] = by;
         return `${first ? holding(by, 'keeps', 'keep') : 'An app keeps'} this computer awake${first?.why && !second ? `: "${first.why}"` : ''}. ${second ? 'Close them or let them finish' : 'Close it or let it finish'}, then try again.`;
@@ -32,8 +32,10 @@ export function sleepWords({ result, by = [], by_itself, seconds, lost }) {
     if (result === 'no wake') return 'The last sleep test did not end. The computer had to be started again.';
     if (result === 'closed') return 'The last sleep test did not end, because this window closed before it was over.';
     if (result === 'no sleep') return 'The computer did not fall asleep, and no app holds it off.';
-    const names = { network: 'the network', sound: 'the sound', screens: 'a screen' };
-    return `It slept for ${plural(seconds, 'second')}${by_itself ? '' : ', until somebody woke it'}. ${lost.length ? `Not back yet: ${listed(lost.map((l) => names[l]))}.` : 'The screens, the sound and the network are back.'}`;
+    const parts = (ids, screens) => listed(['screens', 'sound', 'network'].filter((id) => ids.includes(id)).map((id) => (id === 'screens' ? screens : `the ${id}`)));
+    // On another desktop it does not know about the screens.
+    const rest = lost.length ? `Not back yet: ${parts(lost, 'a screen')}.` : back.length ? `${upper(parts(back, 'the picture'))} ${back.length === 1 ? 'is' : 'are'} back.` : '';
+    return `It slept for ${plural(seconds, 'second')}${by_itself ? '' : ', until somebody woke it'}. ${rest}`.trim();
 }
 
 /** In the order of the grid, which is not the order the checks run in. */
@@ -49,7 +51,7 @@ export const TILES = [
     { id: 'recording', icon: 'media-record-symbolic', span: [1, 1],
         words: (d) => ['Ready', `The ${d.encoder === 'vah264enc' ? 'graphics card' : 'processor'} makes the video`] },
     { id: 'network', icon: 'network-wireless-symbolic', span: [1, 1],
-        words: (d) => ['Online', upper(join([...new Set(d.adapters.filter((a) => a.up).map((a) => (a.kind === 'wifi' ? 'Wi-Fi' : 'cable')))].join(' and '), `the internet answers in ${Math.round(d.fastest_ms)} ms`))] },
+        words: (d) => ['Online', upper(join([...new Set(d.adapters.filter((a) => a.up).map((a) => (a.kind === 'wifi' ? 'Wi-Fi' : 'cable')))].join(' and '), d.fastest_ms === null ? 'over IPv6' : `the internet answers in ${Math.round(d.fastest_ms)} ms`))] },
     { id: 'firmware', icon: 'computer-symbolic', span: [1, 1],
         words: (d) => [(d.model ? fullName(d.maker, d.model) : fullName(d.board_maker, d.board)) ?? 'Name not known',
             join(d.bios_date ? `BIOS from ${month(d.bios_date)}` : d.bios && `BIOS ${d.bios}`, d.secure_boot === null ? null : `Secure Boot ${d.secure_boot ? 'on' : 'off'}`)] },
