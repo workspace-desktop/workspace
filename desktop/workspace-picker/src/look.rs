@@ -28,6 +28,8 @@ pub struct Look {
     /// The height of the text, in pixels at a scale of 1.
     pub size: f32,
     pub family: String,
+    /// The side of the button that closes a window.
+    pub close_left: bool,
 }
 
 impl Look {
@@ -59,6 +61,7 @@ impl Look {
             accent_text: color("accentText", 0x78aeed, 0x1a5fb4),
             size: (points.clamp(6.0, 30.0) * 96.0 / 72.0 * scale).round(),
             family,
+            close_left: sent["close_left"].as_bool().unwrap_or(false),
         }
     }
 

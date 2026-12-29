@@ -18,7 +18,8 @@ use std::time::Duration;
 
 const EDGE: f32 = 10.0;
 const SIDE: f32 = 196.0;
-const TITLE: f32 = 44.0;
+/// The title bar of every window of Workspace. A line and some room come below.
+const TITLE: f32 = 42.0;
 const BAR: f32 = 34.0;
 const ROW: f32 = 32.0;
 const CELL: egui::Vec2 = vec2(124.0, 132.0);
@@ -78,7 +79,7 @@ impl Picker {
         let title = Rect::from_min_size(all.min, vec2(all.width(), TITLE));
         self.title(ui, title, &mut todo);
         let body = Rect::from_min_max(
-            pos2(all.left() + EDGE, title.bottom()),
+            pos2(all.left() + EDGE, title.bottom() + 1.0 + EDGE),
             all.max - vec2(EDGE, EDGE),
         );
         let (side, main) = body.split_left_right_at_x(body.left() + SIDE);
@@ -155,6 +156,16 @@ impl Picker {
             ui.request_repaint();
         }
         let look = &self.look;
+        let round = CornerRadius {
+            nw: 12,
+            ne: 12,
+            ..Default::default()
+        };
+        let shade = Color32::from_black_alpha(31);
+        ui.painter().rect_filled(rect, round, shade);
+        let line_below = Stroke::new(1.0, look.tint(0.08));
+        ui.painter()
+            .hline(rect.x_range(), rect.bottom() + 0.5, line_below);
         let title = title(self.ask.what, &self.ask.title);
         let room = rect.width() - 2.0 * 56.0;
         let app = match self.ask.app_name.as_str() {
@@ -172,14 +183,24 @@ impl Picker {
         if let Some(app) = app {
             put(ui, at, &app);
         }
-        let close = Rect::from_center_size(
-            pos2(rect.right() - EDGE - 14.0, rect.center().y),
-            vec2(28.0, 28.0),
-        );
-        if self
-            .icon_button(ui, close, Icon::Cross, "Close", true)
-            .clicked()
-        {
+        // The same button as in the other windows, see workspace-theme/accent.js.
+        let x = if look.close_left {
+            rect.left() + 21.0
+        } else {
+            rect.right() - 21.0
+        };
+        let close = Rect::from_center_size(pos2(x, rect.center().y), vec2(24.0, 24.0));
+        let button = ui.interact(close.expand(4.0), Id::new("close"), Sense::CLICK);
+        let (fill, color) = if button.is_pointer_button_down_on() {
+            (Color32::from_rgb(0xa8, 0x23, 0x2b), Color32::WHITE)
+        } else if button.hovered() {
+            (Color32::from_rgb(0xd6, 0x30, 0x3a), Color32::WHITE)
+        } else {
+            (look.tint(0.1), look.text)
+        };
+        ui.painter().circle_filled(close.center(), 12.0, fill);
+        look::draw(ui.painter(), close.shrink(4.0), Icon::Cross, color);
+        if button.on_hover_text("Close").clicked() {
             todo.push(Do::Cancel);
         }
     }

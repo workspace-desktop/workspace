@@ -432,10 +432,12 @@ const settingsImpl = {
 // apps, and the module loads with the first call.
 async function pickerLook() {
     const { appPalette } = await import('../workspace-theme/app-styles.js');
+    const { LAYOUT_KEY, layoutChoice } = await import('../workspace-theme/window-buttons.js');
     const dark = gnomeString(IFACE_SCHEMA, 'color-scheme') === 'prefer-dark';
     return {
         ...appPalette({ themeCss: await readThemeCss(), dark, accent: shellLook.accent }),
         font: gnomeString(IFACE_SCHEMA, 'font-name') ?? '',
+        close_left: layoutChoice(gnomeString('org.gnome.desktop.wm.preferences', LAYOUT_KEY) ?? '').side === 'left',
         text_scale: gnomeValue(IFACE_SCHEMA, 'text-scaling-factor', (st, k) => st.get_double(k)) ?? 1,
     };
 }
