@@ -272,7 +272,7 @@ export class ProcessesPage {
         this.tMem.sub.set_label(summary.totalSwapKb >= MIN_SHOWN_KB ? `Shell RAM + ${fmtMb(summary.totalSwapKb)} swapped` : 'Shell RAM (PSS)');
         this.tMem.detail.set_label(`${fmtMb(summary.totalPrivateKb)} private · ${fmtMb(summary.totalSharedKb)} shared · RSS ${fmtMb(summary.totalRssKb)}`);
         this.tMem.detail.set_visible(true);
-        this.tMem.set_tooltip_text(`${fmtMb(summary.totalPssKb + summary.totalSwapKb)} in RAM and swap together. The target for an idle desktop is 1 GB.`);
+        this.tMem.set_tooltip_text(`${fmtMb(summary.totalPssKb + summary.totalSwapKb)} in RAM and swap together.`);
         if (summary.unreadableCount > 0) {
             this.tMem.warn.set_label(`+${summary.unreadableCount} unreadable (${fmtMb(summary.unreadableRssKb)} RSS excluded from PSS)`);
             this.tMem.warn.set_visible(true);

@@ -17,6 +17,7 @@ import {
     parseGridInspectReply,
     prepareConfigDocument,
     readDesktopWidgets,
+    sameText,
     summarizeAgentWorkspaces,
     utf16ToCharMapper,
     workspaceFileEntries,
@@ -40,6 +41,8 @@ const coreRow = inv.find((r) => r.name === 'workspace-core');
 const gridRow = inv.find((r) => r.name === 'workspace-grid');
 const barRow = inv.find((r) => r.name === 'workspace-bar');
 const settingsRow = inv.find((r) => r.name === 'workspace-settings');
+check('the order of keys does not count, that of lists does',
+    sameText([{ id: 1, at: { x: 1, y: 2 } }]) === sameText([{ at: { y: 2, x: 1 }, id: 1 }]) && sameText([1, 2]) !== sameText([2, 1]) && sameText({ a: null }) !== sameText({}));
 check('core is loaded with busOwned true', coreRow?.status === 'loaded' && coreRow.busOwned === true && coreRow.pssKb === 50000);
 check('grid is flagged pre-warmed without live Grid1', gridRow?.status === 'pre-warmed' && gridRow.busOwned === true);
 check('stopped bar is marked stopped', barRow?.status === 'stopped' && barRow.busOwned === false);

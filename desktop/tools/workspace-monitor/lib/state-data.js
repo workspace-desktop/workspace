@@ -93,6 +93,12 @@ export function isWidgetHostRunning(procs = []) {
     return procs.some(isWidgetHostProcess);
 }
 
+/** Text that is the same for the same data. D-Bus dictionaries come with their keys in any order. */
+export function sameText(data) {
+    return JSON.stringify(data, (_key, v) => (v && typeof v === 'object' && !Array.isArray(v)
+        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v));
+}
+
 /**
  * Merge live sampled processes with owned session D-Bus names into a complete
  * shell component inventory. Uses live Grid1 phase when available so an opened

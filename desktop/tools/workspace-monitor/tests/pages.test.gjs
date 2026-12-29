@@ -125,6 +125,7 @@ const show = async (child) => {
     check('a poll keeps the focus', win.get_focus() === expander);
     // GTK holds one selection at a time.
     title.select_region(0, 8);
+    core.windows = core.windows.map((w) => Object.fromEntries(Object.entries(w).reverse())); // a dictionary has no order
     core.stats = { ...core.stats, frames_total: 500 };
     await refresh();
     check('a poll keeps selected text in a card without changes', selected(title));

@@ -25,6 +25,7 @@ import {
     parseGridInspectReply,
     readDesktopWidgets,
     readJsonSafe,
+    sameText,
     summarizeAgentWorkspaces,
 } from './state-data.js';
 import { configCandidates, resolveConfigPath, userConfigPath, watchPaths } from '../../../workspace-theme/config-path.js';
@@ -629,7 +630,7 @@ export const StateView = GObject.registerClass(
         /** Replace a card when its data changed. A kept card keeps text selection, focus, and scroll positions. */
         _setCard(name, data, build) {
             const card = this.cards.get(name);
-            const text = JSON.stringify(data);
+            const text = sameText(data);
             if (card.data === text) return;
             const next = build();
             card.data = text;
