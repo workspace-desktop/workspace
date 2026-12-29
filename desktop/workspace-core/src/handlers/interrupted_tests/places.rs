@@ -1111,6 +1111,37 @@ fn the_window_in_front_of_a_full_screen_stays_there() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A tile is fullscreen while its monitor comes back, so there are no tab bars. The tab in front
+/// lies over the others all the same when that ends.
+#[test]
+fn the_tab_in_front_is_there_when_a_tile_ends_its_fullscreen() {
+    let config = serde_json::json!({"fullscreenToNewWorkspace": false, "maximize": "inPlace"});
+    crate::state::with_test_layout(config, || {
+        for mode in ["tiled", "mixed"] {
+            for (full, hidden) in [(1, false), (1, true), (3, false), (3, true)] {
+                let case = format!("{mode}, {full} is fullscreen, hidden {hidden}");
+                let mut tiles = Tiles::tabs("DP-1", 0.0, mode);
+                tiles.to_front(1);
+                tiles.to_front(3);
+                tiles.desk.windows[full].2.set_fullscreen(None);
+                tiles.settle();
+                let gone = tiles.desk.screen_goes("DP-1", Some("DP-2"));
+                tiles.settle();
+                for i in [0, 2, full] {
+                    tiles.to_front(i);
+                }
+                tiles.back(&gone, hidden);
+                assert!(crate::layout::is_fullscreen(&tiles.windows[full]), "{case}");
+                let middle = (640.0, 400.0);
+                assert_eq!(tiles.under(middle), Some(tiles.id(full)), "{case}");
+                tiles.desk.windows[full].2.unset_fullscreen();
+                tiles.settle();
+                assert_eq!(tiles.fronts(), [1, 3], "{case}");
+            }
+        }
+    });
+}
+
 /// The user goes to another lane while the monitor of the strip sleeps. That one is in view.
 #[test]
 fn the_lane_with_the_keyboard_is_in_view_when_its_monitor_is_back() {

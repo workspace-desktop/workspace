@@ -1793,7 +1793,9 @@ impl Layout for Tiled {
                 toplevel.send_pending_configure();
             }
         }
-        if remapped.is_empty() {
+        // Under a fullscreen window every stack is looked at: the order that comes back below
+        // can be from a time when its members had tiles of their own.
+        if remapped.is_empty() && !covered_by_fullscreen {
             return;
         }
         // A stack's active tab maps last so it covers the other members. When only
@@ -1805,8 +1807,10 @@ impl Layout for Tiled {
             .nodes
             .values()
             .filter_map(|node| match node {
-                Node::Stack { wins, active } if tab_needs_lift(wins, *active, &remapped) => {
-                    Some((wins.clone(), wins[*active]))
+                Node::Stack { wins, active }
+                    if covered_by_fullscreen || tab_needs_lift(wins, *active, &remapped) =>
+                {
+                    Some((wins.clone(), *wins.get(*active)?))
                 }
                 _ => None,
             })
