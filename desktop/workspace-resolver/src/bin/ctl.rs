@@ -70,11 +70,11 @@ fn main() -> ExitCode {
         "status" => status(),
         "set-config" => set_config(),
         "enable" => match SWITCH {
-            Some(name) => switch_on(name),
+            Some(name) => switch_on(Path::new(CONFIG_DIR), name, 0, || unit_action(&["start"])),
             None => unit_action(&["enable", "--now"]),
         },
         "disable" => match SWITCH {
-            Some(name) => switch_off(name),
+            Some(name) => switch_off(Path::new(CONFIG_DIR), name, || unit_action(&["stop"])),
             None => unit_action(&["disable", "--now"]),
         },
         "" => {
@@ -124,8 +124,9 @@ fn installed_copy() -> Result<(), String> {
     Ok(())
 }
 
+/// The full path, because pkexec sets a $PATH that not every system has systemctl in.
 fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new("systemctl").args(args).output()
+    Command::new("/usr/bin/systemctl").args(args).output()
 }
 
 /// What the settings page needs to draw the toggle, as JSON on stdout.
@@ -332,23 +333,32 @@ fn write_config(dir: &Path, name: &str, contents: &[u8], owner: u32) -> Result<(
     Ok(())
 }
 
-fn switch_on(name: &str) -> ExitCode {
-    if let Err(e) = write_config(Path::new(CONFIG_DIR), name, b"", 0) {
+/// Starts the resolver now and with the system. When `start` fails, a switch that was
+/// off stays off.
+fn switch_on(dir: &Path, name: &str, owner: u32, start: impl FnOnce() -> ExitCode) -> ExitCode {
+    let file = dir.join(name);
+    let was_on = file.exists();
+    if let Err(e) = write_config(dir, name, b"", owner) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
-    unit_action(&["start"])
+    let started = start();
+    if started != ExitCode::SUCCESS && !was_on {
+        if let Err(e) = std::fs::remove_file(&file) {
+            eprintln!("could not remove {}: {e}", file.display());
+        }
+    }
+    started
 }
 
-fn switch_off(name: &str) -> ExitCode {
-    // Stop first. If that fails, the resolver still starts with the system.
-    let stopped = unit_action(&["stop"]);
-    if stopped != ExitCode::SUCCESS {
-        return stopped;
-    }
-    match std::fs::remove_file(Path::new(CONFIG_DIR).join(name)) {
+/// Stops the resolver now and at the next start of the system. When `stop` fails, the
+/// switch goes off all the same, and the caller hears of the error.
+fn switch_off(dir: &Path, name: &str, stop: impl FnOnce() -> ExitCode) -> ExitCode {
+    let stopped = stop();
+    let file = dir.join(name);
+    match std::fs::remove_file(&file) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            eprintln!("could not remove {CONFIG_DIR}/{name}: {e}");
+            eprintln!("could not remove {}: {e}", file.display());
             ExitCode::FAILURE
         }
         _ => stopped,
@@ -489,6 +499,30 @@ mod tests {
         let dir = scratch.0.join("workspace");
         std::fs::write(&dir, "not a directory").unwrap();
         assert!(write_config(&dir, "resolver.json", b"{}", me()).is_err());
+    }
+
+    #[test]
+    fn a_failed_start_leaves_the_switch_as_it_was() {
+        let scratch = Scratch::new();
+        let file = scratch.0.join("resolver.on");
+        let on = |result| switch_on(&scratch.0, "resolver.on", me(), || result);
+        assert_eq!(on(ExitCode::FAILURE), ExitCode::FAILURE);
+        assert!(!file.exists());
+        assert_eq!(on(ExitCode::SUCCESS), ExitCode::SUCCESS);
+        assert!(file.exists());
+        assert_eq!(on(ExitCode::FAILURE), ExitCode::FAILURE);
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn a_failed_stop_still_switches_off_and_is_reported() {
+        let scratch = Scratch::new();
+        let file = scratch.0.join("resolver.on");
+        std::fs::write(&file, "").unwrap();
+        let off = |result| switch_off(&scratch.0, "resolver.on", || result);
+        assert_eq!(off(ExitCode::FAILURE), ExitCode::FAILURE);
+        assert!(!file.exists());
+        assert_eq!(off(ExitCode::SUCCESS), ExitCode::SUCCESS);
     }
 
     #[test]
