@@ -423,19 +423,19 @@ impl WorkspaceCore {
         for (window, floats) in sent.into_iter().filter(|(w, _)| w.alive()) {
             self.hand_back(&window, Some(floats), None);
         }
-        if std::mem::take(&mut self.workspaces[target].renewed) {
+        let renewed = std::mem::take(&mut self.workspaces[target].renewed);
+        let stack = renewed.then(|| self.space.elements().cloned().collect::<Vec<_>>());
+        self.arrange_all();
+        // It can have got another layout while it was hidden.
+        self.hold_tiles();
+        if let Some(mut stack) = stack {
             // The first time, a layout raises its tiles in its own order.
-            let mut stack: Vec<Window> = self.space.elements().cloned().collect();
-            self.arrange_all();
-            self.hold_tiles();
             self.lift_tabs(&mut stack);
             for window in &stack {
                 self.space.raise_element(window, false);
             }
+            self.arrange_all();
         }
-        self.arrange_all();
-        // It can have got another layout while it was hidden.
-        self.hold_tiles();
 
         // Activate the topmost restored window (space.elements() yields
         // back-to-front z-order, so the last element is on top), or the one that is

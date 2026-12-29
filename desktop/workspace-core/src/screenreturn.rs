@@ -535,6 +535,7 @@ impl WorkspaceCore {
                 if let Some((id, mut away)) = there {
                     let tile = crate::layout::window_state(&m.window).map(|s| s.placement);
                     away.mark = tile.filter(|_| !m.floating).or(Some(Placement::Floating));
+                    away.undecided = m.undecided;
                     note(&mut places, id, away);
                 }
             }

@@ -910,12 +910,19 @@ fn laid_out_on(
 }
 
 /// Tiles end where they do without the change. The other windows are on their screen.
-fn same_as_without(case: &str, from: &str, start: Start, acts: &dyn Fn(&mut Desk, &[Opened])) {
+/// Returns whether the windows can start like that there.
+fn same_as_without(
+    case: &str,
+    from: &str,
+    start: Start,
+    acts: &dyn Fn(&mut Desk, &[Opened]),
+) -> bool {
     let play = |tried| laid_out_anew(from, start, tried, acts);
     let (Some(with), Some(without)) = (play(true), play(false)) else {
-        return;
+        return false;
     };
     compare(case, &with, &without, 0);
+    true
 }
 
 type Ended = (Rectangle<i32, Logical>, bool);
@@ -969,11 +976,14 @@ fn a_layout_picked_another_way_during_the_countdown_keeps_its_windows() {
         ] {
             for start in [Start::Plain, Start::InAHalf, Start::Maximised] {
                 let case = format!("{from} to {to}, {start:?}");
-                same_as_without(&format!("{case}, Voice"), from, start, &|desk, _| {
+                let ran = same_as_without(&format!("{case}, Voice"), from, start, &|desk, _| {
                     let state = desk.state();
                     let now = Snapshot::capture(state);
                     dispatch_snapshot(state, &now, Tool::SetLayout { mode }).unwrap();
                 });
+                // A layout without floats has no snaps.
+                let runs = from != "tiled" || !matches!(start, Start::InAHalf);
+                assert_eq!(ran, runs, "{case}, Voice");
                 // The other screen has a layout of its own.
                 let play = |tried| {
                     crate::state::change_test_layout(config(Some(from)));
@@ -982,7 +992,9 @@ fn a_layout_picked_another_way_during_the_countdown_keeps_its_windows() {
                         desk.state().arrange_all();
                     })
                 };
-                if let (Some(with), Some(without)) = (play(true), play(false)) {
+                let (with, without) = (play(true), play(false));
+                assert_eq!(with.is_some(), runs, "{case}, settings");
+                if let (Some(with), Some(without)) = (with, without) {
                     compare(&format!("{case}, settings"), &with, &without, 1280);
                 }
                 crate::state::change_test_layout(config(None));

@@ -3467,6 +3467,9 @@ impl WorkspaceCore {
             if ws.layouts.values().any(|l| l.tracks(id)) || waiting.iter().any(|(o, ..)| o == w) {
                 return None;
             }
+            if self.snap_stays_home(w) {
+                return None; // as in `reconcile_window_outputs`
+            }
             let on = self.screen_to_join(w)?;
             let parked = self.fullscreen_origins.contains_key(&id);
             let floats = crate::layout::undecided_floats(parked, Some(w));
