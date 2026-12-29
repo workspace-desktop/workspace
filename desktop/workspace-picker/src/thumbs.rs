@@ -7,6 +7,7 @@ use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions, Vec2};
 use image::RgbaImage;
 use md5::{Digest, Md5};
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -233,13 +234,27 @@ fn shrink(picture: RgbaImage, most: u32) -> RgbaImage {
     image::imageops::thumbnail(&picture, to(w), to(h))
 }
 
+/// Open a file, but nothing else: a pipe would wait for somebody who writes, and a device can do
+/// something when it is opened.
+fn open_file(path: &Path) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !path.metadata().ok()?.is_file() {
+        return None;
+    }
+    // It may have become a pipe since.
+    let mut how = File::options();
+    let file = how
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
 /// A picture that fits into `most` pixels, and the size of the whole one.
 fn open(path: &Path, most: u32) -> Option<(RgbaImage, [u32; 2])> {
     use image::ImageDecoder;
-    let file = std::fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let file = open_file(path)?;
     let mut reader = image::ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .ok()?;
@@ -268,8 +283,7 @@ fn open(path: &Path, most: u32) -> Option<(RgbaImage, [u32; 2])> {
 /// The shared picture in `file`, if it shows the file as it was `changed` last.
 fn read_shared(file: &Path, changed: i64) -> Option<(RgbaImage, [u32; 2])> {
     let mut bytes = Vec::new();
-    std::fs::File::open(file)
-        .ok()?
+    open_file(file)?
         .take(10 << 20)
         .read_to_end(&mut bytes)
         .ok()?;
@@ -341,6 +355,17 @@ mod tests {
         std::fs::write(dir.join("a.png"), "no picture").unwrap();
         assert!(open(&dir.join("a.png"), 100).is_none());
         assert!(open(&dir, 100).is_none());
+        // Nobody ever writes into this one.
+        let pipe = dir.join("pipe.png");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a text that ends with a zero, which is only read.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let none = open(&pipe, 100).is_none() && read_shared(&pipe, 7).is_none();
+            tx.send(none)
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
         // Its header promises more pixels than anybody has memory for.
         let mut huge = Vec::new();
         png::Encoder::new(&mut huge, 2_000_000, 2_000_000)

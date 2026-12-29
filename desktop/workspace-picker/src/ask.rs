@@ -7,7 +7,7 @@
 
 use crate::folders;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -97,6 +97,8 @@ pub struct Ask {
     pub folder: Option<PathBuf>,
     /// The name to save as.
     pub name: String,
+    /// The name of the file that the app has open, byte for byte. It need not be text.
+    pub raw_name: Option<OsString>,
     pub files: Vec<OsString>,
     /// The files to show first.
     pub chosen: Vec<PathBuf>,
@@ -129,6 +131,17 @@ impl Ask {
             ("view", ..) => What::View,
             _ => return None,
         };
+        // The app gets one address for each name, so none can be left out.
+        let names = call["files"].as_array().map_or(&[][..], Vec::as_slice);
+        if names.len() > FILES {
+            return None;
+        }
+        let bytes = |value: &Value| OsString::from_vec(folders::decode(text(value)));
+        let files: Option<Vec<OsString>> =
+            names.iter().map(|name| file_name(&bytes(name))).collect();
+        let raw_name = file_name(&bytes(&call["raw_name"]));
+        let name = call["name"].as_str().map(str::to_owned);
+        let name = name.or_else(|| Some(raw_name.as_ref()?.to_string_lossy().into_owned()));
         let filters: Vec<Filter> = list(&call["filters"], FILTERS).map(filter).collect();
         Some(Self {
             what,
@@ -142,10 +155,9 @@ impl Ask {
             filters,
             choices: list(&call["choices"], CHOICES).map(choice).collect(),
             folder: folders::path_of(text(&call["folder"])),
-            name: proposed_name(text(&call["name"])),
-            files: list(&call["files"], FILES)
-                .filter_map(|name| file_name(&OsString::from_vec(folders::decode(text(name)))))
-                .collect(),
+            name: proposed_name(&name.unwrap_or_default()),
+            raw_name,
+            files: files?,
             chosen: list(&call["chosen"], FILES)
                 .filter_map(|uri| folders::path_of(text(uri)))
                 .collect(),
@@ -223,7 +235,7 @@ pub fn file_name(name: &OsStr) -> Option<OsString> {
 }
 
 /// The file name to propose for that of an app.
-fn proposed_name(name: &str) -> String {
+pub fn proposed_name(name: &str) -> String {
     let mut name = plain(&name.replace('/', "_"), NAME);
     while name.len() > NAME {
         name.pop();
@@ -233,32 +245,56 @@ fn proposed_name(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Names in `folder` that no file has yet, for files that must not replace one.
-pub fn free_names(
+/// Names in `folder` that no file has yet, for files that must not replace one. There is one for
+/// each of `names`, in their order.
+pub fn free_names<E>(
     folder: &Path,
     names: &[OsString],
-    taken: impl Fn(&Path) -> bool,
-) -> Vec<PathBuf> {
+    taken: impl Fn(&Path) -> Result<bool, E>,
+) -> Result<Vec<PathBuf>, E> {
     let mut out: Vec<PathBuf> = Vec::new();
+    // On some drives, such as exFAT, `Photo.jpg` and `photo.jpg` are one file.
+    let mut given: HashSet<String> = HashSet::new();
     // Where to go on for a name that comes again.
-    let mut next: HashMap<&OsString, u32> = HashMap::new();
+    let mut next: HashMap<String, u32> = HashMap::new();
     for name in names {
         let mut path = folder.join(name);
-        let number = next.entry(name).or_insert(1);
-        while taken(&path) || out.contains(&path) {
-            let whole = Path::new(name);
-            let mut other = whole.file_stem().unwrap_or(name).to_owned();
-            other.push(format!(" ({number})"));
-            if let Some(end) = whole.extension() {
-                other.push(".");
-                other.push(end);
-            }
-            path = folder.join(other);
+        let number = next.entry(same_case(name)).or_insert(1);
+        while given.contains(&same_case(path.as_os_str())) || taken(&path)? {
+            path = folder.join(numbered(name, *number));
             *number += 1;
         }
+        given.insert(same_case(path.as_os_str()));
         out.push(path);
     }
-    out
+    Ok(out)
+}
+
+/// The same for names that differ only in case. It may also be the same for a few others, which
+/// then only get a number too many. Capitals first, because some letters share only these.
+fn same_case(name: &OsStr) -> String {
+    name.to_string_lossy().to_uppercase().to_lowercase()
+}
+
+/// `a.txt` as `a (1).txt`. A long name gets shorter, so that it stays one that Linux takes.
+fn numbered(name: &OsStr, number: u32) -> OsString {
+    let whole = Path::new(name);
+    let mark = format!(" ({number})");
+    let mut stem = whole.file_stem().unwrap_or(name).as_bytes();
+    let mut end = whole
+        .extension()
+        .map_or(Vec::new(), |end| [b".".as_slice(), end.as_bytes()].concat());
+    if mark.len() + end.len() >= NAME {
+        // Hardly an ending, and there would be no room for the rest.
+        (stem, end) = (name.as_bytes(), Vec::new());
+    }
+    let mut most = stem.len().min(NAME - mark.len() - end.len());
+    if let Ok(text) = std::str::from_utf8(stem) {
+        while !text.is_char_boundary(most) {
+            most -= 1;
+        }
+    }
+    OsString::from_vec([&stem[..most], mark.as_bytes(), &end].concat())
 }
 
 #[cfg(test)]
@@ -295,7 +331,7 @@ mod tests {
         let line = r#"{"what":"open","several":true,"modal":true,"title":"Pick\nme","accept":"_Use","filter":9,
             "filters":[{"label":"Pictures","rules":[[0,"*.png"],[1,"image/*"],[7,"?"],3]}, 5],
             "choices":[{"label":"Encoding","options":["A","B"],"chosen":1},{"label":"Read only","chosen":7}],
-            "folder":"file:///a%FFb","files":["a%2Fb","ok%20name"],"chosen":["file:///x","y"]}"#;
+            "folder":"file:///a%FFb","files":["%FFb","ok%20name"],"chosen":["file:///x","y"]}"#;
         let mut ask = Ask::read(line).unwrap();
         assert_eq!(
             (ask.what, ask.title.as_str(), ask.accept.as_str()),
@@ -311,7 +347,7 @@ mod tests {
             ask.folder.as_deref(),
             Some(Path::new(OsStr::from_bytes(b"/a\xffb")))
         );
-        assert_eq!((ask.files.len(), ask.chosen.len()), (1, 1));
+        assert_eq!((ask.files.len(), ask.chosen.len()), (2, 1));
         ask.choices[0].chosen = 0;
         let answer: Value = serde_json::from_str(&ask.answer(&["/a b".into()])).unwrap();
         assert_eq!(
@@ -333,13 +369,79 @@ mod tests {
 
     #[test]
     fn several_files_get_names_that_are_free() {
-        let taken =
-            |path: &Path| path == Path::new("/d/a.txt") || path == Path::new("/d/a (1).txt");
+        let taken = |path: &Path| {
+            Ok(["/d/a.txt", "/d/a (1).txt"]
+                .iter()
+                .any(|at| path == Path::new(at)))
+        };
         let names = ["a.txt", "b", "b", ".rc"].map(OsString::from);
-        let found = free_names(Path::new("/d"), &names, taken);
+        let found: Result<_, ()> = free_names(Path::new("/d"), &names, taken);
+        let found = found.unwrap();
         assert_eq!(
             found,
             ["/d/a (2).txt", "/d/b", "/d/b (1)", "/d/.rc"].map(PathBuf::from)
         );
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_get_a_number() {
+        let names = ["Photo.jpg", "photo.jpg", "PHOTO.JPG", "Ä", "ä", "b"].map(OsString::from);
+        let free = |_: &Path| Ok::<_, ()>(false);
+        let found = free_names(Path::new("/d"), &names, free).unwrap();
+        let want = [
+            "Photo.jpg",
+            "photo (1).jpg",
+            "PHOTO (2).JPG",
+            "Ä",
+            "ä (1)",
+            "b",
+        ];
+        assert_eq!(found, want.map(|name| Path::new("/d").join(name)));
+    }
+
+    #[test]
+    fn a_long_name_has_room_for_its_number() {
+        let long = |text: &str, end: &str| {
+            let mut name = text.repeat(NAME);
+            while name.len() + end.len() > NAME {
+                name.pop();
+            }
+            name + end
+        };
+        for (text, end) in [("x", ".txt"), ("ä", ".txt"), ("x€", ""), ("x", ".tar.gz")] {
+            let name = OsString::from(long(text, end));
+            let free = |_: &Path| Ok::<_, ()>(false);
+            let found = free_names(Path::new("/d"), &[name.clone(), name], free).unwrap();
+            let second = found[1].file_name().unwrap().to_str().expect("still text");
+            assert!((NAME - 4..=NAME).contains(&second.len()), "{second}");
+            let end = Path::new(end).extension().map_or("", |_| end);
+            assert!(second.contains(" (1)") && second.ends_with(end.rsplit('.').next().unwrap()));
+        }
+        // An ending that fills the whole name, and bytes that are no text.
+        let odd = OsString::from(format!("a.{}", "x".repeat(NAME - 2)));
+        assert_eq!(numbered(&odd, 1).len(), NAME);
+        let odd = OsString::from_vec(vec![0xff; NAME]);
+        assert_eq!(numbered(&odd, 12).len(), NAME);
+    }
+
+    #[test]
+    fn one_bad_name_refuses_the_whole_call() {
+        for bad in ["a%2Fb", "", "..", "a%00"] {
+            let call = json!({"what": "save-into", "files": ["good", bad, "other"]});
+            assert!(Ask::read(&call.to_string()).is_none(), "{bad:?}");
+        }
+        let many = json!({"what": "save-into", "files": vec!["x"; FILES + 1]});
+        assert!(Ask::read(&many.to_string()).is_none());
+    }
+
+    #[test]
+    fn the_name_of_an_open_file_need_not_be_text() {
+        let ask = Ask::read(r#"{"what":"save","raw_name":"caf%E9.txt"}"#).unwrap();
+        assert_eq!(ask.name, "caf\u{FFFD}.txt");
+        assert_eq!(ask.raw_name.unwrap().as_bytes(), b"caf\xe9.txt");
+        let ask = Ask::read(r#"{"what":"save","raw_name":"a","name":"b"}"#).unwrap();
+        assert_eq!(ask.name, "b");
+        let ask = Ask::read(r#"{"what":"save","raw_name":"a%2Fb"}"#).unwrap();
+        assert_eq!((ask.name.as_str(), ask.raw_name), ("", None));
     }
 }

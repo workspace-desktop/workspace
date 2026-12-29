@@ -57,6 +57,8 @@ use smithay::{
 use crate::grabs::{resize_grab, DragTileGrab, MoveSurfaceGrab, ResizeSurfaceGrab};
 use crate::state::{ClientState, WorkspaceCore};
 
+mod foreign;
+
 //
 // Compositor + buffers + shm
 //
@@ -1461,15 +1463,6 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for WorkspaceCore {
     }
 }
 smithay::delegate_xdg_activation!(WorkspaceCore);
-
-/// An app hands the name of its window to a portal, and the portal's window names it as its
-/// parent: it floats above the app, on the same screen.
-impl smithay::wayland::xdg_foreign::XdgForeignHandler for WorkspaceCore {
-    fn xdg_foreign_state(&mut self) -> &mut smithay::wayland::xdg_foreign::XdgForeignState {
-        &mut self.xdg_foreign_state
-    }
-}
-smithay::delegate_xdg_foreign!(WorkspaceCore);
 
 impl WorkspaceCore {
     /// Moves `window`, which nobody has seen yet, to the screen of its parent.

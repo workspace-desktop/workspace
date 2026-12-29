@@ -21,6 +21,7 @@ REQUEST = 'org.freedesktop.impl.portal.Request'
 MANAGER = 'org.freedesktop.FileManager1'
 MANAGER_PATH = '/org/freedesktop/FileManager1'
 MANAGER_XML = f"""<node><interface name="{MANAGER}">
+  <method name="ShowFolders"><arg type="as"/><arg type="s"/></method>
   <method name="ShowItems"><arg type="as"/><arg type="s"/></method>
   <method name="ShowItemProperties"><arg type="as"/><arg type="s"/></method>
 </interface></node>"""
@@ -38,8 +39,11 @@ mv ask.new ask
 plan=$(cat plan)
 case "$plan" in
 crash) kill -9 $$ ;;
+shown-crash) echo '{"shown":true}'; kill -9 $$ ;;
+bad-call) exit 2 ;;
 no-window) exit 3 ;;
 wait) cat > /dev/null; echo ended > ended ;;
+shown*) printf '%s\\n' '{"shown":true}' "${plan#shown}" ;;
 *) printf '%s\\n' "$plan" ;;
 esac
 """
@@ -61,6 +65,7 @@ exportFileChooser(bus, {
         file.close(null);
     },
 });
+let minute = 0;
 const tell = (...words) => print(JSON.stringify(words));
 const app = (id, kinds) => ({ get_id: () => id, get_categories: () => kinds });
 const [music, files, nemo] = [app('music.desktop', 'Audio;'), app('files.desktop', 'System;FileManager;'), app('nemo.desktop', null)];
@@ -69,7 +74,8 @@ const picks = [[music, [music, files], []], [music, [music], []], [music, [music
 exportFileManager(bus, {
     launch: (app, uris, token) => tell('launch', app.get_id(), uris, token),
     run: (argv, app, token) => tell('run', app.get_id(), argv, token),
-    view: (uri) => tell('view', uri),
+    view: (uri, inside) => tell('view', uri, inside),
+    now: () => (has('hurry') ? minute : (minute += 60000)),
     defaultApp: () => {
         if (!has('manager')) return null;
         const id = new TextDecoder().decode(GLib.file_get_contents(`${folder}/manager`)[1]);
@@ -248,15 +254,29 @@ class FileChooserTest(unittest.TestCase):
         self.assertEqual(self.ask()['name'], 'b.txt')
         self.choose('SaveFile', {'current_file': GLib.Variant('ay', b'/a/old name.txt\0')})
         ask = self.ask()
-        self.assertEqual((ask['what'], ask['folder'], ask['name']), ('save', 'file:///a/', 'old name.txt'))
+        self.assertEqual((ask['what'], ask['folder'], ask['raw_name']), ('save', 'file:///a/', 'old%20name.txt'))
+        self.assertNotIn('name', ask)
+        # A name need not be text.
+        self.choose('SaveFile', {'current_file': GLib.Variant('ay', b'/a/caf\xe9\0')})
+        self.assertEqual(self.ask()['raw_name'], 'caf%E9')
         self.choose('SaveFiles', {'files': GLib.Variant('aay', [b'x.txt\0', b'\xe9\0'])})
         ask = self.ask()
         self.assertEqual((ask['what'], ask['files']), ('save-into', ['x.txt', '%E9']))
+        # The app expects an address for each file, so a bad name refuses all of them.
+        started = len(self.pids())
+        for bad in (b'\0', b'..\0', b'a/b\0', b'x' * 256 + b'\0'):
+            names = GLib.Variant('aay', [b'x.txt\0', bad, b'y\0'])
+            self.assertEqual(self.choose('SaveFiles', {'files': names}), (2, {}), bad)
+        self.assertEqual(len(self.pids()), started)
+        self.choose('SaveFiles', {'files': GLib.Variant('aay', [b'\xe9' * 255 + b'\0'])})
+        self.assertEqual(self.ask()['files'], ['%E9' * 255])
 
     def test_cancel_and_crash(self):
-        for plan in ('{}', 'crash'):
+        for plan in ('{}', 'shown{}', 'shown-crash'):
             self.plan(plan)
             self.assertEqual(self.choose('OpenFile'), (1, {}), plan)
+        self.plan('shown{"uris": ["file:///a"]}')
+        self.assertEqual(self.choose('OpenFile')[1]['uris'], ['file:///a'])
         # An answer that is no file of this computer, or no answer at all, is not passed on.
         for plan in ('{"uris": ["https://example.org/"]}', 'nonsense'):
             self.plan(plan)
@@ -307,7 +327,19 @@ class FileChooserTest(unittest.TestCase):
         ask = self.ask()
         self.assertEqual((ask['several'], ask['filters'], ask['choices'], ask['accept']), (False, [], [], ''))
         self.assertNotIn('folder', ask)
-        self.assertEqual(self.choose('OpenFile', title='x' * (5 << 20)), (2, {}))
+        # Long texts are cut before they get to the window, which shows less of them anyway.
+        long = GLib.Variant('s', 'y' * (1 << 19))
+        self.assertEqual(self.choose('SaveFile', {'current_name': long, 'accept_label': long,
+                                                  'current_folder': GLib.Variant('ay', b'/' * 9000 + b'\0')},
+                                     title='x' * (5 << 20))[0], 0)
+        ask = self.ask()
+        self.assertEqual([len(ask[name]) for name in ('title', 'name', 'accept')], [1000] * 3)
+        self.assertNotIn('folder', ask)
+        # Half of an emoji at the end would be a line that the picker can't read.
+        half = 'x' * 999 + '😀'
+        self.assertEqual(self.choose('SaveFile', {'current_name': GLib.Variant('s', half)}, title=half)[0], 0)
+        ask = self.ask()
+        self.assertEqual([ask['title'], ask['name']], ['x' * 999] * 2)
         self.assertEqual(self.choose('OpenFile')[0], 0)
 
     def test_long_lists(self):
@@ -331,7 +363,7 @@ class FileChooserTest(unittest.TestCase):
             files = Path(f'/proc/{self.proc.pid}/fd')
             return sum(os.readlink(file).startswith('pipe:') for file in files.iterdir())
         before = pipes()
-        for plan in ('{}', 'crash', 'nonsense', '{"uris": ["file:///a"]}'):
+        for plan in ('{}', 'crash', 'shown-crash', 'nonsense', 'shown{"uris": ["file:///a"]}'):
             self.plan(plan)
             self.choose('OpenFile')
         self.until(lambda: pipes() == before, 'a pipe stayed open')
@@ -362,10 +394,17 @@ class FileChooserTest(unittest.TestCase):
         self.assertEqual(self.choose('OpenFile'), (0, {'uris': ['file:///gtk']}))
         told = (self.folder / 'opens').read_text().splitlines()[-1]
         self.assertEqual(json.loads(told)[:2], [os.getpid(), True], 'the window is of the portal of GTK')
+        # A crash before there was a window, but not one after it, and not a bad call.
+        self.plan('crash')
+        self.assertEqual(self.choose('OpenFile', title='Crash'), (0, {'uris': ['file:///gtk']}))
+        self.plan('shown-crash')
+        self.assertEqual(self.choose('OpenFile'), (1, {}))
+        self.plan('bad-call')
+        self.assertEqual(self.choose('OpenFile'), (2, {}))
         started = len(self.pids())
         (self.folder / 'screen-reader').touch()
         self.assertEqual(self.choose('OpenFile', title='Read'), (0, {'uris': ['file:///gtk']}))
-        self.assertEqual(got, ['Title', 'Read'])
+        self.assertEqual(got, ['Title', 'Crash', 'Read'])
         self.assertEqual(len(self.pids()), started, 'no window of ours')
 
     def show(self, manager, uris, method='ShowItems'):
@@ -376,9 +415,19 @@ class FileChooserTest(unittest.TestCase):
         self.front.call_sync(BUS, MANAGER_PATH, MANAGER, method,
                              GLib.Variant('(ass)', (uris, 'token')), None, 0, 3000, None)
 
+    def tree(self):
+        """Some files and folders. Returns the address of the folder that they are in."""
+        top = self.folder / 'tree'
+        for folder in ('a/d', 'e/f', 'h/not a file.desktop'):
+            (top / folder).mkdir(parents=True)
+        for file in ('a/b c.txt', 'run.desktop'):
+            (top / file).touch()
+        return top.as_uri()
+
     def test_show_items(self):
-        files = ['file:///a/b%20c.txt', 'file:///a/d', 'file:///e/f/']
-        folders = ['file:///a/', 'file:///e/']
+        top = self.tree()
+        files = [f'{top}/a/b%20c.txt', f'{top}/a/d', f'{top}/e/f/']
+        folders = [f'{top}/a/', f'{top}/e/']
         for manager in ('filespace.desktop', 'cockpit.desktop', 'pcmanfm.desktop'):
             self.show(manager, files)
             self.assertEqual(self.told(), ['launch', manager, folders, 'token'])
@@ -388,20 +437,58 @@ class FileChooserTest(unittest.TestCase):
         (self.folder / 'flatpak').touch()
         self.show('org.kde.dolphin.desktop', files)
         self.assertEqual(self.told(), ['launch', 'org.kde.dolphin.desktop', folders, 'token'])
-        self.show('org.kde.dolphin.desktop', files[:1], 'ShowFolders')
-        self.assertEqual(self.told(), ['launch', 'org.kde.dolphin.desktop', files[:1], 'token'])
         self.show(None, files)
-        self.assertEqual(self.told(), ['view', files[0]])
-        for wrong in ([], ['relative'], ['--help'], ['file:///' + 'x' * 9000]):
-            with self.assertRaisesRegex(GLib.Error, 'InvalidArgs'):
-                self.show('filespace.desktop', wrong)
-        self.show('filespace.desktop', ['-x', 'file:///a/b'])
-        self.assertEqual(self.told()[2], ['file:///a/'], 'the bad ones are left out')
+        self.assertEqual(self.told(), ['view', files[0], True])
+        self.show('filespace.desktop', ['-x', files[0].replace('file://', 'file://localhost')])
+        self.assertEqual(self.told()[2], folders[:1], 'the bad ones are left out')
+        self.show('filespace.desktop', ['file:///'])
+        self.assertEqual(self.told()[2], ['file:///'])
+        # A name that is not UTF-8.
+        self.show('filespace.desktop', [f'{top}/a/caf%E9.txt'])
+        self.assertEqual(self.told()[2], folders[:1])
+
+    def test_only_files_of_this_computer(self):
+        for wrong in ([], ['relative'], ['--help'], ['file:///' + 'x' * 9000], ['smb://server/share'],
+                      ['https://example.org/'], ['file://server/a'], ['file:a'], ['file:///a%2Fb'], ['file:///a b']):
+            for method in ('ShowItems', 'ShowFolders'):
+                with self.assertRaisesRegex(GLib.Error, 'InvalidArgs', msg=wrong):
+                    self.show('filespace.desktop', wrong, method)
+
+    def test_show_folders(self):
+        top = self.tree()
+        # Some file managers run what they are given, so a file becomes its folder.
+        for uri, shown in ((f'{top}/a', f'{top}/a'), (f'{top}/run.desktop', f'{top}/'),
+                           (f'{top}/run.desktop/', f'{top}/'), (f'{top}/a/gone/deep', f'{top}/a/'),
+                           (f'{top}/h/not%20a%20file.desktop', f'{top}/h/not%20a%20file.desktop')):
+            self.show('filespace.desktop', [uri], 'ShowFolders')
+            self.assertEqual(self.told(), ['launch', 'filespace.desktop', [shown], 'token'])
+            self.show(None, [uri], 'ShowFolders')
+            self.assertEqual(self.told(), ['view', shown, False])
+        # What is said to be in a file must not open that file either.
+        self.show('filespace.desktop', [f'{top}/run.desktop/x'])
+        self.assertEqual(self.told()[2], [f'{top}/'])
+        self.show('org.kde.dolphin.desktop', [f'{top}/a', f'{top}/run.desktop', f'{top}/gone'], 'ShowFolders')
+        self.assertEqual(self.told(), ['launch', 'org.kde.dolphin.desktop', [f'{top}/a', f'{top}/'], 'token'])
+
+    def test_too_many_at_once(self):
+        top = self.tree()
+        (self.folder / 'hurry').touch()
+        for _ in range(5):
+            self.show('filespace.desktop', [f'{top}/a'], 'ShowFolders')
+            self.told()
+        for method in ('ShowItems', 'ShowFolders'):
+            with self.assertRaisesRegex(GLib.Error, 'LimitsExceeded'):
+                self.show('filespace.desktop', [f'{top}/a'], method)
+        (self.folder / 'hurry').unlink()
+        self.show('filespace.desktop', [f'{top}/e'], 'ShowFolders')
+        self.assertEqual(self.told()[2], [f'{top}/e'], 'later it works again')
 
     def test_show_items_by_name(self):
+        top = self.tree()
+        file = f'{top}/a/b%20c.txt'
         # Without an answer on its own name, the folder has to do.
-        self.show('org.gnome.Nautilus.desktop', ['file:///a/b'])
-        self.assertEqual(self.told(), ['launch', 'org.gnome.Nautilus.desktop', ['file:///a/'], 'token'])
+        self.show('org.gnome.Nautilus.desktop', [file])
+        self.assertEqual(self.told(), ['launch', 'org.gnome.Nautilus.desktop', [f'{top}/a/'], 'token'])
         got = []
 
         def answer(connection, sender, path, interface, method, parameters, invocation):
@@ -412,10 +499,11 @@ class FileChooserTest(unittest.TestCase):
                                  answer, None, None)
         nautilus.call_sync('org.freedesktop.DBus', '/', 'org.freedesktop.DBus', 'RequestName',
                            GLib.Variant('(su)', ('org.gnome.Nautilus', 0)), None, 0, 3000, None)
-        for method in ('ShowItems', 'ShowItemProperties'):
-            self.show('org.gnome.Nautilus.desktop', ['file:///a/b'], method)
-        self.until(lambda: len(got) == 2, 'nobody asked Nautilus')
-        self.assertEqual(got, [(m, ['file:///a/b'], 'token') for m in ('ShowItems', 'ShowItemProperties')])
+        for method in ('ShowItems', 'ShowItemProperties', 'ShowFolders'):
+            self.show('org.gnome.Nautilus.desktop', [file], method)
+            self.until(lambda: got, 'nobody asked Nautilus')
+            shown = f'{top}/a/' if method == 'ShowFolders' else file
+            self.assertEqual(got.pop(), (method, [shown], 'token'))
 
 
 if __name__ == '__main__':

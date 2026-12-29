@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { controlMedia, coreOwns, HELPER_TOGGLES, readToggle, runAction, runConfirmed, setBrightness, tilingModeFor } from '../actions.js';
+import { controlMedia, coreOwns, HELPER_TOGGLES, readToggle, runAction, setBrightness, tilingModeFor } from '../actions.js';
 import * as qs from '../../workspace-bar/extensions/system-control@workspace/extension.js';
 import { check, finish } from './harness.js';
 
@@ -147,12 +147,6 @@ for (const [gone, ok] of [[true, true], [false, false]]) {
     b.nightLight = async () => { throw new Error('unreadable config'); };
     check('night light is unknown when the config cannot be read', (await readToggle(b, 'night-light')) === undefined
         && !(await runAction(b, byId('night-light'))).ok && !b.log.some((e) => e[0] === 'setNightLight'));
-}
-{
-    const b = mock();
-    check('run-action restart is the logind call', (await runConfirmed(b, 'restart'))
-        && has(b.log, ['call', 'system', 'org.freedesktop.login1.Manager', 'Reboot', [true]]));
-    check('run-action refuses other ids', !(await runConfirmed(mock(), 'wifi')));
 }
 
 // Who runs what in the overview.

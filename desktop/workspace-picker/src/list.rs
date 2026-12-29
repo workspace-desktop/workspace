@@ -321,9 +321,13 @@ impl To<'_> {
         let mut groups: HashMap<Option<&PathBuf>, Vec<(usize, PathBuf)>> = HashMap::new();
         for (rank, path) in paths.into_iter().enumerate() {
             let mut at = path.clone();
-            if let (true, Ok(to)) = (links, std::fs::read_link(&path)) {
-                at.pop();
-                at = folders::tidy(&at.join(to));
+            // Nothing else is asked here, because one drive that does not answer would hold up
+            // the files of all.
+            if links {
+                if let Ok(to) = std::fs::read_link(&path) {
+                    at.pop();
+                    at = folders::tidy(&at.join(to));
+                }
             }
             let on = drives.iter().filter(|drive| at.starts_with(drive));
             let drive = on.max_by_key(|drive| drive.as_os_str().len());
@@ -465,6 +469,9 @@ impl Takes {
     }
 
     fn glob(&mut self, glob: &str) {
+        // Many apps write "*.[pP][nN][gG]", which is only "*.png" here.
+        let glob = without_pairs(glob);
+        let glob = glob.as_str();
         match glob.strip_prefix("*.") {
             _ if matches!(glob, "*" | "*.*") => self.all = true,
             Some(end) if !end.contains(['*', '?', '[']) => {
@@ -474,7 +481,9 @@ impl Takes {
         }
     }
 
-    pub fn takes(&self, file: &Entry) -> bool {
+    /// `steps` is what may still be spent on patterns. After that every file is let through: a
+    /// filter is there to help, and the window must not stand still for one.
+    pub fn takes(&self, file: &Entry, steps: &mut u32) -> bool {
         let name = file.low.as_str();
         let mut dots = name.match_indices('.').map(|(at, _)| &name[at + 1..]);
         self.all
@@ -483,7 +492,7 @@ impl Takes {
             || self
                 .globs
                 .iter()
-                .any(|glob| fits(glob.as_bytes(), name.as_bytes()))
+                .any(|glob| fits(glob.as_bytes(), name.as_bytes(), steps).unwrap_or(true))
     }
 }
 
@@ -495,11 +504,39 @@ fn holds(types: &HashSet<String>, kind: &str) -> bool {
         || (group == "text" && types.contains("text/plain"))
 }
 
-/// A shell pattern with `*`, `?` and `[a-z]`. It takes no longer than pattern times name.
-fn fits(glob: &[u8], name: &[u8]) -> bool {
+/// `[pp]` as `p`, which is what is left of `[pP]` in small letters.
+fn without_pairs(glob: &str) -> String {
+    let mut out = String::with_capacity(glob.len());
+    let mut rest = glob.chars();
+    while let Some(c) = rest.next() {
+        let mut next = rest.clone();
+        let pair = (next.next(), next.next(), next.next());
+        match pair {
+            (Some(a), Some(b), Some(']')) if c == '[' && a == b && a.is_alphanumeric() => {
+                out.push(a);
+                rest = next;
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The steps that patterns may take each time the list is put together, about 30 ms.
+pub const STEPS: u32 = 20_000_000;
+
+/// A shell pattern with `*`, `?` and `[a-z]`. None if there are no `steps` left to find out.
+fn fits(glob: &[u8], name: &[u8], steps: &mut u32) -> Option<bool> {
     let (mut g, mut n) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while n < name.len() {
+        // What is in brackets has to be read each time.
+        let cost = if glob.get(g) == Some(&b'[') {
+            glob.len() - g
+        } else {
+            1
+        };
+        *steps = steps.checked_sub(cost as u32)?;
         let step = match glob.get(g) {
             Some(b'*') => {
                 star = Some((g + 1, n));
@@ -517,10 +554,10 @@ fn fits(glob: &[u8], name: &[u8]) -> bool {
                 star = Some((after, at + 1));
                 (g, n) = (after, at + 1);
             }
-            (None, None) => return false,
+            (None, None) => return Some(false),
         }
     }
-    glob[g..].iter().all(|b| *b == b'*')
+    Some(glob[g..].iter().all(|b| *b == b'*'))
 }
 
 /// The place after the `[…]` at `from`, if it has `b`.
@@ -608,7 +645,7 @@ mod tests {
     #[test]
     fn filters_take_names_and_types() {
         let takes = |rules: Vec<Rule>, name: &str| {
-            Takes::with(Some(&filter(rules)), &table).takes(&file(name))
+            Takes::with(Some(&filter(rules)), &table).takes(&file(name), &mut STEPS.clone())
         };
         let glob = |text: &str| vec![Rule::Glob(text.into())];
         let mime = |text: &str| vec![Rule::Mime(text.into())];
@@ -624,10 +661,28 @@ mod tests {
         assert!(takes(mime("text/plain"), "a.svg") && takes(mime("text/plain"), "README"));
         assert!(takes(mime("text/x-makefile"), "Makefile") && !takes(mime("text/x-makefile"), "x"));
         // Takes for ever if it is done without care.
-        assert!(!fits(
-            &b"*a".repeat(50),
-            &[b"a".repeat(200), b"b".to_vec()].concat()
-        ));
+        let (slow, name) = (b"*a".repeat(50), [b"a".repeat(200), b"b".to_vec()].concat());
+        assert_eq!(fits(&slow, &name, &mut STEPS.clone()), Some(false));
+        assert_eq!(fits(&slow, &name, &mut 100), None);
+        // The usual way to say that both cases count is no pattern that has to be tried.
+        let both = Takes::with(Some(&filter(glob("*.[Pp][Nn][Gg]"))), &table);
+        assert!(both.globs.is_empty() && both.takes(&file("A.PNG"), &mut 0));
+        assert_eq!(without_pairs("[ab][aa]*[!!]["), "[ab]a*[!!][");
+    }
+
+    #[test]
+    fn hostile_patterns_do_not_hold_up_the_window() {
+        let rules = (0..1000).map(|n| Rule::Glob(format!("{}{n}", "*a".repeat(90))));
+        let takes = Takes::with(Some(&filter(rules.collect())), &table);
+        let files: Vec<Entry> = (0..10_000)
+            .map(|n| file(&format!("{}{n}b", "a".repeat(200))))
+            .collect();
+        let start = Instant::now();
+        let mut steps = STEPS;
+        let shown = files.iter().filter(|file| takes.takes(file, &mut steps));
+        assert!(shown.count() > 9000, "they are shown and not hidden");
+        // Slow, because the tests are not optimized and the computer can be busy.
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

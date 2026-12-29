@@ -1,8 +1,8 @@
 //! The window in which a person chooses files for an app.
 //!
 //! `workspace-portal` starts it for every call, writes the call to its input as one line of
-//! JSON, and reads the answer as one line from its output. Nothing keeps running between two
-//! calls. If the portal closes the input, the call is over and so is the window.
+//! JSON, and reads the answer as one line from its output. A line before that says that the
+//! window is there. Nothing keeps running between two calls. If the portal closes the input, the call is over and so is the window.
 
 mod ask;
 mod folders;
@@ -29,6 +29,8 @@ use winit::platform::wayland::WindowExtWayland;
 
 /// More than any call that `workspace-portal` lets through.
 const CALL: u64 = 8 << 20;
+/// The line for `workspace-portal` once the window is on the screen.
+const SHOWN: &str = r#"{"shown":true}"#;
 
 fn main() -> std::process::ExitCode {
     let mut line = String::new();
@@ -91,16 +93,22 @@ fn main() -> std::process::ExitCode {
     if let Err(e) = ran {
         eprintln!("workspace-picker: no window: {e}");
     }
-    // The portal then asks the picker of GTK.
+    // Without a window, the portal then asks the picker of GTK.
     3.into()
 }
 
-/// Answer and leave. Closing the window and its graphics in order would only take time.
-fn end(memory: &folders::Memory, answer: Option<String>) -> ! {
+/// Write a line for the portal. If it is gone, so is the reason for this window.
+fn tell(line: &str) {
     let mut out = std::io::stdout();
-    let _ = writeln!(out, "{}", answer.as_deref().unwrap_or("{}"));
+    let _ = writeln!(out, "{line}");
     let _ = out.flush();
-    let _ = memory.save();
+}
+
+/// Answer and leave. Closing the window and its graphics in order would only take time.
+fn end(picker: &mut picker::Picker, answer: Option<String>) -> ! {
+    tell(answer.as_deref().unwrap_or("{}"));
+    let _ = picker.memory.save();
+    picker.wait_for_stars(std::time::Duration::from_millis(300));
     std::process::exit(0);
 }
 

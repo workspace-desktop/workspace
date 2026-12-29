@@ -463,12 +463,18 @@ const outside = async (start, token) => {
 const fileManager = {
     launch: (app, uris, token) => outside((apps, env) => {
         // A folder of this computer goes as a path, which every program takes.
-        const paths = uris.map((uri) => Gio.File.new_for_uri(uri).get_path());
+        const paths = uris.map((uri) => {
+            try {
+                return Gio.File.new_for_uri(uri).get_path();
+            } catch (e) {
+                return null; // a name that is not text, which only an address can say here
+            }
+        });
         if (paths.every(Boolean)) apps.spawnOnCore(app, paths, [], env);
         else apps.spawnOnCore(app, [], uris, env);
     }, token),
     run: (argv, app, token) => outside((apps, env) => apps.spawnArgvOnCore(argv, app.get_id(), null, env, app.get_name()), token),
-    view: (uri) => viewFile(uri, pickerLook).catch((e) => logError(e, 'workspace-portal: the file could not be shown')),
+    view: (uri, inside) => viewFile(uri, inside, pickerLook).catch((e) => logError(e, 'workspace-portal: the file could not be shown')),
 };
 
 // A stable, framing-safe capture name (bare filename: no '/', '..', whitespace).

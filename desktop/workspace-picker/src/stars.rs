@@ -25,7 +25,7 @@ impl Stars {
         stars
     }
 
-    fn at(file: PathBuf) -> Self {
+    pub fn at(file: PathBuf) -> Self {
         let own = fs::read(&file).map(|text| paths(&text)).unwrap_or_default();
         Self {
             file,
@@ -49,17 +49,15 @@ impl Stars {
     }
 }
 
-fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
-    text.split(|b| *b == b'\n').filter(|line| !line.is_empty())
-}
-
+/// The star in a line: an address, and after a space perhaps fields that only others know.
 fn path_in(line: &[u8]) -> Option<PathBuf> {
-    folders::path_of(std::str::from_utf8(line).ok()?)
+    let address = line.trim_ascii_end().split(|b| *b == b' ').next()?;
+    folders::path_of(std::str::from_utf8(address).ok()?)
 }
 
 fn paths(text: &[u8]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    for path in lines(text).filter_map(path_in) {
+    for path in text.split(|b| *b == b'\n').filter_map(path_in) {
         if !out.contains(&path) {
             out.push(path);
         }
@@ -67,8 +65,8 @@ fn paths(text: &[u8]) -> Vec<PathBuf> {
     out
 }
 
-/// Under a lock, read the file again and put a new one in its place. Lines that this program
-/// does not know stay.
+/// Under a lock, read the file again and put a new one in its place. All other lines stay byte
+/// for byte, and so does the one of a star that is there already.
 fn change(file: &Path, path: &Path, on: bool) -> io::Result<Vec<PathBuf>> {
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
@@ -83,15 +81,22 @@ fn change(file: &Path, path: &Path, on: bool) -> io::Result<Vec<PathBuf>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         other => other?,
     };
-    let mut new = Vec::with_capacity(old.len() + 100);
-    let others = lines(&old).filter(|line| path_in(line).is_none_or(|star| star != path));
-    for line in others {
-        new.extend_from_slice(line);
-        new.push(b'\n');
+    let stars = paths(&old);
+    if stars.iter().any(|star| star == path) == on {
+        return Ok(stars);
     }
-    if on {
+    let new = if on {
+        let mut new = old;
+        if new.last().is_some_and(|b| *b != b'\n') {
+            new.push(b'\n');
+        }
         writeln!(new, "{}", folders::address_of(path))?;
-    }
+        new
+    } else {
+        let lines = old.split_inclusive(|b| *b == b'\n');
+        let others = lines.filter(|line| path_in(line).is_none_or(|star| star != path));
+        others.flatten().copied().collect()
+    };
     folders::replace(file, &new)?;
     Ok(paths(&new))
 }
@@ -137,6 +142,27 @@ mod tests {
         // A star that is there does not come twice.
         stars.set(Path::new("/new"), true).unwrap();
         assert_eq!(stars.own.len(), 3);
+    }
+
+    #[test]
+    fn a_star_keeps_its_fields_and_its_place() {
+        let file = folders::scratch("stars-fields").join("stars");
+        let old = b"file:///a color=red new=x%20y\n\nfile:///b  odd \xff\nfile:///c";
+        fs::write(&file, old).unwrap();
+        let mut stars = Stars::at(file.clone());
+        assert_eq!(stars.own, ["/a", "/b", "/c"].map(Path::new));
+        // A star that is there already changes nothing, not even the end of the last line.
+        stars.set(Path::new("/a"), true).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), old);
+        stars.set(Path::new("/d"), true).unwrap();
+        let with = [old.as_slice(), b"\nfile:///d\n"].concat();
+        assert_eq!(fs::read(&file).unwrap(), with);
+        stars.set(Path::new("/b"), false).unwrap();
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            b"file:///a color=red new=x%20y\n\nfile:///c\nfile:///d\n"
+        );
+        assert_eq!(stars.own, ["/a", "/c", "/d"].map(Path::new));
     }
 
     #[test]

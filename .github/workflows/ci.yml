@@ -296,6 +296,7 @@ jobs:
           $AS_RUNNER node desktop/workspace-grid/tests/lifecycle.test.js
           $AS_RUNNER node desktop/workspace-grid/tests/app-cache.test.js
           $AS_RUNNER node desktop/workspace-search/tests/actions.test.js
+          $AS_RUNNER node desktop/workspace-search/tests/power.test.js
           $AS_RUNNER node desktop/workspace-settings/tests/labs.test.js
           $AS_RUNNER node desktop/session/tests/blocking-run.test.js
           $AS_RUNNER node desktop/workspace-portal/tests/appearance.test.js
@@ -410,6 +411,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/dialog.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/menu-logo.test.gjs
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m desktop/workspace-bar/tests/start-menu.test.gjs
+          $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m desktop/workspace-bar/tests/power-menu.test.gjs
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m desktop/workspace-bar/tests/insert.test.gjs
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m desktop/workspace-bar/tests/live-inspect.test.gjs
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m desktop/workspace-bar/tests/media-ui.test.gjs

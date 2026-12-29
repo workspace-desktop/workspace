@@ -42,6 +42,8 @@ const ctx = {
     barEdge: 'bottom', barSize: 40, barFill: true, barMargin: {},
     settings: { style: 'columns', label: 'Start', favorites: ['gamma', 'alpha', 'missing'] },
     connect: (obj, signal, cb) => obj.connect(signal, cb),
+    timeoutAdd: (ms, cb) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, cb),
+    timeoutRemove: (id) => GLib.source_remove(id),
     onBarChanged: (cb) => { barChanged = cb; },
     onCleanup: (cb) => cleanups.push(cb),
     launchApp: (info) => launched.push(info.get_id()),
@@ -110,6 +112,7 @@ const inContract = () => themed().every((c) => POPOVER_CLASSES.includes(c));
 check('its classes are in the theme contract', themed().length === 2 && inContract());
 ctx.barEdge = 'top';
 button.emit('clicked');
+await until('it opens on a bar at the top', () => menu.get_visible());
 check('also on a bar at the top', menu.has_css_class('start-on-top') && themed().length === 2 && inContract());
 if (ownFace) {
     const at = (y) => drawn().get_pixels().subarray(y * drawn().rowstride + 4 * (drawn().width >> 1)).subarray(0, 3).join();
@@ -122,7 +125,7 @@ menu.popdown();
 ctx.barEdge = 'bottom';
 ctx.barFill = false;
 button.emit('clicked');
-await until('it opens again', () => pinned() === 'Gamma,Alpha');
+await until('it opens again', () => menu.get_visible() && pinned() === 'Gamma,Alpha');
 check('with a gap on a bar that does not fill its edge', !menu.has_css_class('start-on-bottom') && menu.halign === Gtk.Align.FILL);
 menu.popdown();
 ctx.barEdge = 'left';

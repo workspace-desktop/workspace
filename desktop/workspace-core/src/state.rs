@@ -602,6 +602,7 @@ pub struct WorkspaceCore {
     /// Session-exit fade: set (to the start instant, as start_time elapsed) by
     /// `Core1.Quit`; the scene fades to black over ~320ms, THEN the loop stops.
     pub shutdown_fade_started: Option<std::time::Duration>,
+    pub power_action: crate::power_action::PowerAction,
     /// A monitor was plugged in or unplugged: every screen's frame shrinks around
     /// its centre, holds while the bars re-home, and grows back. `Some(t)` is when
     /// it started (relative to `start_time`); see [`Self::hotplug_pulse_scale`].
@@ -1219,6 +1220,7 @@ impl WorkspaceCore {
             windows_publish_timer: None,
             layout_epoch: 0,
             shutdown_fade_started: None,
+            power_action: Default::default(),
             hotplug_pulse_started: None,
             shutdown_fade_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 1.0]),
             damage_all_buffer: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),

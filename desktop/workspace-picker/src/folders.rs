@@ -6,7 +6,7 @@
 
 use crate::ask::plain;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -298,6 +298,8 @@ fn recent_in(xml: &str) -> Vec<PathBuf> {
         }
     }
     all.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut seen = HashSet::new();
+    all.retain(|(_, path)| seen.insert(path.clone()));
     all.truncate(300);
     all.into_iter().map(|(_, path)| path).collect()
 }
@@ -386,6 +388,8 @@ pub struct Memory {
     file: PathBuf,
     /// The app and its folder, the newest last.
     apps: Vec<(String, PathBuf)>,
+    /// What this window adds to them.
+    own: Option<(String, PathBuf)>,
     pub icons: bool,
     pub hidden: bool,
     pub size: [f32; 2],
@@ -411,6 +415,7 @@ impl Memory {
         };
         Self {
             apps: apps.filter_map(app).collect(),
+            own: None,
             icons: known["icons"].as_bool().unwrap_or(false),
             hidden: known["hidden"].as_bool().unwrap_or(false),
             size: [side(0, 940.0, 560.0), side(1, 620.0, 400.0)],
@@ -419,22 +424,22 @@ impl Memory {
     }
 
     pub fn folder(&self, app: &str) -> Option<&Path> {
-        let known = self.apps.iter().find(|(name, _)| name == app)?;
+        let known = self.own.iter().chain(&self.apps);
+        let known = known.into_iter().find(|(name, _)| name == app)?;
         Some(&known.1)
     }
 
     pub fn set_folder(&mut self, app: &str, folder: &Path) {
-        self.apps.retain(|(name, _)| name != app);
-        self.apps.push((app.to_owned(), folder.to_owned()));
-        let extra = self.apps.len().saturating_sub(APPS);
-        self.apps.drain(..extra);
+        self.own = Some((app.to_owned(), folder.to_owned()));
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        // Another window may have closed in between. Its apps stay.
+        // Other windows may have closed since this one opened, so only its own app changes.
         let mut apps = Self::at(self.file.clone()).apps;
-        apps.retain(|(name, _)| self.folder(name).is_none());
-        apps.extend(self.apps.iter().cloned());
+        if let Some(own) = &self.own {
+            apps.retain(|(name, _)| *name != own.0);
+            apps.push(own.clone());
+        }
         let extra = apps.len().saturating_sub(APPS);
         let apps: Vec<Value> = apps
             .drain(extra..)
@@ -551,11 +556,12 @@ nonsense";
         memory.set_folder("a", Path::new("/a b"));
         memory.icons = true;
         memory.save().unwrap();
-        let mut other = Memory::at(file.clone());
         for n in 0..APPS {
+            let mut other = Memory::at(file.clone());
             other.set_folder(&n.to_string(), Path::new("/x"));
+            other.save().unwrap();
         }
-        assert_eq!(other.folder("a"), None);
+        assert_eq!(Memory::at(file.clone()).folder("a"), None);
         // Saved after it, but opened before.
         memory.save().unwrap();
         let now = Memory::at(file.clone());
@@ -563,6 +569,16 @@ nonsense";
             (now.folder("a"), now.icons),
             (Some(Path::new("/a b")), true)
         );
+        // Each window changes only the line of its own app.
+        let mut first = Memory::at(file.clone());
+        let mut second = Memory::at(file.clone());
+        second.set_folder("a", Path::new("/new"));
+        second.save().unwrap();
+        first.set_folder("b", Path::new("/b"));
+        first.save().unwrap();
+        let now = Memory::at(file.clone());
+        let folders = ["a", "b"].map(|app| now.folder(app).unwrap());
+        assert_eq!(folders, ["/new", "/b"].map(Path::new));
         std::fs::write(&file, "{\"apps\":[3,[\"x\"]],\"size\":[1,\"b\"]}").unwrap();
         assert_eq!(Memory::at(file).size, [560.0, 620.0]);
     }
