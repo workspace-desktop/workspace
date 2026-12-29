@@ -15,7 +15,9 @@ import {
     buildComponentInventory,
     buildGridFallback,
     createRefreshCoalescer,
+    createFrameRate,
     formatIdleStatus,
+    formatStrikes,
     isWidgetHostRunning,
     overviewStageName,
     parseAgentListText,
@@ -323,6 +325,7 @@ export const StateView = GObject.registerClass(
             this.dirty = true;
             this.latestSample = null;
             this.lastSnapshot = null;
+            this.frameRate = createFrameRate();
             this.lastBusNames = [];
             this.lastGridData = null;
             this._compStructSig = '';
@@ -629,7 +632,7 @@ export const StateView = GObject.registerClass(
             const d = diagRes.ok ? diagRes.v : null;
             const c = coreRes.ok ? coreRes.v : null;
             const badge = d
-                ? pill(`${d.backend ?? 'unknown'} · ${Number(d.fps ?? 0).toFixed(1)} fps`, (d.frame_ms_avg ?? 0) > 16 ? 'warn' : 'ok')
+                ? pill(`${d.backend ?? 'unknown'} · ${this.frameRate(d)}`, (d.frame_ms_avg ?? 0) > 16 ? 'warn' : 'ok')
                 : pill('Compositor offline', 'bad');
             const card = makeCard('Compositor & frame timing', badge);
 
@@ -647,8 +650,8 @@ export const StateView = GObject.registerClass(
                 flow.append(kvChip('Frame avg / max', `${avgMs.toFixed(2)} ms / ${maxMs.toFixed(2)} ms`, maxMs > 16 ? 'warn' : 'ok'));
                 flow.append(kvChip('Frames / skips', `${d.frames_total ?? 0} / ${d.damage_skips ?? 0} skipped`));
                 const blurVram = Number.isFinite(d.blur_kib) ? fmtMb(d.blur_kib) : '-';
-                const blurOps = d.backdrop_blurs ?? 0;
-                flow.append(kvChip('Backdrop blur', `${c?.BlurActive ? 'Active' : 'Off'} · ${blurOps} total blur ${blurOps === 1 ? 'op' : 'ops'} · ${blurVram}`));
+                const passes = d.blur_redraws ?? 0;
+                flow.append(kvChip('Blur', `${c?.BlurActive ? 'Active' : 'Off'} · ${passes} ${passes === 1 ? 'pass' : 'passes'} · ${blurVram}`));
             } else {
                 flow.append(kvChip('Diagnostics1', diagRes.message, 'warn'));
             }
@@ -695,7 +698,7 @@ export const StateView = GObject.registerClass(
 
             if (barData.source === 'config-fallback') {
                 card.append(new Gtk.Label({
-                    label: 'Showing bars from config.json. Relog or restart workspace-bar with this build for live Bar1 extension health.',
+                    label: 'These bars come from config.json. Log out and back in to see live extension status.',
                     xalign: 0,
                     wrap: true,
                     css_classes: ['dim-label'],
@@ -763,9 +766,8 @@ export const StateView = GObject.registerClass(
                             const tone = ext.quarantined ? 'bad'
                                 : (ext.state === 'mounted' || ext.state === 'configured' ? 'ok'
                                     : (ext.state === 'loading' || ext.state === 'pending' ? 'info' : 'muted'));
-                            const strikes = (ext.hardStrikes || ext.softStrikes)
-                                ? ` [${ext.hardStrikes}h/${ext.softStrikes}s]` : '';
-                            const label = `${ext.name}${ext.quarantined ? ' (quarantined)' : (!ext.enabled ? ' (hidden)' : '')}${strikes}`;
+                            const strikes = formatStrikes(ext.hardStrikes, ext.softStrikes);
+                            const label = `${ext.name}${ext.quarantined ? ' (quarantined)' : (!ext.enabled ? ' (hidden)' : '')}${strikes ? ` · ${strikes}` : ''}`;
                             const code = ext.quarantineCode ? ` · ${ext.quarantineCode}` : '';
                             const tip = `${ext.uuid} · state: ${ext.state} · source: ${ext.source}${code}`;
                             flow.append(pill(label, tone, tip));

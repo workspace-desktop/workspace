@@ -400,6 +400,32 @@ export function formatIdleStatus(idle) {
     return parts.length ? parts.join(' · ') : 'No wake blocker';
 }
 
+/** Extension strikes in words: '1 crash, 2 slow', or '' without any. */
+export function formatStrikes(crashes, slow) {
+    const parts = [];
+    if (crashes > 0) parts.push(`${crashes} ${crashes === 1 ? 'crash' : 'crashes'}`);
+    if (slow > 0) parts.push(`${slow} slow`);
+    return parts.join(', ');
+}
+
+/**
+ * The frame rate for the State page. The Core publishes its figures only while it
+ * draws, so on a still screen the last rate would stay forever. 'idle' when no frame
+ * came between two looks at least a second apart. A signal can cause a look sooner,
+ * and the Core publishes four times a second at most.
+ */
+export function createFrameRate(now = () => GLib.get_monotonic_time() / 1e6) {
+    let frames = null;
+    let since = 0;
+    return (stats) => {
+        if (stats.frames_total !== frames) {
+            frames = stats.frames_total;
+            since = now();
+        }
+        return now() - since >= 1 ? 'idle' : `${Number(stats.fps ?? 0).toFixed(1)} fps`;
+    };
+}
+
 /**
  * Resolve Workspace's config and state file paths, honoring the documented
  * WORKSPACE_CONFIG, WORKSPACE_THEME, WORKSPACE_DISPLAYS, and WORKSPACE_WORKSPACES
