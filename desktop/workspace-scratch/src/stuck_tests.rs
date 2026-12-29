@@ -428,6 +428,90 @@ fn save_during_recursive_deletion() {
     );
 }
 
+/// The end of the wait falls between what is there now and what comes next.
+fn wait_from_here(f: &Fixture) -> u64 {
+    let end = now() + 1 + u64::from(f.cfg.untouched) * 60;
+    std::thread::sleep(Duration::from_millis(2100));
+    end
+}
+
+#[test]
+fn links_elsewhere_do_not_start_the_wait() {
+    const NAME: &str = "sweep::tests::stuck::links_elsewhere_do_not_start_the_wait";
+    in_home(NAME, || {
+        let f = Fixture::new();
+        for name in ["linked", "written", "delete-me--top"] {
+            let file = match name {
+                "delete-me--top" => f.folder.join(name),
+                _ => f.folder.join(format!("delete-me--{name}/file")),
+            };
+            put(&file, "data");
+            fs::hard_link(file, f.home.join(name)).unwrap();
+        }
+        let end = wait_from_here(&f);
+        for name in ["linked", "written"] {
+            fs::hard_link(f.home.join(name), f.home.join(format!("{name}-2"))).unwrap();
+        }
+        fs::write(f.home.join("written"), "more").unwrap();
+        // Marking changes nothing else in a single file.
+        let top = f.folder.join("delete-me--top");
+        fs::rename(&top, f.folder.join("top")).unwrap();
+        fs::rename(f.folder.join("top"), &top).unwrap();
+        let report = scan_at(&f.cfg, true, end).unwrap();
+        assert_eq!(found(&report, "delete-me--linked").0, "");
+        assert_eq!(found(&report, "delete-me--written").0, RECENT);
+        assert_eq!(found(&report, "delete-me--top").0, RECENT);
+    });
+}
+
+#[test]
+fn own_changes_do_not_start_the_wait() {
+    const NAME: &str = "sweep::tests::stuck::own_changes_do_not_start_the_wait";
+    in_home(NAME, || {
+        let f = Fixture::new();
+        let repo = f.clone("project", &[]);
+        super::repos::commit(&repo, "mine");
+        // Two names for one file, and the first one goes before the time ends.
+        put(&repo.join("deep/one"), "data");
+        fs::create_dir(repo.join("deeper")).unwrap();
+        fs::hard_link(repo.join("deep/one"), repo.join("deeper/two")).unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "links"]);
+        let closed = f.folder.join("delete-me--closed");
+        put(&closed.join("sub/file"), "data");
+        set(&closed.join("sub"), 0o000);
+        let top = f.mark("project");
+        let end = wait_from_here(&f);
+        let state = |name: &str| found(&scan_at(&f.cfg, false, end).unwrap(), name);
+        let (reason, offer) = state("delete-me--project");
+        assert!(reason.contains("no remote has") && offer.is_some());
+
+        // The time ends in the middle, with one name of the file left or with none.
+        let names = || ["deep/one", "deeper/two"].map(|name| top.join(name).exists());
+        while names() == [true, true] {
+            assert!(!f.cut(&top, 2, true));
+        }
+        assert_ne!(names(), [false, false]);
+        assert_eq!(state("delete-me--project").0, reason);
+        assert!(state("delete-me--project").1.is_some());
+        // A new mark is not from the cleanup.
+        fs::rename(&top, f.folder.join("project")).unwrap();
+        f.mark("project");
+        assert_eq!(state("delete-me--project").0, RECENT);
+
+        // A program opens the file after the cleanup opened the folder.
+        let offer = state("delete-me--closed").1.unwrap();
+        let program = std::rc::Rc::new(Cell::new(None));
+        let (late, file) = (program.clone(), closed.join("sub/file"));
+        BEFORE_CLAIM.set(Some(Box::new(move || late.set(Some(holding(&file))))));
+        refused(&f.confirm(&offer), USED);
+        finish(program.take().unwrap());
+        assert!(closed.join("sub/file").exists());
+        assert_eq!(scan_at(&f.cfg, true, end).unwrap().ready, 1);
+        assert!(!closed.exists());
+    });
+}
+
 #[test]
 fn late_head_preserves_submodules() {
     in_home(

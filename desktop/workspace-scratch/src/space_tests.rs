@@ -643,6 +643,7 @@ fn unmarked_cases() {
         uses: None,
         uses_at: std::time::Instant::now(),
         links: HashMap::new(),
+        changed: Default::default(),
         journal: None,
         restoring: Cell::new(false),
         cut: Default::default(),

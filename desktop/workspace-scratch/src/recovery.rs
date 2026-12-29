@@ -158,7 +158,45 @@ pub fn rest_of_registration(fd: &File, path: &Path) -> Result<bool> {
         && !settings::exists(fd, "objects")?)
 }
 
+/// The number of a file or folder and the times that a cleanup left on it. For a file only
+/// the ctime counts, because no cleanup writes to one.
+pub(super) type Own = (u64, i64, u64, i64, u64);
+
+pub(super) fn own(st: &fs::Stat) -> Own {
+    let dir = fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Directory;
+    let (date, nanos) = if dir {
+        (st.st_mtime, st.st_mtime_nsec)
+    } else {
+        (0, 0)
+    };
+    (st.st_ino, date, nanos, st.st_ctime, st.st_ctime_nsec)
+}
+
 impl Run<'_> {
+    fn own_changes(&self) -> PathBuf {
+        settings::state().join(format!("changed-{}", self.cfg.identity))
+    }
+
+    /// Changes by an earlier cleanup do not start the wait again. Older ones no longer matter.
+    pub(super) fn recall(&mut self) {
+        let list = crate::read_small(&self.own_changes(), 1 << 20).unwrap_or_default();
+        let list: Vec<Own> = serde_json::from_slice(&list).unwrap_or_default();
+        let new = list.into_iter().filter(|own| own.3 >= self.cutoff);
+        self.changed.borrow_mut().extend(new);
+    }
+
+    /// Without this file the item only waits longer, so a failure changes nothing else.
+    pub(super) fn remember(&self) {
+        let mut changed = self.changed.borrow_mut();
+        // A file that had another name in the item has only one left.
+        let links = self.links.iter().filter(|(_, state)| state.links == 1);
+        changed.extend(links.map(|((_, ino), s)| (*ino, 0, 0, s.changed.0, s.changed.1)));
+        let list: Vec<_> = changed.iter().take(10_000).collect();
+        if let Ok(bytes) = serde_json::to_vec(&list) {
+            let _ = settings::replace(&self.own_changes(), &bytes);
+        }
+    }
+
     pub(super) fn open_journal(&mut self) -> Result<()> {
         if !self.delete {
             self.report.pending = pending(self.cfg)?;
@@ -323,7 +361,8 @@ impl Run<'_> {
 
     fn restore_names(&self, top: &mut PathBuf) -> Result<bool> {
         let file = self.journal()?;
-        let size = file.metadata()?.len();
+        let meta = file.metadata()?;
+        let size = meta.len();
         check(size <= MAX, "Invalid scratch recovery file.")?;
         let mut buf = vec![0; size as usize];
         file.read_exact_at(&mut buf, 0)?;
@@ -331,6 +370,7 @@ impl Run<'_> {
         let gone = || Error::new(ErrorKind::NotFound, CHANGED);
         let mut prefix = PathBuf::new();
         let mut stack = Vec::new();
+        let mut changed = Vec::new();
         for depth in 0..96 {
             let at = offset(depth) as usize;
             if at >= buf.len() {
@@ -379,8 +419,13 @@ impl Run<'_> {
             };
             check(entry.identity == file_id(&fd)?, CHANGED)?;
             prefix.push(&hidden);
-            let dir =
-                fs::FileType::from_raw_mode(fs::fstat(&fd)?.st_mode) == fs::FileType::Directory;
+            let st = fs::fstat(&fd)?;
+            let dir = fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Directory;
+            // Cleanup writes the next name down before each step. A later change in here came
+            // from somebody else.
+            if st.st_mtime <= meta.mtime() + 2 {
+                changed.push(fd.try_clone()?);
+            }
             // The checks of a clone have passed when its `.git` folder goes. They could not
             // pass again, so what is left of it does not get the name back.
             if !dir || name != ".git" || settings::exists(&fd, "HEAD")? {
@@ -406,6 +451,12 @@ impl Run<'_> {
             sync_dir(&dir)?;
         }
         self.clear_journal()?;
+        for fd in &changed {
+            self.changed.borrow_mut().insert(own(&fs::fstat(fd)?));
+        }
+        if !changed.is_empty() {
+            self.remember();
+        }
         Ok(restored)
     }
 }

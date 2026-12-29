@@ -14,7 +14,7 @@ use crate::{
 };
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat};
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -325,6 +325,8 @@ struct Run<'a> {
     uses_at: Instant,
     report: Report,
     links: HashMap<(u64, u64), LinkState>,
+    /// What this space's own cleanups changed and then had to leave.
+    changed: RefCell<HashSet<recovery::Own>>,
     journal: Option<File>,
     /// Putting names back, which is also fine in a folder that is off.
     restoring: Cell<bool>,
@@ -339,7 +341,7 @@ struct Run<'a> {
 #[derive(Default)]
 struct PowerCut {
     after: Cell<Option<usize>>,
-    on_disk: std::cell::RefCell<Vec<u8>>,
+    on_disk: RefCell<Vec<u8>>,
 }
 
 #[cfg(test)]
@@ -433,9 +435,21 @@ struct Item {
     before_rename: Option<(PathBuf, LinkState)>,
 }
 
+/// Another name for a file somewhere else changes its ctime, and so does taking one away.
+/// Both leave the contents and the mtime alone.
+fn linked(st: &Stat) -> bool {
+    kind(st) == FileType::RegularFile && st.st_nlink > 1
+}
+
 impl Item {
     fn hash_entry(st: &Stat, hash: &mut DefaultHasher) {
-        let changed = (st.st_mtime, st.st_mtime_nsec, LinkState::from(st).changed);
+        let written = (st.st_mtime, st.st_mtime_nsec);
+        let changed = if linked(st) {
+            written
+        } else {
+            LinkState::from(st).changed
+        };
+        let changed = (written, changed);
         (st.st_ino, st.st_mode, st.st_size, changed).hash(hash);
     }
 
@@ -701,7 +715,7 @@ impl Run<'_> {
                 CHANGED,
             )?;
         }
-        match self.reason(st) {
+        match self.reason(st, false) {
             Some((why, reason)) if !self.skips(why) => Err(Error::other(reason)),
             _ => Ok(()),
         }
@@ -718,8 +732,9 @@ impl Run<'_> {
         }
     }
 
-    /// Why this file or folder has to stay, if it has to.
-    fn reason(&self, st: &Stat) -> Option<(Why, String)> {
+    /// Why this file or folder has to stay, if it has to. `top` is for the item itself, and
+    /// marking that changes only its ctime.
+    fn reason(&self, st: &Stat, top: bool) -> Option<(Why, String)> {
         let kind = kind(st);
         let firm = |reason: &str| Some((Why::Firm, reason.to_owned()));
         if !owned(st) {
@@ -746,8 +761,11 @@ impl Run<'_> {
         ) {
             return firm(SPECIAL);
         }
-        let old = st.st_mtime < self.cutoff
+        let own = !self.loose && self.changed.borrow().contains(&recovery::own(st));
+        let old = (st.st_mtime < self.cutoff || own && kind == FileType::Directory)
             && (st.st_ctime < self.cutoff
+                || own
+                || linked(st) && !top
                 || self.links.get(&(st.st_dev, st.st_ino)) == Some(&LinkState::from(st)));
         (!old).then(|| (Why::Wait, RECENT.into()))
     }
@@ -807,6 +825,7 @@ impl Run<'_> {
             // A refusal may leave the folder open. Preserve other readers.
             set_mode(fd, st.st_mode | 0o700)?;
             st = fs::fstat(fd)?;
+            self.changed.borrow_mut().insert(recovery::own(&st));
         }
         item.bytes = item
             .bytes
@@ -822,7 +841,7 @@ impl Run<'_> {
             }
         }
         Item::hash_entry(&entry, &mut item.state);
-        if let Some((why, reason)) = self.reason(&st) {
+        if let Some((why, reason)) = self.reason(&st, depth == 0) {
             self.keep(item, why, &reason);
         }
         let admin = item.at.ends_with(".git") && !placeholder(fd, git)?;
@@ -1287,6 +1306,7 @@ impl Run<'_> {
         check(state_of(before) == state_of(&fs::fstat(fd)?), AGAIN)?;
         self.forced = true;
         let closed_top = item.partial && !readable(fd);
+        let known = self.changed.borrow().len();
         let result = (|| {
             let seen = if item.partial {
                 let mut full = Item {
@@ -1312,6 +1332,15 @@ impl Run<'_> {
         // Hidden names inside need the new mode until they are back.
         if closed_top && result.is_err() && self.journal()?.metadata()?.len() == 0 {
             set_mode(fd, before.st_mode)?;
+            let own = recovery::own(&fs::fstat(fd)?);
+            self.changed.borrow_mut().insert(own);
+        }
+        if result.is_err() && self.changed.borrow().len() > known {
+            self.remember();
+            // The next preview can offer this again only for files with an older timestamp.
+            if cfg!(not(test)) {
+                std::thread::sleep(Duration::from_millis(2100));
+            }
         }
         result
     }
@@ -1760,6 +1789,7 @@ fn start<'a>(
         uses: None,
         uses_at: Instant::now(),
         links: HashMap::new(),
+        changed: RefCell::default(),
         journal: None,
         restoring: Cell::new(false),
         #[cfg(test)]
@@ -1770,6 +1800,7 @@ fn start<'a>(
             ..Report::default()
         },
     };
+    run.recall();
     run.open_journal()?;
     Ok(run)
 }

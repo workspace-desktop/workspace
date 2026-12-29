@@ -253,6 +253,9 @@ would lose its access list or attributes. It keeps the old version in `$XDG_STAT
 * `marked`, the default. Cleanup deletes an item when its name starts with
   the mark, such as `delete-me--target`. The wait counts from the rename and
   from the newest change anywhere inside. Remove the mark to undo it.
+  For a file with more than one name (a hard link) only a change to its
+  contents counts, because a link that a program makes elsewhere says nothing
+  about this item. When only one name is left, the wait starts again.
 * `untouched`. Cleanup also deletes every unmarked item at the top of the
   space that nothing has read or changed for the chosen time. Only a private
   folder that Workspace created can use this level. The folder must be empty
@@ -291,6 +294,10 @@ you own so it can check inside. Some may stay readable even if it stops.
 Workspace refuses if the item changed since the preview, another user owns
 anything inside, a program uses it or another checkout needs the repository.
 When you override a warning for a worktree, its Git registration stays.
+A deletion that stops in the middle puts the names back, and you can go on
+with **Delete anyway** at once. What the cleanup itself changed does not start
+the wait again. It keeps a list of that in
+`~/.local/state/workspace/scratch/changed-<number>`.
 Timers and **Clean up now** never override a warning.
 
 Cleanup checks each Git clone and worktree in a marked item, also in the
