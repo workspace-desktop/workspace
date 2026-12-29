@@ -31,7 +31,7 @@ import { FaultLedger, LOAD_FAILED, crumbMark, crumbClear, crumbDrop, crumbReadSt
 import { openUriOnCore, spawnArgvOnCore, spawnOnCore } from '../workspace-launcher/apps.js';
 import { isDotName, pickInstallDirs } from './install-dirs.js';
 import { snapshotEntries } from './menuentry.js';
-import { classifyQuarantineCode, collectHostExtensionInspect } from './inspect.js';
+import { classifyQuarantineCode, collectHostExtensionInspect, hostExtensions } from './inspect.js';
 
 const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
@@ -1212,31 +1212,31 @@ export class ExtensionHost {
     // The editor palette: every extension the bar knows about (loaded, or known-on-disk but hidden/
     // still-discovering), with its effective placement + shown/hidden state. Reads host state only.
     listExtensions() {
-        const uuids = new Set([...this._exts.keys(), ...this._knownDirs.keys(), ...this._placement.keys()]);
-        const out = [];
-        for (const uuid of uuids) {
-            const e = this._exts.get(uuid);
-            const p = this._placement.get(uuid);
-            out.push({
-                uuid,
-                name: (e && e.manifest.name) || this._names.get(uuid) || uuid,
-                mounted: this._exts.has(uuid),
-                // An unlisted extension that doesn't auto-mount here (opt-in bar, or
-                // opt-in manifest) reads as NOT on the bar, so the "+ Add extension"
-                // palette offers it.
-                enabled: p
-                    ? p.enabled
-                    : (this._autoMount && !this._optIn.has(uuid)) || this._exts.has(uuid),
-                manifestSlot: e ? e.manifest.position : null,
-                currentSlot: (e && e.mountedSlot) || (p && p.slot) || (e && e.manifest.position) || 'start',
-                currentOrder: (e && (e.widget._barOrder ?? null)) ?? (p && p.order) ?? (e && e.manifest.order) ?? 0,
-                // Stage 1: quarantined after repeated crashes/hangs — the palette can
-                // show it as auto-disabled and offer "re-enable" (clearQuarantine).
-                quarantined: ledger().isQuarantined(uuid),
-                quarantineReason: ledger().isQuarantined(uuid) ? ledger().reason(uuid) : '',
-            });
-        }
-        return out;
+        return hostExtensions(this._known()).map(({ uuid, name, mounted, enabled, slot, order }) => ({
+            uuid,
+            name,
+            mounted,
+            enabled,
+            manifestSlot: this._exts.get(uuid)?.manifest.position ?? null,
+            currentSlot: slot ?? 'start',
+            currentOrder: order ?? 0,
+            // Stage 1: quarantined after repeated crashes/hangs. The palette can
+            // show it as auto-disabled and offer "re-enable" (clearQuarantine).
+            quarantined: ledger().isQuarantined(uuid),
+            quarantineReason: ledger().isQuarantined(uuid) ? ledger().reason(uuid) : '',
+        }));
+    }
+
+    // What hostExtensions() needs to know about this bar.
+    _known() {
+        return {
+            exts: this._exts,
+            knownDirs: this._knownDirs,
+            placement: this._placement,
+            names: this._names,
+            optIn: this._optIn,
+            autoMount: this._autoMount,
+        };
     }
 
     // The uuids this bar process has quarantined (crashed/hung too often).
@@ -1249,14 +1249,8 @@ export class ExtensionHost {
         return {
             autoMount: this._autoMount,
             spacers: this._spacers.length,
-            extensions: collectHostExtensionInspect({
-                exts: this._exts,
-                knownDirs: this._knownDirs,
-                placement: this._placement,
-                names: this._names,
-                optIn: this._optIn,
+            extensions: collectHostExtensionInspect(this._known(), {
                 loading: this._loading,
-                autoMount: this._autoMount,
                 ledger: _ledger,
                 roots: {
                     builtinDir: BUILTIN_DIR,

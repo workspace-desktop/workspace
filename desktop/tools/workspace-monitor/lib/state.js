@@ -15,7 +15,9 @@ import {
     buildComponentInventory,
     buildGridFallback,
     createRefreshCoalescer,
+    createFrameRate,
     formatIdleStatus,
+    formatStrikes,
     isWidgetHostRunning,
     overviewStageName,
     parseAgentListText,
@@ -23,6 +25,7 @@ import {
     parseGridInspectReply,
     readDesktopWidgets,
     readJsonSafe,
+    sameText,
     summarizeAgentWorkspaces,
 } from './state-data.js';
 import { configCandidates, resolveConfigPath, userConfigPath, watchPaths } from '../../../workspace-theme/config-path.js';
@@ -178,7 +181,13 @@ function kvChip(label, value, tone = null) {
     if (tone) val.add_css_class(`monitor-text-${tone}`);
     box.append(lbl);
     box.append(val);
+    box.val = val;
     return box;
+}
+
+/** Setting the same text again would drop the selection. */
+function setText(label, text) {
+    if (label.get_label() !== text) label.set_label(text);
 }
 
 function table(columns, rows) {
@@ -230,9 +239,19 @@ function scheduleScrollRestore(entry, vVal, hVal) {
 }
 
 function jsonExpander(key, title, data, openSet, cache) {
+    const existing = cache.get(key);
+    if (existing) {
+        const vVal = existing.scroller.get_vadjustment().get_value();
+        const hVal = existing.scroller.get_hadjustment().get_value();
+        existing.exp.get_parent()?.remove(existing.exp);
+        existing.setData(data);
+        if (existing.exp.get_expanded() && (vVal > 0 || hVal > 0)) scheduleScrollRestore(existing, vVal, hVal);
+        return existing.exp;
+    }
+
     const syncText = (entry) => {
         const nextText = formatJsonSafe(entry.data);
-        if (entry.filled && entry.text === nextText) return false;
+        if (entry.filled && entry.text === nextText) return;
         const hadText = entry.filled;
         const vVal = hadText ? entry.scroller.get_vadjustment().get_value() : 0;
         const hVal = hadText ? entry.scroller.get_hadjustment().get_value() : 0;
@@ -240,27 +259,7 @@ function jsonExpander(key, title, data, openSet, cache) {
         entry.text = nextText;
         entry.tv.get_buffer().set_text(nextText, -1);
         if (hadText && (vVal > 0 || hVal > 0)) scheduleScrollRestore(entry, vVal, hVal);
-        return true;
     };
-
-    const existing = cache?.get(key);
-    if (existing) {
-        const vVal = existing.savedV ?? existing.scroller.get_vadjustment().get_value();
-        const hVal = existing.savedH ?? existing.scroller.get_hadjustment().get_value();
-        existing.savedV = null;
-        existing.savedH = null;
-        const parent = existing.exp.get_parent();
-        if (parent) parent.remove(existing.exp);
-        existing.exp.set_label(title);
-        existing.data = data;
-        if (existing.exp.get_expanded()) {
-            syncText(existing);
-            if (vVal > 0 || hVal > 0) scheduleScrollRestore(existing, vVal, hVal);
-        } else {
-            existing.filled = false;
-        }
-        return existing.exp;
-    }
 
     const exp = new Gtk.Expander({ label: title, expanded: openSet.has(key) });
     exp.add_css_class('monitor-expander');
@@ -283,7 +282,11 @@ function jsonExpander(key, title, data, openSet, cache) {
         propagate_natural_height: true,
     });
     exp.set_child(scroller);
-    const entry = { exp, tv, scroller, data, text: null, filled: false, restoreIdle: 0, savedV: null, savedH: null, torn: false };
+    const entry = { exp, tv, scroller, data, text: null, filled: false, restoreIdle: 0, torn: false };
+    entry.setData = (next) => {
+        entry.data = next;
+        if (exp.get_expanded()) syncText(entry);
+    };
     if (openSet.has(key)) syncText(entry);
     exp.connect('notify::expanded', () => {
         if (exp.get_expanded()) {
@@ -293,7 +296,7 @@ function jsonExpander(key, title, data, openSet, cache) {
             openSet.delete(key);
         }
     });
-    cache?.set(key, entry);
+    cache.set(key, entry);
     return exp;
 }
 
@@ -323,6 +326,7 @@ export const StateView = GObject.registerClass(
             this.dirty = true;
             this.latestSample = null;
             this.lastSnapshot = null;
+            this.frameRate = createFrameRate();
             this.lastBusNames = [];
             this.lastGridData = null;
             this._compStructSig = '';
@@ -372,6 +376,18 @@ export const StateView = GObject.registerClass(
             this.dynamicSlot = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12 });
             this.content.append(this.componentsSlot);
             this.content.append(this.dynamicSlot);
+            // One place per card, so that a card is replaced only when its own data changed.
+            this.cards = new Map(); // name -> {slot, data}
+            const midRow = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 12, homogeneous: true });
+            for (const [name, parent] of [
+                ['compositor', this.dynamicSlot], ['bars', this.dynamicSlot], ['grid', midRow], ['widgets', midRow],
+                ['agents', this.dynamicSlot], ['workspaces', this.dynamicSlot], ['windows', this.dynamicSlot], ['outputs', this.dynamicSlot],
+            ]) {
+                const slot = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+                this.cards.set(name, { slot, data: null });
+                parent.append(slot);
+                if (name === 'widgets') this.dynamicSlot.append(midRow);
+            }
             this.append(new Gtk.ScrolledWindow({ vexpand: true, child: this.content }));
 
             this.subs = [];
@@ -469,10 +485,10 @@ export const StateView = GObject.registerClass(
                     const cells = this._compRowCells.get(r.name);
                     if (!cells) continue;
                     const pidText = r.pids.length > 1 ? `${r.pids[0]} (+${r.pids.length - 1})` : (r.pids[0] ? String(r.pids[0]) : '-');
-                    if (cells.pidLabel.get_label() !== pidText) cells.pidLabel.set_label(pidText);
+                    setText(cells.pidLabel, pidText);
                     cells.pidLabel.set_tooltip_text(r.pids.length > 1 ? `PIDs: ${r.pids.join(', ')}` : null);
                     const pssText = r.pssKb !== null ? fmtMb(r.pssKb) : '-';
-                    if (cells.pssLabel.get_label() !== pssText) cells.pssLabel.set_label(pssText);
+                    setText(cells.pssLabel, pssText);
                 }
                 return;
             }
@@ -587,32 +603,18 @@ export const StateView = GObject.registerClass(
             };
 
             this.renderComponents(false);
-            // Save scroll offsets and detach cached JSON expanders before
-            // rebuilding cards so selection and scroll survive unchanged polls.
-            for (const entry of this.jsonExpanders.values()) {
-                entry.savedV = entry.scroller.get_vadjustment().get_value();
-                entry.savedH = entry.scroller.get_hadjustment().get_value();
-                const parent = entry.exp.get_parent();
-                if (parent) parent.remove(entry.exp);
-            }
-            for (let c = this.dynamicSlot.get_first_child(); c; c = this.dynamicSlot.get_first_child()) {
-                this.dynamicSlot.remove(c);
-            }
+            this._renderCompositor(coreRes, diagRes, ovRes);
+            this._setCard('bars', barData, () => this._buildBarsCard(barData));
+            this._setCard('grid', gridData, () => this._buildGridCard(gridData));
+            this._setCard('widgets', [widgets, widgetsRunning], () => this._buildWidgetsCard(widgets, widgetsRunning));
+            this._setCard('agents', agentRes, () => this._buildAgentCard(agentRes));
+            this._setCard('workspaces', wsRes, () => this._buildWorkspacesCard(wsRes));
+            this._setCard('windows', winsRes, () => this._buildWindowsCard(winsRes));
+            this._setCard('outputs', outRes, () => this._buildOutputsCard(outRes));
 
-            this.dynamicSlot.append(this._buildCompositorCard(coreRes, diagRes, ovRes));
-            this.dynamicSlot.append(this._buildBarsCard(barData));
-
-            const midRow = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 12, homogeneous: true });
-            midRow.append(this._buildGridCard(gridData));
-            midRow.append(this._buildWidgetsCard(widgets, widgetsRunning));
-            this.dynamicSlot.append(midRow);
-
-            this.dynamicSlot.append(this._buildAgentCard(agentRes));
-            this.dynamicSlot.append(this._buildCompositorTablesCard(wsRes, winsRes, outRes));
-
-            // Prune cached expanders whose cards were not rendered in this snapshot.
+            // Drop cached expanders whose card no longer has them.
             for (const [k, entry] of [...this.jsonExpanders.entries()]) {
-                if (!entry.exp.get_parent()) {
+                if (!entry.exp.is_ancestor(this.dynamicSlot)) {
                     entry.torn = true;
                     if (entry.restoreIdle) {
                         GLib.source_remove(entry.restoreIdle);
@@ -625,63 +627,91 @@ export const StateView = GObject.registerClass(
             this.stamp.set_label(`Updated ${new Date().toLocaleTimeString()}`);
         }
 
-        _buildCompositorCard(coreRes, diagRes, ovRes) {
+        /** Replace a card when its data changed. A kept card keeps text selection, focus, and scroll positions. */
+        _setCard(name, data, build) {
+            const card = this.cards.get(name);
+            const text = sameText(data);
+            if (card.data === text) return;
+            const next = build();
+            card.data = text;
+            for (let c = card.slot.get_first_child(); c; c = card.slot.get_first_child()) card.slot.remove(c);
+            card.slot.append(next);
+        }
+
+        /**
+         * The compositor card. Its counters differ at almost every poll, so this writes
+         * new values into the labels and builds the card only when other rows are due.
+         */
+        _renderCompositor(coreRes, diagRes, ovRes) {
             const d = diagRes.ok ? diagRes.v : null;
             const c = coreRes.ok ? coreRes.v : null;
             const badge = d
-                ? pill(`${d.backend ?? 'unknown'} · ${Number(d.fps ?? 0).toFixed(1)} fps`, (d.frame_ms_avg ?? 0) > 16 ? 'warn' : 'ok')
-                : pill('Compositor offline', 'bad');
-            const card = makeCard('Compositor & frame timing', badge);
-
-            const flow = new Gtk.FlowBox({
-                selection_mode: Gtk.SelectionMode.NONE,
-                homogeneous: false,
-                column_spacing: 10,
-                row_spacing: 8,
-                max_children_per_line: 6,
-                min_children_per_line: 2,
-            });
+                ? [`${d.backend ?? 'unknown'} · ${this.frameRate(d)}`, (d.frame_ms_avg ?? 0) > 16 ? 'warn' : 'ok']
+                : ['Compositor offline', 'bad'];
+            const chips = []; // [label, value, tone]
             if (d) {
                 const avgMs = Number(d.frame_ms_avg ?? 0);
                 const maxMs = Number(d.frame_ms_max ?? 0);
-                flow.append(kvChip('Frame avg / max', `${avgMs.toFixed(2)} ms / ${maxMs.toFixed(2)} ms`, maxMs > 16 ? 'warn' : 'ok'));
-                flow.append(kvChip('Frames / skips', `${d.frames_total ?? 0} / ${d.damage_skips ?? 0} skipped`));
+                chips.push(['Frame avg / max', `${avgMs.toFixed(2)} ms / ${maxMs.toFixed(2)} ms`, maxMs > 16 ? 'warn' : 'ok']);
+                chips.push(['Frames / skips', `${d.frames_total ?? 0} / ${d.damage_skips ?? 0} skipped`]);
                 const blurVram = Number.isFinite(d.blur_kib) ? fmtMb(d.blur_kib) : '-';
-                const blurOps = d.backdrop_blurs ?? 0;
-                flow.append(kvChip('Backdrop blur', `${c?.BlurActive ? 'Active' : 'Off'} · ${blurOps} total blur ${blurOps === 1 ? 'op' : 'ops'} · ${blurVram}`));
+                const passes = d.blur_redraws ?? 0;
+                chips.push(['Blur', `${c?.BlurActive ? 'Active' : 'Off'} · ${passes} ${passes === 1 ? 'pass' : 'passes'} · ${blurVram}`]);
             } else {
-                flow.append(kvChip('Diagnostics1', diagRes.message, 'warn'));
+                chips.push(['Diagnostics1', diagRes.message, 'warn']);
             }
             if (ovRes.ok) {
-                flow.append(kvChip('Overview', overviewStageName(ovRes.v)));
+                chips.push(['Overview', overviewStageName(ovRes.v)]);
             }
             if (c) {
                 const panels = Array.isArray(c.Panels) && c.Panels.length ? c.Panels.join(', ') : 'None';
-                flow.append(kvChip('Open panels', panels));
+                chips.push(['Open panels', panels]);
                 let nightText = 'Off';
                 try {
                     const nl = JSON.parse(c.NightLight || '{}');
                     if (nl.enabled) nightText = `${nl.warm ? 'Warm' : 'Scheduled'} (${nl.temperature ?? '?'}K)`;
                 } catch (_) { /* ignore */ }
-                flow.append(kvChip('Night light', nightText));
+                chips.push(['Night light', nightText]);
                 const idle = Array.isArray(c.IdleStatus) ? c.IdleStatus : null;
                 if (idle) {
-                    flow.append(kvChip('Idle / awake', formatIdleStatus(idle)));
+                    chips.push(['Idle / awake', formatIdleStatus(idle)]);
                 }
                 const flags = [];
                 if (c.ReducedAnimations) flags.push('Reduced animations');
                 if (c.ScreencastActive) flags.push('Screencast active');
                 if (c.VoiceLooking) flags.push('Voice looking');
                 if (c.Voice && c.Voice !== 'unavailable') flags.push(`Voice: ${c.Voice}`);
-                flow.append(kvChip('Session flags', flags.length ? flags.join(', ') : 'Normal'));
+                chips.push(['Session flags', flags.length ? flags.join(', ') : 'Normal']);
             }
-            card.append(flow);
-            card.append(jsonExpander('compositor-json', 'Raw compositor JSON', {
+            const raw = {
                 diagnostics: diagRes.ok ? diagRes.v : diagRes.message,
                 overview: ovRes.ok ? ovRes.v : ovRes.message,
                 core: coreRes.ok ? coreRes.v : coreRes.message,
-            }, this.openExpanders, this.jsonExpanders));
-            return card;
+            };
+
+            const build = () => {
+                const badgePill = pill(...badge);
+                const card = makeCard('Compositor & frame timing', badgePill);
+                const flow = new Gtk.FlowBox({
+                    selection_mode: Gtk.SelectionMode.NONE,
+                    homogeneous: false,
+                    column_spacing: 10,
+                    row_spacing: 8,
+                    max_children_per_line: 6,
+                    min_children_per_line: 2,
+                });
+                this.compositorParts = { badge: badgePill, chips: chips.map((chip) => kvChip(...chip)) };
+                for (const chip of this.compositorParts.chips) flow.append(chip);
+                card.append(flow);
+                card.append(jsonExpander('compositor-json', 'Raw compositor JSON', raw, this.openExpanders, this.jsonExpanders));
+                return card;
+            };
+            // The labels and tones say which card it is. The values go into it below.
+            this._setCard('compositor', [badge[1], chips.map(([label, , tone]) => [label, tone])], build);
+            const parts = this.compositorParts;
+            setText(parts.badge, badge[0]);
+            chips.forEach(([, value], i) => setText(parts.chips[i].val, value));
+            this.jsonExpanders.get('compositor-json').setData(raw);
         }
 
         _buildBarsCard(barData) {
@@ -695,7 +725,7 @@ export const StateView = GObject.registerClass(
 
             if (barData.source === 'config-fallback') {
                 card.append(new Gtk.Label({
-                    label: 'Showing bars from config.json. Relog or restart workspace-bar with this build for live Bar1 extension health.',
+                    label: 'These bars come from config.json. Log out and back in to see live extension status.',
                     xalign: 0,
                     wrap: true,
                     css_classes: ['dim-label'],
@@ -763,9 +793,8 @@ export const StateView = GObject.registerClass(
                             const tone = ext.quarantined ? 'bad'
                                 : (ext.state === 'mounted' || ext.state === 'configured' ? 'ok'
                                     : (ext.state === 'loading' || ext.state === 'pending' ? 'info' : 'muted'));
-                            const strikes = (ext.hardStrikes || ext.softStrikes)
-                                ? ` [${ext.hardStrikes}h/${ext.softStrikes}s]` : '';
-                            const label = `${ext.name}${ext.quarantined ? ' (quarantined)' : (!ext.enabled ? ' (hidden)' : '')}${strikes}`;
+                            const strikes = formatStrikes(ext.hardStrikes, ext.softStrikes);
+                            const label = `${ext.name}${ext.quarantined ? ' (quarantined)' : (!ext.enabled ? ' (hidden)' : '')}${strikes ? ` · ${strikes}` : ''}`;
                             const code = ext.quarantineCode ? ` · ${ext.quarantineCode}` : '';
                             const tip = `${ext.uuid} · state: ${ext.state} · source: ${ext.source}${code}`;
                             flow.append(pill(label, tone, tip));
@@ -872,9 +901,7 @@ export const StateView = GObject.registerClass(
             return card;
         }
 
-        _buildCompositorTablesCard(wsRes, winsRes, outRes) {
-            const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12 });
-
+        _buildWorkspacesCard(wsRes) {
             const wsCard = makeCard(
                 'Workspaces',
                 wsRes.ok ? pill(`${wsRes.v.WorkspaceCount} total · active #${wsRes.v.ActiveWorkspace}`, 'info') : pill('Unavailable', 'bad')
@@ -887,8 +914,10 @@ export const StateView = GObject.registerClass(
                 flow.append(kvChip('Layouts', wsRes.v.Layouts ?? '-'));
                 wsCard.append(flow);
             }
-            box.append(wsCard);
+            return wsCard;
+        }
 
+        _buildWindowsCard(winsRes) {
             const winList = winsRes.ok && Array.isArray(winsRes.v) ? winsRes.v : null;
             const winCard = makeCard('Windows', winList ? pill(`${winList.length} open`, 'info') : pill('Unavailable', 'bad'));
             if (!winList) {
@@ -911,8 +940,10 @@ export const StateView = GObject.registerClass(
                 ));
             }
             if (winList) winCard.append(jsonExpander('windows-json', 'Raw windows JSON', winList, this.openExpanders, this.jsonExpanders));
-            box.append(winCard);
+            return winCard;
+        }
 
+        _buildOutputsCard(outRes) {
             const outCard = makeCard(
                 'Outputs',
                 outRes.ok ? pill(`${(outRes.v.outputs ?? []).length} screen${(outRes.v.outputs ?? []).length === 1 ? '' : 's'} · ${outRes.v.backend ?? '?'}`, 'info') : pill('Unavailable', 'bad')
@@ -934,9 +965,7 @@ export const StateView = GObject.registerClass(
                 ));
                 outCard.append(jsonExpander('outputs-json', 'Raw outputs JSON', outRes.v, this.openExpanders, this.jsonExpanders));
             }
-            box.append(outCard);
-
-            return box;
+            return outCard;
         }
 
         teardown() {
