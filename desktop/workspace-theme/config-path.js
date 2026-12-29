@@ -39,38 +39,99 @@ export function resolveConfigPath(inTree = IN_TREE_DEFAULT) {
     return null;
 }
 
-const canonical = (p) => Gio.File.new_for_path(p).get_path();
+const partsOf = (p) => p.split('/').filter((name) => name && name !== '.');
 
 // Resolve every component of `path` (stow and chezmoi link config files and
 // whole directories, ~/.config included, into place). Returns the real path
 // and every symlink met on the way, by the path it was met at. A symlink is
 // repointed with an event in its parent directory only, so the caller
-// watches those too. Bounded: at most 40 links, so a loop cannot hang.
+// watches those too. Bounded like the kernel, at most 40 links, so a loop
+// cannot hang. `ends` is false when the kernel would not get to `real`: a loop,
+// more links than that, one that cannot be read, or a `..` out of a missing folder.
 function resolvePath(path) {
     const links = [];
-    let parts = canonical(path).split('/').filter(Boolean);
+    let parts = partsOf(GLib.path_is_absolute(path) ? path : GLib.build_filenamev([GLib.get_current_dir(), path]));
     let cur = '/';
-    let hops = 0;
+    let ends = true;
     while (parts.length) {
         const name = parts.shift();
+        if (name === '..') {
+            if (!GLib.file_test(cur, GLib.FileTest.IS_DIR)) ends = false;
+            cur = GLib.path_get_dirname(cur);
+            continue;
+        }
         const next = cur === '/' ? `/${name}` : `${cur}/${name}`;
-        if (hops < 40 && GLib.file_test(next, GLib.FileTest.IS_SYMLINK)) {
+        if (GLib.file_test(next, GLib.FileTest.IS_SYMLINK)) {
             let t = null;
             try {
-                t = GLib.file_read_link(next);
+                if (links.length < 40) t = GLib.file_read_link(next);
             } catch (e) { /* unreadable link: treat it as a plain entry */ }
             if (t !== null) {
-                hops++;
                 links.push(next);
-                const target = GLib.path_is_absolute(t) ? t : GLib.build_filenamev([cur, t]);
-                parts = canonical(target).split('/').filter(Boolean).concat(parts);
-                cur = '/';
+                parts = partsOf(t).concat(parts);
+                if (GLib.path_is_absolute(t)) cur = '/';
                 continue;
             }
+            ends = false;
         }
         cur = next;
     }
-    return { real: cur, links };
+    return { real: cur, links, ends };
+}
+
+/**
+ * The file that a write to `path` (config.json, theme.css) has to go to: the end of
+ * its links, which does not have to exist yet. Null when the links lead nowhere, and
+ * then nothing may be written: a rename onto `path` would replace the user's link.
+ */
+export function settingsTarget(path) {
+    const { real, ends } = resolvePath(path);
+    return ends ? real : null;
+}
+
+const modeOf = (path) => {
+    try {
+        return Gio.File.new_for_path(path).query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null)
+            .get_attribute_uint32('unix::mode') & 0o7777;
+    } catch (e) {
+        return null; // absent file
+    }
+};
+
+// A temporary file next to `file`, then a rename. The umask can take bits off `mode`.
+function put(file, text, mode) {
+    const { CONSISTENT, ONLY_EXISTING } = GLib.FileSetContentsFlags;
+    GLib.file_set_contents_full(file, text, CONSISTENT | ONLY_EXISTING, mode ?? 0o666);
+    if (mode !== null && modeOf(file) !== mode) GLib.chmod(file, mode);
+}
+
+/** Write a settings file at the end of its links, in one step and with the mode it had. Throws when it cannot. */
+export function writeSettings(path, text) {
+    const dest = settingsTarget(path);
+    if (dest === null) throw new Error(`the links at ${path} lead nowhere`);
+    GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
+    put(dest, text, modeOf(dest));
+    return true;
+}
+
+/** For a writer that renames by itself: `next` is the new file for `dest`, a settingsTarget(), and gets its mode. */
+export const writeNext = (next, dest, text) => put(next, text, modeOf(dest));
+
+/**
+ * Which file is at `path`, and in what state: inode, mtime and size, or null when it
+ * is absent. A rename over it (every atomic save) changes the inode even within one
+ * mtime tick. Ask about a settingsTarget(): Gio describes a link to a missing file as
+ * a file of its own.
+ */
+export function fileIdentity(path) {
+    try {
+        const info = Gio.File.new_for_path(path).query_info(
+            'unix::inode,time::modified,time::modified-usec,standard::size', Gio.FileQueryInfoFlags.NONE, null);
+        return [info.get_attribute_uint64('unix::inode'), info.get_attribute_uint64('time::modified'),
+            info.get_attribute_uint32('time::modified-usec'), info.get_size()].join(':');
+    } catch (e) {
+        return null;
+    }
 }
 
 // ATTRIBUTE_CHANGED: a config that was unreadable becomes readable by chmod.

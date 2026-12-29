@@ -7,7 +7,7 @@ import GLib from 'gi://GLib';
 
 import { ACCENT_MARK, accentIsThemes, shellForTheme } from '../workspace-theme/accent.js';
 import { bundledThemeFile, THEME_ACCENTS } from '../workspace-theme/bundled.js';
-import { resolveConfigPath, watchConfig, watchPaths } from '../workspace-theme/config-path.js';
+import { resolveConfigPath, settingsTarget, watchConfig, watchPaths, writeNext } from '../workspace-theme/config-path.js';
 import { patchNightLight } from '../workspace-theme/night-light-io.js';
 import { parseState as parseNightLight } from '../workspace-theme/night-light.js';
 import { noted, owed } from './state.js';
@@ -94,11 +94,12 @@ function get(name, prop) {
 /**
  * Replace a small file in one step. It is not flushed to the disk: a busy one
  * holds that up for seconds, and the screen with it. A crash of the tour loses
- * nothing that way.
+ * nothing that way. Without a `mode` the file keeps the one it has.
  */
-export function writeText(path, text, mode = 0o644) {
+export function writeText(path, text, mode = null) {
     const next = `${path}.tour-next`;
-    GLib.file_set_contents_full(next, text, GLib.FileSetContentsFlags.NONE, mode);
+    if (mode === null) writeNext(next, path, text);
+    else GLib.file_set_contents_full(next, text, GLib.FileSetContentsFlags.NONE, mode);
     if (GLib.rename(next, path) !== 0) throw new Error(`${path} could not be replaced`);
     return true;
 }
@@ -326,9 +327,9 @@ export class World {
             return ok;
         }
         if (key === 'theme') {
-            const { resolveLink } = await import('../workspace-settings/lib/snapshots.js');
             const writeTheme = () => {
-                const dest = resolveLink(THEME);
+                const dest = settingsTarget(THEME);
+                if (dest === null) throw new Error(`the links at ${THEME} lead nowhere`);
                 GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
                 return writeText(dest, value);
             };

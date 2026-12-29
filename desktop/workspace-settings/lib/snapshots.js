@@ -6,7 +6,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import { readFile } from './widgets.js';
-
+import { settingsTarget, writeNext } from '../../workspace-theme/config-path.js';
 
 export const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace']);
 /**
@@ -100,6 +100,14 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
             + checkPermissions([list]);
     }
     const wanted = SNAP_FILES.filter((f) => !Array.isArray(only) || only.includes(f));
+    // Every file is written, or removed, at the end of its links (stow, chezmoi). The
+    // links themselves stay, the way the shell script does it.
+    const targets = Object.fromEntries(wanted.map((f) => [f, settingsTarget(snapTarget(f))]));
+    const lost = wanted.filter((f) => targets[f] === null).map(snapTarget);
+    if (lost.length) {
+        return `The links at ${lost.join(', ')} lead nowhere, so no file was changed. `
+            + 'Fix or delete them, then try again.';
+    }
 
     // Every name this restore writes or moves to must be free first: a rename
     // replaces whatever it finds, and a file left there by an earlier restore that
@@ -112,10 +120,10 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
     const leftOld = [];
     for (const f of wanted) {
         if (absent.includes(f)) {
-            const dest = snapTarget(f);
+            const dest = targets[f];
             if (taken(`${dest}.restore-old`)) leftOld.push(dest);
         } else if (GLib.file_test(GLib.build_filenamev([snap.dir, f]), GLib.FileTest.EXISTS)) {
-            const tmp = `${resolveLink(snapTarget(f))}.restore-tmp`;
+            const tmp = `${targets[f]}.restore-tmp`;
             if (taken(tmp)) leftTmp.push(tmp);
         }
     }
@@ -155,7 +163,7 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
     for (const f of wanted) {
         if (absent.includes(f)) {
             // Absent when the point was taken: remove what was created since.
-            const dest = snapTarget(f);
+            const dest = targets[f];
             steps.push({ f, remove: true, dest, aside: `${dest}.restore-old` });
             continue;
         }
@@ -167,13 +175,11 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
             continue;
         }
         try {
-            // Write through a symlinked dotfile (stow, chezmoi) rather than replacing
-            // the link, the way the shell's `cp -p` does.
-            const dest = resolveLink(snapTarget(f));
+            const dest = targets[f];
             GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
             const tmp = `${dest}.restore-tmp`;
-            if (GLib.file_set_contents(tmp, body)) steps.push({ f, dest, tmp });
-            else failed.push(f);
+            writeNext(tmp, dest, body);
+            steps.push({ f, dest, tmp });
         } catch (err) {
             logError(err, `workspace-settings: could not write ${f} for the restore`);
             failed.push(f);
@@ -249,7 +255,8 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
                 continue;
             }
             const old = readFile(GLib.build_filenamev([kept, s.f]));
-            if (old === null || !GLib.file_set_contents(s.tmp, old) || !rename(s.tmp, s.dest)) {
+            if (old !== null) writeNext(s.tmp, s.dest, old);
+            if (old === null || !rename(s.tmp, s.dest)) {
                 GLib.unlink(s.tmp);
                 notBack.push(s.f);
             }
@@ -314,7 +321,12 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false, prune
             const path = snapTarget(f);
             // Absent means the file is not there. A file that is there but cannot
             // be read is not "absent": a restore would delete it, so no point is
-            // taken at all.
+            // taken at all. The same goes for links that lead nowhere.
+            if (settingsTarget(path) === null) {
+                console.warn(`workspace-settings: the links at ${path} lead nowhere; no restore point taken`);
+                removeSnapshotDir(dir);
+                return null;
+            }
             if (!GLib.file_test(path, GLib.FileTest.EXISTS)) {
                 absent.push(f);
                 continue;
@@ -352,21 +364,6 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false, prune
         logError(err, 'workspace-settings: could not save a restore point');
         return null;
     }
-}
-
-/** Follow the symlinks at `path` (relative ones resolved) so a write goes
- * through them; a plain file or a missing one is returned as is, and so is a
- * path whose links never end (the kernel gives up after 40, too). */
-export function resolveLink(path) {
-    try {
-        let end = path;
-        for (let i = 0; i < 40; i++) {
-            if (!GLib.file_test(end, GLib.FileTest.IS_SYMLINK)) return end;
-            const target = GLib.file_read_link(end);
-            end = GLib.path_is_absolute(target) ? target : GLib.build_filenamev([GLib.path_get_dirname(end), target]);
-        }
-    } catch (e) { /* a link that cannot be read */ }
-    return path;
 }
 
 /** Remove a restore point directory and its files. Only a real directory right

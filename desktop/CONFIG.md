@@ -13,6 +13,9 @@ The bar loader lives in [`workspace-bar/config.js`](workspace-bar/config.js).
 4. in-tree [`config/config.default.json`](config/config.default.json): the Workspace preset's bars, dock and workspace strip. The first login of a new user copies it to #2, with the Workspace theme as `theme.css`, unless #1 or #3 is set. The compositor reads only #1 to #3.
 5. built-in fallback baked into the bar: if nothing loads, today's single top bar. This recovers the bar configuration; it cannot guarantee session startup.
 
+`config.json` and `theme.css` can be links, as stow and chezmoi make them. Workspace writes the
+file at the end of the links and keeps the links. It writes nothing when they lead nowhere.
+
 ## Reliability rules
 
 - Unknown top-level keys and unknown Bar fields are **ignored**, never fatal, so new
