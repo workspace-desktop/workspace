@@ -292,7 +292,7 @@ impl CompositorHandler for WorkspaceCore {
                         opened_hidden = Some(stashed.clone());
                     }
                 }
-                out_of_sight = Some(stashed);
+                out_of_sight = Some((stashed, false));
             } else if let Some(minimized) = self
                 .minimized
                 .iter()
@@ -304,12 +304,12 @@ impl CompositorHandler for WorkspaceCore {
                 // hidden (a music player showing the next track).
                 toplevel_committed = true;
                 toplevel_root = Some(root.clone());
-                out_of_sight = Some(minimized.clone());
+                out_of_sight = Some((minimized.clone(), true));
             }
         }
 
-        if let Some(window) = out_of_sight {
-            self.committed_out_of_sight(&window, opened_hidden.is_some());
+        if let Some((window, minimized)) = out_of_sight {
+            self.committed_out_of_sight(&window, opened_hidden.is_some(), minimized);
         }
         if let Some(window) = opened_hidden {
             self.comes_first(&window);
@@ -2295,7 +2295,8 @@ impl WorkspaceCore {
         if !window.alive() || self.space.element_location(window).is_none() {
             return; // closed, or stashed by a workspace switch that ended the grab
         }
-        let out = self.output_name_for_window(window);
+        let out = self.screen_to_join(window);
+        let out = out.unwrap_or_else(|| self.layout_output_name());
         // A drag across screens leaves the source screen's layout counting it as
         // its own; a later close there would close a gap it no longer leaves.
         // Chill closes that gap now instead, on the arrange the event loop runs
@@ -2975,12 +2976,11 @@ impl WorkspaceCore {
     /// minimised one can be left from an earlier move, and counts only for an old picture. In all
     /// other cases the window keeps the size it was hidden with: one that grows could have its
     /// middle on the next screen, and would come up there.
-    fn committed_out_of_sight(&mut self, window: &Window, first: bool) {
+    fn committed_out_of_sight(&mut self, window: &Window, first: bool, minimized: bool) {
         let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
             return;
         };
         let held = self.reconcile_exempt.get(&id);
-        let minimized = self.minimized.iter().any(|m| m.window == *window);
         let waits = held.is_some_and(|held| held.old_picture || !minimized);
         if first || waits || crate::layout::chill::has_old_size(window) {
             crate::layout::chill::on_commit(window);

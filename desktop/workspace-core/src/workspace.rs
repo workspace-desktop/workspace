@@ -423,15 +423,19 @@ impl WorkspaceCore {
         for (window, floats) in sent.into_iter().filter(|(w, _)| w.alive()) {
             self.hand_back(&window, Some(floats), None);
         }
-        if std::mem::take(&mut self.workspaces[target].renewed) {
+        let renewed = std::mem::take(&mut self.workspaces[target].renewed);
+        let stack = renewed.then(|| self.space.elements().cloned().collect::<Vec<_>>());
+        self.arrange_all();
+        // It can have got another layout while it was hidden.
+        self.hold_tiles();
+        if let Some(mut stack) = stack {
             // The first time, a layout raises its tiles in its own order.
-            let stack: Vec<Window> = self.space.elements().cloned().collect();
-            self.arrange_all();
+            self.lift_tabs(&mut stack);
             for window in &stack {
                 self.space.raise_element(window, false);
             }
+            self.arrange_all();
         }
-        self.arrange_all();
 
         // Activate the topmost restored window (space.elements() yields
         // back-to-front z-order, so the last element is on top), or the one that is
@@ -575,6 +579,20 @@ impl WorkspaceCore {
         }
     }
 
+    /// Moves each tab in front above the others of its tile, in a stacking order from bottom to
+    /// top: those had tiles of their own while their monitor was gone.
+    fn lift_tabs(&self, stack: &mut Vec<Window>) {
+        let layouts = self.workspaces[self.active_workspace].layouts.values();
+        for bar in layouts.flat_map(|l| l.tab_bars()) {
+            let is = |w: &Window, active| {
+                let id = layout::window_state(w).map(|s| s.id);
+                let mut tabs = bar.tabs.iter().filter(|tab| tab.active == active);
+                tabs.any(|tab| Some(tab.win) == id)
+            };
+            layout::tiled::lift_above(stack, |w| is(w, false), |w| is(w, true), |_| false);
+        }
+    }
+
     /// Raises `window`: a tile over the other tiles of its layout, below what floats over
     /// them, any other window to the top.
     fn raise_in_layout(&mut self, window: &Window) {
@@ -593,14 +611,14 @@ impl WorkspaceCore {
     }
 
     /// Whether `window` is a tile of a layout on the open workspace.
-    fn is_tile(&self, window: &Window) -> bool {
+    pub(crate) fn is_tile(&self, window: &Window) -> bool {
         let mut layouts = self.workspaces[self.active_workspace].layouts.values();
         layout::window_state(window)
             .is_some_and(|s| layouts.any(|l| l.tracks(s.id) && !l.floats(s.id)))
     }
 
     /// Holds each tile that [`Self::hold_picture`] is for.
-    fn hold_tiles(&mut self) {
+    pub(crate) fn hold_tiles(&mut self) {
         let mut windows: Vec<Window> = self.space.elements().cloned().collect();
         windows.retain(|w| self.is_tile(w));
         for window in &windows {
@@ -781,8 +799,16 @@ impl WorkspaceCore {
 
     /// `window` of a hidden workspace is back on screen `name`: the layout of that screen
     /// has it, and no other. The workspace has none for the screen if it was open while that
-    /// was gone. It gets a new one, from the places and the marks of the windows in it.
-    pub(crate) fn file_hidden(&mut self, window: &Window, name: &str) {
+    /// was gone. It gets a new one, from the places and the marks of the windows in it. A tile
+    /// goes to the `spot` it had there. Without `decided` the mark of the window is only that
+    /// of a layout that floats every window, and does not count.
+    pub(crate) fn file_hidden(
+        &mut self,
+        window: &Window,
+        name: &str,
+        spot: Option<&layout::Spot>,
+        decided: bool,
+    ) {
         let Some(id) = layout::window_state(window).map(|s| s.id) else {
             return;
         };
@@ -800,6 +826,19 @@ impl WorkspaceCore {
         if has(id) || !kind.tracks_windows() {
             return;
         }
+        let floats = layout::window_state(window)
+            .is_some_and(|st| matches!(st.placement, layout::Placement::Floating));
+        let layout = self.workspaces[idx].layout_mut_with(name, kind);
+        let filed = match spot.filter(|_| !floats) {
+            Some(spot) => layout.put_back(id, spot, true),
+            None => decided && floats && layout.keep_float(id),
+        };
+        if filed {
+            self.workspaces[idx].renewed = true;
+            return;
+        }
+        let ws = &self.workspaces[idx];
+        let has = |id| ws.layout(name).is_some_and(|l| l.tracks(id));
         let items = ws.stashed.iter().filter_map(|(w, loc)| {
             let st = layout::window_state(w)?;
             let geo = Rectangle::new(*loc, w.geometry().size);
@@ -813,6 +852,17 @@ impl WorkspaceCore {
             _ => 0,
         };
         items.sort_by_key(|(_, geo, mark)| (lane(*mark), geo.loc.x, geo.loc.y));
+        if !decided {
+            let items_of = items.into_iter();
+            let own = items_of.map(|item| (item, item.0 == id)).collect();
+            let parked = self.fullscreen_origins.contains_key(&id);
+            items =
+                layout::redecide_snapshot(own, |_| layout::undecided_floats(parked, Some(window)));
+            let mark = items.iter().find(|item| item.0 == id).map(|item| item.2);
+            if let Some(mark) = mark.filter(|_| !parked) {
+                layout::set_placement(window, mark);
+            }
+        }
         let area = self.work_area_for(name);
         let layout = layout::build(kind, LayoutSnapshot { items }, area);
         self.workspaces[idx].install_layout(name, kind, layout);

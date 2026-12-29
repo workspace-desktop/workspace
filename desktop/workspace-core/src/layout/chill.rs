@@ -140,6 +140,15 @@ fn burst_spent() -> u64 {
     })
 }
 
+/// A test acts as if a burst had only `left` of its budget, or none were going on.
+#[cfg(test)]
+pub(crate) fn spend_burst(left: Option<u64>) {
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+    let now = left.map_or((None, 0), |left| (Some(later), BURST_BUDGET - left));
+    BURST_ON.with(|b| b.set(left.is_some()));
+    BURST.with(|b| b.set(now));
+}
+
 /// End the current burst: the next new window gets a full search again. The
 /// event loop calls this after every dispatch.
 pub fn burst_end() {
@@ -255,6 +264,22 @@ pub struct Chill {
     /// The clear area the last arrange saw. When it changes (a new screen
     /// size, a bar or dock that came or went), the group re-centres.
     seen_clear: Option<Rect>,
+    /// The group before the clear area changed, for when it is as it was again.
+    moved_for: Option<AreaChange>,
+    /// The clear area changed while the user had a window in hand, and no arrange without one has
+    /// come yet.
+    changed_in_hand: bool,
+}
+
+/// What [`Chill`] notes when the clear area changes: a bar that starts again is gone for a moment.
+struct AreaChange {
+    /// The clear area and the snaps before.
+    clear: Rect,
+    snapped: Vec<Rect>,
+    /// The group in that area.
+    then: Group,
+    /// The group after the arrange for the new area. None until that is over.
+    after: Option<Group>,
 }
 
 /// The windows of a group and where they are.
@@ -447,6 +472,46 @@ impl Chill {
             self.places.retain(|id, _| !group.contains_key(id));
         }
         changed
+    }
+
+    /// The clear area is `now` and was `was` before. When it is as it was before an earlier change
+    /// again, and nobody has moved a window meanwhile, the group goes back to where it was then.
+    /// Centring it once more could give other places: windows that do not fit overlap, and the
+    /// user can have put them like that. `snapped`: the snaps before. Returns whether it is done.
+    fn area_is_back(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        was: Rect,
+        snapped: Vec<Rect>,
+    ) -> bool {
+        let group = (!crowded(space)).then(|| group_on(space, area)).flatten();
+        let Some(group) = group else {
+            self.moved_for = None;
+            return false;
+        };
+        let same = |change: &AreaChange| change.after.as_ref() == Some(&group);
+        let Some(change) = self.moved_for.take().filter(same) else {
+            self.moved_for = Some(AreaChange {
+                clear: was,
+                snapped,
+                then: group,
+                after: None,
+            });
+            return false;
+        };
+        if change.clear != area.clear || change.snapped != self.snapped {
+            let after = None;
+            self.moved_for = Some(AreaChange { after, ..change });
+            return false;
+        }
+        let (wins, rects) = neighbours(space, area, None);
+        let then = wins.iter().zip(&rects).map(|(window, rect)| {
+            let id = window_state(window).map(|s| s.id);
+            *id.and_then(|id| change.then.get(&id)).unwrap_or(rect)
+        });
+        let then: Vec<Rect> = then.collect();
+        then == rects || apply_moves(space, room(area), &wins, &rects, &then)
     }
 
     /// Whether the next arrange has to centre the group.
@@ -714,11 +779,13 @@ impl Chill {
     /// Remember which windows form the group on this screen now. A
     /// [`crowded`] workspace has no group: the list is emptied, so nothing
     /// recorded there acts on a close once the count is back under the cap.
-    fn note_members(&mut self, space: &Space<Window>, area: LayoutArea) {
+    ///
+    /// Returns `false` when the burst is spent, so the list is from before.
+    fn note_members(&mut self, space: &Space<Window>, area: LayoutArea) -> bool {
         // The window that the user has in hand is part of the group they took it from, at its old
         // place, until they drop it.
         if crate::grabs::interactive_grab_held() {
-            return;
+            return true;
         }
         if crowded(space) {
             self.members.clear();
@@ -726,10 +793,10 @@ impl Chill {
             self.away.clear();
             self.rows.clear();
             self.dropped = None;
-            return;
+            return true;
         }
         let Some(group) = group_on(space, area) else {
-            return;
+            return false;
         };
         if self.note_gone(space) {
             RECENTRE_WAITING.with(|w| w.set(true));
@@ -744,6 +811,7 @@ impl Chill {
         self.away.retain(|id| !group.contains_key(id));
         self.note_rows(rows, &group);
         self.members = group;
+        true
     }
 }
 
@@ -1040,17 +1108,28 @@ impl Layout for Chill {
         // ends with no make-room after it asks for an arrange ([`snaps_changed`]),
         // and any other change waits for the next arrange.
         let snapped = snapped_on(space, area);
-        if !crate::grabs::interactive_grab_held() {
-            if snapped != self.snapped {
-                self.snapped = snapped;
-                self.recentre = true;
-            }
+        let changed = area_moved(self.seen_clear, area.clear);
+        if crate::grabs::interactive_grab_held() {
+            self.changed_in_hand |= changed;
+        } else if changed && burst_spent() >= BURST_BUDGET {
+            // Nobody can say where the group is now ([`group_on`]).
+            RECENTRE_WAITING.with(|w| w.set(true));
+        } else {
+            let in_hand = std::mem::take(&mut self.changed_in_hand);
+            let resnapped = snapped != self.snapped;
+            let before = std::mem::replace(&mut self.snapped, snapped);
             // The screen or its bars changed: the group centres in the new
             // area. Not on the first arrange, so switching to Chill moves nobody.
-            if area_moved(self.seen_clear, area.clear) {
+            let was = self.seen_clear.replace(area.clear);
+            if let Some(was) = was.filter(|was| area_moved(Some(*was), area.clear)) {
+                // The drop can have put a window where it had no place before.
+                let waits = in_hand || self.waits();
+                if waits || !self.area_is_back(space, area, was, before) {
+                    self.recentre = true;
+                }
+            } else if resnapped {
                 self.recentre = true;
             }
-            self.seen_clear = Some(area.clear);
         }
         if self.waits() {
             // Not during a move or resize, which would undo it, and not once the
@@ -1087,7 +1166,10 @@ impl Layout for Chill {
                 }
             }
         }
-        self.note_members(space, area);
+        let noted = self.note_members(space, area) && !self.waits();
+        if let Some(change) = self.moved_for.as_mut().filter(|_| noted) {
+            change.after.get_or_insert_with(|| self.members.clone());
+        }
     }
 
     fn pointer_action(

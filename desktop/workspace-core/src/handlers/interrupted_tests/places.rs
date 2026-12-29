@@ -653,3 +653,575 @@ fn a_floating_group_stays_as_the_user_left_it() {
     tiles.settle();
     assert_eq!(at(&tiles), before);
 }
+
+/// A monitor sleeps and is back. The tiles on it have the sizes and the order that the user gave
+/// them, and so do those on the other one. `hidden`: the user looks at them meanwhile, and at
+/// another workspace when the monitor is back.
+#[test]
+fn tiles_have_their_places_when_their_monitor_is_back() {
+    let screens = [("DP-1", 0.0), ("DP-2", 1280.0)];
+    let play = |mode: &str, at: usize, hidden: bool, main_only: bool| {
+        let case = format!("{mode}, {}, hidden {hidden}, {main_only}", screens[at].0);
+        let ((name, x), (other, next)) = (screens[at], screens[1 - at]);
+        let mut tiles = Tiles::on(name, (x + 640.0, 400.0), mode, 4);
+        for _ in 0..2 {
+            tiles.desk.point((next + 640.0, 400.0));
+            let window = tiles.desk.open().1;
+            tiles.windows.push(window);
+        }
+        // The other workspace has the same layout. The windows of the screen that stays go
+        // through it when that has workspaces for a while.
+        let kind = LayoutKind::from_mode(mode).unwrap();
+        tiles.desk.state().set_workspace_layout(1, kind);
+        tiles.settle();
+        // The second one goes below the first, which gets wider.
+        let second = tiles.windows[1].clone();
+        tiles.desk.drag(&second, (x + 200.0, 700.0));
+        tiles.desk.button(ButtonState::Released);
+        tiles.settle();
+        tiles.widen((x + 640.0, 400.0));
+        tiles.screen = other;
+        tiles.widen((next + 640.0, 400.0));
+        let beside = tiles.places();
+        tiles.screen = name;
+        tiles.show(0);
+        let before = tiles.places();
+        for round in 0..2 {
+            let gone = tiles.desk.screen_goes(name, Some(other));
+            tiles.settle();
+            if hidden {
+                tiles.desk.state().activate_workspace(1);
+                tiles.settle();
+            }
+            let state = tiles.desk.state();
+            state.displays.primary = Some("DP-1".into());
+            state.space.map_output(&gone, gone.current_location());
+            state.return_away();
+            state.arrange_all();
+            tiles.desk.pump();
+            tiles.desk.state().activate_workspace(0);
+            tiles.settle();
+            let after = tiles.places();
+            let case = format!("{case}, round {round}");
+            assert_eq!(after.order, before.order, "{case}");
+            // A strip can have scrolled to a window that came back.
+            assert_eq!(beside_tiles(&after), beside_tiles(&before), "{case}");
+            tiles.screen = other;
+            let now = tiles.places();
+            assert_eq!(now.order, beside.order, "{case}");
+            // A strip there has scrolled to the windows that came.
+            assert_eq!(beside_tiles(&now), beside_tiles(&beside), "{case}");
+            tiles.screen = name;
+        }
+    };
+    for main_only in [false, true] {
+        let config = serde_json::json!({ "workspacesOnlyOnPrimary": main_only });
+        crate::state::with_test_layout(config, || {
+            for mode in TILING {
+                for (at, hidden) in [(0, false), (0, true), (1, false), (1, true)] {
+                    play(mode, at, hidden, main_only);
+                }
+            }
+        });
+    }
+}
+
+fn beside_tiles(places: &Places) -> Vec<(WinId, Rectangle<i32, Logical>)> {
+    let start = places.tiles[0].1.loc;
+    let tiles = places.tiles.iter();
+    tiles
+        .map(|(id, rect)| (*id, Rectangle::new(rect.loc - start, rect.size)))
+        .collect()
+}
+
+/// The same for windows that float, in the group of Chill too: they are where they were.
+#[test]
+fn a_group_has_its_places_when_its_monitor_is_back() {
+    for (mode, full) in [("chill", false), ("chill", true), ("floating", false)] {
+        for (name, other, x) in [("DP-1", "DP-2", 0.0), ("DP-2", "DP-1", 1280.0)] {
+            for hidden in [false, true] {
+                let case = format!("{mode}, full {full}, {name}, hidden {hidden}");
+                let mut tiles = Tiles::on(name, (x + 640.0, 400.0), mode, 4);
+                let sizes = [(300, 200), (400, 300), (250, 350), (350, 250)];
+                for (slot, size) in sizes.into_iter().enumerate() {
+                    let grow = if full { 300 } else { 0 };
+                    let window = tiles.windows[slot].clone();
+                    tiles.desk.ask(&window, (size.0 + grow, size.1 + grow));
+                    tiles.desk.draw(slot);
+                }
+                tiles.desk.state().arrange_all();
+                let last = tiles.windows[3].clone();
+                tiles.desk.drag(&last, (x + 100.0, 200.0));
+                tiles.desk.button(ButtonState::Released);
+                tiles.settle();
+                let before = tiles.places().windows;
+                let gone = tiles.desk.screen_goes(name, Some(other));
+                tiles.settle();
+                if hidden {
+                    tiles.desk.state().activate_workspace(1);
+                }
+                let state = tiles.desk.state();
+                state.displays.primary = Some("DP-1".into());
+                state.space.map_output(&gone, gone.current_location());
+                state.return_away();
+                state.arrange_all();
+                tiles.desk.pump();
+                tiles.desk.state().activate_workspace(0);
+                tiles.settle();
+                assert_eq!(tiles.places().windows, before, "{case}");
+            }
+        }
+    }
+}
+
+/// The bar starts again, so it is gone for a moment. Windows that do not fit on the screen
+/// together are where they were before that, also where the user has put them. One that the
+/// user `moves` meanwhile stays there.
+#[test]
+fn a_full_group_stays_when_the_bar_starts_again() {
+    type Case = ([(i32, i32); 3], (usize, (f64, f64)));
+    let cases: [Case; 2] = [
+        ([(860, 500), (800, 480), (660, 280)], (1, (463.0, 319.0))),
+        ([(800, 500), (560, 360), (460, 260)], (1, (328.0, 398.0))),
+    ];
+    for ((sizes, drag), moves) in cases.map(|c| [(c, false), (c, true)]).concat() {
+        let case = format!("{sizes:?}, moves {moves}");
+        let mut tiles = Tiles::new("chill", 3);
+        let (surface, bar) = tiles.desk.bar(40);
+        for (slot, size) in sizes.into_iter().enumerate() {
+            let window = tiles.windows[slot].clone();
+            tiles.desk.ask(&window, size);
+            tiles.desk.draw(slot);
+        }
+        tiles.settle();
+        let drop = |tiles: &mut Tiles, i: usize, to| {
+            let window = tiles.windows[i].clone();
+            tiles.desk.drag(&window, to);
+            tiles.desk.button(ButtonState::Released);
+            tiles.settle();
+        };
+        drop(&mut tiles, drag.0, drag.1);
+        let at = |tiles: &Tiles| [0, 1, 2].map(|i| tiles.desk.at(&tiles.windows[i]));
+        let before = at(&tiles);
+        bar.destroy();
+        surface.destroy();
+        tiles.desk.pump();
+        tiles.desk.state().arrange_all();
+        tiles.settle();
+        let without = at(&tiles);
+        assert_ne!(without, before, "{case}: the bar makes no difference");
+        if moves {
+            // Chill can put it back to where it was.
+            let places = [(700.0, 300.0), (1100.0, 700.0), (200.0, 100.0)];
+            for (i, to) in [2, 1, 0].into_iter().flat_map(|i| places.map(|to| (i, to))) {
+                if at(&tiles) == without {
+                    drop(&mut tiles, i, to);
+                }
+            }
+            assert_ne!(at(&tiles), without, "{case}: nothing moved");
+        }
+        tiles.desk.bar(40);
+        tiles.settle();
+        assert_eq!(at(&tiles) == before, !moves, "{case}");
+    }
+}
+
+impl Tiles {
+    /// Windows below a bar that do not fit there together, where the user has put them.
+    fn full_group() -> (Self, (WlSurface, ZwlrLayerSurfaceV1)) {
+        let mut tiles = Self::new("chill", 3);
+        let bar = tiles.desk.bar(40);
+        for (slot, size) in [(860, 500), (800, 480), (660, 280)].into_iter().enumerate() {
+            let window = tiles.windows[slot].clone();
+            tiles.desk.ask(&window, size);
+            tiles.desk.draw(slot);
+        }
+        tiles.settle();
+        let window = tiles.windows[1].clone();
+        tiles.desk.drag(&window, (463.0, 319.0));
+        tiles.desk.button(ButtonState::Released);
+        tiles.settle();
+        (tiles, bar)
+    }
+
+    fn bar_goes(&mut self, (surface, bar): (WlSurface, ZwlrLayerSurfaceV1)) {
+        bar.destroy();
+        surface.destroy();
+        self.desk.pump();
+        self.desk.state().arrange_all();
+    }
+
+    fn group_at(&self) -> [Point<i32, Logical>; 3] {
+        [0, 1, 2].map(|i| self.desk.at(&self.windows[i]).unwrap())
+    }
+}
+
+/// The bar starts again while an app opens so many windows that the group has to wait before it
+/// moves. It is where it was all the same.
+#[test]
+fn a_full_group_that_had_to_wait_stays_when_the_bar_starts_again() {
+    // What is left can be enough to look at the group, and not to move it, or to move it, and not
+    // to look at it once more.
+    for left in [0, 1, 9, 10, 11, 20, 50, 100, 1000] {
+        let (mut tiles, bar) = Tiles::full_group();
+        let before = tiles.group_at();
+        crate::layout::chill::spend_burst(Some(left));
+        tiles.bar_goes(bar);
+        assert_eq!(tiles.group_at() == before, left < 10, "{left}: it waits");
+        crate::layout::chill::spend_burst(None);
+        tiles.settle();
+        assert_ne!(tiles.group_at(), before, "{left}: the bar is no difference");
+        tiles.desk.bar(40);
+        tiles.settle();
+        assert_eq!(tiles.group_at(), before, "{left}");
+    }
+}
+
+/// The bar starts again while the user has a window in hand. They drop it where the bar was. It
+/// is not below the bar when that is back.
+#[test]
+fn a_window_that_was_dropped_without_the_bar_is_not_below_it() {
+    for x in [60.0, 380.0, 700.0] {
+        for i in 0..3 {
+            let (mut tiles, bar) = Tiles::full_group();
+            let window = tiles.windows[i].clone();
+            tiles.desk.drag(&window, (700.0, 300.0));
+            tiles.bar_goes(bar);
+            tiles.desk.point((x, 48.0));
+            tiles.desk.button(ButtonState::Released);
+            tiles.settle();
+            tiles.desk.bar(40);
+            tiles.settle();
+            let at = tiles.group_at();
+            let clear = at.iter().all(|at| at.y >= 40);
+            assert!(clear, "window {i} at {x}: {at:?}");
+        }
+    }
+}
+
+/// A monitor sleeps while the user looks at another workspace. They have let one of its tiles
+/// float before that. The others have the sizes that the user gave them.
+#[test]
+fn tiles_keep_their_sizes_when_one_floats_meanwhile() {
+    let play = |hidden: bool| {
+        let mut tiles = Tiles::on("DP-2", (1920.0, 400.0), "mixed", 4);
+        tiles.widen((1920.0, 400.0));
+        let gone = tiles.desk.screen_goes("DP-2", Some("DP-1"));
+        tiles.settle();
+        let last = tiles.windows[3].clone();
+        tiles.desk.focus(&last);
+        tiles.desk.state().toggle_focused_window_float();
+        tiles.settle();
+        tiles.back(&gone, hidden);
+        tiles.places().tiles
+    };
+    let tiles = play(false);
+    assert_eq!(tiles.len(), 3);
+    assert_ne!(tiles[0].1.size.w, tiles[1].1.size.w, "{tiles:?}");
+    let sizes = |tiles: Vec<(_, Rectangle<i32, Logical>)>| tiles.into_iter().map(|t| t.1);
+    assert!(sizes(play(true)).eq(sizes(tiles)));
+}
+
+impl Tiles {
+    /// Four windows in two tiles, each with two tabs.
+    fn tabs(name: &'static str, x: f64, mode: &str) -> Self {
+        let mut tiles = Self::on(name, (x + 640.0, 400.0), mode, 4);
+        for (dragged, onto) in [(1, 0), (3, 2)] {
+            let (id, window) = (tiles.id(onto), tiles.windows[dragged].clone());
+            let state = tiles.desk.state();
+            let tile = state.with_layout_on(name, |layout, _, _| layout.tile_of(id));
+            let tile = tile.unwrap().to_f64();
+            tiles.desk.drag(&window, tile.loc.into());
+            let middle = tile.loc + Point::from((tile.size.w / 2.0, tile.size.h / 2.0));
+            tiles.desk.point((middle.x, middle.y));
+            tiles.desk.button(ButtonState::Released);
+            tiles.settle();
+        }
+        assert_eq!(tiles.fronts().len(), 2, "{mode}");
+        tiles
+    }
+
+    /// The window in front in each tile with tabs, which lies over the others.
+    fn fronts(&mut self) -> Vec<usize> {
+        let screen = self.screen;
+        let number = |id| (0..self.windows.len()).find(|i| self.id(*i) == id).unwrap();
+        let layout = self.desk.data.state.workspaces[0].layout(screen).unwrap();
+        let stacks = layout.tab_bars().iter().map(|bar| {
+            let front = bar.tabs.iter().find(|tab| tab.active).unwrap().win;
+            let order = self.desk.data.state.space.elements();
+            let order: Vec<_> = order.map(|w| window_state(w).unwrap().id).collect();
+            let height = |id| order.iter().position(|o| *o == id);
+            let mut tabs = bar.tabs.iter();
+            assert!(
+                tabs.all(|tab| height(tab.win) <= height(front)),
+                "{order:?}"
+            );
+            number(front)
+        });
+        let mut stacks: Vec<_> = stacks.collect();
+        stacks.sort_unstable();
+        stacks
+    }
+
+    /// The user goes to window `i`, which comes to the front.
+    fn goes_to(&mut self, i: usize) {
+        let window = self.windows[i].clone();
+        self.desk.focus(&window);
+        self.desk.state().space.raise_element(&window, true);
+        self.settle();
+    }
+
+    /// The window that a click at `at` goes to.
+    fn under(&self, at: (f64, f64)) -> Option<WinId> {
+        let (window, _) = self.desk.data.state.window_under(at.into())?;
+        window_state(window).map(|s| s.id)
+    }
+
+    /// The monitor that went is back. `hidden`: the user looks at another workspace meanwhile.
+    fn back(&mut self, gone: &Output, hidden: bool) {
+        if hidden {
+            self.desk.state().activate_workspace(1);
+            self.settle();
+        }
+        let state = self.desk.state();
+        state.displays.primary = Some("DP-1".into());
+        state.space.map_output(gone, gone.current_location());
+        state.return_away();
+        state.arrange_all();
+        self.desk.pump();
+        self.desk.state().activate_workspace(0);
+        self.settle();
+    }
+}
+
+/// A monitor sleeps and is back. In each tile the tab is in front that was in front before, or
+/// the one with the keyboard: the last that the user has `gone_to` meanwhile.
+#[test]
+fn the_tab_in_front_is_there_again_when_its_monitor_is_back() {
+    for mode in ["tiled", "mixed"] {
+        for (name, other, x) in [("DP-1", "DP-2", 0.0), ("DP-2", "DP-1", 1280.0)] {
+            for (front, gone_to) in [
+                ([0, 2], &[][..]),
+                ([0, 3], &[]),
+                ([1, 2], &[]),
+                ([1, 3], &[]),
+                ([1, 3], &[0]),
+                ([0, 3], &[1]),
+                ([0, 2], &[3]),
+                // The tab behind the one in front was on top of it meanwhile.
+                ([0, 2], &[1, 2]),
+                ([1, 3], &[2, 0, 3]),
+            ] {
+                for hidden in [false, true] {
+                    let case = format!("{mode}, {name}, {front:?}, {gone_to:?}, hidden {hidden}");
+                    let mut tiles = Tiles::tabs(name, x, mode);
+                    for i in front {
+                        let window = tiles.windows[i].clone();
+                        tiles.desk.focus(&window);
+                        tiles.desk.state().space.raise_element(&window, true);
+                        tiles.settle();
+                    }
+                    assert_eq!(tiles.fronts(), front, "{case}");
+                    let gone = tiles.desk.screen_goes(name, Some(other));
+                    tiles.settle();
+                    let mut after = front;
+                    for i in gone_to {
+                        let window = tiles.windows[*i].clone();
+                        tiles.desk.focus(&window);
+                        tiles.desk.state().space.raise_element(&window, true);
+                    }
+                    if let Some(i) = gone_to.last() {
+                        after[i / 2] = *i;
+                    }
+                    let typed_in = tiles.desk.focused();
+                    tiles.back(&gone, hidden);
+                    assert_eq!(tiles.fronts(), after, "{case}");
+                    assert_eq!(tiles.desk.focused(), typed_in, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// Every window fills the screen, and an older one is in front. It has the keyboard and is under
+/// the pointer when its monitor is back, when a bar comes or goes, and when the layout changes.
+#[test]
+fn the_window_in_front_of_a_full_screen_stays_there() {
+    let on = |name: &'static str, x: f64, mode: &str, front: usize| {
+        let mut tiles = Tiles::on(name, (x + 640.0, 400.0), mode, 3);
+        tiles.goes_to(front);
+        tiles
+    };
+    let stack = LayoutKind::from_mode("stack").unwrap();
+    let mut wrong = Vec::new();
+    let mut look = |tiles: &Tiles, x: f64, front: usize, case: String| {
+        let seen = tiles.under((x + 640.0, 400.0));
+        if [seen, tiles.desk.focused()] != [Some(tiles.id(front)); 2] {
+            wrong.push(case);
+        }
+    };
+    for (name, other, x) in [("DP-1", "DP-2", 0.0), ("DP-2", "DP-1", 1280.0)] {
+        for (front, gone_to) in [(0, None), (1, None), (2, None), (2, Some(0)), (0, Some(1))] {
+            for hidden in [false, true] {
+                let mut tiles = on(name, x, "stack", front);
+                let gone = tiles.desk.screen_goes(name, Some(other));
+                tiles.settle();
+                if let Some(i) = gone_to {
+                    tiles.goes_to(i);
+                }
+                tiles.back(&gone, hidden);
+                let case = format!("{name}, {front}, {gone_to:?}, hidden {hidden}");
+                look(&tiles, x, gone_to.unwrap_or(front), case);
+            }
+        }
+    }
+    for front in 0..3 {
+        let mut tiles = on("DP-1", 0.0, "stack", front);
+        let bar = tiles.desk.bar(40);
+        tiles.settle();
+        look(&tiles, 0.0, front, format!("a bar comes, {front}"));
+        tiles.goes_to(front);
+        tiles.bar_goes(bar);
+        tiles.settle();
+        look(&tiles, 0.0, front, format!("a bar goes, {front}"));
+
+        let mut tiles = on("DP-1", 0.0, "rows", front);
+        tiles.desk.state().set_workspace_layout(0, stack);
+        tiles.desk.pump();
+        tiles.settle();
+        look(&tiles, 0.0, front, format!("another layout, {front}"));
+
+        // Only the main screen has workspaces from now on, so the windows of the other
+        // workspace on the second one come to this one.
+        crate::state::with_test_layout(serde_json::json!({}), || {
+            let mut tiles = on("DP-2", 1280.0, "stack", front);
+            tiles.desk.state().set_workspace_layout(1, stack);
+            tiles.desk.state().activate_workspace(1);
+            tiles.settle();
+            let config = serde_json::json!({ "workspacesOnlyOnPrimary": true });
+            crate::state::change_test_layout(config);
+            tiles.desk.state().arrange_all();
+            tiles.settle();
+            // The user was in no window.
+            let window = tiles.windows[front].clone();
+            tiles.desk.focus(&window);
+            look(&tiles, 1280.0, front, format!("reclaimed, {front}"));
+        });
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A tile is fullscreen while its monitor comes back, so there are no tab bars. The tab in front
+/// lies over the others all the same when that ends.
+#[test]
+fn the_tab_in_front_is_there_when_a_tile_ends_its_fullscreen() {
+    let config = serde_json::json!({"fullscreenToNewWorkspace": false, "maximize": "inPlace"});
+    crate::state::with_test_layout(config, || {
+        for mode in ["tiled", "mixed"] {
+            for (full, hidden) in [(1, false), (1, true), (3, false), (3, true)] {
+                let case = format!("{mode}, {full} is fullscreen, hidden {hidden}");
+                let mut tiles = Tiles::tabs("DP-1", 0.0, mode);
+                tiles.goes_to(1);
+                tiles.goes_to(3);
+                tiles.desk.windows[full].2.set_fullscreen(None);
+                tiles.settle();
+                let gone = tiles.desk.screen_goes("DP-1", Some("DP-2"));
+                tiles.settle();
+                for i in [0, 2, full] {
+                    tiles.goes_to(i);
+                }
+                tiles.back(&gone, hidden);
+                assert!(crate::layout::is_fullscreen(&tiles.windows[full]), "{case}");
+                let middle = (640.0, 400.0);
+                assert_eq!(tiles.under(middle), Some(tiles.id(full)), "{case}");
+                tiles.desk.windows[full].2.unset_fullscreen();
+                tiles.settle();
+                assert_eq!(tiles.fronts(), [1, 3], "{case}");
+            }
+        }
+    });
+}
+
+/// The user goes to another lane while the monitor of the strip sleeps. That one is in view.
+#[test]
+fn the_lane_with_the_keyboard_is_in_view_when_its_monitor_is_back() {
+    for mode in ["smeary", "smeary-vertical"] {
+        for (name, other, x) in [("DP-1", "DP-2", 0.0), ("DP-2", "DP-1", 1280.0)] {
+            for (from, to) in [(0, 3), (3, 0), (1, 1), (0, 1)] {
+                for hidden in [false, true] {
+                    let case = format!("{mode}, {name}, {from} to {to}, hidden {hidden}");
+                    let mut tiles = Tiles::on(name, (x + 640.0, 400.0), mode, 4);
+                    let first = tiles.windows[from].clone();
+                    tiles.desk.focus(&first);
+                    tiles.settle();
+                    let gone = tiles.desk.screen_goes(name, Some(other));
+                    tiles.settle();
+                    let window = tiles.windows[to].clone();
+                    tiles.desk.focus(&window);
+                    tiles.back(&gone, hidden);
+                    assert_eq!(tiles.desk.focused(), Some(tiles.id(to)), "{case}");
+                    let screen = Rectangle::new((x as i32, 0).into(), (1280, 800).into());
+                    let tile = tiles.places().tiles[to].1;
+                    assert!(screen.contains_rect(tile), "{case}: {tile:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The windows were tabs, and the layout has no tabs any more: each has a tile of its own, in
+/// the same order.
+#[test]
+fn tabs_are_tiles_in_a_layout_without_tabs() {
+    let play = |kind: &str, hidden: bool, reclaimed: bool| {
+        let case = format!("{kind}, hidden {hidden}, reclaimed {reclaimed}");
+        let mut tiles = Tiles::tabs("DP-2", 1280.0, "tiled");
+        let to = LayoutKind::from_mode(kind).unwrap();
+        if reclaimed {
+            // The other workspace has this layout, and only the main screen has workspaces now.
+            tiles.desk.state().set_workspace_layout(1, to);
+            tiles.desk.state().activate_workspace(1);
+            tiles.settle();
+            let config = serde_json::json!({ "workspacesOnlyOnPrimary": true });
+            crate::state::change_test_layout(config);
+            tiles.desk.state().arrange_all();
+            tiles.desk.pump();
+        } else {
+            let gone = tiles.desk.screen_goes("DP-2", Some("DP-1"));
+            tiles.settle();
+            tiles.desk.state().set_workspace_layout(0, to);
+            tiles.settle();
+            tiles.back(&gone, hidden);
+        }
+        tiles.settle();
+        let ids = [0, 1, 2, 3].map(|i| tiles.id(i));
+        let state = tiles.desk.state();
+        let order = state.with_layout_on("DP-2", |layout, space, _| {
+            assert_eq!(layout.tiles().len(), 4, "{case}");
+            let items = layout.snapshot(space).items;
+            items.iter().map(|(id, ..)| *id).collect::<Vec<_>>()
+        });
+        assert_eq!(order, ids, "{case}");
+        let on: Vec<_> = {
+            let space = &tiles.desk.data.state.space;
+            let rects = tiles
+                .windows
+                .iter()
+                .map(|w| space.element_geometry(w).unwrap());
+            rects.collect()
+        };
+        for (i, one) in on.iter().enumerate() {
+            assert!(one.loc.x >= 1280, "{case}, window {i}: {one:?}");
+            let mut others = on[..i].iter();
+            let apart = others.all(|other| !other.overlaps(*one));
+            assert!(kind == "stack" || apart, "{case}, window {i}: {on:?}");
+        }
+    };
+    for kind in ["rows", "spiral", "dwindle", "stack", "mixed-rows"] {
+        for (hidden, reclaimed) in [(false, false), (true, false), (false, true)] {
+            crate::state::with_test_layout(serde_json::json!({}), || {
+                play(kind, hidden, reclaimed);
+            });
+        }
+    }
+}

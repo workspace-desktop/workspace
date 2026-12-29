@@ -524,6 +524,14 @@ pub fn cancel(window: &Window) {
     }
 }
 
+/// Whether a resize of `window` goes on, or its last commit is still to come.
+pub(crate) fn goes_on(window: &Window) -> bool {
+    window.toplevel().is_some_and(|t| {
+        let idle = |state: &mut ResizeSurfaceState| matches!(state, ResizeSurfaceState::Idle);
+        !ResizeSurfaceState::with(t.wl_surface(), idle)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

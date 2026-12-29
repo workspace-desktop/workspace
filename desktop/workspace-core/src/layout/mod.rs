@@ -48,6 +48,8 @@ pub struct Minimized {
     pub workspace_id: u64,
     pub output: String,
     pub floating: bool,
+    /// Its layout there floated every window, so `floating` was nobody's choice.
+    pub undecided: bool,
 }
 
 /// Internal split-boundary / node id inside a tiling tree.
@@ -348,7 +350,7 @@ pub struct WindowState {
 
 /// Where a window has its place, told by the windows around it: the ids of the nodes and the
 /// numbers of the lanes change while it is away ([`Layout::spot`], [`Layout::put_back`]).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Spot {
     Tile(tiled::TileSpot),
     Lane(smeary::LaneSpot),
@@ -839,6 +841,10 @@ pub fn tracked_floats<'a>(
 /// grab slop so the shape appears exactly where a press would take hold.
 pub const GUTTER_HOVER_SLOP: i32 = 6;
 
+/// The most tiles that keep their places while their screen is gone. Each place names all the
+/// windows around it, so they take the square of the number of tiles.
+pub const MAX_SPOTS: usize = 64;
+
 pub trait Layout {
     /// Stable human-readable mode name (`"floating"`, `"tiled"`, …).
     #[cfg(test)]
@@ -888,11 +894,18 @@ pub trait Layout {
         None
     }
 
+    /// The tile of `win` as in [`Self::spot`], for when the whole screen goes and comes back.
+    /// None without a tile, and with more than [`MAX_SPOTS`] of them.
+    fn tile_spot(&self, _win: WinId) -> Option<Spot> {
+        None
+    }
+
     /// `win` had its place at `spot`, left the workspace for one of its own and is back: gives
     /// it that place among the windows around it again, a tile its size too. What the user
-    /// looks at stays in view, a tab in front of it too. With `view` a strip scrolls to where
-    /// it was then. Returns false when the layout has no such place any more, or is another
-    /// one by now. The next arrange places the window.
+    /// looks at stays in view, a tab in front of it too. With `view` it is as it was then: a
+    /// strip scrolls to that place, and the tab that was in front is there again. Returns
+    /// false when the layout has no such place any more, or is another one by now. The next
+    /// arrange places the window.
     fn put_back(&mut self, _win: WinId, _spot: &Spot, _view: bool) -> bool {
         false
     }
@@ -1972,7 +1985,7 @@ pub(crate) fn remember_prefullscreen(window: &Window, rect: Rectangle<i32, Logic
 /// `window` was maximised, or is not any more, while it is fullscreen: it goes to `rect`
 /// when that ends. Nothing for one that did not go fullscreen.
 pub(crate) fn set_prefullscreen_geometry(window: &Window, rect: Rectangle<i32, Logical>) {
-    let Some(toplevel) = window.toplevel() else {
+    let Some(toplevel) = window.toplevel().filter(|_| is_fullscreen(window)) else {
         return;
     };
     with_states(toplevel.wl_surface(), |states| {

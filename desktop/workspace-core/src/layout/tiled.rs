@@ -164,23 +164,25 @@ enum Node {
 }
 
 /// Where a window has its tile, for [`Tree::put_back`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TileSpot {
     /// The other tabs of its tile.
     tabs: Beside<WinId>,
+    /// It was the tab in front of those.
+    front: bool,
     /// The splits around its tile, from the inside out.
     splits: Vec<SplitSpot>,
 }
 
 /// The place of a window in a split, on its own or with others in a part.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct SplitSpot {
     orientation: Orientation,
     parts: Beside<Part>,
 }
 
 /// Another part of the split of a [`SplitSpot`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Part {
     wins: HashSet<WinId>,
     /// The size of the window's own part, as a multiple of the size of this one.
@@ -411,11 +413,12 @@ impl Tree {
     /// Where `win` has its tile.
     fn spot(&self, win: WinId) -> Option<TileSpot> {
         let mut node = *self.leaves.get(&win)?;
-        let tabs = match self.nodes.get(&node)? {
-            Node::Stack { wins, .. } => {
-                Beside::of(wins.clone(), wins.iter().position(|w| *w == win)?)
+        let (tabs, front) = match self.nodes.get(&node)? {
+            Node::Stack { wins, active } => {
+                let at = wins.iter().position(|w| *w == win)?;
+                (Beside::of(wins.clone(), at), at == *active)
             }
-            _ => Beside::default(),
+            _ => Default::default(),
         };
         let mut splits = Vec::new();
         while let Some((split, at)) = self.parent_of(node) {
@@ -442,7 +445,11 @@ impl Tree {
             });
             node = split;
         }
-        Some(TileSpot { tabs, splits })
+        Some(TileSpot {
+            tabs,
+            front,
+            splits,
+        })
     }
 
     /// The windows at or below `node`, those behind a tab too, in the order of the tree.
@@ -488,8 +495,9 @@ impl Tree {
     }
 
     /// Puts `win` back to `spot`. Returns false when none of the windows around it is left, or
-    /// it is in the tree already.
-    fn put_back(&mut self, win: WinId, spot: &TileSpot) -> bool {
+    /// it is in the tree already. With `view` it is in front of the other tabs if it was then.
+    /// Without `stacks` it has a tile of its own next to them.
+    fn put_back(&mut self, win: WinId, spot: &TileSpot, view: bool, stacks: bool) -> bool {
         if self.leaves.contains_key(&win) {
             return false;
         }
@@ -502,11 +510,16 @@ impl Tree {
             let at = wins.iter().position(|w| w == mate)?;
             Some((node, wins, active, at))
         };
-        if let Some(((node, mut wins, active, at), after)) = spot.tabs.nearest(tab) {
+        let tab = spot.tabs.nearest(tab);
+        if let Some(((node, mut wins, active, at), after)) = tab.clone().filter(|_| stacks) {
             let at = if after { at } else { at + 1 };
             wins.insert(at, win);
-            // The tab in front stays there.
-            let active = if at <= active { active + 1 } else { active };
+            let active = match at <= active {
+                _ if view && spot.front => at,
+                // The tab in front stays there.
+                true => active + 1,
+                false => active,
+            };
             self.nodes.insert(node, Node::Stack { wins, active });
             self.leaves.insert(win, node);
             return true;
@@ -516,13 +529,23 @@ impl Tree {
             let has = |split: &SplitSpot| split.parts.iter().any(|part| part.wins.contains(win));
             spot.splits.iter().position(has)
         };
-        let place = spot.splits.iter().enumerate().find_map(|(i, split)| {
+        let beside_tab = tab.map(|((node, ..), after)| {
+            let split = self.parent_of(node).and_then(|(up, _)| self.nodes.get(&up));
+            let runs = match split {
+                Some(Node::Split { orientation, .. }) => *orientation,
+                _ => DEFAULT_ORIENTATION,
+            };
+            (0, runs, ((node, 1.0), after))
+        });
+        let mut splits = spot.splits.iter().enumerate();
+        let in_split = |(i, split): (usize, &SplitSpot)| {
             let find = |part: &Part, after| {
                 let node = self.left_of(part, after, |win| shared(win).is_some())?;
                 Some((node, part.share))
             };
             Some((i, split.orientation, split.parts.nearest(find)?))
-        });
+        };
+        let place = beside_tab.or_else(|| splits.find_map(in_split));
         let Some((i, runs, ((part, share), after))) = place else {
             return false;
         };
@@ -1518,19 +1541,27 @@ impl Layout for Tiled {
         away: &[(WinId, &Spot)],
     ) -> Option<Spot> {
         let mut tree = self.tree.clone();
+        let stacks = self.strategy == TilingStrategy::Bsp;
         for (other, spot) in away {
             if let Spot::Tile(spot) = spot {
-                tree.put_back(*other, spot);
+                tree.put_back(*other, spot, false, stacks);
             }
         }
         tree.spot(win).map(Spot::Tile)
     }
 
-    fn put_back(&mut self, win: WinId, spot: &Spot, _view: bool) -> bool {
+    fn tile_spot(&self, win: WinId) -> Option<Spot> {
+        let few = self.tree.len() <= crate::layout::MAX_SPOTS;
+        few.then(|| self.tree.spot(win).map(Spot::Tile)).flatten()
+    }
+
+    fn put_back(&mut self, win: WinId, spot: &Spot, view: bool) -> bool {
         let Spot::Tile(spot) = spot else {
             return false;
         };
-        let back = self.tree.put_back(win, spot);
+        // Only BSP has stacks.
+        let stacks = self.strategy == TilingStrategy::Bsp;
+        let back = self.tree.put_back(win, spot, view, stacks);
         if back {
             // `forget` took it from here if it was the last one to get a tile.
             self.last_focus.get_or_insert(win);
@@ -1586,9 +1617,12 @@ impl Layout for Tiled {
             self.gutters.clear();
             self.tabs.clear();
         }
+        // In a stack every tile fills the work area too: the one in front stays there,
+        // whichever of them got a new size.
+        let keeps_order = covered_by_fullscreen || self.strategy == TilingStrategy::Monocle;
         // The whole stacking order before the arrange, every screen's windows,
         // restored below if a tile gets re-mapped.
-        let order_before: Vec<Window> = if covered_by_fullscreen {
+        let order_before: Vec<Window> = if keeps_order {
             space.elements().cloned().collect()
         } else {
             Vec::new()
@@ -1759,7 +1793,9 @@ impl Layout for Tiled {
                 toplevel.send_pending_configure();
             }
         }
-        if remapped.is_empty() {
+        // Under a fullscreen window every stack is looked at: the order that comes back below
+        // can be from a time when its members had tiles of their own.
+        if remapped.is_empty() && !covered_by_fullscreen {
             return;
         }
         // A stack's active tab maps last so it covers the other members. When only
@@ -1771,13 +1807,15 @@ impl Layout for Tiled {
             .nodes
             .values()
             .filter_map(|node| match node {
-                Node::Stack { wins, active } if tab_needs_lift(wins, *active, &remapped) => {
-                    Some((wins.clone(), wins[*active]))
+                Node::Stack { wins, active }
+                    if covered_by_fullscreen || tab_needs_lift(wins, *active, &remapped) =>
+                {
+                    Some((wins.clone(), *wins.get(*active)?))
                 }
                 _ => None,
             })
             .collect();
-        if !covered_by_fullscreen {
+        if !keeps_order {
             for (_, active) in &lift {
                 if let Some(window) = by_id.get(active) {
                     space.raise_element(window, false);
@@ -1786,9 +1824,9 @@ impl Layout for Tiled {
             return;
         }
         // The re-mapped tiles went to the top of the stack, over the fullscreen
-        // window. Put the stacking from before the arrange back: the fullscreen
-        // window stays in front of the tiles it covered, a tile raised over it
-        // (focused from the overview, a new window) stays in front, and other
+        // window or the one in front. Put the stacking from before the arrange back:
+        // the fullscreen window stays in front of the tiles it covered, a tile raised
+        // over it (focused from the overview, a new window) stays in front, and other
         // screens' windows keep their place, so `space.elements().last()` still
         // names the window that was on top. A lifted active tab goes just above
         // its stack's top member.
@@ -2063,7 +2101,7 @@ fn tab_needs_lift(wins: &[WinId], active: usize, remapped: &HashSet<WinId>) -> b
 /// picks that was above it (a member of the stack that is still fullscreen).
 /// Members above such a cover drop to just below the active entry instead, in
 /// their order. No change when the active entry is above every member.
-fn lift_above<T>(
+pub(crate) fn lift_above<T>(
     order: &mut Vec<T>,
     is_member: impl Fn(&T) -> bool,
     is_active: impl Fn(&T) -> bool,

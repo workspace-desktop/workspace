@@ -34,6 +34,35 @@ pub struct MoveSurfaceGrab {
     pub hold: super::GrabHold,
 }
 
+impl MoveSurfaceGrab {
+    /// Where the window is while the pointer is at `pointer`. It can get smaller than the part
+    /// left of or above the pointer, on a screen that does. It stays at the pointer then.
+    fn place(&self, pointer: Point<f64, Logical>) -> Point<i32, Logical> {
+        let moved = pointer - self.start_data.location;
+        let mut place = self.initial_window_location.to_f64() + moved;
+        let held = pointer - place;
+        let size = self.window.geometry().size.to_f64();
+        place.x += (held.x - size.w).max(0.0);
+        place.y += (held.y - size.h).max(0.0);
+        place.to_i32_round()
+    }
+
+    /// The app can have drawn a smaller size after the last movement of the pointer.
+    fn keep_at_pointer(&self, data: &mut WorkspaceCore, pointer: Point<f64, Logical>) {
+        let Some(loc) = data.space.element_location(&self.window) else {
+            return;
+        };
+        let (held, size) = (pointer.to_i32_round() - loc, self.window.geometry().size);
+        if pointer != self.start_data.location && (held.x > size.w || held.y > size.h) {
+            let place = self.place(pointer);
+            data.space.map_element(self.window.clone(), place, true);
+            // Where everything floats, nothing after the drop does this.
+            data.queue_redraw();
+            data.needs_pointer_refresh = true;
+        }
+    }
+}
+
 impl PointerGrab<WorkspaceCore> for MoveSurfaceGrab {
     fn motion(
         &mut self,
@@ -58,16 +87,8 @@ impl PointerGrab<WorkspaceCore> for MoveSurfaceGrab {
             return;
         }
 
-        let delta = event.location - self.start_data.location;
-        let mut new_location = self.initial_window_location.to_f64() + delta;
-        // The window can get smaller than the part left of or above the pointer, on a screen
-        // that does. It stays at the pointer then.
-        let held = event.location - new_location;
-        let size = self.window.geometry().size.to_f64();
-        new_location.x += (held.x - size.w).max(0.0);
-        new_location.y += (held.y - size.h).max(0.0);
-        data.space
-            .map_element(self.window.clone(), new_location.to_i32_round(), true);
+        let place = self.place(event.location);
+        data.space.map_element(self.window.clone(), place, true);
         data.reveal.windows_changed = true;
         // Crossing onto a screen with another scale: tell the client now, not at
         // the next commit (it may not draw while it is dragged).
@@ -109,6 +130,9 @@ impl PointerGrab<WorkspaceCore> for MoveSurfaceGrab {
                 && event.button == self.start_data.button
                 && !data.ending_grab
                 && !data.modal.as_ref().is_some_and(|s| s.alive());
+            if self.released && self.window.alive() && !crate::layout::is_fullscreen(&self.window) {
+                self.keep_at_pointer(data, handle.current_location());
+            }
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }

@@ -5,12 +5,12 @@ use crate::layout::PointerAction;
 use crate::snap::SnapZone;
 use smithay::input::pointer::{Focus, PointerGrab};
 
-fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+pub(super) fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
     Rectangle::new((x, y).into(), (w, h).into())
 }
 
 /// The slot of a window's app side, and the window.
-type Opened = (usize, Window);
+pub(super) type Opened = (usize, Window);
 
 /// Screens get this scale and place.
 fn set(state: &mut WorkspaceCore, screens: &[(&str, f64, (i32, i32))]) {
@@ -47,7 +47,7 @@ impl Desk {
     }
 
     /// One change that turns the first screen on at this scale or off, too.
-    fn apply(&mut self, first: &Output, on: Option<f64>, second: (f64, (i32, i32))) {
+    pub(super) fn apply(&mut self, first: &Output, on: Option<f64>, second: (f64, (i32, i32))) {
         crate::udev::with_windows(self.state(), |state| {
             let was_on = state.space.outputs().any(|o| o == first);
             set(state, &[("DP-2", second.0, second.1)]);
@@ -64,14 +64,14 @@ impl Desk {
         self.pump();
     }
 
-    fn tile(&mut self) -> Opened {
+    pub(super) fn tile(&mut self) -> Opened {
         let it = self.open();
         self.draw(it.0);
         it
     }
 
     /// A window of this size at `at`. In a layout with tiles it floats.
-    fn float(&mut self, size: (i32, i32), at: (i32, i32)) -> Opened {
+    pub(super) fn float(&mut self, size: (i32, i32), at: (i32, i32)) -> Opened {
         let (slot, window) = self.open();
         self.focus(&window);
         if !self.state().window_floats(&window) {
@@ -94,7 +94,7 @@ impl Desk {
     }
 
     /// Where it is, and its size once the app has drawn what it was last asked for.
-    fn rect(&self, (slot, window): &Opened) -> Rectangle<i32, Logical> {
+    pub(super) fn rect(&self, (slot, window): &Opened) -> Rectangle<i32, Logical> {
         let asked = self.app.sizes[slot];
         let own = asked == (0, 0);
         let size = if own {
@@ -105,7 +105,7 @@ impl Desk {
         Rectangle::new(self.at(window).unwrap(), size)
     }
 
-    fn id(&self, (_, window): &Opened) -> crate::layout::WinId {
+    pub(super) fn id(&self, (_, window): &Opened) -> crate::layout::WinId {
         window_state(window).unwrap().id
     }
 }
@@ -844,8 +844,20 @@ fn laid_out_anew(
     start: Start,
     tried: bool,
     acts: &dyn Fn(&mut Desk, &[Opened]),
-) -> Option<Vec<(Rectangle<i32, Logical>, bool)>> {
+) -> Option<Vec<Ended>> {
+    laid_out_on("DP-1", from, start, tried, acts)
+}
+
+/// [`laid_out_anew`] for the windows of the screen `on`.
+fn laid_out_on(
+    on: &str,
+    from: &str,
+    start: Start,
+    tried: bool,
+    acts: &dyn Fn(&mut Desk, &[Opened]),
+) -> Option<Vec<Ended>> {
     let mut desk = Desk::new(from);
+    desk.point((if on == "DP-1" { 640.0 } else { 1920.0 }, 400.0));
     let windows = [(); 3].map(|_| desk.tile());
     for (slot, _) in &windows {
         desk.draw(*slot);
@@ -898,17 +910,31 @@ fn laid_out_anew(
 }
 
 /// Tiles end where they do without the change. The other windows are on their screen.
-fn same_as_without(case: &str, from: &str, start: Start, acts: &dyn Fn(&mut Desk, &[Opened])) {
+/// Returns whether the windows can start like that there.
+fn same_as_without(
+    case: &str,
+    from: &str,
+    start: Start,
+    acts: &dyn Fn(&mut Desk, &[Opened]),
+) -> bool {
     let play = |tried| laid_out_anew(from, start, tried, acts);
     let (Some(with), Some(without)) = (play(true), play(false)) else {
-        return;
+        return false;
     };
-    for (n, (with, without)) in with.iter().zip(&without).enumerate() {
+    compare(case, &with, &without, 0);
+    true
+}
+
+type Ended = (Rectangle<i32, Logical>, bool);
+
+/// For [`same_as_without`], on the screen that starts at `x`.
+fn compare(case: &str, with: &[Ended], without: &[Ended], x: i32) {
+    for (n, (with, without)) in with.iter().zip(without).enumerate() {
         assert_eq!(with.1, without.1, "{case}, window {n}: a tile or not");
         if with.1 {
             assert_eq!(with.0, without.0, "{case}, window {n}");
         } else {
-            let screen = rect(0, 0, 1280, 800);
+            let screen = rect(x, 0, 1280, 800);
             assert!(screen.contains_rect(with.0), "{case}, window {n}: {with:?}");
         }
     }
@@ -927,6 +953,51 @@ fn a_layout_picked_during_the_countdown_keeps_its_windows() {
                         desk.state().set_workspace_layout_by_user(0, kind);
                     });
                 }
+            }
+        }
+    });
+}
+
+/// The same with a layout that Voice picks, or one for this screen in the settings.
+#[test]
+fn a_layout_picked_another_way_during_the_countdown_keeps_its_windows() {
+    use crate::voice::tools::{dispatch_snapshot, Snapshot};
+    use voice_protocol::{Layout, Tool};
+    let config = |mode: Option<&str>| match mode {
+        Some(mode) => serde_json::json!({ "maximize": "inPlace", "outputs": { "DP-2": mode } }),
+        None => serde_json::json!({ "maximize": "inPlace" }),
+    };
+    crate::state::with_test_layout(config(None), || {
+        for (from, to, mode) in [
+            ("floating", "tiled", Layout::Tiled),
+            ("chill", "tiled", Layout::Tiled),
+            ("floating", "mixed", Layout::Mixed),
+            ("tiled", "floating", Layout::Floating),
+        ] {
+            for start in [Start::Plain, Start::InAHalf, Start::Maximised] {
+                let case = format!("{from} to {to}, {start:?}");
+                let ran = same_as_without(&format!("{case}, Voice"), from, start, &|desk, _| {
+                    let state = desk.state();
+                    let now = Snapshot::capture(state);
+                    dispatch_snapshot(state, &now, Tool::SetLayout { mode }).unwrap();
+                });
+                // A layout without floats has no snaps.
+                let runs = from != "tiled" || !matches!(start, Start::InAHalf);
+                assert_eq!(ran, runs, "{case}, Voice");
+                // The other screen has a layout of its own.
+                let play = |tried| {
+                    crate::state::change_test_layout(config(Some(from)));
+                    laid_out_on("DP-2", from, start, tried, &|desk, _| {
+                        crate::state::change_test_layout(config(Some(to)));
+                        desk.state().arrange_all();
+                    })
+                };
+                let (with, without) = (play(true), play(false));
+                assert_eq!(with.is_some(), runs, "{case}, settings");
+                if let (Some(with), Some(without)) = (with, without) {
+                    compare(&format!("{case}, settings"), &with, &without, 1280);
+                }
+                crate::state::change_test_layout(config(None));
             }
         }
     });
@@ -1596,5 +1667,50 @@ fn a_window_that_fills_its_screen_goes_to_the_layout_of_a_small_one() {
             let has: Vec<_> = has.map(|(name, l)| (name.as_str(), l.floats(id))).collect();
             assert_eq!(has, [("DP-2", true)], "{maximised}");
         }
+    });
+}
+
+/// One of three monitors goes off while a change waits for a yes. Then another one gets a layout
+/// of its own. The windows of the first go back to where they were.
+#[test]
+fn a_new_layout_on_one_screen_leaves_the_notes_of_another() {
+    use crate::screenfit::desk::{plug, DP3_ID};
+    use smithay::utils::Transform;
+    let config = |mode: &str| serde_json::json!({ "outputs": { "DP-2": mode, "DP-3": "floating" }});
+    crate::state::with_test_layout(config("floating"), || {
+        let mut desk = Desk::new("floating");
+        let (size, scale) = ((1280, 800), Scale::Integer(1));
+        let at = (2560, 0);
+        plug(
+            desk.state(),
+            "DP-3",
+            DP3_ID,
+            size,
+            Transform::Normal,
+            scale,
+            at,
+        );
+        desk.state().arrange_all();
+        let it = desk.float((500, 400), (2700, 150));
+        let before = desk.rect(&it);
+        desk.state().note_before();
+        let gone =
+            crate::udev::with_windows(desk.state(), |state| unplug(state, "DP-3", Some("DP-1")));
+        let settle = |desk: &mut Desk| {
+            for _ in 0..2 {
+                desk.state().arrange_all();
+                desk.pump();
+                desk.draw(it.0);
+            }
+        };
+        settle(&mut desk);
+        assert_eq!(desk.screen(&it.1).as_deref(), Some("DP-2"));
+        crate::state::change_test_layout(config("tiled"));
+        settle(&mut desk);
+        crate::udev::with_windows(desk.state(), |state| state.space.map_output(&gone, at));
+        desk.state().return_away();
+        desk.state().undo_unconfirmed();
+        settle(&mut desk);
+        assert_eq!(desk.rect(&it), before);
     });
 }

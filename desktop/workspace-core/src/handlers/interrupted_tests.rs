@@ -44,6 +44,7 @@ use crate::workspace::WorkspacePolicy;
 
 mod active;
 mod bars;
+mod belongs;
 mod dialogs;
 mod group;
 mod keyboard;
@@ -357,6 +358,30 @@ impl Desk {
         self.pump();
         assert!(self.data.state.focused_layer.is_some());
         (surface, layer)
+    }
+
+    /// A bar at the top of the main screen, which no window goes under.
+    fn bar(&mut self, height: u32) -> (WlSurface, ZwlrLayerSurfaceV1) {
+        use zwlr_layer_surface_v1::Anchor;
+        let q = self.queue.handle();
+        let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
+        let shell = self.app.layers.as_ref().unwrap();
+        let name = "workspace-bar:top".into();
+        let bar = shell.get_layer_surface(&surface, None, Layer::Top, name, &q, ());
+        bar.set_anchor(Anchor::Top | Anchor::Left | Anchor::Right);
+        bar.set_size(0, height);
+        bar.set_exclusive_zone(height as i32);
+        surface.commit();
+        self.pump();
+        let format = wl_shm::Format::Xrgb8888;
+        let buffer = self
+            .pool
+            .create_buffer(0, 1280, height as i32, 5120, format, &q, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        self.pump();
+        self.state().arrange_all();
+        (surface, bar)
     }
 
     /// Opens a menu of 200 by 100 at `at` in the window of `slot`. Returns where it was put.

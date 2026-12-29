@@ -71,7 +71,7 @@ fn fills(desk: &mut Desk, slot: usize, window: &Window, how: How, on: bool) {
 }
 
 /// The user drops the window on the picture of workspace `target`, on the screen `name`.
-fn drops_on(desk: &mut Desk, window: &Window, target: usize, name: &str) {
+pub(super) fn drops_on(desk: &mut Desk, window: &Window, target: usize, name: &str) {
     use crate::overview::{Dragged, OverviewDrag, OverviewHit};
     let (on, hit) = (screen(desk, name), OverviewHit::Thumb(target));
     let drag = OverviewDrag {
