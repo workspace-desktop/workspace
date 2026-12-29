@@ -350,6 +350,32 @@ fn inside(item: &File, at: &Path, value: &str) -> bool {
 /// The files of a clone can be in another folder. An include can say so too, and nothing
 /// follows it here. The ordinary clone check reads Git's effective settings.
 fn local_checkout(item: &File, at: &Path, admin: &File, end: Instant) -> Result<()> {
+    // Most build caches have neither key. Avoid starting Git for each entry.
+    for (key, value) in own_settings(admin, &["worktree", "include"], end)? {
+        let include =
+            key == "include.path" || key.starts_with("includeif.") && key.ends_with(".path");
+        check(
+            !include && (key != "core.worktree" || inside(item, at, &value)),
+            "Another checkout may need this repository.",
+        )?;
+    }
+    Ok(())
+}
+
+/// Does the repository itself say that it has no checkout? One that somebody made with
+/// `--separate-git-dir` looks the same, and only its checkout knows where it is.
+pub fn bare(admin: &File, end: Instant) -> bool {
+    let list = own_settings(admin, &["bare"], end).unwrap_or_default();
+    let mut values = list.iter().filter(|(key, _)| key == "core.bare").peekable();
+    values.peek().is_some()
+        && values.all(|(_, value)| value == "true")
+        && !list.iter().any(|(key, _)| key == "core.worktree")
+}
+
+/// The settings in the files of a repository, without what they include. A file without any
+/// of these words has nothing to say.
+fn own_settings(admin: &File, words: &[&str], end: Instant) -> Result<Vec<(String, String)>> {
+    let mut list = vec![];
     for name in ["config", "config.worktree"] {
         let fd = match child(admin, Path::new(name), OFlags::PATH) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -359,10 +385,13 @@ fn local_checkout(item: &File, at: &Path, admin: &File, end: Instant) -> Result<
         let mut bytes = vec![];
         file.by_ref().take((1 << 20) + 1).read_to_end(&mut bytes)?;
         check(bytes.len() <= 1 << 20, UNKNOWN)?;
-        // Most build caches have neither key. Avoid starting Git for each entry.
         bytes.make_ascii_lowercase();
-        let has = |key: &[u8]| bytes.windows(key.len()).any(|part| part == key);
-        if !has(b"worktree") && !has(b"include") {
+        let has = |word: &&str| {
+            bytes
+                .windows(word.len())
+                .any(|part| part == word.as_bytes())
+        };
+        if !words.iter().any(has) {
             continue;
         }
         file.rewind()?;
@@ -370,15 +399,10 @@ fn local_checkout(item: &File, at: &Path, admin: &File, end: Instant) -> Result<
         cmd.args(["config", "--file", "-", "--no-includes", "--list", "-z"]);
         for entry in output(cmd.stdin(file))?.split_terminator('\0') {
             let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-            let include =
-                key == "include.path" || key.starts_with("includeif.") && key.ends_with(".path");
-            check(
-                !include && (key != "core.worktree" || inside(item, at, value)),
-                "Another checkout may need this repository.",
-            )?;
+            list.push((key.into(), value.into()));
         }
     }
-    Ok(())
+    Ok(list)
 }
 
 fn check_checkout(old: &Path, path: &Path, rest: &Path, marker: &str) -> Result<()> {

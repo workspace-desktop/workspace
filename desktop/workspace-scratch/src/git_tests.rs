@@ -1071,6 +1071,7 @@ fn every_problem() {
             fs::create_dir_all(bare.join("objects")).unwrap();
             fs::create_dir(bare.join("refs")).unwrap();
             put(&bare.join("HEAD"), "ref: refs/heads/main\n");
+            put(&bare.join("config"), "[core]\n\tbare = true\n");
         }
         f.mark("many");
         let (reason, offer) = f.kept("delete-me--many");
@@ -1109,6 +1110,14 @@ fn repositories_nobody_can_check() {
         }
         put(&f.folder.join("busy/1f/index.lock"), "");
         fs::create_dir(f.folder.join("linked/1f/worktrees")).unwrap();
+        // The checkout of this one is outside. Nothing in the Git folder says where.
+        let apart = f.folder.join("apart/1f");
+        fs::create_dir(f.folder.join("apart")).unwrap();
+        let at = format!("--separate-git-dir={}", apart.display());
+        git(&f.home, &["clone", "-q", &at, "origin", "checkout"]);
+        // This one says nothing at all.
+        git(&f.folder, &["init", "-q", "--bare", "silent/1f"]);
+        fs::remove_file(f.folder.join("silent/1f/config")).unwrap();
         f.expect(&[
             (
                 "one",
@@ -1121,8 +1130,10 @@ fn repositories_nobody_can_check() {
             ),
             ("busy", "Git is using this repository."),
             ("linked", "Another checkout may need this repository."),
+            ("apart", INTERNAL),
+            ("silent", INTERNAL),
         ]);
-        for name in ["busy", "linked"] {
+        for name in ["busy", "linked", "apart", "silent"] {
             assert_eq!(f.kept(&format!("delete-me--{name}")).1, None);
         }
         for name in ["pruned", "one", "deep", "go"] {

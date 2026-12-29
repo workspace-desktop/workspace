@@ -899,7 +899,12 @@ impl Run<'_> {
                     name if name.is_empty() => "This".into(),
                     name => name,
                 };
-                self.keep(item, Why::Git, &format!("{name} {BARE}"));
+                let end = self.start + Duration::from_secs(limit());
+                if worktree::bare(fd, end) {
+                    self.keep(item, Why::Git, &format!("{name} {BARE}"));
+                } else {
+                    item.keep(Why::Firm, INTERNAL);
+                }
             }
             each(fd, |name, _| {
                 check(

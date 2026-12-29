@@ -367,8 +367,10 @@ somebody's work.
   folder or one above it in the item has a valid `CACHEDIR.TAG`. Cleanup checks
   everything else below such a tag.
 * A repository without a checkout stays, such as those that Go keeps in its
-  module cache. **Delete anyway** can remove it unless Git is using it or it
-  has worktrees.
+  module cache. **Delete anyway** can remove it when its own settings say
+  `core.bare = true`, unless Git is using it or it has worktrees. A Git folder
+  that somebody made with `--separate-git-dir` has its checkout elsewhere, so
+  it stays.
 * Git can hang, for example on a network folder. Checking the repositories of
   an item ends after half of the time that the run has left. The item stays.
 * An item with more than 256 repositories stays, and so does a clone with files
