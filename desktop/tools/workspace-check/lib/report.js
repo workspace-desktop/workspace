@@ -85,7 +85,7 @@ const CHECK_DATA = {
         connectors: few,
         screens: list(object({ width: number(65536), height: number(65536), hz: number(2000, 1), scale: number(10, 2), rotation: text(/^[a-z0-9-]{1,16}$/) }), 8),
     },
-    recording: { encoder: oneOf(ENCODERS) },
+    recording: { encoder: oneOf(ENCODERS), installed: bool },
     sound: { answers: bool, outputs: few, inputs: few },
     network: { adapters: list(object({ kind: oneOf(['wifi', 'cable']), driver }), 8), undriven: few },
     bluetooth: { adapters: few, driver },

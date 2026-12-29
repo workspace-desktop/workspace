@@ -1,13 +1,18 @@
 // How the window shows a check: its icon, its size in the grid, and for a check that is fine
-// a few words in large letters with a line below. Any other result shows its state and its
-// whole `detail`. Pure code, see tests/checks.test.js.
+// a few words in large letters with a line below. Pure code, see tests/checks.test.js.
 
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const join = (...parts) => parts.filter(Boolean).join(', ');
 const upper = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 
+/** Whether a screen stands on its side. */
+export const turned = (s) => ['90', '270'].includes(`${s.rotation}`.replace(/\D/g, ''));
+
 /** One screen in words. */
-export const screenText = (s) => join(`${s.width} × ${s.height}`, `${Math.round(s.hz)} Hz`, s.scale !== 1 && `${Math.round(s.scale * 100)} %`);
+export const screenText = (s) => join(`${s.width} × ${s.height}`, `${Math.round(s.hz)} Hz`, s.scale !== 1 && `${Math.round(s.scale * 100)} %`, turned(s) && 'upright');
+
+/** The two texts of a tile. */
+export const wordsOf = (tile, { state, headline, more, detail, data }) => (state === 'works' ? tile.words(data, detail) : headline ? [headline, more] : ['Not tested', detail]);
 
 /** In the order of the grid, which is not the order the checks run in. */
 export const TILES = [
@@ -26,8 +31,7 @@ export const TILES = [
     { id: 'bluetooth', icon: 'bluetooth-active-symbolic', span: [1, 1],
         words: (d) => [plural(d.adapters, 'adapter'), d.driver] },
     { id: 'power', icon: 'battery-full-symbolic', span: [1, 1],
-        words: (d) => [d.battery ? 'Battery and sleep' : 'Can sleep', upper(join(d.profiles.length && plural(d.profiles.length, 'power profile'), d.brightness && 'brightness', d.lid && 'lid')
-            || 'No battery')] },
+        words: (d) => ['Can sleep', upper(join(d.battery ? 'battery' : 'no battery', d.lid && 'lid', d.brightness && 'brightness', d.profiles.length && plural(d.profiles.length, 'power profile')))] },
     { id: 'input', icon: 'input-keyboard-symbolic', span: [1, 1],
         words: (d, detail) => [detail.split(', ').slice(0, 2).join(', '), upper(detail.split(', ').slice(2).join(', '))] },
     { id: 'x11', icon: 'application-x-executable-symbolic', span: [1, 1], words: () => ['Ready', 'Steam and other older apps can open'] },

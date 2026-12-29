@@ -2,6 +2,7 @@
 // Run: node desktop/tools/workspace-check/tests/checks.test.js
 import assert from 'node:assert/strict';
 
+import { TILES, wordsOf } from '../lib/tiles.js';
 import { CHECKS, STATES, limitOf, system } from '../lib/checks.js';
 import { NOTE_MAX, QUESTIONS, REPORT_MAX_BYTES, buildReport, cleanNote, questionsFor, reportText } from '../lib/report.js';
 import { COMPUTERS, PRIVATE, unit } from './computers.js';
@@ -12,6 +13,10 @@ async function look(name, extra) {
     for (const [id, r] of Object.entries(results)) {
         assert.ok(r.state in STATES && r.detail && r.data, `${name}: ${id} answers in full`);
         assert.doesNotMatch(r.detail, /undefined|NaN|null|\[object/, `${name}: ${id}`);
+        const [large, small] = wordsOf(TILES.find((t) => t.id === id), r);
+        assert.ok(large && large.length < 50, `${name}: ${id} has a short headline`);
+        assert.doesNotMatch(`${large} ${small}`, /undefined|NaN|null|false|\[object/, `${name}: the tile of ${id}`);
+        if (r.state === 'problem') assert.ok(!small || !small.includes(large), `${name}: ${id} says it once`);
     }
     const states = Object.fromEntries(Object.entries(results).map(([id, r]) => [id, r.state]));
     return { results, states, report: buildReport({ facts: await system(io), results }), asked: questionsFor(results).map((q) => q.id) };
@@ -47,7 +52,8 @@ assert.ok(!desktop.asked.includes('gestures') && desktop.asked.includes('game') 
 
 const laptop = await look('laptop');
 for (const id of ['drawing', 'x11', 'portals', 'shell']) assert.equal(laptop.states[id], 'problem', id);
-assert.equal(laptop.states.recording, 'missing', 'no encoder helps without the rest the recorder needs');
+assert.equal(laptop.states.recording, 'problem', 'no encoder helps without the rest the recorder needs');
+assert.equal(laptop.report.checks.recording.installed, false);
 assert.match(laptop.results.recording.detail, /cannot be recorded.*gdp plugin/);
 assert.equal(laptop.report.system.kernel, '7.0.0', 'the name of a home-made kernel stays out');
 assert.equal(laptop.report.system.install, 'home');
@@ -91,11 +97,11 @@ assert.equal((await only('x11', COMPUTERS.desktop({ units: [unit('compositor'), 
 for (const name of ['bar', 'wallpaper', 'notifications']) {
     const io = COMPUTERS.desktop({ units: ['compositor', 'bar', 'wallpaper', 'notifications', 'recover'].map((n) => unit(n, [name, 'recover'].includes(n) ? 'inactive' : 'active')) });
     const { state, detail } = await only('shell', io);
-    assert.deepEqual([state, detail.endsWith(`. Not running: ${name}`)], ['problem', true], detail);
+    assert.deepEqual([state, detail.includes(`. Not running: ${name}. `)], ['problem', true], detail);
 }
 for (const [restarts, state, end] of [[0, 'untested', 'Still starting: bar'], [3, 'problem', 'Not running: bar']]) {
     const found = await only('shell', COMPUTERS.desktop({ units: [unit('compositor'), unit('bar', 'activating', restarts), unit('wallpaper'), unit('notifications')] }));
-    assert.deepEqual([found.state, found.detail.endsWith(end)], [state, true], found.detail);
+    assert.deepEqual([found.state, found.detail.includes(end)], [state, true], found.detail);
 }
 let total = 5000;
 const again = COMPUTERS.desktop();

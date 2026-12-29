@@ -1,22 +1,32 @@
 // Tiles of different sizes in as many columns as fit: four, two or one. A tile says how
-// many columns and rows it takes in `_span`. Each one goes to the first free place.
+// many columns and rows it takes in `_span`. Each one goes to the first free place. In a
+// narrow window the ones with `_urgent` come first, because not all of them are in view.
+// `_widest` is the most a tile takes when there is something beside it.
 
 import Gdk from 'gi://Gdk?version=4.0';
 import GObject from 'gi://GObject';
 import Gtk from 'gi://Gtk?version=4.0';
 
-const GAP = 12;
 const NARROWEST = 210;
 
 export const Bento = GObject.registerClass(class WorkspaceBento extends Gtk.LayoutManager {
+    _init(gap = 12) {
+        super._init();
+        this._gap = gap;
+    }
+
     _plan(box, width) {
+        const GAP = this._gap;
         const fit = Math.floor((width + GAP) / (NARROWEST + GAP));
         const columns = fit >= 4 ? 4 : fit >= 2 ? 2 : 1;
         const across = (n) => Math.floor((width - GAP * (columns - 1)) / columns) * n + GAP * (n - 1);
         const taken = new Set();
         const cells = (t) => Array.from({ length: t.w * t.h }, (_, i) => `${t.x + i % t.w} ${t.y + Math.floor(i / t.w)}`);
         const tiles = [];
-        for (let child = box.get_first_child(); child; child = child.get_next_sibling()) {
+        const children = [];
+        for (let c = box.get_first_child(); c; c = c.get_next_sibling()) if (c.should_layout()) children.push(c);
+        if (columns < 4) children.sort((a, b) => !!b._urgent - !!a._urgent);
+        for (const child of children) {
             const t = { child, x: 0, y: 0, w: Math.min(child._span[0], columns), h: columns === 1 ? 1 : child._span[1] };
             while (t.x + t.w > columns || cells(t).some((c) => taken.has(c))) {
                 if (++t.x >= columns) { t.x = 0; t.y++; }
@@ -43,7 +53,7 @@ export const Bento = GObject.registerClass(class WorkspaceBento extends Gtk.Layo
         }
         let least = 0;
         for (let c = box.get_first_child(); c; c = c.get_next_sibling()) least = Math.max(least, c.measure(orientation, -1)[0]);
-        return [least, Math.max(least, 4 * NARROWEST + 3 * GAP), -1, -1];
+        return [least, Math.max(least, 4 * NARROWEST + 3 * this._gap), -1, -1];
     }
 
     vfunc_allocate(box, width, height) {
@@ -60,8 +70,9 @@ export const Bento = GObject.registerClass(class WorkspaceBento extends Gtk.Layo
             free -= more * low.length;
         }
         for (const t of tiles) {
+            const w = t.x ? Math.min(across(t.w), t.child._widest ?? Infinity) : across(t.w);
             t.child.size_allocate(new Gdk.Rectangle({
-                x: t.x * (across(1) + GAP), y: t.y ? down(0, t.y) + GAP : 0, width: across(t.w), height: down(t.y, t.h),
+                x: t.x * (across(1) + this._gap) + across(t.w) - w, y: t.y ? down(0, t.y) + this._gap : 0, width: w, height: down(t.y, t.h),
             }), -1);
         }
     }

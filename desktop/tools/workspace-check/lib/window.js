@@ -15,7 +15,7 @@ import { CHECKS, STATES, system } from './checks.js';
 import { ROOT, io, playSound, runAll, stopAll } from './io.js';
 import { NOTE_MAX, buildReport, questionsFor, reportText } from './report.js';
 import { sendReport } from './send.js';
-import { TILES } from './tiles.js';
+import { TILES, turned, wordsOf } from './tiles.js';
 
 const ISSUES = 'https://github.com/workspace-desktop/workspace/issues/new';
 const MARKS = { works: 'object-select-symbolic', problem: 'dialog-warning-symbolic', missing: 'list-remove-symbolic', untested: 'content-loading-symbolic' };
@@ -41,7 +41,7 @@ const bubble = (icon, css = []) => new Gtk.Image({ icon_name: icon, pixel_size: 
 /** One page. It scrolls when the window is too small for it. */
 function page(content) {
     content.set({ margin_top: 20, margin_bottom: 20, margin_start: 24, margin_end: 24, hexpand: true });
-    return new Gtk.ScrolledWindow({ child: content, vexpand: true, hscrollbar_policy: Gtk.PolicyType.NEVER });
+    return new Gtk.ScrolledWindow({ child: content, vexpand: true, hscrollbar_policy: Gtk.PolicyType.NEVER, css_classes: ['check-page'] });
 }
 
 /** A page with one thing in its middle. */
@@ -49,7 +49,7 @@ const single = (children) => page(box([clamp(box(children, { spacing: 14 }), 520
 
 /** The screens next to each other, each in its own proportions. */
 function screenPicture(screens) {
-    const sizes = screens.map((s) => (['90', '270'].includes(`${s.rotation}`.replace(/\D/g, '')) ? [s.height / s.scale, s.width / s.scale] : [s.width / s.scale, s.height / s.scale]));
+    const sizes = screens.map((s) => (turned(s) ? [s.height / s.scale, s.width / s.scale] : [s.width / s.scale, s.height / s.scale]));
     const area = new Gtk.DrawingArea({ content_width: 40, valign: Gtk.Align.FILL, hexpand: true, css_classes: ['check-screens'] });
     area.set_draw_func((_a, cr, width, height) => {
         const gap = 6;
@@ -84,15 +84,18 @@ function tileFor(spec, title) {
     tile._span = spec.span;
     tile._busy = () => {
         inner.remove_css_class('waiting');
+        words.append(label('Checking', ['check-small']));
         spinner.set({ visible: true, spinning: true });
     };
-    tile._done = ({ state, detail, data }) => {
+    tile._done = (result) => {
+        const { state, data } = result;
         inner.remove_css_class('waiting');
         inner.add_css_class(state);
         spinner.set({ visible: false, spinning: false });
         mark.set({ visible: true, icon_name: MARKS[state], tooltip_text: STATES[state], css_classes: ['check-mark'] });
         mark.update_property([Gtk.AccessibleProperty.LABEL], [STATES[state]]);
-        const [large, small] = state === 'works' ? spec.words(data, detail) : [STATES[state], detail];
+        for (let w; (w = words.get_first_child());) words.remove(w);
+        const [large, small] = wordsOf(spec, result);
         words.append(label(large, [spec.number && state === 'works' ? 'check-number' : 'check-large']));
         if (small) words.append(label(small, ['check-small']));
         if (spec.id === 'screens' && data.screens?.length) body.append(screenPicture(data.screens));
@@ -108,7 +111,7 @@ export function checkWindow(app, services = {}) {
     const room = Gdk.Display.get_default()?.get_monitors().get_item(0)?.get_geometry();
     const win = new Gtk.ApplicationWindow({
         application: app, title: 'Hardware check',
-        default_width: Math.min(1080, Math.max(420, (room?.width ?? 1080) - 80)), default_height: Math.min(760, Math.max(420, (room?.height ?? 760) - 80)),
+        default_width: Math.min(1120, Math.max(420, (room?.width ?? 1200) - 80)), default_height: Math.min(840, Math.max(420, (room?.height ?? 920) - 80)),
     });
     win.add_css_class('workspace-settings');
     win.add_css_class('workspace-check');
@@ -129,7 +132,7 @@ export function checkWindow(app, services = {}) {
         header.pack_start(arrow);
         return arrow;
     });
-    const skip = button('Skip', () => finish(SLIDE_LEFT).catch(logError), ['flat', 'check-skip']);
+    const skip = button('Skip all', () => finish(SLIDE_LEFT).catch(logError), ['flat', 'check-skip']);
     skip.set_tooltip_text('Skip the questions that are left');
     header.pack_start(skip);
     const bar = new Gtk.ProgressBar({ pulse_step: 0.01, css_classes: ['check-progress'] });
@@ -190,12 +193,15 @@ export function checkWindow(app, services = {}) {
             below.set_label(questions.length ? 'Next come a few questions about what only you can see and hear.' : 'There is nothing to ask you.');
             next.child.get_last_child().set_label(questions.length ? `Answer ${plural(questions.length, 'question')}` : 'To the report');
             next.set_visible(true);
+            for (const [id, tile] of tiles) tile._urgent = results[id].state === 'problem';
+            grid.queue_resize();
             frame({ back: () => home(SLIDE_RIGHT), forward: () => ask(0, SLIDE_LEFT), fraction: 1 / (questions.length + 1) });
         };
         const words = box([heading, below], { spacing: 2 });
         // As wide as the last tile next to it, and below the words in a narrow window.
         words._span = [3, 1];
         next._span = [1, 1];
+        next._widest = 220;
         const top = box([words, next]);
         top.set_layout_manager(new Bento());
         return { tiles, next, full, widget: page(box([top, grid], { spacing: 14 })) };
@@ -235,7 +241,7 @@ export function checkWindow(app, services = {}) {
         if (!q) { finish(transition).catch(logError); return; }
         const choose = (value) => { answers[q.id] = value; ask(n + 1, SLIDE_LEFT); };
         const hint = label(q.hint, ['dim-label'], { justify: Gtk.Justification.CENTER, xalign: 0.5 });
-        const choices = box([['Yes', 'works', MARKS.works], ['No', 'problem', 'window-close-symbolic'], ['Not tried', 'not tried', 'go-next-symbolic']]
+        const choices = box([['Yes', 'works', MARKS.works], ['No', 'problem', 'window-close-symbolic'], ['Not tried', 'not tried', MARKS.untested]]
             .map(([text, value, icon]) => button(text, () => choose(value), ['check-answer', ...(answers[q.id] === value && value !== 'not tried' ? ['chosen'] : [])], icon)),
         { orientation: Gtk.Orientation.HORIZONTAL, spacing: 10, homogeneous: true, margin_top: 10 });
         show(single([
@@ -261,11 +267,13 @@ export function checkWindow(app, services = {}) {
         const copy = () => copyText(text(), win);
 
         const wrong = [
-            ...CHECKS.filter((c) => results[c.id].state === 'problem').map((c) => row(c.title, results[c.id].detail)),
+            ...CHECKS.filter((c) => results[c.id].state === 'problem').map((c) => row(results[c.id].headline, results[c.id].more)),
             ...questions.filter((q) => answers[q.id] === 'problem').map((q) => row(q.title, `${q.ask} You said no.`)),
         ];
-        const fine = CHECKS.filter((c) => results[c.id].state === 'works').length;
-        const said = questions.filter((q) => answers[q.id] !== 'not tried').length;
+        for (const r of wrong) r.prepend(new Gtk.Image({ icon_name: MARKS.problem, valign: Gtk.Align.CENTER, css_classes: ['check-warning'] }));
+        const sum = [['works', 'fine'], ['problem', 'with a problem'], ['missing', 'not there'], ['untested', 'not tested']]
+            .map(([state, words]) => [CHECKS.filter((c) => results[c.id].state === state).length, words]).filter(([n]) => n).map((s) => s.join(' ')).join(', ');
+        const unsaid = questions.filter((q) => answers[q.id] === 'not tried');
 
         const typed = new Gtk.TextView({ wrap_mode: Gtk.WrapMode.WORD_CHAR, accepts_tab: false, css_classes: ['check-note'] });
         typed.buffer.text = note;
@@ -286,16 +294,18 @@ export function checkWindow(app, services = {}) {
                 infoRow('System', list(s.distribution && top.name, s.kernel && `kernel ${s.kernel}`)),
                 infoRow('Packages from', s.packages ? new Date(`${s.packages}T12:00:00Z`).toLocaleDateString('en-GB', { dateStyle: 'long' }) : 'Not known'),
                 infoRow('Workspace', workspace ?? 'No version, started from a source folder'),
-            ]), dim('And the results, your answers and the text you write. No name, no addresses, no serial numbers, and nothing about what you have open.')], { spacing: 10 });
+            ])]);
         };
-        const views = new Gtk.Stack({ vhomogeneous: false, transition_type: CROSSFADE });
+        const views = new Gtk.Stack({ vhomogeneous: false, vexpand: false, transition_type: CROSSFADE });
         views.add_named(inWords(), 'words');
-        views.add_named(box([new Gtk.ScrolledWindow({ child: exact, hscrollbar_policy: Gtk.PolicyType.NEVER, min_content_height: 340 })], { css_classes: ['settings-card'] }), 'exact');
+        views.add_named(box([new Gtk.ScrolledWindow({ child: exact, hscrollbar_policy: Gtk.PolicyType.NEVER, min_content_height: 280, vexpand: true })], { css_classes: ['settings-card'] }), 'exact');
         const update = () => { exact.set_label(text()); };
         const toggle = button('Show the exact text', () => {
             const name = views.visible_child_name === 'words' ? 'exact' : 'words';
             update();
             views.set_visible_child_name(name);
+            // The exact text takes the height that is free. The words need no more than they have.
+            views.set_vexpand(name === 'exact');
             toggle.child.get_last_child().set_label(name === 'words' ? 'Show the exact text' : 'Show it in words');
         });
         typed.buffer.connect('changed', () => {
@@ -309,29 +319,35 @@ export function checkWindow(app, services = {}) {
 
         const words = box([label(noteTitle, ['check-heading']),
             dim(wrong.length ? 'For example: "The second screen stays black after sleep." No names or passwords, please.' : 'You can leave this empty. No names or passwords, please.'),
-            box([typed], { css_classes: ['settings-card'] }), left], { spacing: 6 });
+            box([typed], { css_classes: ['check-field'], margin_top: 4 }), left], { spacing: 4 });
         const first = box([
             box([bubble(wrong.length ? MARKS.problem : MARKS.works, [wrong.length ? 'problem' : 'works']), box([
-                label(wrong.length ? `${plural(wrong.length, 'problem')} found` : 'No problems found', ['settings-page-title']),
-                dim(`${fine} of ${CHECKS.length} checks are fine. You answered ${said} of ${plural(questions.length, 'question')}.`),
-                box([button('Show the checks', showChecks)], { orientation: Gtk.Orientation.HORIZONTAL, margin_top: 6 }),
+                label(wrong.length ? `${plural(wrong.length, 'problem')} found` : `No problems ${unsaid.length ? 'so far' : 'found'}`, ['settings-page-title']),
+                dim(`${CHECKS.length} checks: ${sum}. You answered ${questions.length - unsaid.length} of ${plural(questions.length, 'question')}.`),
             ], { valign: Gtk.Align.CENTER, spacing: 2 })], { orientation: Gtk.Orientation.HORIZONTAL, spacing: 16 }),
+            box([
+                button('Show the checks', () => showChecks()),
+                unsaid.length && button(`Answer ${plural(unsaid.length, 'open question')}`, () => ask(questions.indexOf(unsaid[0]), SLIDE_RIGHT)),
+            ], { orientation: Gtk.Orientation.HORIZONTAL, spacing: 8 }),
+            dim('Send gives this report to the Workspace project. It holds no name, no address, no serial number, and nothing about what you have open.'),
             wrong.length && group(null, wrong),
             wrong.length && box([box([
                 label('Do you want help with this?', ['check-large']),
-                label('Sending the report tells us that it happens. On GitHub somebody can answer you. This copies the report and opens a new issue. Paste it there. You need a GitHub account.', ['check-small']),
+                label('Send only tells us that it happens. On GitHub somebody can answer you. The button copies the report and opens a new issue, where you paste it. You need an account there.', ['check-small']),
                 button('Get help on GitHub', () => {
                     say(copy() ? 'Copied. Paste the report into the issue.' : 'The report could not be copied.');
                     open(ISSUES, () => say(`No browser opened. The address is ${ISSUES}`));
                 }, ['check-help-button']),
-            ], { css_classes: ['check-tile', 'problem'], spacing: 6 })], { css_classes: ['settings-card'] }),
+            ], { css_classes: ['check-tile', 'help'], spacing: 6 })], { css_classes: ['settings-card'] }),
             !wrong.length && words,
-        ], { spacing: 16 });
+        ], { spacing: 18 });
         // Beside the problems, not below them.
         const second = box([
             wrong.length && words,
-            label('This is what we get', ['check-heading']),
-            dim('Send gives it to the Workspace project, so we see which computers work. PostHog keeps it in the EU.'),
+            box([
+                label('This is what we get', ['check-heading']),
+                dim('Your hardware, the results, your answers and the text you write. PostHog keeps it in the EU.'),
+            ], { spacing: 4 }),
             views,
             box([
                 toggle,
@@ -339,12 +355,13 @@ export function checkWindow(app, services = {}) {
                 button('Save as a file', () => {
                     try { say(`Saved to ${save(text())}`); } catch (e) { say(`The report could not be saved: ${e.message}`); }
                 }),
-            ], { orientation: Gtk.Orientation.HORIZONTAL, spacing: 8, margin_top: 4 }),
-        ], { spacing: 6 });
+            ], { orientation: Gtk.Orientation.HORIZONTAL, spacing: 8 }),
+        ], { spacing: 12 });
+        if (wrong.length) words.set_margin_bottom(16);
         first._span = [2, 1];
         second._span = [2, 1];
         const halves = box([first, second]);
-        halves.set_layout_manager(new Bento());
+        halves.set_layout_manager(new Bento(32));
 
         const sendButton = button('Send the report', async () => {
             sendButton.set_sensitive(false);
@@ -358,7 +375,7 @@ export function checkWindow(app, services = {}) {
             return say(answer === 'closed' ? 'Reports are not open yet. Copy the report or save it instead.'
                 : 'The report could not be sent. Try again, or copy or save it.');
         }, ['suggested-action']);
-        show(page(halves), transition);
+        show(page(clamp(halves, 1180)), transition);
         frame({ name: 'Your report', back: () => (questions.length ? ask(questions.length - 1, SLIDE_RIGHT) : showChecks()), main: sendButton });
     }
 
