@@ -2913,7 +2913,8 @@ impl WorkspaceCore {
         self.main_screen = self.layout_output_name();
         self.reclaim_side_screen_stashes();
         self.leave_side_screen_homes();
-        let rebuilt = self.refresh_screen_kinds(in_callback);
+        let new_layouts = self.refresh_screen_kinds(in_callback);
+        let rebuilt = !new_layouts.is_empty();
         if !waiting.is_empty() || rebuilt {
             let mut waiting = waiting;
             if rebuilt {
@@ -3025,7 +3026,7 @@ impl WorkspaceCore {
         self.note_windows_placed();
         if rebuilt {
             self.hold_tiles();
-            self.note_new_layouts();
+            self.note_new_layouts(&new_layouts);
         }
         // Windows moved under a pointer that did not: the next click must go to what is
         // under it now, as after a layout swap.
@@ -3772,11 +3773,11 @@ impl WorkspaceCore {
     /// start of [`Self::arrange_all`], never from a render pass. A grab in flight is
     /// cancelled first, since its gutter would point into the tree being replaced.
     /// Inside a callback of Smithay that cannot be done, so it happens right after.
-    /// Returns whether a layout was rebuilt: the pointer can be over another window then.
-    fn refresh_screen_kinds(&mut self, in_callback: bool) -> bool {
+    /// Returns the screens with a new layout: the pointer can be over another window then.
+    fn refresh_screen_kinds(&mut self, in_callback: bool) -> Vec<String> {
         let idx = self.active_workspace;
         let Some(ws) = self.workspaces.get(idx) else {
-            return false;
+            return Vec::new();
         };
         let ws_kind = ws.kind;
         if !ws.opened_as_home {
@@ -3795,13 +3796,13 @@ impl WorkspaceCore {
             })
             .collect();
         if stale.is_empty() {
-            return false;
+            return Vec::new();
         }
         if in_callback {
             let _ = self
                 .loop_handle
                 .insert_idle(|data| data.state.arrange_all());
-            return false;
+            return Vec::new();
         }
         self.cancel_pointer_grab();
         self.unscroll(idx, |_, name| stale.iter().any(|(n, _)| n == name));
@@ -3921,7 +3922,7 @@ impl WorkspaceCore {
                 crate::layout::build(want, snap, area),
             );
         }
-        true
+        rebuilt.into_iter().collect()
     }
 
     /// The layout kind screen `output` uses on workspace `idx`, whose own kind is (or

@@ -1669,3 +1669,48 @@ fn a_window_that_fills_its_screen_goes_to_the_layout_of_a_small_one() {
         }
     });
 }
+
+/// One of three monitors goes off while a change waits for a yes. Then another one gets a layout
+/// of its own. The windows of the first go back to where they were.
+#[test]
+fn a_new_layout_on_one_screen_leaves_the_notes_of_another() {
+    use crate::screenfit::desk::{plug, DP3_ID};
+    use smithay::utils::Transform;
+    let config = |mode: &str| serde_json::json!({ "outputs": { "DP-2": mode, "DP-3": "floating" }});
+    crate::state::with_test_layout(config("floating"), || {
+        let mut desk = Desk::new("floating");
+        let (size, scale) = ((1280, 800), Scale::Integer(1));
+        let at = (2560, 0);
+        plug(
+            desk.state(),
+            "DP-3",
+            DP3_ID,
+            size,
+            Transform::Normal,
+            scale,
+            at,
+        );
+        desk.state().arrange_all();
+        let it = desk.float((500, 400), (2700, 150));
+        let before = desk.rect(&it);
+        desk.state().note_before();
+        let gone =
+            crate::udev::with_windows(desk.state(), |state| unplug(state, "DP-3", Some("DP-1")));
+        let settle = |desk: &mut Desk| {
+            for _ in 0..2 {
+                desk.state().arrange_all();
+                desk.pump();
+                desk.draw(it.0);
+            }
+        };
+        settle(&mut desk);
+        assert_eq!(desk.screen(&it.1).as_deref(), Some("DP-2"));
+        crate::state::change_test_layout(config("tiled"));
+        settle(&mut desk);
+        crate::udev::with_windows(desk.state(), |state| state.space.map_output(&gone, at));
+        desk.state().return_away();
+        desk.state().undo_unconfirmed();
+        settle(&mut desk);
+        assert_eq!(desk.rect(&it), before);
+    });
+}
