@@ -1421,7 +1421,10 @@ fn git_folder_goes_in_parts() {
     });
 }
 
-/// The power can go after each step, and a name that was not on the disk yet is lost.
+/// The power can go after each step, and a name that was not on the disk yet is lost. The
+/// folder `deep` can keep its hidden name then. Git calls the file in it untracked, so the
+/// half-deleted clone stays, and the user has to delete it. Waiting for the disk before each
+/// folder made a cleanup of 4000 folders take 11 to 62 seconds instead of 3.
 #[test]
 fn power_cuts() {
     in_home("sweep::tests::repos::power_cuts", || {
@@ -1436,7 +1439,6 @@ fn power_cuts() {
         git(&inner, &["worktree", "add", "-q", "--detach", at]);
         fs::remove_dir_all(tree).unwrap();
         for clone in [&outer, &inner] {
-            fs::remove_dir_all(clone.join("deep")).unwrap();
             fs::remove_dir_all(clone.join(".git/hooks")).unwrap();
         }
         // The same clone as a project in a folder.
@@ -1456,16 +1458,26 @@ fn power_cuts() {
             fs::rename(first, &saved).unwrap();
             let marked = f.folder.join(format!("delete-me--{name}"));
             let mut cuts = 0;
+            let mut stayed = 0;
             loop {
                 copy(&saved, &marked);
                 if f.cut(&marked, cuts, false) {
                     break;
                 }
                 let report = f.clean();
-                assert_eq!(report.ready, 1, "{name}, {cuts}: {:?}", report.items);
+                if report.ready == 0 {
+                    let reason = &report.items[0].1;
+                    let hidden = reason.contains(" an untracked file, ")
+                        && reason.contains(".workspace-scratch-")
+                        && reason.ends_with("/file.");
+                    assert!(hidden, "{name}, {cuts}: {reason}");
+                    stayed += 1;
+                    fs::remove_dir_all(&marked).unwrap();
+                }
                 assert!(!marked.exists(), "{name}, {cuts}");
                 cuts += 1;
             }
+            assert!((1..4).contains(&stayed), "{name}: {stayed}");
             assert!(cuts > 20, "{name}: {cuts}");
             fs::remove_dir_all(saved).unwrap();
         }

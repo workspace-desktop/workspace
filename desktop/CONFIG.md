@@ -473,10 +473,12 @@ and can count hard links more than once.
 
 If a run stops while it removes a folder, some contents may already be gone.
 The helper records each temporary rename before it makes it. The next cleanup
-restores the original names, also in a folder that is off by now, and starts
-the wait again. If that is not possible yet, only this folder waits. If the
-folder is gone, the helper says so once, keeps the record and goes on. After a
-power cut, a file inside an item may keep its hidden name. Removing a space
+restores the original names, also in a folder that is off by now. If that is
+not possible yet, only this folder waits. If the folder is gone, the helper
+says so once, keeps the record and goes on. After a power cut, a file or folder
+inside an item may keep its hidden name. In a clone or worktree Git then calls
+it untracked, so the half-deleted item stays until you delete it. Nothing is lost, because the item had passed every
+check. Removing a space
 also restores the names first, and Settings tells you when that fails.
 Recovery checks the
 folder and item identities and never overwrites a replacement. A hidden
