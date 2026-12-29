@@ -7,6 +7,8 @@ import System from 'system';
 
 import { Sampler } from '../lib/procs.js';
 import { ProcessesPage } from '../lib/processes.js';
+import { StateView } from '../lib/state.js';
+import { serveCore } from './fake-core.js';
 
 if (GLib.getenv('GDK_BACKEND') !== 'broadway') throw new Error('run this through private-buses.py --broadway');
 Gtk.init();
@@ -79,6 +81,68 @@ const show = async (child) => {
     await painted(win);
     await ticks(2);
     check('scrolled back to the top, it stays there again', top() === 0);
+    win.set_visible(false);
+}
+
+// The State page: polls must not take away what the user has selected
+{
+    const core = {
+        stats: { backend: 'drm', fps: 59.94, frame_ms_avg: 2, frame_ms_max: 5, frames_total: 100, damage_skips: 4, blur_redraws: 1234, blur_kib: 2048, backdrop_blurs: 3 },
+        outputs: { backend: 'drm', outputs: [{ name: 'DP-1', make: 'Example', model: 'Screen', width: 1280, height: 1440, x: 0, y: 0, orientation: 'normal', scale: 1, primary: true }] },
+        windows: [{ app: 'org.example.Notes', title: 'Shopping list', focused: true }],
+    };
+    await serveCore(core);
+    const page = new StateView();
+    const win = await show(page);
+    const refresh = async () => {
+        page.lastSnapshot = null;
+        page.refresh();
+        while (!page.lastSnapshot) await painted(win);
+    };
+    const label = (text, from = page) => {
+        for (let w = from.get_first_child(); w; w = w.get_next_sibling()) {
+            if (w instanceof Gtk.Label && w.get_label().includes(text)) return w;
+            const found = label(text, w);
+            if (found) return found;
+        }
+        return null;
+    };
+    page.setActive(true);
+    await refresh();
+    check('the blur figure is the number of blur runs', label('1234 passes · 2.0 MB') !== null);
+    check('the page shows a frame rate while the Core draws', label('drm · 59.9 fps') !== null);
+
+    const title = label('Shopping list');
+    const overview = label('Hidden');
+    const screen = label('Example Screen');
+    const selected = (l) => l.get_root() === win && l.get_selection_bounds()[0];
+    const expander = page.jsonExpanders.get('windows-json').exp;
+    expander.grab_focus();
+    core.stats = { ...core.stats, frames_total: 400 };
+    await refresh();
+    check('a poll writes the new counters', label('400 / 4 skipped') !== null);
+    check('a poll keeps the focus', win.get_focus() === expander);
+    // GTK holds one selection at a time.
+    title.select_region(0, 8);
+    core.stats = { ...core.stats, frames_total: 500 };
+    await refresh();
+    check('a poll keeps selected text in a card without changes', selected(title));
+    overview.select_region(0, 6);
+    core.stats = { ...core.stats, frames_total: 600 };
+    await refresh();
+    check('a poll keeps selected text beside changing counters', selected(overview) && label('600 / 4 skipped') !== null);
+
+    core.windows = [...core.windows, { app: 'org.example.Mail', title: 'Inbox' }];
+    await refresh();
+    check('a new window shows up', label('Inbox') !== null && label('2 open') !== null);
+    check('the other cards stay when the windows change', screen.get_root() === win && selected(overview));
+
+    await new Promise((resolve) => {
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1100, () => { resolve(); return GLib.SOURCE_REMOVE; });
+    });
+    await refresh();
+    check('a still screen reads idle', label('drm · idle') !== null);
+    page.teardown();
     win.set_visible(false);
 }
 
