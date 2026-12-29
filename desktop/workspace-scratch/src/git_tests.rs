@@ -1576,6 +1576,22 @@ fn unmarked_items() {
     });
 }
 
+/// The next check can get further, and then "Delete anyway" has to work all the same.
+#[test]
+fn unchecked_repositories_do_not_change_the_offer() {
+    let st = rustix::fs::stat("/").unwrap();
+    let seen = |reason: &str| {
+        let mut item = Item::default();
+        item.keep(Why::Git, "a has a stash.");
+        item.keep(Why::Git, reason);
+        item.offer(Path::new("x"), &st, 1).unwrap().seen
+    };
+    let left = |n: &str| seen(&format!("{UNCHECKED}{n}"));
+    assert_eq!(left("7."), left("12."));
+    assert_ne!(left("7."), left("x has a stash."));
+    assert_ne!(left("7."), seen("b has a stash."));
+}
+
 /// A run that somebody stopped cannot delete its private Git folder.
 #[test]
 fn leftover_git_folders() {

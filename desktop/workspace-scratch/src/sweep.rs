@@ -226,6 +226,7 @@ const SPECIAL: &str = "This item is a special file.";
 const PIPE: &str =
     "A program may be waiting for this named pipe. Deleting it could leave the program stuck.";
 const UNKNOWN_USE: &str = "Could not check whether a process is using this item.";
+const UNCHECKED: &str = "Not enough time to check more repositories: ";
 const UNREADABLE: &str = "Workspace cannot read a folder in this item.";
 const OPEN: &str = "Other users can write to a folder in this item.";
 const AGAIN: &str = "This item changed or is gone. Refresh and look at it again.";
@@ -487,7 +488,15 @@ impl Item {
             return None;
         }
         let mut hash = self.state.clone();
-        (path, self.reason(), self.partial, checked_at).hash(&mut hash);
+        for reason in &self.reasons {
+            // The next check can get further in the same time.
+            let left = reason
+                .strip_prefix(UNCHECKED)
+                .map(|n| n.trim_end_matches('.'));
+            let number = left.is_some_and(|n| n.parse::<usize>().is_ok());
+            (if number { UNCHECKED } else { reason }).hash(&mut hash);
+        }
+        (path, self.more, self.partial, checked_at).hash(&mut hash);
         Some(Offer {
             path: path.to_str()?.into(),
             seen: format!("p:{checked_at}:{}:{:016x}", state_of(st), hash.finish()),
@@ -1421,8 +1430,7 @@ impl Run<'_> {
             self.current()?;
             if i > 0 && Instant::now() >= end {
                 let left = list.len() - i;
-                let text = format!("Not enough time to check more repositories: {left}.");
-                return Err(Error::other(text));
+                return Err(Error::other(format!("{UNCHECKED}{left}.")));
             }
             let checked = worktree::inspect(fd, &item, rest, marker, problems);
             worktrees.extend(checked.map_err(|e| self.current().err().unwrap_or(e))?);
