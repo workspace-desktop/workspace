@@ -209,12 +209,14 @@ with subtest("Settings changes the accent, and a new login keeps it"):
 
 with subtest("a new version waits for the next login"):
     before = machine.succeed("pgrep -x workspace-core").strip()
-    old = machine.succeed(f"readlink -f {LIB}").strip()
+    # The folder in the system has links to the files of the package.
+    package = f"dirname $(readlink -f {LIB}/workspace-core)"
+    old = machine.succeed(package).strip()
     machine.succeed("pkill -f '[w]orkspace-settings/'")
     machine.succeed("/run/current-system/specialisation/next/bin/switch-to-configuration test >&2")
     pause(3)
     assert machine.succeed("pgrep -x workspace-core").strip() == before, "the update ended the session"
-    assert machine.succeed(f"readlink -f {LIB}").strip() != old
+    assert machine.succeed(package).strip() != old
     # Until then, what starts anew is the version that the Core knows.
     bar = machine.succeed("pgrep -f '[w]orkspace-bar/bar.js'").strip()
     machine.succeed(f"kill -9 {bar}")

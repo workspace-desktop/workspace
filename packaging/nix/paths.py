@@ -161,8 +161,8 @@ def check(table, root):
     allowed, used, left = table["allow"], set(), []
     for name, _, text in sources(root):
         for number, line in enumerate(shipped(name, text).split("\n"), 1):
-            root = BARE_AS_ROOT.findall(line) if AS_ROOT.search(name) else []
-            for found in OUTSIDE.findall(line) + BARE.findall(line) + root:
+            as_root = BARE_AS_ROOT.findall(line) if AS_ROOT.search(name) else []
+            for found in OUTSIDE.findall(line) + BARE.findall(line) + as_root:
                 hit = next((a for a in allowed if re.fullmatch(a["path"], found)
                             and re.search(a.get("file", ""), name)), None)
                 if hit:
