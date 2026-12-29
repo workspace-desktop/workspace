@@ -27,6 +27,8 @@ const WAIT = { untouched: 'Delete everything after', marked: 'Delete marked item
 const NEW_ONLY = 'Only in a new folder that Workspace makes. This one was already there.';
 const SHARED = 'In a shared folder, a folder that contains links or lock files stays whole. Most build folders do.';
 
+const KEPT = 'Marked items in use stay too. So does a Git clone or worktree with changed or untracked files, or with a branch, tag, stash or current commit that is saved nowhere else. Dropped commits go with the item, for example after git reset --hard. So do files that Git ignores, unless they look like settings, keys, notes or data.';
+
 const BUILDS = 'The text gives them the commands for build output and caches of Cargo, Go, npm, pip and CMake.';
 /** The text has one sentence about what belongs here. */
 const purpose = (builds, tmp) => builds ? 'builds' : tmp ? 'temporary' : 'custom';
@@ -885,7 +887,7 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
             auto._subtitle.label = [
                 saved.drive ? (names.length ? `Cleans ${list(names)}.` : 'No folder is on, so nothing gets cleaned.') : '',
                 cleanupText(saved, now.reads),
-                level === 'marked' ? 'Marked items in use stay too, and so does work in Git that is saved nowhere else. Files that Git ignores go with the item.' : '',
+                level === 'marked' ? KEPT : '',
                 on().some(a => a.shared) ? SHARED : '',
             ].filter(Boolean).join(' ');
             frequency._dropdown.selected = intervals.indexOf(saved.interval);

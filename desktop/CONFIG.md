@@ -365,9 +365,13 @@ somebody's work.
 * An item with more than 256 repositories stays, and so does a clone with files
   of git-annex, with reftable or with SHA-256.
 
-A commit that only `git reflog` still shows goes with its clone or worktree.
-So do the hooks and settings of a clone, and the message of a tag that was made
-here and never pushed. Cleanup does not ask the remote whether it still has the
+Cleanup looks at the branches, tags, stashes, other refs and the current commit.
+A commit that only `git reflog` still shows goes with its clone or worktree. That
+is every commit that somebody dropped, as after `git reset --hard`,
+`git commit --amend`, a rebase or `git branch -D`. Agents do this all the time,
+and otherwise almost nothing would ever go. Give a commit that you still need a
+branch. The hooks and settings of a clone go too, and so does the message of a
+tag that was made here and never pushed. Cleanup does not ask the remote whether it still has the
 commits. It cannot see
 
 * a repository elsewhere that borrows objects from a clone, as after

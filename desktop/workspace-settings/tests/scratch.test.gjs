@@ -366,7 +366,7 @@ if (ARGV[0] !== '--child') {
     calls.length = 0;
     await press(line('Builds'), 'open');
     check(named('preview').length === 1 && named('clean').length === 0, 'one preview');
-    has(GLib.format_size(500 * gb), `1 to delete, 1 to keep. ${GLib.format_size(3 * gb)}`, 'Keep', 'The item changed too recently.', 'Off. Workspace deletes nothing by itself. Marked items in use stay too, and so does work in Git', 'Files that Git ignores go with the item.');
+    has(GLib.format_size(500 * gb), `1 to delete, 1 to keep. ${GLib.format_size(3 * gb)}`, 'Keep', 'The item changed too recently.', 'Off. Workspace deletes nothing by itself. Marked items in use stay too.', 'with a branch, tag, stash or current commit that is saved nowhere else. Dropped commits go with the item');
     check(!line('Want a folder that deletes everything?'), 'this folder can do that itself');
     fits('space');
     check(!button('Delete anyway…') && !lookups, 'items that wait need no help');

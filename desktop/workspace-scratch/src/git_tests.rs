@@ -238,6 +238,10 @@ fn saved_commits() {
             commit(&path, "mine");
             sent(&path, "origin/main", what);
         }
+        // Settings and the instructions say that dropped commits go.
+        let dropped = f.clone("dropped", &[]);
+        commit(&dropped, "mine");
+        git(&dropped, &["reset", "-q", "--hard", "origin/main"]);
         // Nothing but the last fetch has this commit.
         let fetched = f.clone("fetched", &[]);
         let commit_id = read(&f.home.join("origin"), &["rev-parse", "loose"]);
@@ -254,6 +258,7 @@ fn saved_commits() {
             ("dangling", ""),
             ("tag", ""),
             ("below", ""),
+            ("dropped", ""),
             ("fetched", ""),
         ]);
     });
