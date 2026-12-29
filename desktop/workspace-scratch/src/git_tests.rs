@@ -499,9 +499,13 @@ fn files() {
         for (name, file, key) in [
             ("vendored", "vendor/app/code", "vendor/app/.env"),
             ("signing", "build/code", "build/signing.key"),
+            ("build", "build/code", "build/.env"),
+            ("vendor", "vendor/code", "vendor/.env"),
+            ("lone", "vendor/code", "vendor/app/deep/.env"),
         ] {
             let path = f.clone(name, &[]);
             put(&path.join(file), "code");
+            put(&path.join(".gitignore"), "ignored/\n");
             git(&path, &["add", "."]);
             commit(&path, "code");
             sent(&path, "origin/main", PUSH);
@@ -585,6 +589,9 @@ fn files() {
             ("target", "an untracked file, target/file."),
             ("vendored", "can be the only copy, vendor/app/.env."),
             ("signing", "can be the only copy, build/signing.key."),
+            ("build", "can be the only copy, build/.env."),
+            ("vendor", "can be the only copy, vendor/.env."),
+            ("lone", "can be the only copy, vendor/app/deep/.env."),
             ("many", "This clone has too many ignored files to check."),
             ("user", "an untracked file, mine."),
             ("hidden", CHANGES),
@@ -597,6 +604,29 @@ fn files() {
             ("sparse", ""),
             ("lazy", CHANGES),
         ]);
+
+        // The same with the button. It names the key, and a key after the preview is new.
+        for file in ["build/.env", "vendor/.env"] {
+            let path = f.clone("late", &[]);
+            put(&path.join("build/code"), "code");
+            put(&path.join("vendor/code"), "code");
+            put(&path.join(".gitignore"), "ignored/\n");
+            git(&path, &["add", "."]);
+            commit(&path, "code");
+            put(&path.join(".git/info/exclude"), ".env\n");
+            let key = f.mark("late").join(file);
+            let offer = f.kept("delete-me--late").1.unwrap();
+            put(&key, "KEY=1");
+            assert_eq!(f.confirm(&offer).ready, 0);
+            assert!(key.exists());
+            let (reason, offer) = f.kept("delete-me--late");
+            assert!(
+                reason.contains(COMMITS) && reason.contains(file),
+                "{reason}"
+            );
+            assert_eq!(f.confirm(&offer.unwrap()).ready, 1);
+            assert!(!key.exists());
+        }
     });
 }
 
