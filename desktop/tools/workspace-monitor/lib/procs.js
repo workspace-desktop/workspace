@@ -227,11 +227,6 @@ export function parseRssKbOrNull(statusText) {
     return m ? Number(m[1]) : null;
 }
 
-/** VmRSS in kB from /proc/<pid>/status text, or 0. */
-export function parseRssKb(statusText) {
-    return parseRssKbOrNull(statusText) ?? 0;
-}
-
 /**
  * Parse /proc/<pid>/smaps_rollup into Private (USS), Shared slice, PSS, and RSS
  * in kB. Returns null when Pss is unavailable.
@@ -247,8 +242,6 @@ export function parseSmapsRollup(rollupText) {
     const rssKb = readField('Rss') ?? pssKb;
     const privClean = readField('Private_Clean') ?? 0;
     const privDirty = readField('Private_Dirty') ?? 0;
-    const sharedClean = readField('Shared_Clean') ?? 0;
-    const sharedDirty = readField('Shared_Dirty') ?? 0;
     // Clamp privateKb to pssKb so rounding jitter never breaks Private + Shared = PSS.
     const privateKb = Math.min(pssKb, privClean + privDirty);
     const sharedSliceKb = Math.max(0, pssKb - privateKb);
@@ -257,17 +250,8 @@ export function parseSmapsRollup(rollupText) {
         pssKb,
         privateKb,
         sharedSliceKb,
-        sharedMappedKb: sharedClean + sharedDirty,
-        pssAnonKb: readField('Pss_Anon') ?? 0,
-        pssFileKb: readField('Pss_File') ?? 0,
-        pssShmemKb: readField('Pss_Shmem') ?? 0,
         swapPssKb: readField('SwapPss') ?? 0,
     };
-}
-
-/** Pss in kB from /proc/<pid>/smaps_rollup text, or null when unavailable. */
-export function parsePssKb(rollupText) {
-    return parseSmapsRollup(rollupText)?.pssKb ?? null;
 }
 
 /**
@@ -850,9 +834,6 @@ export class Sampler {
                 pssKb,
                 privateKb,
                 sharedSliceKb,
-                pssAnonKb: rollup?.pssAnonKb ?? 0,
-                pssFileKb: rollup?.pssFileKb ?? 0,
-                pssShmemKb: rollup?.pssShmemKb ?? 0,
                 swapPssKb: rollup ? rollup.swapPssKb : null,
                 threads: stat.threads,
                 state: stat.state,

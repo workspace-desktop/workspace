@@ -6,9 +6,7 @@ import {
     expectedUsage,
     isAgentCgroup,
     parseStat,
-    parseRssKb,
     parseRssKbOrNull,
-    parsePssKb,
     parseSmapsRollup,
     parseGraphicsFdinfo,
     GraphicsMemory,
@@ -170,25 +168,17 @@ check('stat: too few fields gives null', parseStat('1 (x) S 1') === null);
 check('CLK_TCK is Linux USER_HZ', CLK_TCK === 100);
 
 // Memory parsing
-check('VmRSS parses', parseRssKb('Name:\tworkspace-core\nVmRSS:\t  147812 kB\nThreads:\t18\n') === 147812);
-check('VmRSS absent gives 0', parseRssKb('Name:\tx\n') === 0);
-check('Pss parses', parsePssKb('Rss:   147812 kB\nPss:    67939 kB\n') === 67939);
-check('Pss absent gives null', parsePssKb('') === null);
+check('smaps_rollup without Pss gives null', parseSmapsRollup('') === null && parseSmapsRollup('Rss: 5 kB\n') === null);
 
 const rollup = parseSmapsRollup([
     'Rss:              100000 kB',
     'Pss:               60000 kB',
-    'Pss_Anon:          35000 kB',
-    'Pss_File:          15000 kB',
-    'Pss_Shmem:         10000 kB',
-    'Shared_Clean:      45000 kB',
-    'Shared_Dirty:      15000 kB',
     'Private_Clean:      5000 kB',
     'Private_Dirty:     35000 kB',
     'SwapPss:             512 kB',
 ].join('\n'));
 check('smaps_rollup parses private + shared = PSS', rollup?.pssKb === 60000 && rollup.privateKb === 40000 && rollup.sharedSliceKb === 20000);
-check('smaps_rollup parses file and shmem', rollup?.pssFileKb === 15000 && rollup.pssShmemKb === 10000 && rollup.swapPssKb === 512);
+check('smaps_rollup parses the swapped part', rollup?.swapPssKb === 512);
 const clamped = parseSmapsRollup('Rss: 1000 kB\nPss: 500 kB\nPrivate_Clean: 400 kB\nPrivate_Dirty: 200 kB\n');
 check('smaps_rollup clamps private to PSS on kernel rounding jitter', clamped?.privateKb === 500 && clamped.sharedSliceKb === 0);
 
