@@ -318,6 +318,7 @@ fn same_mount_ns(pid: u32) -> bool {
 /// The file name every stock screencast portal runs under. The kernel's exe link names
 /// the real file, so this is what a running portal shows.
 const PORTAL_NAME: &str = "xdg-desktop-portal-wlr";
+const GTK_PORTAL_NAME: &str = "xdg-desktop-portal-gtk";
 
 /// Executables permitted to bind `zwlr_screencopy_v1`, and the ext-image-copy-capture
 /// and output source managers (`imagecopy.rs`), which the same check gates.
@@ -341,13 +342,14 @@ const PORTAL_NAME: &str = "xdg-desktop-portal-wlr";
 /// (or replaces its inode) after the compositor started must not lock it out. It is
 /// resolved only for a peer that already passed the namespace and name checks.
 fn screencast_portals() -> Vec<(PathBuf, (u64, u64))> {
+    stock_portals(PORTAL_NAME)
+}
+
+fn stock_portals(name: &str) -> Vec<(PathBuf, (u64, u64))> {
     let mut v = Vec::new();
     // The xdg-desktop-portal convention: /usr/lib/xdg-desktop-portal-<backend>.
-    for p in [
-        "/usr/lib/xdg-desktop-portal-wlr",
-        "/usr/libexec/xdg-desktop-portal-wlr",
-    ] {
-        let Ok(real) = std::fs::canonicalize(p) else {
+    for dir in ["/usr/lib", "/usr/libexec"] {
+        let Ok(real) = std::fs::canonicalize(format!("{dir}/{name}")) else {
             continue;
         };
         if let Ok(meta) = std::fs::metadata(&real) {
@@ -412,6 +414,7 @@ struct PeerExe {
 /// `(st_dev, st_ino)`, and `exe_ids` reads the peer's. The closures run only for a peer
 /// whose name already matched.
 fn portal_identity_matches(
+    name: &str,
     peer: &PeerExe,
     own_mount_ns: &Path,
     portals: impl FnOnce() -> Vec<(PathBuf, (u64, u64))>,
@@ -426,7 +429,7 @@ fn portal_identity_matches(
     }
     // A cheap name test first, a string compare only, so an ordinary client never
     // makes the compositor stat anything.
-    if peer.exe_link.file_name() != Some(OsStr::new(PORTAL_NAME)) {
+    if peer.exe_link.file_name() != Some(OsStr::new(name)) {
         return false;
     }
     // Same path, and the inode check catches the binary having been replaced since
@@ -447,6 +450,20 @@ fn portal_identity_matches(
 /// so a client is rejected or matched by name before anything stats a file it
 /// controls.
 fn pid_is_screencast_portal(pid: u32) -> bool {
+    pid_is_portal(pid, PORTAL_NAME, screencast_portals)
+}
+
+/// Is `pid` the portal that shows the dialogs of GTK? As careful as
+/// [`pid_is_screencast_portal`].
+pub(crate) fn pid_is_gtk_portal(pid: u32) -> bool {
+    pid_is_portal(pid, GTK_PORTAL_NAME, || stock_portals(GTK_PORTAL_NAME))
+}
+
+fn pid_is_portal(
+    pid: u32,
+    name: &str,
+    portals: impl FnOnce() -> Vec<(PathBuf, (u64, u64))>,
+) -> bool {
     let (Ok(own_ns), Ok(mount_ns), Ok(exe_link)) = (
         std::fs::read_link("/proc/self/ns/mnt"),
         std::fs::read_link(format!("/proc/{pid}/ns/mnt")),
@@ -459,9 +476,7 @@ fn pid_is_screencast_portal(pid: u32) -> bool {
         return false;
     }
     let exe = PathBuf::from(format!("/proc/{pid}/exe"));
-    portal_identity_matches(&peer, &own_ns, screencast_portals, || {
-        file_ids_no_sync(&exe)
-    })
+    portal_identity_matches(name, &peer, &own_ns, portals, || file_ids_no_sync(&exe))
 }
 
 /// The pid on the other end of a connected AF_UNIX socket, or `None`.
@@ -949,12 +964,19 @@ mod tests {
 
         // The real portal: same namespace, same path, same inode.
         let real = peer("mnt:[4026531841]", "/usr/lib/xdg-desktop-portal-wlr");
-        assert!(portal_identity_matches(&real, &ns, stock, || Some((8, 42))));
+        assert!(portal_identity_matches(
+            PORTAL_NAME,
+            &real,
+            &ns,
+            stock,
+            || Some((8, 42))
+        ));
 
         // SPOOF: a sandbox puts its own binary at the same path inside its own
         // namespace. Denied before any file is examined.
         let sandboxed = peer("mnt:[4026532900]", "/usr/lib/xdg-desktop-portal-wlr");
         assert!(!portal_identity_matches(
+            PORTAL_NAME,
             &sandboxed,
             &ns,
             || panic!("a foreign namespace must not reach a stat"),
@@ -969,6 +991,7 @@ mod tests {
             "/usr/lib/xdg-desktop-portal-gtk",
         ] {
             assert!(!portal_identity_matches(
+                PORTAL_NAME,
                 &peer("mnt:[4026531841]", exe),
                 &ns,
                 || panic!("a name mismatch must not reach a stat"),
@@ -978,19 +1001,37 @@ mod tests {
 
         // The stock name at a non-stock path: denied by path.
         let elsewhere = peer("mnt:[4026531841]", "/home/u/bin/xdg-desktop-portal-wlr");
-        assert!(!portal_identity_matches(&elsewhere, &ns, stock, || Some((
-            8, 42
-        ))));
+        assert!(!portal_identity_matches(
+            PORTAL_NAME,
+            &elsewhere,
+            &ns,
+            stock,
+            || Some((8, 42))
+        ));
         // Same path, different inode (the file there was swapped): denied.
-        assert!(!portal_identity_matches(&real, &ns, stock, || Some((
-            8, 43
-        ))));
+        assert!(!portal_identity_matches(
+            PORTAL_NAME,
+            &real,
+            &ns,
+            stock,
+            || Some((8, 43))
+        ));
         // An unreadable exe denies.
-        assert!(!portal_identity_matches(&real, &ns, stock, || None));
+        assert!(!portal_identity_matches(
+            PORTAL_NAME,
+            &real,
+            &ns,
+            stock,
+            || None
+        ));
         // No portal installed (or not root-owned, so not listed) denies.
-        assert!(!portal_identity_matches(&real, &ns, Vec::new, || Some((
-            8, 42
-        ))));
+        assert!(!portal_identity_matches(
+            PORTAL_NAME,
+            &real,
+            &ns,
+            Vec::new,
+            || Some((8, 42))
+        ));
     }
 
     #[test]

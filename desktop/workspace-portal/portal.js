@@ -1003,7 +1003,12 @@ Gio.bus_own_name(
                 refreshServed(null);
             } catch (e) { /* nothing to serve: apps fall back to their defaults */ }
             settingsObj.export(connection, OBJECT_PATH);
-            exportFileChooser(connection, { trusted: isTrustedFrontend, look: pickerLook, useGtk: screenReaderOn });
+            exportFileChooser(connection, {
+                trusted: isTrustedFrontend,
+                look: pickerLook,
+                useGtk: screenReaderOn,
+                opens: (window, modal, asker) => writeControl(`DIALOG ${window} ${Number(modal)} ${asker}`),
+            });
             log(`workspace-portal: exported Screenshot, Settings, Inhibit and FileChooser on ${BUS_NAME} at ${OBJECT_PATH}`);
         } catch (e) {
             logError(e, 'workspace-portal: failed to export portal interfaces');

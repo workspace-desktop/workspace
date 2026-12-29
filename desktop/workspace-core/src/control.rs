@@ -19,6 +19,7 @@
 //! ## Wire format (UTF-8, newline-framed)
 //! ```text
 //!   IDLE [SLEEP] [<pid>[:<sandbox id>] ...]  -> no reply (portal only)
+//!   DIALOG <pid> <0|1> <asking pid>   -> no reply (portal only; 1: the program waits for it)
 //!   FULL [+pointer|+pointer-also] [<output>] <name>\n   -> OK <path>\n | ERR <reason>\n
 //!   AREA [+pointer] <x> <y> <w> <h> <name>\n
 //!   WINDOW [+pointer] <id> <name>\n
@@ -434,6 +435,22 @@ pub fn serve(
     serve_with_memory(stream, cmd_tx, channel, gone_token, locked, None)
 }
 
+/// Reads `DIALOG <pid> <0|1> <asking pid>`. The Flatpak app of the asking process is looked up
+/// here, away from the main thread.
+fn dialog_call(line: &str) -> Option<crate::dialogs::Call> {
+    let mut words = line.split_whitespace().skip(1);
+    let dialog = words.next()?.parse().ok()?;
+    let modal = words.next()? == "1";
+    let asker = words.next()?.parse().ok()?;
+    let scope = crate::authz::process_flatpak_scope(asker);
+    Some(crate::dialogs::Call {
+        dialog,
+        modal,
+        asker,
+        scope,
+    })
+}
+
 pub(crate) fn serve_with_memory(
     stream: UnixStream,
     cmd_tx: Sender<DbusCmd>,
@@ -521,6 +538,15 @@ pub(crate) fn serve_with_memory(
                     // IDLE has no reply. A prompt may already be waiting for one.
                     if cmd_tx.send(DbusCmd::IdleOwners(connection, holds)).is_err() {
                         break;
+                    }
+                    continue;
+                }
+
+                if channel == Channel::Portal && line.split_whitespace().next() == Some("DIALOG") {
+                    if let Some(call) = dialog_call(line) {
+                        if cmd_tx.send(DbusCmd::DialogCalled(call)).is_err() {
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -1014,6 +1040,22 @@ mod tests {
             assert_eq!(source, id);
             assert_eq!(holds.sleep, sleep);
             assert!(holds.owners.is_empty());
+        }
+        for line in [
+            "DIALOG",
+            "DIALOG 7 1",
+            "DIALOG x 1 8",
+            "DIALOG 7 1 -8",
+            "DIALOG 7 0 0",
+        ] {
+            writeln!(client, "{line}").unwrap();
+        }
+        writeln!(client, "DIALOG 7 1 {} more", std::process::id()).unwrap();
+        for (modal, asker) in [(false, 0), (true, std::process::id())] {
+            let DbusCmd::DialogCalled(call) = receive() else {
+                panic!()
+            };
+            assert_eq!((call.dialog, call.modal, call.asker), (7, modal, asker));
         }
         reply.try_send("cancel".into()).unwrap();
         let mut result = String::new();

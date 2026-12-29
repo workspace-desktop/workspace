@@ -705,7 +705,8 @@ impl WorkspaceCore {
                 // surface can outlive its window. Layers have no window.
                 let window = get_role(&s) == Some(XDG_TOPLEVEL_ROLE);
                 if s.alive() && (!window || self.window_for_surface(&s).is_some()) {
-                    Some(s)
+                    // A dialog can have opened while the session was locked.
+                    Some(self.answering_surface(s))
                 } else {
                     self.top_window_surface()
                 }

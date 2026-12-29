@@ -12,6 +12,9 @@ use smithay::reexports::wayland_protocols::xdg::activation::v1::client::{
     xdg_activation_token_v1::{self, XdgActivationTokenV1},
     xdg_activation_v1::XdgActivationV1,
 };
+use smithay::reexports::wayland_protocols::xdg::dialog::v1::client::{
+    xdg_dialog_v1::XdgDialogV1, xdg_wm_dialog_v1::XdgWmDialogV1,
+};
 use smithay::reexports::wayland_protocols::xdg::foreign::zv2::client::{
     zxdg_exported_v2::{self, ZxdgExportedV2},
     zxdg_exporter_v2::ZxdgExporterV2,
@@ -36,6 +39,8 @@ use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 use crate::screenfit::desk::{plug, DP1_ID};
 use crate::state::{ClientState, WorkspaceCore};
 
+mod waiting;
+
 #[derive(Default)]
 struct App {
     compositor: Option<WlCompositor>,
@@ -47,6 +52,7 @@ struct App {
     toplevel: Option<XdgToplevel>,
     exporter: Option<ZxdgExporterV2>,
     importer: Option<ZxdgImporterV2>,
+    dialogs: Option<XdgWmDialogV1>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
@@ -69,6 +75,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                 "xdg_activation_v1" => app.activation = Some(reg.bind(name, 1, q, ())),
                 "zxdg_exporter_v2" => app.exporter = Some(reg.bind(name, 1, q, ())),
                 "zxdg_importer_v2" => app.importer = Some(reg.bind(name, 1, q, ())),
+                "xdg_wm_dialog_v1" => app.dialogs = Some(reg.bind(name, 1, q, ())),
                 _ => {}
             }
         }
@@ -130,7 +137,9 @@ noop!(
     XdgActivationV1,
     ZxdgExporterV2,
     ZxdgImporterV2,
-    ZxdgImportedV2
+    ZxdgImportedV2,
+    XdgWmDialogV1,
+    XdgDialogV1
 );
 
 struct Peer {
@@ -170,10 +179,14 @@ impl Desk {
     }
 
     fn app(&mut self) -> Peer {
+        self.app_as(ClientState::default())
+    }
+
+    fn app_as(&mut self, who: ClientState) -> Peer {
         let (server, client) = UnixStream::pair().unwrap();
         self.data
             .display_handle
-            .insert_client(server, Arc::new(ClientState::default()))
+            .insert_client(server, Arc::new(who))
             .unwrap();
         let conn = Connection::from_socket(client).unwrap();
         let queue = conn.new_event_queue();
@@ -203,6 +216,12 @@ impl Desk {
 
     /// A window, and its id in the shell.
     fn window(&mut self, p: &mut Peer) -> (WlSurface, u32) {
+        let surface = self.quiet_window(p, |_, _| {});
+        (surface, self.front().expect("a new window gets the focus"))
+    }
+
+    /// A window that may not get the focus. The app does `first` before it draws.
+    fn quiet_window(&mut self, p: &mut Peer, first: impl FnOnce(&App, &XdgToplevel)) -> WlSurface {
         let q = p.queue.handle();
         let surface = p.app.compositor.as_ref().unwrap().create_surface(&q, ());
         let xdg = p
@@ -213,17 +232,11 @@ impl Desk {
             .get_xdg_surface(&surface, &q, ());
         p.app.toplevel = Some(xdg.get_toplevel(&q, ()));
         p.app.latest = Some(xdg);
+        first(&p.app, p.app.toplevel.as_ref().unwrap());
         surface.commit();
         self.pump(p);
-        let mut pixels = std::fs::File::from(memfd_create(c"px", MemfdFlags::CLOEXEC).unwrap());
-        pixels.write_all(&[0x80; 200 * 100 * 4]).unwrap();
-        let shm = p.app.shm.as_ref().unwrap();
-        let pool = shm.create_pool(pixels.as_fd(), 200 * 100 * 4, &q, ());
-        let buffer = pool.create_buffer(0, 200, 100, 800, wl_shm::Format::Xrgb8888, &q, ());
-        surface.attach(Some(&buffer), 0, 0);
-        surface.commit();
-        self.pump(p);
-        (surface, self.front().expect("a new window gets the focus"))
+        waiting::draw(self, p, &surface);
+        surface
     }
 
     /// Opens a menu in the latest window of `p`. It gets the keyboard.

@@ -686,6 +686,10 @@ pub struct WorkspaceCore {
     pub xdg_activation_state: smithay::wayland::xdg_activation::XdgActivationState,
     /// Lets the window of a portal name the window of the app that called it as its parent.
     pub xdg_foreign_state: smithay::wayland::xdg_foreign::XdgForeignState,
+    /// Lets a program say that it waits for a dialog.
+    #[allow(dead_code)] // Kept alive to hold the Wayland protocol global.
+    pub xdg_dialog_state: smithay::wayland::shell::xdg::dialog::XdgDialogState,
+    pub(crate) dialogs: crate::dialogs::Dialogs,
     /// Rio mode's menu, sweep and pending swept rectangle (see [`crate::rio`]).
     pub rio: crate::rio::RioState,
     pub(crate) force_close: crate::forceclose::ForceClose,
@@ -906,6 +910,8 @@ impl WorkspaceCore {
         let xdg_activation_state =
             smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(&dh);
         let xdg_foreign_state = smithay::wayland::xdg_foreign::XdgForeignState::new::<Self>(&dh);
+        let xdg_dialog_state =
+            smithay::wayland::shell::xdg::dialog::XdgDialogState::new::<Self>(&dh);
         // Hidden from Flatpak and Snap clients (see `ClientState::layer_shell_allowed`).
         let layer_shell_state =
             WlrLayerShellState::new_with_filter::<Self, _>(&dh, layer_shell_visible);
@@ -1241,6 +1247,8 @@ impl WorkspaceCore {
             xdg_shell_state,
             xdg_activation_state,
             xdg_foreign_state,
+            xdg_dialog_state,
+            dialogs: Default::default(),
             rio: crate::rio::RioState::default(),
             force_close: Default::default(),
             bare_desktop: Default::default(),
@@ -1348,6 +1356,10 @@ impl WorkspaceCore {
                             let _ = reply.try_send(data.state.agent_open(&id, &output));
                         }
                         DbusCmd::IdleOwners(id, owners) => data.state.idle_owners(id, owners),
+                        DbusCmd::DialogCalled(call) => data.state.dialog_called(call),
+                        DbusCmd::DialogClasses(call, classes) => {
+                            data.state.dialog_classes(call, classes)
+                        }
                         DbusCmd::Lock => data.state.request_lock(),
                         DbusCmd::LockerGone(id) => data.state.locker_gone(id),
                         DbusCmd::Activate(id) => data.state.activate_workspace(id),

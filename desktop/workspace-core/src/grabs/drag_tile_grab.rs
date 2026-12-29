@@ -70,8 +70,9 @@ impl PointerGrab<WorkspaceCore> for DragTileGrab {
         if let Some((_, at)) = &mut data.tile_in_hand {
             *at = new_location;
         }
+        let leads = data.leads(&self.window);
         data.space
-            .map_element(self.window.clone(), new_location, true);
+            .map_element(self.window.clone(), new_location, leads);
         data.reveal.windows_changed = true;
         // Crossing onto a screen with another scale: tell the client now, not at
         // the next commit (it may not draw while it is dragged).

@@ -1081,6 +1081,75 @@ fn a_style_that_keeps_changing_does_not_hold_an_old_picture() {
     assert!(live * 5 > covered, "{live} live frames, {covered} covered");
 }
 
+/// The outline of a dialog that somebody waits for shows on a light and on a dark window, and
+/// is gone after its time. Without animations it stands still.
+#[test]
+fn a_dialog_is_outlined_and_then_not() {
+    let Some(mut desk) = Desk::new("floating") else {
+        return;
+    };
+    let w = desk.open(INK);
+    desk.draw(w, (300, 200));
+    desk.pump();
+    let window = desk.data.state.space.elements().next().unwrap().clone();
+    // The largest difference to `ground`, `ran` ms into the flash.
+    let began = std::time::Instant::now();
+    let contrast = |desk: &mut Desk, ground: f32, ran: u64| {
+        let at = began + Duration::from_millis(ran);
+        let mut most = 0;
+        for s in &mut desk.screens {
+            let state = &mut desk.data.state;
+            let r = &mut desk.renderer;
+            let scale = s.output.current_scale().fractional_scale();
+            let elements: Vec<crate::winit::WinitSceneElements> =
+                crate::dialogs::elements_at(state, r, &s.output, scale, at)
+                    .into_iter()
+                    .map(crate::winit::WinitSceneElements::Snap)
+                    .collect();
+            let size = s.output.current_mode().unwrap().size;
+            let mut target = r.bind(&mut s.texture).unwrap();
+            let clear = [ground, ground, ground, 1.0];
+            let mut tracker =
+                smithay::backend::renderer::damage::OutputDamageTracker::from_output(&s.output);
+            tracker
+                .render_output(r, &mut target, 0, &elements, clear)
+                .unwrap();
+            let all = Rectangle::from_size((size.w, size.h).into());
+            let map = r.copy_framebuffer(&target, all, Fourcc::Abgr8888).unwrap();
+            let bright = (ground * 255.0).round() as u8;
+            for px in r.map_texture(&map).unwrap().chunks_exact(4) {
+                most = most.max(px[..3].iter().map(|c| c.abs_diff(bright)).max().unwrap());
+            }
+        }
+        most
+    };
+    for calm in [false, true] {
+        desk.data.state.reduced_animations = calm;
+        for ground in [0.0, 1.0, 0.5] {
+            let case = format!("calm {calm}, on {ground}");
+            assert_eq!(contrast(&mut desk, ground, 0), 0, "{case}");
+            desk.data.state.flash(&window);
+            assert!(contrast(&mut desk, ground, 0) < 90 || calm, "{case}");
+            for ran in [90, 390] {
+                let shown = contrast(&mut desk, ground, ran);
+                assert!(shown > 90, "{case}, {ran}: {shown}");
+            }
+            let between = contrast(&mut desk, ground, 290);
+            assert_eq!(calm, between > 90, "{case}: {between}");
+            assert!(desk.data.state.flash_running());
+            let over = if calm { 910 } else { 610 };
+            assert_eq!(contrast(&mut desk, ground, over), 0, "{case}");
+            assert!(!desk.data.state.flash_running(), "{case}");
+            desk.data.state.flash_rested();
+        }
+    }
+    // One that is not to be seen waits, but not for ever.
+    desk.data.state.flash(&window);
+    assert!(desk.data.state.flash_running());
+    std::thread::sleep(Duration::from_millis(2100));
+    assert!(!desk.data.state.flash_running());
+}
+
 /// Force close marks the window under the pointer, takes the click away from it
 /// and lets go after one choice. The windows here belong to the test itself, so
 /// nothing can be ended.

@@ -55,7 +55,8 @@ impl MoveSurfaceGrab {
         let (held, size) = (pointer.to_i32_round() - loc, self.window.geometry().size);
         if pointer != self.start_data.location && (held.x > size.w || held.y > size.h) {
             let place = self.place(pointer);
-            data.space.map_element(self.window.clone(), place, true);
+            let leads = data.leads(&self.window);
+            data.space.map_element(self.window.clone(), place, leads);
             // Where everything floats, nothing after the drop does this.
             data.queue_redraw();
             data.needs_pointer_refresh = true;
@@ -88,7 +89,8 @@ impl PointerGrab<WorkspaceCore> for MoveSurfaceGrab {
         }
 
         let place = self.place(event.location);
-        data.space.map_element(self.window.clone(), place, true);
+        let leads = data.leads(&self.window);
+        data.space.map_element(self.window.clone(), place, leads);
         data.reveal.windows_changed = true;
         // Crossing onto a screen with another scale: tell the client now, not at
         // the next commit (it may not draw while it is dragged).

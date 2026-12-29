@@ -460,7 +460,8 @@ impl WorkspaceCore {
                 let drawn = crate::switcher::window_has_buffer;
                 stack.find(|w| came.contains(w) && drawn(w)).cloned()
             })
-            .or_else(|| self.space.elements().last().cloned());
+            .or_else(|| self.space.elements().last().cloned())
+            .map(|top| self.answering(&top));
         let serial = SERIAL_COUNTER.next_serial();
         for w in self.space.elements() {
             w.set_activated(Some(w) == top.as_ref());

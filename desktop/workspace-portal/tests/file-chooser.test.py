@@ -55,6 +55,11 @@ exportFileChooser(bus, {
     trusted: (peer) => peer === '%(front)s',
     look: async () => ({ dark: true }),
     useGtk: () => has('screen-reader'),
+    opens: (...said) => {
+        const file = Gio.File.new_for_path(`${folder}/opens`).append_to(0, null);
+        file.write_all(new TextEncoder().encode(`${JSON.stringify(said)}\n`), null);
+        file.close(null);
+    },
 });
 const tell = (...words) => print(JSON.stringify(words));
 const app = (id, kinds) => ({ get_id: () => id, get_categories: () => kinds });
@@ -149,10 +154,11 @@ class FileChooserTest(unittest.TestCase):
         CONTEXT.iteration(False)
         time.sleep(0.005)
 
-    def start(self, method, options=None, client=None, title='Title', app='org.example.App'):
+    def start(self, method, options=None, client=None, title='Title', app='org.example.App', caller=None):
         """Call the portal. Returns the handle and a function that waits for the answer."""
         self.calls += 1
-        handle = f'{PATH}/request/1_1/t{self.calls}'
+        # The portal names the connection of the app in the handle.
+        handle = f'{PATH}/request/{caller or "1_1"}/t{self.calls}'
         answers = []
 
         def done(connection, result):
@@ -205,6 +211,26 @@ class FileChooserTest(unittest.TestCase):
         self.assertEqual(ask['folder'], 'file:///home/x/%FF%20%23')
         self.assertEqual(ask['look'], {'dark': True})
         self.assertFalse(ask['several'] or ask['folders'])
+
+    def test_core_hears_whose_window_opens(self):
+        def opens():
+            file = self.folder / 'opens'
+            lines = file.read_text().splitlines() if file.exists() else []
+            file.unlink(missing_ok=True)
+            return [json.loads(line) for line in lines]
+        self.plan('{}')
+        app = self.client()
+        caller = app.get_unique_name()[1:].replace('.', '_')
+        self.choose('OpenFile', caller=caller)
+        self.assertTrue(self.ask()['modal'], 'unless the app says otherwise')
+        self.choose('OpenFile', {'modal': GLib.Variant('b', False)}, caller=caller)
+        self.assertFalse(self.ask()['modal'])
+        first, second = self.pids()
+        self.assertEqual(opens(), [[int(first), True, os.getpid()], [int(second), False, os.getpid()]])
+        # It has left, the handle has no name, or another program calls by itself.
+        for more, asker in (({'caller': '1_999999'}, 0), ({'caller': 'x_y'}, 0), ({'client': app}, os.getpid())):
+            self.choose('OpenFile', **more)
+            self.assertEqual(opens(), [[int(self.pids()[-1]), True, asker]], more)
 
     def test_several_and_folder(self):
         self.plan({'uris': ['file:///a', 'file:///b']})
@@ -334,6 +360,8 @@ class FileChooserTest(unittest.TestCase):
         other.call_sync('org.freedesktop.DBus', '/', 'org.freedesktop.DBus', 'RequestName',
                         GLib.Variant('(su)', (GTK, 0)), None, 0, 3000, None)
         self.assertEqual(self.choose('OpenFile'), (0, {'uris': ['file:///gtk']}))
+        told = (self.folder / 'opens').read_text().splitlines()[-1]
+        self.assertEqual(json.loads(told)[:2], [os.getpid(), True], 'the window is of the portal of GTK')
         started = len(self.pids())
         (self.folder / 'screen-reader').touch()
         self.assertEqual(self.choose('OpenFile', title='Read'), (0, {'uris': ['file:///gtk']}))

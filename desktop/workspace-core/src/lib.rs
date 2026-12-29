@@ -34,6 +34,7 @@ mod compositor_fullscreen;
 mod constraints;
 mod control;
 mod cursor;
+mod dialogs;
 mod displays;
 mod easing;
 mod edid;

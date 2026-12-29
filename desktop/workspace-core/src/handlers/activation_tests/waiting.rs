@@ -1,0 +1,700 @@
+//! Programs that wait for a dialog: whoever chooses the window behind it gets the dialog.
+use super::*;
+use crate::dialogs::Call;
+use crate::layout::{window_state, LayoutKind};
+use crate::state::with_test_layout;
+use smithay::desktop::Window;
+use smithay::utils::{Logical, Point};
+
+pub(super) fn draw(desk: &mut Desk, p: &mut Peer, surface: &WlSurface) {
+    let q = p.queue.handle();
+    let mut pixels = std::fs::File::from(memfd_create(c"px", MemfdFlags::CLOEXEC).unwrap());
+    pixels.write_all(&[0x80; 200 * 100 * 4]).unwrap();
+    let shm = p.app.shm.as_ref().unwrap();
+    let pool = shm.create_pool(pixels.as_fd(), 200 * 100 * 4, &q, ());
+    let buffer = pool.create_buffer(0, 200, 100, 800, wl_shm::Format::Xrgb8888, &q, ());
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    desk.pump(p);
+}
+
+/// A dialog of `parent`.
+fn dialog(desk: &mut Desk, p: &mut Peer, parent: &XdgToplevel, modal: bool) -> Dialog {
+    let q = p.queue.handle();
+    let mut said = None;
+    let surface = desk.quiet_window(p, |app, top| {
+        top.set_parent(Some(parent));
+        let dialog = app.dialogs.as_ref().unwrap().get_xdg_dialog(top, &q, ());
+        if modal {
+            dialog.set_modal();
+        }
+        said = Some(dialog);
+    });
+    let id = newest(desk);
+    Dialog {
+        id,
+        top: p.app.toplevel.clone().unwrap(),
+        said: said.unwrap(),
+        surface,
+    }
+}
+
+struct Dialog {
+    id: u32,
+    top: XdgToplevel,
+    said: XdgDialogV1,
+    surface: WlSurface,
+}
+
+fn every(desk: &Desk) -> Vec<Window> {
+    let state = &desk.data.state;
+    let stashed = state.workspaces.iter().flat_map(|ws| &ws.stashed);
+    let hidden = stashed.map(|(w, _)| w);
+    let hidden = hidden.chain(state.minimized.iter().map(|m| &m.window));
+    state.space.elements().chain(hidden).cloned().collect()
+}
+
+fn id_of(window: &Window) -> u32 {
+    window_state(window).unwrap().id as u32
+}
+
+fn newest(desk: &Desk) -> u32 {
+    every(desk).iter().map(id_of).max().unwrap()
+}
+
+fn window(desk: &Desk, id: u32) -> Window {
+    desk.data.state.window_by_id(id).unwrap().0
+}
+
+fn parent(desk: &Desk, id: u32) -> Option<u32> {
+    let parent = window(desk, id).toplevel()?.parent()?;
+    let is = |w: &Window| *w.toplevel().unwrap().wl_surface() == parent;
+    every(desk).iter().find(|w| is(w)).map(id_of)
+}
+
+/// The open windows from the lowest to the one in front, as the next frame draws them.
+fn stack(desk: &mut Desk) -> Vec<u32> {
+    desk.data.state.keep_dialogs_in_front(None);
+    desk.data.state.space.elements().map(id_of).collect()
+}
+
+fn flashes(desk: &mut Desk) -> Option<u32> {
+    let window = desk.data.state.flash_ends()?;
+    Some(id_of(&window))
+}
+
+fn put(desk: &mut Desk, id: u32, at: (i32, i32)) {
+    let window = window(desk, id);
+    desk.data.state.space.map_element(window, at, false);
+}
+
+fn point(desk: &mut Desk, to: (i32, i32)) {
+    let state = &mut desk.data.state;
+    let pointer = state.seat.get_pointer().unwrap();
+    let to: Point<i32, Logical> = to.into();
+    let event = smithay::input::pointer::MotionEvent {
+        location: to.to_f64(),
+        serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+        time: 0,
+    };
+    let under = state.pointer_surface_under(event.location);
+    pointer.motion(state, under, &event);
+}
+
+/// The surface that hears of a click at `at`.
+fn click(desk: &mut Desk, p: &mut Peer, at: (i32, i32)) -> Option<u32> {
+    point(desk, at);
+    Desk::button(&mut desk.data.state, true);
+    let pointer = desk.data.state.seat.get_pointer().unwrap();
+    let heard = pointer.current_focus();
+    Desk::button(&mut desk.data.state, false);
+    desk.pump(p);
+    let is = |w: &&Window| Some(w.toplevel().unwrap().wl_surface()) == heard.as_ref();
+    every(desk).iter().find(is).map(id_of)
+}
+
+fn key(desk: &mut Desk, code: u32, pressed: bool) {
+    use crate::gamepad::backend::{Key, PadBackend, PadDevice, PadEvent};
+    let event = PadEvent {
+        device: PadDevice("keys".into()),
+        usec: 0,
+        what: Key { code, pressed },
+    };
+    let event = smithay::backend::input::InputEvent::Keyboard { event };
+    desk.data.state.process_input_event::<PadBackend>(event);
+}
+
+fn alt_tab(desk: &mut Desk, times: usize) {
+    const ALT: u32 = 56;
+    const TAB: u32 = 15;
+    key(desk, ALT, true);
+    for _ in 0..times {
+        key(desk, TAB, true);
+        key(desk, TAB, false);
+    }
+    key(desk, ALT, false);
+}
+
+fn modes() -> [&'static str; 6] {
+    ["chill", "floating", "mixed", "smeary", "tiled", "stack"]
+}
+
+/// A chat with a dialog that it waits for, and a window of another program in front of both.
+struct Chat {
+    desk: Desk,
+    app: Peer,
+    main: u32,
+    main_surface: WlSurface,
+    main_top: XdgToplevel,
+    dialog: Dialog,
+    other: u32,
+    _other_app: Peer,
+}
+
+fn chat(mode: &str, modal: bool) -> Chat {
+    let mut desk = Desk::new();
+    let kind = LayoutKind::from_mode(mode).unwrap();
+    desk.data.state.set_workspace_layout(0, kind);
+    let mut app = desk.app();
+    let (main_surface, main) = desk.window(&mut app);
+    let main_top = app.app.toplevel.clone().unwrap();
+    let dialog = dialog(&mut desk, &mut app, &main_top, modal);
+    assert_eq!(desk.front(), Some(dialog.id), "{mode}: a new dialog");
+    let mut other_app = desk.app();
+    let (_, other) = desk.window(&mut other_app);
+    Chat {
+        desk,
+        app,
+        main,
+        main_surface,
+        main_top,
+        dialog,
+        other,
+        _other_app: other_app,
+    }
+}
+
+/// Discord waits for its file picker, which is behind another window. However the user goes to
+/// Discord, the picker comes.
+#[test]
+fn every_way_to_the_window_leads_to_its_dialog() {
+    for mode in modes() {
+        for way in ["dock", "overview", "Alt+Tab", "activation", "restore"] {
+            let case = format!("{mode}, {way}");
+            let mut c = chat(mode, true);
+            let desk = &mut c.desk;
+            match way {
+                "dock" => desk.data.state.focus_window_by_id(c.main),
+                "overview" => {
+                    desk.data.state.set_overview(true, true);
+                    desk.data.state.focus_window_by_id(c.main);
+                    assert!(!desk.data.state.overview_showing());
+                }
+                // The other window, the dialog, the chat.
+                "Alt+Tab" => alt_tab(desk, 2),
+                "activation" => {
+                    desk.press(c.other, NOW);
+                    let token = desk.token(&mut c._other_app);
+                    desk.activate(&mut c.app, token, &c.main_surface);
+                }
+                _ => {
+                    let main = window(desk, c.main);
+                    assert!(desk.data.state.minimize_window(&main), "{case}");
+                    desk.data.state.focus_window_by_id(c.other);
+                    assert!(desk.data.state.restore_window_by_id(c.main), "{case}");
+                }
+            }
+            desk.pump(&mut c.app);
+            assert_eq!(desk.front(), Some(c.dialog.id), "{case}");
+            assert_eq!(flashes(desk), Some(c.dialog.id), "{case}");
+            assert!(desk.data.state.answers_for(c.main));
+            assert_eq!(stack(desk).last(), Some(&c.dialog.id), "{case}");
+        }
+    }
+}
+
+/// The windows that look active.
+fn active(desk: &Desk) -> Vec<u32> {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    let mut found = every(desk);
+    found.retain(|w| {
+        let top = w.toplevel().unwrap();
+        top.with_pending_state(|s| s.states.contains(State::Activated))
+    });
+    found.iter().map(id_of).collect()
+}
+
+/// The title bar still moves the window that waits, and the dialog keeps the keyboard.
+#[test]
+fn a_window_that_waits_is_still_dragged() {
+    let mut c = chat("floating", true);
+    let desk = &mut c.desk;
+    put(desk, c.main, (100, 100));
+    put(desk, c.dialog.id, (150, 150));
+    desk.data.state.focus_window_by_id(c.other);
+    point(desk, (110, 110));
+    Desk::button(&mut desk.data.state, true);
+    let main = window(desk, c.main);
+    let state = &mut desk.data.state;
+    let start = state.seat.get_pointer().unwrap().grab_start_data().unwrap();
+    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+    assert!(state.start_window_move(main.clone(), start, serial));
+    for to in [(130, 150), (160, 180)] {
+        point(desk, to);
+        assert_eq!(active(desk), [c.dialog.id]);
+    }
+    Desk::button(&mut desk.data.state, false);
+    desk.pump(&mut c.app);
+    let at = desk.data.state.space.element_location(&main).unwrap();
+    assert_eq!((at.x, at.y), (150, 170));
+    assert_eq!(active(desk), [c.dialog.id]);
+    assert_eq!(desk.front(), Some(c.dialog.id));
+    assert_eq!(stack(desk), [c.other, c.main, c.dialog.id]);
+}
+
+/// The press reaches the window that was clicked, for its title bar and its close button.
+#[test]
+fn a_click_on_the_window_brings_the_dialog_and_still_arrives() {
+    let mut c = chat("floating", true);
+    let desk = &mut c.desk;
+    for (id, at) in [
+        (c.main, (100, 100)),
+        (c.dialog.id, (150, 150)),
+        (c.other, (160, 160)),
+    ] {
+        put(desk, id, at);
+    }
+    desk.data.state.focus_window_by_id(c.other);
+    assert_eq!(flashes(desk), None);
+    assert_eq!(click(desk, &mut c.app, (110, 110)), Some(c.main));
+    assert_eq!(desk.front(), Some(c.dialog.id));
+    assert_eq!(stack(desk), [c.other, c.main, c.dialog.id]);
+    assert_eq!(flashes(desk), Some(c.dialog.id));
+    assert_eq!(active(desk), [c.dialog.id]);
+    // Again, with the dialog in front already.
+    assert_eq!(click(desk, &mut c.app, (110, 110)), Some(c.main));
+    assert_eq!(desk.front(), Some(c.dialog.id));
+    // One that went away is brought back, after the press has arrived.
+    let dialog = window(desk, c.dialog.id);
+    assert!(desk.data.state.minimize_window(&dialog));
+    assert_eq!(click(desk, &mut c.app, (110, 110)), Some(c.main));
+    assert_eq!(desk.front(), Some(c.dialog.id));
+    // The dialog itself works like any window.
+    let at = desk.data.state.space.element_location(&dialog).unwrap();
+    let inside = (at.x + 190, at.y + 90);
+    assert_eq!(click(desk, &mut c.app, inside), Some(c.dialog.id));
+}
+
+#[test]
+fn a_dialog_that_nobody_waits_for_takes_nothing() {
+    let mut c = chat("floating", false);
+    let desk = &mut c.desk;
+    desk.data.state.focus_window_by_id(c.main);
+    assert_eq!(desk.front(), Some(c.main));
+    assert_eq!(flashes(desk), None);
+    // The program says that it waits, and then that it does not.
+    c.dialog.said.set_modal();
+    desk.pump(&mut c.app);
+    desk.data.state.focus_window_by_id(c.other);
+    desk.data.state.focus_window_by_id(c.main);
+    assert_eq!(desk.front(), Some(c.dialog.id));
+    c.dialog.said.unset_modal();
+    desk.pump(&mut c.app);
+    desk.data.state.focus_window_by_id(c.main);
+    assert_eq!(desk.front(), Some(c.main));
+    c.dialog.said.set_modal();
+    c.dialog.said.destroy();
+    desk.pump(&mut c.app);
+    desk.data.state.focus_window_by_id(c.main);
+    assert_eq!(desk.front(), Some(c.main));
+}
+
+/// A dialog of the dialog, and one that is newer than another.
+#[test]
+fn the_newest_dialog_at_the_end_answers() {
+    let mut c = chat("floating", true);
+    let desk = &mut c.desk;
+    let second = dialog(desk, &mut c.app, &c.main_top, true);
+    let last = dialog(desk, &mut c.app, &second.top, true);
+    let aside = dialog(desk, &mut c.app, &last.top, false);
+    for chosen in [c.main, second.id, last.id] {
+        desk.data.state.focus_window_by_id(c.other);
+        desk.data.state.focus_window_by_id(chosen);
+        assert_eq!(desk.front(), Some(last.id));
+    }
+    desk.data.state.focus_window_by_id(c.main);
+    let order = stack(desk);
+    let place = |id| order.iter().position(|w| *w == id).unwrap();
+    assert!(place(c.other) < place(c.main) && place(c.main) < place(second.id));
+    assert!(place(second.id) < place(last.id));
+    desk.data.state.focus_window_by_id(aside.id);
+    assert_eq!(desk.front(), Some(aside.id));
+    last.surface.destroy();
+    desk.pump(&mut c.app);
+    aside.surface.destroy();
+    desk.pump(&mut c.app);
+}
+
+/// The chat went to another workspace without its dialog, and the dialog was minimised.
+#[test]
+fn a_dialog_comes_to_the_workspace_of_its_window() {
+    for away in [false, true] {
+        let mut c = chat("floating", true);
+        let desk = &mut c.desk;
+        let state = &mut desk.data.state;
+        let (main, dialog) = (c.main, c.dialog.id);
+        let (window, _) = state.window_by_id(dialog).unwrap();
+        state.minimize_window(&window);
+        if !away {
+            state.restore_window_by_id(dialog);
+        }
+        state.move_window_by_id(main, 1);
+        assert_eq!(state.active_workspace, 0);
+        state.focus_window_by_id(main);
+        assert_eq!(state.active_workspace, 1, "minimised {away}");
+        assert_eq!(desk.front(), Some(dialog));
+        assert_eq!(stack(desk), [main, dialog]);
+    }
+}
+
+/// The user goes to another workspace before the dialog is there. It opens where its window is,
+/// and they stay where they are.
+#[test]
+fn a_dialog_opens_on_the_workspace_of_its_window() {
+    let mut desk = Desk::new();
+    let mut app = desk.app();
+    let (_, _) = desk.window(&mut app);
+    let main_top = app.app.toplevel.clone().unwrap();
+    desk.data.state.activate_workspace(1);
+    let mut editor = desk.app();
+    let (_, writing) = desk.window(&mut editor);
+    let modal = dialog(&mut desk, &mut app, &main_top, true);
+    assert_eq!(desk.front(), Some(writing));
+    assert_eq!(desk.data.state.active_workspace, 1);
+    assert_eq!(desk.data.state.window_by_id(modal.id).unwrap().1, 0);
+    desk.data.state.activate_workspace(0);
+    assert_eq!(desk.front(), Some(modal.id));
+}
+
+/// A dialog opens while the launcher has the keyboard, and goes on having it.
+#[test]
+fn a_dialog_waits_for_the_launcher() {
+    let mut desk = Desk::new();
+    let mut app = desk.app();
+    let (surface, main) = desk.window(&mut app);
+    let main_top = app.app.toplevel.clone().unwrap();
+    let layer = window(&desk, main).toplevel().unwrap().wl_surface().clone();
+    desk.data.state.focused_layer = Some(layer.clone());
+    desk.data.state.focus_before_layer = Some(layer);
+    let modal = dialog(&mut desk, &mut app, &main_top, true);
+    assert_eq!(desk.front(), Some(main));
+    // Not the one that opened meanwhile, but the window from before.
+    desk.data.state.pending_map_focus = None;
+    desk.data.state.refresh_layer_keyboard_focus();
+    desk.pump(&mut app);
+    assert_eq!(desk.front(), Some(modal.id));
+    surface.destroy();
+}
+
+/// The window fills the screen, in the workspace or in one of its own. The dialog is in front.
+#[test]
+fn a_dialog_opens_in_front_of_a_fullscreen_window() {
+    for own in [false, true] {
+        let config = serde_json::json!({ "fullscreenToNewWorkspace": own });
+        with_test_layout(config, || {
+            for mode in modes() {
+                let case = format!("{mode}, own workspace {own}");
+                let mut desk = Desk::new();
+                let kind = LayoutKind::from_mode(mode).unwrap();
+                desk.data.state.set_workspace_layout(0, kind);
+                let mut app = desk.app();
+                let (_, main) = desk.window(&mut app);
+                let main_top = app.app.toplevel.clone().unwrap();
+                main_top.set_fullscreen(None);
+                desk.pump(&mut app);
+                let modal = dialog(&mut desk, &mut app, &main_top, true);
+                assert_eq!(desk.front(), Some(modal.id), "{case}");
+                for _ in 0..2 {
+                    assert_eq!(stack(&mut desk).last(), Some(&modal.id), "{case}");
+                    desk.data.state.focus_window_by_id(main);
+                    desk.pump(&mut app);
+                    assert_eq!(desk.front(), Some(modal.id), "{case}");
+                }
+            }
+        });
+    }
+}
+
+/// The app makes the window fullscreen while the dialog is open, which gives it a workspace of
+/// its own.
+#[test]
+fn a_dialog_follows_a_window_that_got_its_own_workspace() {
+    let config = serde_json::json!({ "fullscreenToNewWorkspace": true });
+    with_test_layout(config, || {
+        let mut c = chat("floating", true);
+        c.main_top.set_fullscreen(None);
+        c.desk.pump(&mut c.app);
+        c.desk.data.state.focus_window_by_id(c.main);
+        assert_eq!(c.desk.front(), Some(c.dialog.id));
+        assert_eq!(stack(&mut c.desk), [c.main, c.dialog.id]);
+    });
+}
+
+/// The window goes, and with it whatever its dialogs knew of it.
+#[test]
+fn dialogs_let_go_of_a_window_that_closes() {
+    let mut c = chat("floating", true);
+    let desk = &mut c.desk;
+    let inner = dialog(desk, &mut c.app, &c.dialog.top, true);
+    assert_eq!(parent(desk, inner.id), Some(c.dialog.id));
+    desk.data.state.focus_window_by_id(c.main);
+    let toplevel = window(desk, c.dialog.id).toplevel().unwrap().clone();
+    toplevel.send_close();
+    // The app closes the one in the middle: its dialog belongs to the chat now.
+    c.dialog.said.destroy();
+    c.dialog.top.destroy();
+    desk.pump(&mut c.app);
+    assert_eq!(parent(desk, inner.id), Some(c.main));
+    desk.data.state.focus_window_by_id(c.other);
+    desk.data.state.focus_window_by_id(c.main);
+    assert_eq!(desk.front(), Some(inner.id));
+    c.main_top.destroy();
+    desk.pump(&mut c.app);
+    let left = window(desk, inner.id);
+    assert_eq!(left.toplevel().unwrap().parent(), None);
+    desk.data.state.focus_window_by_id(c.other);
+    desk.data.state.focus_window_by_id(inner.id);
+    assert_eq!(desk.front(), Some(inner.id));
+    // The app goes with everything it has.
+    let app = c.app;
+    drop(app);
+    let mut other = c._other_app;
+    desk.pump(&mut other);
+    assert_eq!(flashes(desk), None);
+    desk.data.state.focus_window_by_id(c.other);
+    assert_eq!(desk.front(), Some(c.other));
+}
+
+/// Smithay ends an app that sets parents in a circle. The walk ends in one all the same.
+#[test]
+fn a_circle_of_dialogs_is_harmless() {
+    let mut c = chat("floating", true);
+    let desk = &mut c.desk;
+    let main = window(desk, c.main);
+    let dialog = window(desk, c.dialog.id);
+    let own = dialog.toplevel().unwrap().wl_surface().clone();
+    crate::dialogs::force_parent(&main, Some(own));
+    for id in [c.main, c.dialog.id, c.other] {
+        desk.data.state.focus_window_by_id(id);
+        desk.data.state.keep_dialogs_in_front(None);
+        assert!(desk.front().is_some());
+    }
+    crate::dialogs::force_parent(&main, None);
+    c.main_top.set_parent(Some(&c.dialog.top));
+    c.app.conn.flush().unwrap();
+    for _ in 0..6 {
+        let events = &mut desk.events;
+        events.dispatch(Duration::ZERO, &mut desk.data).unwrap();
+        let _ = desk.data.display_handle.flush_clients();
+    }
+    assert!(desk.data.state.window_by_id(c.main).is_none());
+    desk.data.state.focus_window_by_id(c.other);
+    assert_eq!(desk.front(), Some(c.other));
+}
+
+/// A program changes its mind all the time and opens dialogs on dialogs. It gets no flash and
+/// no focus for it, and a click stays quick.
+#[test]
+fn a_program_that_says_it_all_the_time_gets_nothing() {
+    let mut c = chat("floating", true);
+    let desk = &mut c.desk;
+    desk.data.state.focus_window_by_id(c.other);
+    desk.data.state.dirty_all = false;
+    for _ in 0..2000 {
+        c.dialog.said.unset_modal();
+        c.dialog.said.set_modal();
+    }
+    desk.pump(&mut c.app);
+    assert_eq!(desk.front(), Some(c.other));
+    assert_eq!(flashes(desk), None);
+    assert!(!desk.data.state.dirty_all, "no frame for it");
+    let mut top = c.dialog.top.clone();
+    let mut last = c.dialog.id;
+    for _ in 0..crate::layout::RESTACK_CAP + 6 {
+        let next = dialog(desk, &mut c.app, &top, true);
+        (top, last) = (next.top, next.id);
+    }
+    desk.data.state.focus_window_by_id(c.other);
+    let start = Instant::now();
+    desk.data.state.focus_window_by_id(c.main);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(desk.front(), Some(last));
+}
+
+/// The outline never comes more than three times in a second.
+#[test]
+fn a_flash_does_not_start_over_with_each_click() {
+    let mut c = chat("floating", true);
+    let state = &mut c.desk.data.state;
+    state.focus_window_by_id(c.main);
+    assert!(state.flash_running());
+    assert!(state.flash_ends().is_some());
+    for _ in 0..20 {
+        state.focus_window_by_id(c.other);
+        state.focus_window_by_id(c.main);
+        assert!(!state.flash_running());
+    }
+}
+
+fn of(scope: &str) -> ClientState {
+    ClientState {
+        flatpak_scope: Some(scope.into()),
+        ..Default::default()
+    }
+}
+
+fn call(scope: &str, modal: bool) -> Call {
+    Call {
+        dialog: std::process::id(),
+        modal,
+        // Its bus proxy, which has no window.
+        asker: u32::MAX - 1,
+        scope: Some(scope.into()),
+    }
+}
+
+/// Discord on X11, or with a desktop that does not let it name its window: the portal gets no
+/// parent. It still knows which process asked.
+#[test]
+fn a_portal_window_without_a_parent_finds_the_program_that_asked() {
+    for mode in modes() {
+        let mut desk = Desk::new();
+        let kind = LayoutKind::from_mode(mode).unwrap();
+        desk.data.state.set_workspace_layout(0, kind);
+        let mut chat = desk.app_as(of("chat.scope"));
+        let (_, first) = desk.window(&mut chat);
+        let (_, second) = desk.window(&mut chat);
+        let mut editor = desk.app();
+        let (_, writing) = desk.window(&mut editor);
+        for (chosen, front) in [(first, first), (second, writing)] {
+            let mut picker = desk.app();
+            // The window that had the keyboard when it asked, else the one used last.
+            desk.data.state.focus_window_by_id(chosen);
+            desk.data.state.focus_window_by_id(front);
+            desk.data.state.dialog_called(call("chat.scope", true));
+            desk.data.state.focus_window_by_id(writing);
+            let (_, dialog) = desk.window(&mut picker);
+            assert_eq!(parent(&desk, dialog), Some(chosen), "{mode}");
+            if mode == "mixed" {
+                assert!(desk.data.state.window_floats(&window(&desk, dialog)));
+            }
+            desk.data.state.focus_window_by_id(writing);
+            desk.data.state.focus_window_by_id(chosen);
+            assert_eq!(desk.front(), Some(dialog), "{mode}");
+            drop(picker);
+            desk.pump(&mut chat);
+        }
+    }
+}
+
+/// Nothing is tied to a window of another program, and one call is good for one window.
+#[test]
+fn a_portal_window_is_never_tied_to_another_program() {
+    let mut desk = Desk::new();
+    let mut editor = desk.app_as(of("editor.scope"));
+    let (_, writing) = desk.window(&mut editor);
+    let mut picker = desk.app();
+    // The program that asked has no window.
+    desk.data.state.dialog_called(call("chat.scope", true));
+    let (_, dialog) = desk.window(&mut picker);
+    assert_eq!(parent(&desk, dialog), None);
+    desk.data.state.focus_window_by_id(writing);
+    assert_eq!(desk.front(), Some(writing));
+    // Nobody knows which program asked.
+    let nobody = Call {
+        asker: 0,
+        scope: None,
+        ..call("", true)
+    };
+    desk.data.state.dialog_called(nobody);
+    let (_, dialog) = desk.window(&mut picker);
+    assert_eq!(parent(&desk, dialog), None);
+    // One that does not wait.
+    let mut chat = desk.app_as(of("chat.scope"));
+    let (_, main) = desk.window(&mut chat);
+    desk.data.state.dialog_called(call("chat.scope", false));
+    let (_, dialog) = desk.window(&mut picker);
+    assert_eq!(parent(&desk, dialog), Some(main));
+    desk.data.state.focus_window_by_id(main);
+    assert_eq!(desk.front(), Some(main));
+    // No call is left for the next window.
+    let (_, dialog) = desk.window(&mut picker);
+    assert_eq!(parent(&desk, dialog), None);
+    // A call of long ago, and many of them.
+    desk.data.state.dialog_called(call("chat.scope", true));
+    desk.data.state.age_dialog_calls(Duration::from_secs(31));
+    let (_, dialog) = desk.window(&mut picker);
+    assert_eq!(parent(&desk, dialog), None);
+    for _ in 0..100 {
+        desk.data.state.dialog_called(call("chat.scope", true));
+    }
+    assert!(desk.data.state.dialog_calls() <= 16);
+}
+
+/// The portal knows the window by its name. The call only adds that the program waits.
+#[test]
+fn a_portal_window_keeps_the_parent_it_names() {
+    let mut desk = Desk::new();
+    let mut chat = desk.app_as(of("chat.scope"));
+    let (named, first) = desk.window(&mut chat);
+    let q = chat.queue.handle();
+    let exporter = chat.app.exporter.clone().unwrap();
+    exporter.export_toplevel(&named, &q, ());
+    desk.pump(&mut chat);
+    let handle = chat.app.token.take().unwrap();
+    let (_, second) = desk.window(&mut chat);
+    let mut editor = desk.app_as(of("editor.scope"));
+    desk.window(&mut editor);
+    desk.data.state.focus_window_by_id(second);
+    // A call of the editor waits too. The window is not for that.
+    desk.data.state.dialog_called(call("editor.scope", false));
+    desk.data.state.dialog_called(call("chat.scope", true));
+    let mut picker = desk.app();
+    let q = picker.queue.handle();
+    let compositor = picker.app.compositor.clone().unwrap();
+    let surface = compositor.create_surface(&q, ());
+    let shell = picker.app.shell.clone().unwrap();
+    let toplevel = shell.get_xdg_surface(&surface, &q, ()).get_toplevel(&q, ());
+    let importer = picker.app.importer.clone().unwrap();
+    importer
+        .import_toplevel(handle, &q, ())
+        .set_parent_of(&surface);
+    surface.commit();
+    desk.pump(&mut picker);
+    draw(&mut desk, &mut picker, &surface);
+    let dialog = desk.front().unwrap();
+    assert_eq!(parent(&desk, dialog), Some(first));
+    desk.data.state.focus_window_by_id(first);
+    assert_eq!(desk.front(), Some(dialog));
+    assert_eq!(desk.data.state.dialog_calls(), 1);
+    toplevel.destroy();
+}
+
+/// The X11 windows of a program are found by their class, which takes a moment longer.
+#[test]
+fn the_names_of_x11_windows_come_later() {
+    let mut desk = Desk::new();
+    let asked = call("chat.scope", true);
+    desk.data.state.dialog_called(asked.clone());
+    let names = std::collections::HashSet::from(["discord".to_string()]);
+    desk.data.state.dialog_classes(asked, names.clone());
+    // The window has opened meanwhile, or nobody asked.
+    desk.data.state.dialog_classes(call("else", true), names);
+    assert_eq!(desk.data.state.dialog_calls(), 1);
+    // A Wayland window with that name is not one of the X11 program.
+    let mut other = desk.app();
+    desk.quiet_window(&mut other, |_, top| top.set_app_id("discord".into()));
+    let mut picker = desk.app();
+    let (_, dialog) = desk.window(&mut picker);
+    assert_eq!(parent(&desk, dialog), None);
+}

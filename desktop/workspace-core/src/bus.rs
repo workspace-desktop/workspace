@@ -75,6 +75,10 @@ pub enum DbusCmd {
     ),
     Lock,
     IdleOwners(u64, crate::idle::PortalHolds),
+    /// A portal opens a window for a program.
+    DialogCalled(crate::dialogs::Call),
+    /// What the X11 windows of that program are called.
+    DialogClasses(crate::dialogs::Call, std::collections::HashSet<String>),
     LockerGone(smithay::reexports::wayland_server::backend::ClientId),
     /// A client asked to activate workspace `id` (`Workspaces1.Activate`).
     Activate(u32),

@@ -93,6 +93,7 @@ function readCall(method, { appId, parent, title, options }) {
         folders: plain('directory', 'b') ?? false,
         app: appId,
         parent,
+        modal: plain('modal', 'b') ?? true,
         title,
         accept: plain('accept_label', 's') ?? '',
         filters: filters.map(([label, rules]) => ({ label, rules })),
@@ -199,15 +200,36 @@ export async function viewFile(uri, look) {
 /**
  * Answer the calls on `bus`. `trusted(sender)` tells whether the portal itself calls, which knows
  * the app. `look()` resolves to the colors and the font. `useGtk()` tells whether the person needs
- * the window of GTK, which a screen reader can read.
+ * the window of GTK, which a screen reader can read. `opens(window, modal, asker)` hears of each
+ * window before it is there: its process, whether the app waits for it, and the process that asked.
  */
-export function exportFileChooser(bus, { trusted, look, useGtk = () => false }) {
+export function exportFileChooser(bus, { trusted, look, useGtk = () => false, opens = () => {} }) {
     const open = new Map(); // handle -> { sender, app, close }
+
+    const callBus = (method, params) => new Promise((resolve) => {
+        bus.call('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', method, params, null,
+            Gio.DBusCallFlags.NONE, 25000, null, (_bus, res) => {
+                try {
+                    resolve(bus.call_finish(res).deep_unpack()[0]);
+                } catch (e) {
+                    resolve(0); // it has left, or is not installed
+                }
+            });
+    });
+    const pidOf = (name) => callBus('GetConnectionUnixProcessID', new GLib.Variant('(s)', [name]));
+
+    /** The process of the app, or 0. The portal puts the name of its connection in the handle. */
+    function askingPid(sender, fromPortal, handle) {
+        if (!fromPortal) return pidOf(sender);
+        const [, client, number] = handle.match(/^\/org\/freedesktop\/portal\/desktop\/request\/(\d+)_(\d+)\//) ?? [];
+        return client ? pidOf(`:${client}.${number}`) : 0;
+    }
 
     async function choose(method, params, invocation) {
         const [handle, id, parent, title, options] = params;
         const sender = invocation.get_sender();
-        const app = trusted(sender) ? id.slice(0, 255) : '';
+        const fromPortal = trusted(sender);
+        const app = fromPortal ? id.slice(0, 255) : '';
         const answer = (code, results = {}) => {
             invocation.return_value(new GLib.Variant('(ua{sv})', [code, results]));
         };
@@ -238,10 +260,19 @@ export function exportFileChooser(bus, { trusted, look, useGtk = () => false }) 
             const read = readCall(method, { appId: app, parent, title, options });
             read.ask.app_name = app ? Gio.DesktopAppInfo.new(`${app}.desktop`)?.get_name() ?? '' : '';
             read.ask.look = await look();
+            const asker = await askingPid(sender, fromPortal, handle);
+            const tell = (pid) => {
+                try {
+                    if (pid) opens(pid, read.ask.modal, asker);
+                } catch (e) {
+                    logError(e, 'workspace-portal: Core does not know whose window opens');
+                }
+            };
             let { line, code } = { line: null, code: NO_WINDOW };
             if (!closed && !useGtk()) {
                 ({ line, code } = await runPicker(read.ask, (proc) => {
                     call.close = () => proc.force_exit();
+                    tell(Number(proc.get_identifier()));
                 }));
             }
             if (closed) {
@@ -250,7 +281,10 @@ export function exportFileChooser(bus, { trusted, look, useGtk = () => false }) 
                 const results = readAnswer(line, read);
                 answer(results ? CHOSEN : CANCELLED, results ?? {});
             } else if (code === NO_WINDOW) {
-                await askGtk(method, invocation, handle, call);
+                await callBus('StartServiceByName', new GLib.Variant('(su)', [GTK, 0]));
+                tell(await pidOf(GTK));
+                if (closed) answer(OTHER);
+                else await askGtk(method, invocation, handle, call);
             } else {
                 log(`workspace-portal: the file picker ended without an answer (${code ?? 'signal'})`);
                 answer(CANCELLED);
