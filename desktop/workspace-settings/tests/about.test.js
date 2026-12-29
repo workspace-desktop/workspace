@@ -12,6 +12,9 @@ function check(name, cond) {
 
 const nightly = 'version=nightly-20260910-abc1234\ncommit=abc1234def567890\nbuilt=2026-09-10T00:00:00Z\narch=x86_64\n';
 check('a release names its version once', buildInfoLabel(nightly) === 'nightly-20260910-abc1234');
+for (const [version, name] of [['1-alpha', '1 Alpha'], ['v1-alpha.2', '1 Alpha 2'], ['1-beta.10', '1 Beta 10'], ['v1', '1'], ['12.3', '12.3'],
+    ['1-alpha-3-g1234567', '1-alpha-3-g1234567'], ['1.2-alpha', '1.2-alpha'], ['1.2.3', '1.2.3']])
+    check(`${version} reads ${name}`, buildInfoLabel(`version=${version}\n`) === name);
 const checkout = 'version=v0.1-3-g1234567-dirty\ncommit=1234567890abcdef\n';
 check('a checkout install shows git describe', buildInfoLabel(checkout) === 'v0.1-3-g1234567-dirty');
 check('a commit missing from the version is added',

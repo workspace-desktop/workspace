@@ -58,16 +58,16 @@ for crate in workspace-core workspace-voice workspace-scratch workspace-storage 
 done
 ```
 
-Then make the package for your system. A version is `0.1.0`, or `0.1.0-alpha.1` before
-that. In the package it becomes `0.1.0alpha.1` for pacman and `0.1.0~alpha.1` for RPM and
-dpkg, which sort them before `0.1.0`. The RPM recipe has it in `upstream`, the one for
-Arch in `_version`.
+Then make the package for your system. A version is `1`, or `1-alpha` before that.
+[docs/releases.md](../docs/releases.md) has the whole order. In the package it becomes
+`1alpha` for pacman and `1~alpha` for RPM and dpkg, which sort them before `1`. The RPM
+recipe has it in `upstream`, the one for Arch in `_version`.
 
 Debian or Ubuntu, with `dpkg-dev`, `binutils`, and the libraries the programs use
 installed:
 
 ```sh
-packaging/debian/build-deb.sh 0.1.0-alpha.1 dist --bin target/release
+packaging/debian/build-deb.sh 1-alpha dist --bin target/release
 ```
 
 Neither has `xwayland-satellite`, the bridge for X11 apps. `build-xwayland-satellite.sh`
@@ -82,7 +82,7 @@ crate, so the second one needs no network. COPR and the openSUSE Build Service c
 use the same two files.
 
 ```sh
-packaging/source.sh 0.1.0-alpha.1 "$(rpm --eval %_sourcedir)"
+packaging/source.sh 1-alpha "$(rpm --eval %_sourcedir)"
 rpmbuild -bb packaging/fedora/workspace-desktop.spec
 ```
 
@@ -92,7 +92,7 @@ the files have different names.
 
 `rpmbuild --with prebuilt` builds nothing and takes the programs from the archive. The
 one from `source.sh` has none, so use the archive of a release for this. Save
-`workspace-v0.1.0-alpha.1-x86_64.tar.zst` as `workspace-v0.1.0-alpha.1.tar.zst` in the same folder.
+`workspace-v1-alpha-x86_64.tar.zst` as `workspace-v1-alpha.tar.zst` in the same folder.
 
 openSUSE Leap has no `gtk4-layer-shell`. The source package from Tumbleweed builds
 there without changes. Add its `libgtk4-layer-shell0` and
@@ -141,7 +141,7 @@ repository for each, so new versions come with the updates of the system. It has
 network while it builds. This makes source packages that hold every crate:
 
 ```sh
-packaging/obs/prepare.sh 0.1.0-alpha.1 dist/obs
+packaging/obs/prepare.sh 1-alpha dist/obs
 ```
 
 `dist/obs` gets three folders, one for each package of the project there. The service
