@@ -34,6 +34,7 @@ import {
 } from '../../../workspace-theme/night-light.js';
 import { TILING_MODES, tilingModeFor } from '../../../workspace-search/actions.js';
 import { Lru as LruCache } from '../../dash-model.js';
+import { buildMedia, section, sectionHeading } from '../../media-core.js';
 
 export {
     TILING_MODES, tilingModeFor, LruCache,
@@ -605,16 +606,6 @@ function sliderRow(ctx, iconName) {
     row.append(icon);
     row.append(scale);
     return { row, scale, icon };
-}
-
-function sectionHeading(ctx, text) {
-    const l = new ctx.Gtk.Label({ label: text, xalign: 0 });
-    l.add_css_class('dim-label');
-    return l;
-}
-
-function section(ctx) {
-    return new ctx.Gtk.Box({ orientation: ctx.Gtk.Orientation.VERTICAL, spacing: 6, visible: false });
 }
 
 // A row in a drop-down under a pill or slider: a device, a connection, a mode.
@@ -1220,23 +1211,6 @@ function buildBrightness(ctx, life) {
 
     return box;
 }
-
-// --- media: MPRIS2 players (shared in ../../media-core.js) ----------------------
-import {
-    MAX_PLAYERS, ART_MAX_BYTES, ART_MAX_PIXELS, DESKTOP_INFO_CACHE_ENTRIES,
-    fmtMediaTime, artUrlScheme, artRedirect, artAddressClass, artUrlHostIsLocal,
-    cgroupIsSnap, cgroupIsFlatpak, webArtAllowed, mediaArtUrl, orderPlayers,
-    playerHasContent, extrapolatePosition, sniffImageSize, artDecodeSize,
-    watchMpris, artLoader, playerAppInfo, buildMedia,
-} from '../../media-core.js';
-
-export {
-    MAX_PLAYERS, ART_MAX_BYTES, ART_MAX_PIXELS, DESKTOP_INFO_CACHE_ENTRIES,
-    fmtMediaTime, artUrlScheme, artRedirect, artAddressClass, artUrlHostIsLocal,
-    cgroupIsSnap, cgroupIsFlatpak, webArtAllowed, mediaArtUrl, orderPlayers,
-    playerHasContent, extrapolatePosition, sniffImageSize, artDecodeSize,
-    watchMpris, artLoader, playerAppInfo, buildMedia,
-};
 
 // --- assembly -------------------------------------------------------------------
 

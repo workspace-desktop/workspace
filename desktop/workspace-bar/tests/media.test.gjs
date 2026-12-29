@@ -1,10 +1,10 @@
-// The media extension against a fake MPRIS player on a private bus, and the
+// The media players' tracker against fake MPRIS players on a private bus, and the
 // line reader the long-lived children use against a real pipe.
 // Run: dbus-run-session -- gjs -m desktop/workspace-bar/tests/media.test.gjs
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { lineSplitter } from '../subprocess.js';
-import * as media from '../extensions/media@workspace/extension.js';
+import { playerHasContent, watchMpris } from '../media-core.js';
 
 const spin = (ms) => { const end = Date.now() + ms; while (Date.now() < end) GLib.MainContext.default().iteration(false); };
 const bus = Gio.DBus.session;
@@ -34,15 +34,6 @@ const check = (c, m) => { if (!c) { printerr('FAIL ' + m); imports.system.exit(1
   check(JSON.stringify(got) === '["a","bb","ok"]', 'pipe lines ' + JSON.stringify(got));
 }
 
-// Just enough of Gtk for the media widget, so no display is needed.
-const labels = [];
-class W { constructor(o = {}) { this.visible = o.visible ?? true; } append() {} add_css_class() {} set_visible(v) { this.visible = v; } set_label(l) { this.text = l; } set_icon_name(n) { this.icon = n; } set_max_width_chars() {} }
-class L extends W { constructor(o) { super(o); labels.push(this); } }
-const Gtk = { Box: W, Button: W, Label: L };
-const cleanups = [];
-const ctx = { Gtk, GLib, Gio, dataDir: GLib.dir_make_tmp('media-test-XXXXXX'), connect: () => 0, onCleanup: (f) => cleanups.push(f), logError: (e, m) => printerr(m + ' ' + e),
-  timeoutAdd: (ms, cb) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, cb) };
-
 const xml = '<node><interface name="org.mpris.MediaPlayer2.Player"><property name="PlaybackStatus" type="s" access="read"/><property name="Metadata" type="a{sv}" access="read"/></interface></node>';
 const iface = Gio.DBusNodeInfo.new_for_xml(xml).interfaces[0];
 const conn2 = Gio.DBusConnection.new_for_address_sync(GLib.getenv('DBUS_SESSION_BUS_ADDRESS'), Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, null, null);
@@ -53,50 +44,81 @@ const own = (name) => conn2.call_sync('org.freedesktop.DBus', '/org/freedesktop/
 const release = (name) => conn2.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'ReleaseName', new GLib.Variant('(s)', [name]), null, 0, -1, null);
 const emit = (changed, invalid = []) => conn2.emit_signal(null, '/org/mpris/MediaPlayer2', 'org.freedesktop.DBus.Properties', 'PropertiesChanged', new GLib.Variant('(sa{sv}as)', ['org.mpris.MediaPlayer2.Player', changed, invalid]));
 
+// What a widget sees: the players with something to show, by title.
+const cleanups = [];
+let alive = true;
+const life = { cancel: new Gio.Cancellable(), alive: () => alive, isOpen: () => false, onCleanup: (f) => cleanups.push(f) };
+const shown = () => [...watch.players.values()].filter(playerHasContent).map((p) => p.title).join();
+
 // A player that is already up when the bar starts (ListNames path).
 own('org.mpris.MediaPlayer2.early');
 spin(200);
 const base = stats();
-const res = media.enable(ctx);
-const label = labels[0];
+const watch = watchMpris({ Gio, GLib, logError: (e, m) => printerr(m + ' ' + e) }, life,
+  { added: () => {}, changed: () => {}, removed: () => {} });
 spin(500);
-check(res.widget.visible && label.text === 'Song A', 'early player listed: ' + label.text);
+check(shown() === 'Song A', 'early player listed: ' + shown());
 const withOne = stats();
 
 title = 'Song B';
 emit({ Metadata: meta() });
-spin(400);
-check(label.text === 'Song B', 'changed metadata shown');
+spin(200);
+check(shown() === 'Song B', 'changed metadata shown');
 
 title = 'Song C';
 emit({}, ['Metadata']);
-spin(400);
-check(label.text === 'Song C', 'invalidated metadata re-read');
+spin(200);
+check(shown() === 'Song C', 'invalidated metadata re-read');
+
+// playerctld repeats the player it follows. It must not show as a second one.
+for (const relay of ['playerctld', 'playerctld.instance7']) own(`org.mpris.MediaPlayer2.${relay}`);
+spin(300);
+check(watch.players.size === 1 && stats() === withOne, `playerctld is left out: ${[...watch.players.keys()]}`);
+for (const relay of ['playerctld', 'playerctld.instance7']) release(`org.mpris.MediaPlayer2.${relay}`);
 
 // Player churn. Names come and go, and match rules must not pile up.
 for (let i = 0; i < 20; i++) {
   own(`org.mpris.MediaPlayer2.fake.instance${i}`);
-  spin(30);
+  spin(70);
   release(`org.mpris.MediaPlayer2.fake.instance${i}`);
   spin(30);
 }
 spin(500);
 if (haveStats) check(stats() === withOne, `match rules after churn ${stats()} vs ${withOne}`);
 release('org.mpris.MediaPlayer2.early');
-spin(400);
-check(!res.widget.visible, 'hidden once the player leaves');
-if (haveStats) check(stats() <= withOne - 1, `player's rule dropped ${stats()} vs ${withOne}`);
-// A player that takes its name before it exports the object. The first read
-// fails, and the retry a second later finds it.
-const conn3 = Gio.DBusConnection.new_for_address_sync(GLib.getenv('DBUS_SESSION_BUS_ADDRESS'), Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, null, null);
-conn3.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'RequestName', new GLib.Variant('(su)', ['org.mpris.MediaPlayer2.late', 4]), null, 0, -1, null);
+spin(200);
+check(watch.players.size === 0, 'gone once the player leaves');
+if (haveStats) check(stats() === withOne - 2, `player's rules dropped ${stats()} vs ${withOne}`);
+
+// A player that takes its name before it exports the object. It has nothing to
+// show until the retry a second later finds it.
+const connect = () => Gio.DBusConnection.new_for_address_sync(GLib.getenv('DBUS_SESSION_BUS_ADDRESS'), Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, null, null);
+const ownOn = (c, name) => c.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'RequestName', new GLib.Variant('(su)', [name, 4]), null, 0, -1, null);
+const conn3 = connect();
+ownOn(conn3, 'org.mpris.MediaPlayer2.late');
 spin(300);
-check(res.widget.visible && label.text === 'late', `shown by name before its object answers: ${label.text}`);
+check(watch.players.size === 1 && shown() === '', 'known but not shown before its object answers');
 title = 'Late Song';
 conn3.register_object('/org/mpris/MediaPlayer2', iface, null, (c, s, p, i, prop) => prop === 'PlaybackStatus' ? new GLib.Variant('s', status) : meta(), null);
 spin(1500);
-check(label.text === 'Late Song', `a failed first read is retried: ${label.text}`);
+check(shown() === 'Late Song', `a failed first read is retried: ${shown()}`);
 
+// A player that takes a call and never answers has nothing to show, and is asked one
+// question at a time however often it signals.
+const hung = connect();
+const held = [];
+hung.register_object('/org/mpris/MediaPlayer2', Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.freedesktop.DBus.Properties"><method name="GetAll"><arg type="s" direction="in"/><arg type="a{sv}" direction="out"/></method></interface></node>').interfaces[0],
+  (_c, _s, _p, _i, _m, args, inv) => held.push([args.deepUnpack()[0], inv]), null, null);
+ownOn(hung, 'org.mpris.MediaPlayer2.hung');
+spin(300);
+for (let i = 0; i < 20; i++) hung.emit_signal(null, '/org/mpris/MediaPlayer2', 'org.freedesktop.DBus.Properties', 'PropertiesChanged', new GLib.Variant('(sa{sv}as)', ['org.mpris.MediaPlayer2.Player', {}, ['Metadata']]));
+spin(5500);
+check(shown() === 'Late Song', `a player that never answers is not shown: ${shown()}`);
+const asked = held.filter(([i]) => i === 'org.mpris.MediaPlayer2.Player').length;
+check(asked >= 1 && asked <= 3, `and is asked again only after the last call ran out (${asked})`);
+
+alive = false;
+life.cancel.cancel();
 for (const f of cleanups) f();
 spin(200);
 if (haveStats) check(stats() <= base, `all rules dropped after cleanup ${stats()} vs ${base}`);

@@ -8,7 +8,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GdkPixbuf from 'gi://GdkPixbuf?version=2.0';
 import Soup from 'gi://Soup?version=3.0';
 import system from 'system';
-import { artLoader, artRedirect, ART_MAX_BYTES, ART_MAX_PIXELS } from '../extensions/system-control@workspace/extension.js';
+import { artLoader, artRedirect, ART_MAX_BYTES, ART_MAX_PIXELS } from '../media-core.js';
 
 const check = (c, m) => {
     if (!c) {

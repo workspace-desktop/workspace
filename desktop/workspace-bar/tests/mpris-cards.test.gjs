@@ -10,7 +10,7 @@ import GdkPixbuf from 'gi://GdkPixbuf?version=2.0';
 import system from 'system';
 import {
     watchMpris, buildMedia, MAX_PLAYERS, DESKTOP_INFO_CACHE_ENTRIES, playerAppInfo, playerHasContent,
-} from '../extensions/system-control@workspace/extension.js';
+} from '../media-core.js';
 
 const dataDir = GLib.dir_make_tmp('mpris-cards-test-XXXXXX');
 const applications = `${dataDir}/applications`;
@@ -49,8 +49,7 @@ const rules = () => {
         return 0;
     }
 };
-// Match rules go when the garbage collector takes their proxies, which can need more than a few
-// rounds on a busy computer.
+// The bus drops a match rule a moment after the subscription ended.
 const settle = done => {
     for (let i = 0; i < 4 || (i < 40 && !done()); i++) {
         system.gc();
@@ -265,8 +264,7 @@ g.raise();
 check(until(() => good.calls.some((c) => c.method === 'Raise' && c.iface === 'org.mpris.MediaPlayer2')), 'Raise on the root interface');
 
 // --- a hostile player: wrong types everywhere ------------------------------------
-// In a function of its own, so that nothing here keeps that player's proxy.
-(() => {
+{
     bad.own('org.mpris.MediaPlayer2.bad');
     check(until(() => players().has('org.mpris.MediaPlayer2.bad')), 'hostile player added');
     spin(300); // let its GetAll fail
@@ -292,7 +290,7 @@ check(until(() => good.calls.some((c) => c.method === 'Raise' && c.iface === 'or
     bad.changed({ PlaybackStatus: V('s', 'Playing') });
     spin(200);
     check(events.length === nChanged, 'a gone player reports nothing');
-})();
+}
 
 // A windowless Flatpak can own its name before it serves the MPRIS object.
 const amberolName = 'org.mpris.MediaPlayer2.io.bassi.Amberol';
@@ -506,13 +504,13 @@ for (let round = 0; round < 3; round++) {
     for (let i = 0; i < 5; i++) bad.release(`org.mpris.MediaPlayer2.churn${i}`);
     check(until(() => players().size === 1), `churn round ${round} removed`);
 }
-// Rapid NameOwnerChanged storms coalesce so transient names create no proxy.
+// Rapid NameOwnerChanged storms coalesce so transient names get no subscription.
 {
-    let proxies = 0;
-    const origNew = Gio.DBusProxy.new;
-    Gio.DBusProxy.new = function (...args) {
-        proxies++;
-        return origNew.apply(this, args);
+    let subscriptions = 0;
+    const subscribe = bus.signal_subscribe;
+    bus.signal_subscribe = function (...args) {
+        subscriptions++;
+        return subscribe.apply(this, args);
     };
     try {
         for (let i = 0; i < 40; i++) {
@@ -522,15 +520,15 @@ for (let round = 0; round < 3; round++) {
         for (let i = 0; i < 20; i++) bad.own(`org.mpris.MediaPlayer2.burst${i}`);
         for (let i = 0; i < 20; i++) bad.release(`org.mpris.MediaPlayer2.burst${i}`);
         spin(150);
-        check(proxies === 0, `transient name-owner storm creates no proxy (${proxies})`);
+        check(subscriptions === 0, `transient name-owner storm creates no subscription (${subscriptions})`);
     } finally {
-        Gio.DBusProxy.new = origNew;
+        delete bus.signal_subscribe;
     }
 }
-settle(() => rules() - base <= 4);
+settle(() => rules() - base <= 3);
 const afterChurn = rules();
-// The watcher's NameOwnerChanged rule plus one proxy's rules for the player left.
-check(!haveStats || afterChurn - base <= 4, `match rules do not grow with churn (base ${base}, now ${afterChurn})`);
+// The watcher's NameOwnerChanged rule and the two of the player left.
+check(!haveStats || afterChurn - base <= 3, `match rules do not grow with churn (base ${base}, now ${afterChurn})`);
 
 // --- teardown ---------------------------------------------------------------------
 alive = false;
