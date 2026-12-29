@@ -612,8 +612,9 @@ fn list_of_own_changes() {
         // A preview with an offer for this file has to come two seconds later.
         preview(&f.cfg, 0).unwrap();
         assert!(now() as i64 >= st.st_ctime + 2);
-        // The next one does not wait, and neither does one after the clock went back.
-        for date in [st.st_ctime, st.st_ctime + 7200] {
+        // The next one does not wait, and neither does one after the clock went back or with
+        // a damaged list.
+        for date in [st.st_ctime, st.st_ctime + 7200, -1, i64::MIN, i64::MAX] {
             known(json!([[file, (0, 0, date, 0)]]));
             let began = Instant::now();
             preview(&f.cfg, 0).unwrap();

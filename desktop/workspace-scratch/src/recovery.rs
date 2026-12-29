@@ -184,7 +184,10 @@ fn own_changes(cfg: &Settings) -> Vec<(FileId, Times)> {
 pub(super) fn settle(cfg: &Settings) {
     let wait = own_changes(cfg)
         .iter()
-        .filter_map(|(_, at)| UNIX_EPOCH.checked_add(Duration::from_secs(at.2 as u64 + 2)))
+        .filter_map(|(_, at)| {
+            let date = u64::try_from(at.2).ok()?.checked_add(2)?;
+            UNIX_EPOCH.checked_add(Duration::from_secs(date))
+        })
         .filter_map(|old| old.duration_since(SystemTime::now()).ok())
         .filter(|left| left.as_secs() <= 2)
         .max();
