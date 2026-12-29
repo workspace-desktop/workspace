@@ -8,20 +8,23 @@
 //   gjs -m run-action.js media play|pause|next|previous
 //   gjs -m run-action.js brightness <0 to 100>|up|down
 //                                            both print "none" with nothing to control
-//   gjs -m run-action.js suspend
-//   gjs -m run-action.js restart|power-off --confirmed
+//   gjs -m run-action.js suspend|restart|power-off
+//                                            print the question that comes first, as
+//                                            JSON { body, blocked }. {} when there is
+//                                            nothing left to do: it sleeps at once when
+//                                            nothing speaks against it.
+//   gjs -m run-action.js suspend|restart|power-off --confirmed|--anyway
 //
-// Restart and power off need --confirmed: the Core passes it only after the
-// user said yes on its system prompt. Unknown ids exit 2.
+// The Core passes --confirmed only after the user said yes on its system prompt, and
+// --anyway when that question said that an app blocks it. Unknown ids exit 2.
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import System from 'system';
 
-import {
-    HELPER_TOGGLES, controlMedia, readToggle, runAction, runConfirmed, setBrightness, setToggle,
-} from './actions.js';
+import { HELPER_TOGGLES, controlMedia, readToggle, setBrightness, setToggle } from './actions.js';
 import { gioBackend } from './actions-gio.js';
+import { POWER_IDS, powerQuestion, runPower } from './power.js';
 
 const backend = gioBackend({ GLib, Gio });
 const [id, arg] = ARGV;
@@ -48,10 +51,14 @@ async function main() {
         if (done === undefined) print('none');
         return done ? 0 : 1;
     }
-    if (id === 'suspend') return (await runAction(backend, { id, kind: 'action' })).ok ? 0 : 1;
-    if ((id === 'restart' || id === 'power-off') && arg === '--confirmed') {
-        return (await runConfirmed(backend, id)) ? 0 : 1;
+    if (POWER_IDS.includes(id) && arg === undefined) {
+        const question = await powerQuestion(backend, id);
+        if (!question) await runPower(backend, id, { confirmed: true });
+        print(JSON.stringify(question ?? {}));
+        return 0;
     }
+    if (POWER_IDS.includes(id) && (arg === '--confirmed' || arg === '--anyway'))
+        return (await runPower(backend, id, { confirmed: true, skip: arg === '--anyway' })).ok ? 0 : 1;
     printerr(`run-action: unknown action ${id ?? ''}`);
     return 2;
 }

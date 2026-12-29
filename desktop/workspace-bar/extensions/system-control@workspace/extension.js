@@ -1,4 +1,5 @@
 import { barPopover, positionAway } from '../../popover.js';
+import { powerMenu } from '../../power-menu.js';
 
 // System Control — a GNOME-quick-settings-style panel in one bar button.
 //
@@ -695,7 +696,7 @@ function appendSubLink(ctx, box, label, onClicked, life = null) {
 
 // --- header: title + settings placeholder + shutdown ----------------------------
 
-function buildHeader(ctx, life) {
+export function buildHeader(ctx, life) {
     const { Gtk } = ctx;
     const row = new Gtk.Box({ spacing: 6 });
     const title = new Gtk.Label({ label: 'System', xalign: 0, hexpand: true });
@@ -751,9 +752,9 @@ function buildHeader(ctx, life) {
 
 
     // Power menu — Exit Workspace (Core1.Quit) plus real power actions through logind
-    // (Suspend / Reboot / Power Off). Destructive entries confirm on the FULL-SCREEN
-    // secure system modal (Core1.Confirm → workspace-prompt, un-spoofable + input-isolated),
-    // never an inline popover. Suspend needs no confirm (it's fully recoverable).
+    // (Suspend / Reboot / Power Off, see power-menu.js). Destructive entries confirm on the
+    // FULL-SCREEN secure system modal (Core1.Confirm → workspace-prompt, un-spoofable +
+    // input-isolated), never an inline popover. Suspend asks only while an app blocks it.
     const power = new Gtk.Button({ icon_name: 'system-shutdown-symbolic', has_frame: false });
     power.add_css_class('qs-round');
     power.set_tooltip_text('Power');
@@ -800,36 +801,20 @@ function buildHeader(ctx, life) {
             } catch (e) {
                 ctx.logError(e, 'Core1.Quit threw');
             }
-        } else {
-            // logind Suspend/Reboot/PowerOff: (b interactive) — true lets polkit decide;
-            // our session's polkit agent answers any prompt on the secure modal.
-            ctx.Gio.DBus.system.call(
-                'org.freedesktop.login1',
-                '/org/freedesktop/login1',
-                'org.freedesktop.login1.Manager',
-                action,
-                new ctx.GLib.Variant('(b)', [true]),
-                null,
-                ctx.Gio.DBusCallFlags.NONE,
-                -1,
-                null,
-                (conn, res) => {
-                    try {
-                        conn.call_finish(res);
-                    } catch (err) {
-                        ctx.logError(err, `system-control: logind ${action} failed`);
-                    }
-                }
-            );
         }
     };
 
-    const addAction = (label, action, destructive, body) => {
+    const addRow = (label, onClick) => {
         const btn = new Gtk.Button({ label });
         btn.add_css_class('flat');
         btn.add_css_class('qs-power-row');
         btn.get_child().set_halign(Gtk.Align.START);
-        ctx.connect(btn, 'clicked', () => {
+        ctx.connect(btn, 'clicked', onClick);
+        mbox.append(btn);
+        return btn;
+    };
+    const addAction = (label, action, destructive, body) => {
+        addRow(label, () => {
             menu.popdown();
             if (!destructive) {
                 run(action);
@@ -851,17 +836,28 @@ function buildHeader(ctx, life) {
                 ctx.logError(e, `system-control: Confirm(${label}) threw`);
             }
         });
-        mbox.append(btn);
     };
+    const powers = powerMenu(ctx);
+    const addPower = (label, id) => powers.button(id, addRow(label, () => {
+        menu.popdown();
+        powers.run(id, label);
+    }));
+    // The note about sleep alone sits under Suspend, every other one under Power off.
+    const sleepOnly = ({ ids }) => ids.length === 1 && ids[0] === 'suspend';
+    const addNote = (about) => mbox.append(powers.note(about, { max_width_chars: 30 }));
     addAction('Lock', 'lock', false, '');
-    addAction('Suspend', 'Suspend', false, '');
-    addAction('Restart…', 'Reboot', true, 'Restart the computer.');
-    addAction('Power off…', 'PowerOff', true, 'Shut down the computer.');
+    addPower('Suspend', 'suspend');
+    addNote(sleepOnly);
+    addPower('Restart…', 'restart');
+    addPower('Power off…', 'power-off');
+    addNote((line) => !sleepOnly(line));
     mbox.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
     addAction('Log out…', 'exit', true, 'End your session and return to the login screen.');
 
     menu.set_child(mbox);
-    ctx.connect(power, 'clicked', () => menu.popup());
+    ctx.connect(power, 'clicked', () => powers.open(() => {
+        if (power.get_mapped()) menu.popup();
+    }));
     life.onCleanup(() => menu.unparent());
     row.append(power);
 

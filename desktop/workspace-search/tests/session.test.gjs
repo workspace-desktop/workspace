@@ -25,7 +25,7 @@ function launcher(answer) {
     s._data = {
         actions: prepareActions(data),
         backend: {
-            async call(bus, name, path, iface, method) { called.push(method); return method === 'Confirm' ? [answer] : []; },
+            async call(bus, name, path, iface, method) { if (!/^(Can|List)/.test(method)) called.push(method); return method === 'Confirm' ? [answer] : []; },
             async gsettingsGet() { return dark; },
             async setDarkStyle(on) { dark = on ? 'prefer-dark' : 'default'; return true; },
         },

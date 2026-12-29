@@ -8,8 +8,9 @@
 //! - tiling, layout modes, the screenshot tool, the app grid and log out run here;
 //! - the other actions run in `desktop/workspace-search/run-action.js`, a short-lived
 //!   helper (GSettings, the notification daemon, nmcli, bluetoothctl, logind).
-//!   Log out, restart and power off ask on the system prompt first, and the
-//!   helper only gets `--confirmed` after the user said yes.
+//!   Log out, restart and power off ask on the system prompt first, and so does
+//!   sleep while an app blocks it. The helper only gets `--confirmed` or `--anyway`
+//!   after the user said yes.
 //!
 //! The Core makes no network requests. When currency conversion is on and the
 //! rates are due, it starts `desktop/workspace-search/fetch-rates.js`, which downloads
@@ -44,19 +45,42 @@ const MIN_W: i32 = 2 * PAD + 12 + ICON + 14 + 60;
 
 /// Longest the toggle state helper may run before it is killed.
 const STATE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Longest sleep, restart or power off may take. The system can ask for a password.
+const POWER_TIMEOUT: Duration = Duration::from_secs(300);
 /// Longest fetch-rates.js may run (its own timeout is 15 s).
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// The toggles run-action.js reads and flips. Tiling is the Core's own.
 const HELPER_TOGGLES: [&str; 5] = ["dark-style", "night-light", "dnd", "wifi", "bluetooth"];
+/// The actions of `workspace-search/power.js`.
+const POWER_ACTIONS: [&str; 3] = ["suspend", "restart", "power-off"];
 
 /// Replies from the helper threads, handled on the compositor thread.
 pub enum PanelEvent {
     /// The toggles' states from `run-action.js --state`.
     States(HashMap<String, bool>),
+    /// What to ask before a sleep, restart or power off. None when the helper failed.
+    PowerQuestion {
+        id: String,
+        question: Option<PowerQuestion>,
+    },
     /// The system prompt's answer for a confirm action.
-    Answer { id: String, confirmed: bool },
+    Answer {
+        id: String,
+        confirmed: bool,
+        blocked: bool,
+    },
     /// fetch-rates.js exited.
     RatesFetched,
+}
+
+/// What `run-action.js suspend|restart|power-off` prints.
+#[derive(Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct PowerQuestion {
+    /// Empty when nothing is left to do.
+    body: String,
+    /// The question names an app that blocks it, so a yes goes on in spite of that app.
+    blocked: bool,
 }
 
 /// The selection card's raster key: size, dark, scale and accent.
@@ -435,9 +459,23 @@ impl WorkspaceCore {
             PanelEvent::States(states) => {
                 self.overview.search_panel.toggles.extend(states);
             }
-            PanelEvent::Answer { id, confirmed } => {
+            PanelEvent::PowerQuestion { id, question } => {
+                match question {
+                    Some(q) if q.body.is_empty() => {}
+                    Some(q) => self.ask_search_action(&id, Some(q.body), q.blocked),
+                    // A restart still asks its plain question. A sleep has none.
+                    None if id != "suspend" => self.ask_search_action(&id, None, false),
+                    None => tracing::warn!("search: the sleep helper failed"),
+                }
+                return;
+            }
+            PanelEvent::Answer {
+                id,
+                confirmed,
+                blocked,
+            } => {
                 if confirmed {
-                    self.run_confirmed_action(&id);
+                    self.run_confirmed_action(&id, blocked);
                 }
                 return;
             }
@@ -570,11 +608,11 @@ impl WorkspaceCore {
     }
 
     /// Run a helper action off this thread and forget it.
-    fn run_helper(&self, args: &[&str]) {
+    fn run_helper(&self, args: &[&str], limit: Duration) {
         run_off_thread(
             "search-action",
             gjs_helper("run-action.js", args),
-            STATE_TIMEOUT,
+            limit,
             false,
             |_, _| {},
         );
@@ -716,7 +754,7 @@ impl WorkspaceCore {
             self.set_dark_style("shortcut-style", on, STATE_TIMEOUT, |_, _| {});
         } else if HELPER_TOGGLES.contains(&id) {
             // Outside search there is no cached toggle state.
-            self.run_helper(&[id, "toggle"]);
+            self.run_helper(&[id, "toggle"], STATE_TIMEOUT);
         } else {
             self.run_search_action(id);
         }
@@ -726,6 +764,11 @@ impl WorkspaceCore {
         let Some(def) = search::action(id) else {
             return;
         };
+        if POWER_ACTIONS.contains(&id) {
+            self.set_overview(false, true);
+            self.start_power_action(id);
+            return;
+        }
         match def.kind {
             ActionKind::Toggle => {
                 if id == "tiling" {
@@ -746,26 +789,8 @@ impl WorkspaceCore {
                 self.queue_redraw();
             }
             ActionKind::Confirm => {
-                let Some(tx) = self.panel_sender() else {
-                    return;
-                };
                 self.set_overview(false, true);
-                let (title, body) = def
-                    .confirm
-                    .clone()
-                    .unwrap_or_else(|| (def.title.clone(), String::new()));
-                let (reply, answer) = async_channel::bounded::<String>(1);
-                self.spawn_prompt_ui(&title, &body, reply, crate::bus::PromptMode::Confirm);
-                let id = id.to_string();
-                let spawned = std::thread::Builder::new()
-                    .name("search-confirm".into())
-                    .spawn(move || {
-                        let confirmed = answer.recv_blocking().is_ok_and(|a| a == "confirm");
-                        let _ = tx.send(PanelEvent::Answer { id, confirmed });
-                    });
-                if let Err(e) = spawned {
-                    tracing::warn!(error = %e, "search: could not wait for the prompt");
-                }
+                self.ask_search_action(id, None, false);
             }
             ActionKind::Action => {
                 if let Some(kind) = def.layout.as_deref().and_then(LayoutKind::from_mode) {
@@ -780,22 +805,74 @@ impl WorkspaceCore {
                         self.spawn_shot_ui();
                     }
                     "lock" => self.request_lock(),
-                    "suspend" => {
-                        self.set_overview(false, true);
-                        self.run_helper(&["suspend"]);
-                    }
                     _ => self.set_overview(false, true),
                 }
             }
         }
     }
 
-    /// The user said yes on the system prompt for `id`.
-    fn run_confirmed_action(&mut self, id: &str) {
-        match id {
-            "logout" => self.start_shutdown_fade(),
-            "restart" | "power-off" => self.run_helper(&[id, "--confirmed"]),
-            _ => {}
+    /// Let the helper ask logind which app blocks `id`. It answers with the question for
+    /// the system prompt, or sleeps when nothing blocks that.
+    fn start_power_action(&mut self, id: &str) {
+        let Some(tx) = self.panel_sender() else {
+            return;
+        };
+        let owned = id.to_string();
+        run_off_thread(
+            "search-power",
+            gjs_helper("run-action.js", &[id]),
+            POWER_TIMEOUT,
+            true,
+            move |ok, out| {
+                let _ = tx.send(PanelEvent::PowerQuestion {
+                    id: owned,
+                    question: serde_json::from_str(&out).ok().filter(|_| ok),
+                });
+            },
+        );
+    }
+
+    /// Ask on the system prompt before `id` runs, with the action's own words unless
+    /// there is a `body`.
+    fn ask_search_action(&mut self, id: &str, body: Option<String>, blocked: bool) {
+        let (Some(tx), Some(def)) = (self.panel_sender(), search::action(id)) else {
+            return;
+        };
+        let (title, plain) = def
+            .confirm
+            .clone()
+            .unwrap_or_else(|| (def.title.clone(), String::new()));
+        let (reply, answer) = async_channel::bounded::<String>(1);
+        self.spawn_prompt_ui(
+            &title,
+            &body.unwrap_or(plain),
+            reply,
+            crate::bus::PromptMode::Confirm,
+        );
+        let id = id.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("search-confirm".into())
+            .spawn(move || {
+                let confirmed = answer.recv_blocking().is_ok_and(|a| a == "confirm");
+                let _ = tx.send(PanelEvent::Answer {
+                    id,
+                    confirmed,
+                    blocked,
+                });
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "search: could not wait for the prompt");
+        }
+    }
+
+    /// The user said yes on the system prompt for `id`. `blocked` when the prompt named
+    /// an app that blocks it.
+    fn run_confirmed_action(&mut self, id: &str, blocked: bool) {
+        if id == "logout" {
+            self.start_shutdown_fade();
+        } else if POWER_ACTIONS.contains(&id) {
+            let yes = if blocked { "--anyway" } else { "--confirmed" };
+            self.run_helper(&[id, yes], POWER_TIMEOUT);
         }
     }
 }
@@ -884,6 +961,21 @@ mod tests {
             tiling_mode_for(Some(&json!({"tilingMode": "Smeary"}))),
             LayoutKind::from_mode("smeary").unwrap()
         );
+    }
+
+    #[test]
+    fn power_question_comes_from_the_helper() {
+        let read = |s| serde_json::from_str::<PowerQuestion>(s).ok();
+        assert_eq!(
+            read(r#"{"body":"T3 Code blocks sleep.","blocked":true}"#),
+            Some(PowerQuestion {
+                body: "T3 Code blocks sleep.".into(),
+                blocked: true
+            })
+        );
+        assert_eq!(read("{}\n"), Some(PowerQuestion::default()));
+        assert_eq!(read(""), None);
+        assert!(POWER_ACTIONS.iter().all(|id| search::action(id).is_some()));
     }
 
     #[test]
