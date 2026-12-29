@@ -8,7 +8,8 @@
 #
 # --source downloads the release and makes an archive with every crate in it. A build
 # with SOURCE_FOLDER, the unpacked archive, needs no network.
-# Needs cargo, curl, dpkg-dev, binutils, zstd, clang, libclang-dev, libxcb1-dev and libxcb-cursor-dev.
+# Needs cargo, curl, dpkg-dev, binutils, zstd, gcc, clang, libclang-dev, pkgconf, libxcb1-dev
+# and libxcb-cursor-dev.
 set -euo pipefail
 umask 022
 UPSTREAM=0.8.3
@@ -31,6 +32,7 @@ if [ -z "$TREE" ]; then
     mkdir -p .cargo
     cargo vendor --locked --versioned-dirs vendor >> .cargo/config.toml 2> "$WORK/vendor.log" || { cat "$WORK/vendor.log" >&2; exit 1; }
     cp -- "$SELF" build-xwayland-satellite.sh
+    cp -- "${SELF%/*}/../licenses/OFL-1.1.txt" .
 fi
 if [ -n "$ONLY_SOURCE" ]; then
     # The same release gives the same archive.
@@ -64,8 +66,8 @@ mkdir -p "$DOC"
             done
         done
     printf '\n\n======== Open Sans\n\n'
-    printf 'Copyright 2020 The Open Sans Project Authors (https://github.com/googlefonts/opensans)\n'
-    printf 'SIL Open Font License 1.1, https://openfontlicense.org\n'
+    printf 'Copyright 2020 The Open Sans Project Authors (https://github.com/googlefonts/opensans)\n\n'
+    cat OFL-1.1.txt
 } > "$DOC/copyright"
 
 mkdir -p "$WORK/debian" "$PKG/DEBIAN"

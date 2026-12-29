@@ -10,17 +10,29 @@ set -euo pipefail
 [ $# = 2 ] || { sed -n '5p' "$0" | sed 's/^# *//' >&2; exit 2; }
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="$1"; OUT="$(mkdir -p "$2" && cd "$2" && pwd)"
+# The archive holds the commit, the recipes come from the folder. They have to be the same.
+[ -z "$(git -C "$HERE" status --porcelain -- .)" ] || { echo 'prepare: commit the changes in packaging/ first' >&2; exit 1; }
 [ -z "$(ls -A "$OUT")" ] || { echo "prepare: $OUT is not empty" >&2; exit 1; }
 
 DESKTOP="$OUT/workspace-desktop"
 ARCHIVE="$("$HERE/source.sh" "$VERSION" "$DESKTOP")"
 # The service reads the version before it has rpm, so it has to stand there as it is.
-sed -E -e "s/^(%global upstream ).*/\1$VERSION/" -e "s/^(Version: *).*/\1${VERSION/-/\~}/" \
+sed -E -e "s/^(%global upstream ).*/\1$VERSION/" -e "s/^(Version: *).*/\1${VERSION//-/\~}/" \
     "$HERE/fedora/workspace-desktop.spec" > "$DESKTOP/workspace-desktop.spec"
 [ "$(grep -cE "^(%global upstream|Version: +)[ ]*${VERSION%%-*}" "$DESKTOP/workspace-desktop.spec")" = 2 ] || {
     echo 'prepare: fedora/workspace-desktop.spec has its version in a way this script does not know' >&2; exit 1; }
 "$HERE/arch/source-package.sh" "$VERSION" "$DESKTOP" "$ARCHIVE"
 "$HERE/debian/source-package.sh" workspace-desktop "$VERSION" "$DESKTOP" "$ARCHIVE"
+# The compositor needs more memory and space to compile than the smallest computers there have.
+cat > "$DESKTOP/_constraints" <<'CONSTRAINTS'
+<constraints>
+  <hardware>
+    <memory><size unit="G">10</size></memory>
+    <disk><size unit="G">20</size></disk>
+    <processors>4</processors>
+  </hardware>
+</constraints>
+CONSTRAINTS
 
 # Ubuntu has no package of the bridge for X11 apps.
 "$HERE/debian/source-package.sh" xwayland-satellite "$OUT/xwayland-satellite"

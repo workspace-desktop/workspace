@@ -110,7 +110,7 @@ built with. Build on the oldest system you want to support.
 
 ## For a build service
 
-The openSUSE Build Service compiles for all systems in the table above and signs a
+The openSUSE Build Service compiles for Arch, Fedora, openSUSE and Ubuntu and signs a
 repository for each, so new versions come with the updates of the system. It has no
 network while it builds. This makes source packages that hold every crate:
 

@@ -43,6 +43,8 @@ fi
 TREE="$WORK/$NAME-$DEB_VERSION"; mkdir "$TREE" "$TREE/debian" "$TREE/debian/source"
 tar --zstd -C "$TREE" --strip-components=1 --no-same-owner -xf "$ARCHIVE"
 echo '3.0 (native)' > "$TREE/debian/source/format"
+# Without this dpkg-source leaves out .gitignore and the like, and cargo then refuses the crate.
+echo 'tar-ignore = "nothing-is-left-out"' > "$TREE/debian/source/options"
 cat > "$TREE/debian/control" <<CONTROL
 Source: $NAME
 Section: x11
@@ -73,11 +75,10 @@ CHANGELOG
     printf 'ARCH := $(shell dpkg-architecture -qDEB_HOST_ARCH)\n\n'
     printf 'build build-arch:\n\t%s\n\ttouch build\n\n' "$BUILD"
     printf 'binary binary-arch: build\n\t%s\n\tdpkg-distaddfile %s x11 optional\n\n' "$PACK" "${NAME}_${DEB_VERSION}_\$(ARCH).deb"
-    printf 'build-indep binary-indep clean:\n\n.PHONY: binary binary-arch build-arch build-indep binary-indep clean\n'
+    printf 'clean:\n\trm -rf build target\n\nbuild-indep binary-indep:\n\n.PHONY: binary binary-arch build-arch build-indep binary-indep clean\n'
 } > "$TREE/debian/rules"
 chmod 755 "$TREE/debian/rules"
 cd "$WORK"
-# Without --tar-ignore it leaves out .gitignore and the like, and cargo then refuses the crate.
-SOURCE_DATE_EPOCH="$TIME" dpkg-source -Zxz -z6 --tar-ignore=nothing-is-left-out -b "$TREE" >&2
+SOURCE_DATE_EPOCH="$TIME" dpkg-source -Zxz -z6 -b "$TREE" >&2
 mv "$WORK/${NAME}_$DEB_VERSION".{dsc,tar.xz} "$OUT/"
 echo "$OUT/${NAME}_$DEB_VERSION.dsc"
