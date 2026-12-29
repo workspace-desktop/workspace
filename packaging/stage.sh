@@ -70,6 +70,7 @@ mkdir -p "$DEST/usr/bin"
 ln -sfn "$LIB/workspace-agent" "$DEST/usr/bin/workspace-agent"
 ln -sfn "$LIB/workspace-widgets/workspace-widget" "$DEST/usr/bin/workspace-widget"
 ln -sfn "$LIB/workspace-restore" "$DEST/usr/bin/workspace-restore"
+ln -sfn "$LIB/tools/workspace-check/run-check.sh" "$DEST/usr/bin/workspace-check"
 # No link: it finds the rest of the shell from its own path.
 printf '#!/bin/sh\nexec %s "$@"\n' "$LIB/tools/workspace-ext/workspace-ext" > "$DEST/usr/bin/workspace-ext"
 chmod 755 "$DEST/usr/bin/workspace-ext"

@@ -959,6 +959,7 @@ export default {
     keywords: ['workspace', 'tiling', 'layout', 'overview', 'windows', 'virtual desktop', 'hot corner', 'app grid', 'show desktop', 'alt tab', 'switcher'],
     sections: [
         { title: "Workspace layout", label: "Tiling mode", keywords: ["tiling", "bsp", "floating", "mixed", "rows", "chill", "virtual desktop"] },
+        { title: "Workspaces", keywords: ["virtual desktops", "dynamic", "fixed"] },
         { title: "Window switcher", keywords: ["alt tab", "switcher", "flip", "flow"] },
         { title: "Hot corners", keywords: ["overview", "app grid", "show desktop", "corner", "barrier"] },
         { title: "Active screen edges", keywords: ["edge tiling", "snap", "half", "quarter"] },

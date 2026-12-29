@@ -64,8 +64,10 @@ case "$*" in
     "--user show -p Result"*)
         # CRASHES=n: the compositor crashes n times before a clean exit.
         n=$(grep -c 'start --wait workspace-compositor.service' "$CALLS")
+        # NO_ANSWER=1: the user manager is gone.
+        [ "${NO_ANSWER:-0}" = 1 ] && exit 1
         if [ "$n" -le "${CRASHES:-0}" ]; then echo exit-code; else echo success; fi ;;
-    "--user show -p ExecMainStatus"*) echo 0 ;;
+    "--user show -p ExecMainStatus"*) [ "${NO_ANSWER:-0}" = 1 ] || echo 0 ;;
 esac
 exit 0
 FAKE
@@ -89,7 +91,7 @@ run_wrapper() { # $1 = whether the socket comes up, $2 = 1 if the target start f
         ${X11_ACTIVE:+X11_ACTIVE="$X11_ACTIVE"} CRASHES="${CRASHES:-0}" DBUS_FAIL="${DBUS_FAIL:-0}" \
         WORKSPACE_SNAP_DESKTOP_DIR="${SNAP_DIR:-$T/no-snapd}" ${MANAGER_DATA_DIRS:+MANAGER_DATA_DIRS="$MANAGER_DATA_DIRS"} \
         ${HOST_DATA_DIRS:+XDG_DATA_DIRS="$HOST_DATA_DIRS"} \
-        RELAUNCH_FAIL="${RELAUNCH_FAIL:-0}" UNSET_FAIL="${UNSET_FAIL:-0}" \
+        NO_ANSWER="${NO_ANSWER:-0}" RELAUNCH_FAIL="${RELAUNCH_FAIL:-0}" UNSET_FAIL="${UNSET_FAIL:-0}" \
         XDG_RUNTIME_DIR="$T/run" DISPLAY=:0 bash "$WRAPPER" >/dev/null 2>"$T/err" || rc=$?
     if [ "${2:-0}" = 1 ]; then
         [ "$rc" = 1 ] || fail "a failed target start exited $rc, want 1"
@@ -265,6 +267,23 @@ run_wrapper 1
 [ "$(stat -c %a "$state/session.log")" = 600 ] || fail "session.log is $(stat -c %a "$state/session.log")"
 [ "$(stat -c %a "$state/session.log.1")" = 600 ] || fail "session.log.1 is $(stat -c %a "$state/session.log.1")"
 grep -q 'workspace session start' "$state/session.log" || fail "no start marker in the log"
+# The hardware check reads these lines, so their shape is fixed.
+line='^=== workspace session %s: 20[0-9-]*T[0-9:]*Z boot=[0-9a-f]{8} pid=[0-9]+%s ===$'
+lines() { # $1 = start, crash or end, $2 = the facts
+    # shellcheck disable=SC2059
+    grep -cE "$(printf "$line" "$1" "$2")" "$state/session.log" || true
+}
+[ "$(lines start '') $(lines crash '.*') $(lines end ' rc=0')" = "1 0 1" ] || fail "a normal session has not one start and one end: $(grep === "$state/session.log")"
+CRASHES=2 run_wrapper 1
+[ "$(lines start '') $(lines crash ' result=exit-code status=0') $(lines end ' rc=0')" = "2 2 2" ] || fail "two crashes are not in the log: $(grep === "$state/session.log")"
+CRASHES=5 run_wrapper 1
+RELAUNCH_FAIL=99 CRASHES=1 run_wrapper 1
+[ "$(lines crash ' .*') $(lines end ' rc=0') $(lines end ' rc=0 gave_up=1')" = "8 2 2" ] || fail "the log does not tell that it gave up: $(grep === "$state/session.log")"
+# In a shutdown the user manager can go first. That is no crash, and nothing gave up.
+NO_ANSWER=1 RELAUNCH_FAIL=99 run_wrapper 1
+[ "$(lines crash ' .*') $(lines end ' rc=0') $(lines end ' rc=0 gave_up=1')" = "8 3 2" ] || fail "a shutdown counts as a crash: $(grep === "$state/session.log")"
+run_wrapper 1 1
+[ "$(lines start '') $(lines end ' rc=1')" = "6 1" ] || fail "a failed start is not in the log: $(grep === "$state/session.log")"
 
 rm -rf "$T/home"
 run_wrapper 1
