@@ -369,7 +369,8 @@ export function checkWindow(app, services = {}) {
             answers[q.id] = value;
             if (q.id === 'sleep' && value !== 'problem') {
                 forget();
-                if (tests.sleep?.result !== 'woke') delete tests.sleep;
+                // What the note of an earlier test said. A test from this window stays.
+                if (['no wake', 'closed'].includes(tests.sleep?.result)) delete tests.sleep;
             }
             ask(n + 1, SLIDE_LEFT);
         };
@@ -411,7 +412,9 @@ export function checkWindow(app, services = {}) {
 
     async function finish(transition) {
         leave();
+        const from = stack.visible_child;
         const top = await (known ?? facts());
+        if (stack.visible_child !== from) return; // Somebody went on in the meantime.
         // What somebody sees here is what they send, also when a test ends later.
         const kept = JSON.parse(JSON.stringify({ answers, tests }));
         const report = () => buildReport({ facts: top, results, ...kept, note });
@@ -459,7 +462,7 @@ export function checkWindow(app, services = {}) {
                 infoRow('Computer', list(c.firmware.model && fullName(c.firmware.maker, c.firmware.model), c.firmware.board && `${c.firmware.model ? 'board ' : ''}${fullName(c.firmware.board_maker, c.firmware.board)}`, c.firmware.bios && `BIOS ${c.firmware.bios}`)),
                 infoRow('Processor', list(s.processor, s.cores && plural(s.cores, 'core'))),
                 infoRow('Memory', `${s.memory_gb} GB`),
-                infoRow('Graphics', list(c.graphics.name ?? c.graphics.cards.map((g) => g.driver).join(' and '), c.graphics.mesa && `Mesa ${c.graphics.mesa}`)),
+                infoRow('Graphics', list(c.graphics.name ?? c.graphics.cards.map((g) => g.driver).filter(Boolean).join(' and '), c.graphics.mesa && `Mesa ${c.graphics.mesa}`)),
                 infoRow('System', list(s.distribution && top.name, s.kernel && `kernel ${s.kernel}`)),
                 infoRow('Packages last updated', s.packages ? long(s.packages) : 'Not known'),
                 infoRow('Workspace', s.install === 'source' ? (workspace ? `Source folder at commit ${list(workspace.replace('-dirty', ' with changes'), top.build?.day && `from ${long(top.build.day)}`, top.build?.number && `number ${top.build.number}`)}` : 'Source folder, version not known')

@@ -618,6 +618,6 @@ when=%s
     fi
     # The next start replaces a compositor that crashed: no intro over the
     # desktop the user was already using.
-    mark_relaunch 1 "cannot restart safely, returning to login" || { _gave_up=gave_up=1; break; }
+    mark_relaunch 1 "cannot restart safely, returning to login" || { [ -z "$result" ] || _gave_up=gave_up=1; break; }
     sleep 0.3
 done

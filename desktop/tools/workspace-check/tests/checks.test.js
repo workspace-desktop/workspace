@@ -226,9 +226,12 @@ assert.match(desktop.results.firmware.detail, /^ASUS TUF GAMING B550-PLUS, BIOS 
 assert.deepEqual([laptop.report.checks.firmware.model, laptop.report.checks.firmware.bios, laptop.report.checks.firmware.secure_boot, laptop.report.checks.firmware.sleep], ['ThinkPad T480', 'N24ET76W (1.51)', true, 'deep']);
 assert.equal(virtual.states.firmware, 'missing', 'a computer that tells nothing');
 const model = (name) => buildReport({ results: { firmware: { state: 'works', data: { model: name } } } }).checks.firmware.model;
-for (const name of ['XPS 13 9310', 'HP EliteBook 840 G8 Notebook PC', 'Laptop 13 (AMD Ryzen 7040Series)', 'MacBookPro12,1', 'MS-7C91', 'Swift SF314-43']) assert.equal(model(name), name);
+for (const name of ['XPS 13 9310', 'HP EliteBook 840 G8 Notebook PC', 'Laptop 13 (AMD Ryzen 7040Series)', 'MacBookPro12,1', 'MS-7C91', 'Swift SF314-43', 'Snowflake 2', 'ROG STRIX X570-E GAMING', 'F.20', '1.2.3.4']) assert.equal(model(name), name);
 for (const secret of ['a4c3f0123456', 'deadbeefcafe4711deadbeefcafe4711', '4c4c4544-0042-4b10-8052-b4c04f4d5132', 'PF1234567', 'x'.repeat(70), '/home/marla', 'a\nb',
-    'SN-4711-SECRET', 'Box S/N 4711', 'Serial 4711', '192.168.7.23', '10.0.0.2']) assert.equal(model(secret), null, secret);
+    'SN-4711-SECRET', 'Box S/N 4711', 'S/N4711', 'SN4711', 'Serial 4711', '192.168.7.23', '10.0.0.2', 'A4-C3-F0-12-34-56', 'Box a4 c3 f0 12 34 56']) {
+    const { model, board, bios } = buildReport({ results: { firmware: { state: 'works', data: { model: secret, board: secret, bios: secret } } } }).checks.firmware;
+    assert.deepEqual([model, board, bios], [null, null, null], secret);
+}
 // A name that the person gave to a part, or to the computer.
 const owned = (name, people, host) => buildReport({ facts: { owner: { people, host } }, results: { firmware: { state: 'works', data: { model: name } } } }).checks.firmware.model;
 for (const [name, people, host, shown] of [

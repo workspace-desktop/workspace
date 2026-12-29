@@ -80,8 +80,9 @@ const SYSTEM = {
     cores: number(1024), threads: number(1024), memory_gb: number(65536),
 };
 
-// The names a maker gave the computer, the board and the BIOS. Seven digits in a row look like a serial number.
-const named = (v) => (typeof v === 'string' && /^[A-Za-z0-9][\w +.,()/&-]{0,59}$/.test(v) && !/\d{7}|[0-9a-f]{12}|\bs\/?n\b|serial|\b(10|100|127|169|172|192)(\.\d{1,3}){3}\b/i.test(v) ? v : null);
+// The names a maker gave the computer, the board and the BIOS. Not what looks like a serial number or an address.
+const PRIVATE = /\d{7}|[0-9a-f]{12}|([0-9a-f]{2}[-. ]){5}[0-9a-f]{2}|\bs\/n|\bsn(?![a-z])|serial|\b(10|100|127|169|172|192)(\.\d{1,3}){3}\b/i;
+const named = (v) => (typeof v === 'string' && /^[A-Za-z0-9][\w +.,()/&-]{0,59}$/.test(v) && !PRIVATE.test(v) ? v : null);
 const WRITTEN = ['model', 'board', 'bios'];
 const maker = oneOf(MAKER_NAMES);
 
