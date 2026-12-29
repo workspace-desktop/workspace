@@ -26,10 +26,11 @@ The exit code is 0 when the check itself ran, also when it found problems.
 ## The report
 
 `lib/report.js` names every field and the shape it may have. Anything else is left out, or null. The
-report holds the version of Workspace and how it was installed, the distribution, the kernel's version
-number, the processor, the memory, the results, the answers and the note. It holds no user or host
-name, no paths, addresses, serial numbers or network names, no names of devices or running apps, and no
-number that identifies the computer. It is at most 16 KB.
+processor and the version of Workspace have to look like known ones, because a virtual machine or a tag
+in git can give them any name. The report holds the version of Workspace and how it was installed, the
+distribution, the kernel's version number, the processor, the memory, the results, the answers and the
+note. It holds no user or host name, no paths, addresses, serial numbers or network names, no names of
+devices or running apps, and no number that identifies the computer. It is at most 16 KB.
 
 Nobody gets it unless the person presses Send. `lib/send.js` then posts it once to the address in that file.
 `WORKSPACE_CHECK_URL` changes the address for tests.

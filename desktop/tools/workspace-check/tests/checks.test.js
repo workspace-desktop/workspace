@@ -90,9 +90,29 @@ const poison = (value, secret) => {
 };
 for (const secret of PRIVATE) {
     const results = poison(laptop.results, secret);
-    const report = buildReport({ facts: { ...poison(system(COMPUTERS.laptop()), secret), processor: null }, results, answers: { sound: secret, lock: 'works', [secret]: 'works' } });
+    const report = buildReport({ facts: poison(system(COMPUTERS.laptop()), secret), results, answers: { sound: secret, lock: 'works', [secret]: 'works' } });
     quiet(report);
     assert.deepEqual(report.answers, { lock: 'works' });
+}
+// The processor and the version, which others can name.
+const facts = (f) => { const r = buildReport({ facts: f }); return { processor: r.system.processor, workspace: r.workspace }; };
+for (const secret of PRIVATE) {
+    for (const processor of [secret, `AMD Ryzen ${secret}`, `QEMU Virtual CPU version ${secret}`, `Intel(R) Core(TM) i5-8250U CPU @ ${secret}`]) {
+        assert.equal(facts({ processor }).processor, null, processor);
+    }
+    for (const workspace of [secret, `${secret}-3-g1234567`, `local/${secret}`, `0.9.0-${secret}`, `0.9.0-alpha.1-${secret}`, `nightly-${secret}`]) {
+        assert.equal(facts({ workspace }).workspace, null, workspace);
+    }
+}
+for (const processor of ['Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz', '13th Gen Intel(R) Core(TM) i7-1360P', 'Intel(R) Core(TM) Ultra 7 155H', '11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz',
+    'Intel(R) Xeon(R) CPU E5-2670 v3 @ 2.30GHz', 'Intel(R) Xeon(R) Gold 6248R CPU @ 3.00GHz', 'Intel(R) N100', 'Intel(R) Celeron(R) N4020 CPU @ 1.10GHz', 'Intel(R) Core(TM) m3-7Y30 CPU @ 1.00GHz',
+    'Intel(R) Atom(TM) x5-Z8350 CPU @ 1.44GHz', 'Intel(R) Core(TM)2 Duo CPU T7500 @ 2.20GHz', 'Intel(R) Core(TM) i9-14900K', 'Intel(R) Core(TM) 5 210H', 'AMD Ryzen 7 7800X3D 8-Core Processor', 'AMD Ryzen 9 3900X 12-Core Processor',
+    'AMD Ryzen AI 9 HX 370 w/ Radeon 890M', 'AMD Ryzen 5 PRO 4650U with Radeon Graphics', 'AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx', 'AMD Ryzen Threadripper PRO 5995WX 64-Cores', 'AMD EPYC 7763 64-Core Processor',
+    'AMD FX(tm)-8350 Eight-Core Processor', 'AMD A10-7850K APU with Radeon(TM) R7 Graphics', 'AMD Athlon(tm) II X4 640 Processor', 'AMD Ryzen Z1 Extreme', 'QEMU Virtual CPU version 2.5+', 'Common KVM processor']) {
+    assert.equal(facts({ processor }).processor, processor);
+}
+for (const workspace of ['0.1.0', 'v0.1.0', '0.9.0-alpha.1', '0.9.0-alpha.1-12-gb984a9d9', '0.1.0.r2411.gb984a9d', 'nightly-20260910-abc1234', 'nightly-7-gb984a9d9', 'b984a9d9', 'b984a9d9-dirty', 'v0.1.0-3-g1234567-dirty']) {
+    assert.equal(facts({ workspace }).workspace, workspace);
 }
 // The same facts alone, where the shape of a field could let a single word through.
 const word = buildReport({ facts: system(COMPUTERS.desktop()), results: { shell: { state: 'works', data: { parts: [{ name: 'runner-deadbeefcafe4711deadbeefcafe4711', state: 'active' }] } } } });
@@ -101,7 +121,7 @@ quiet(word);
 // The size: every list too long, every number large, a note in emoji.
 const long = Array(500);
 const big = buildReport({
-    facts: Object.fromEntries(Object.keys(desktop.report.system).map((k) => [k, 1e9]).concat([['processor', 'x'.repeat(120)], ['workspace', 'v'.repeat(80)]])),
+    facts: Object.fromEntries(Object.keys(desktop.report.system).map((k) => [k, 1e9]).concat([['processor', 'Processor '.repeat(12)], ['workspace', '0.9.0-alpha.1']])),
     results: {
         graphics: { state: 'untested', data: { cards: long.fill({ vendor: 'ffff', device: 'ffff', driver: 'x'.repeat(32) }) } },
         screens: { state: 'untested', data: { screens: Array(500).fill({ width: 65536, height: 65536, hz: 1999.9, scale: 9.99, rotation: 'x'.repeat(16) }) } },
@@ -113,6 +133,6 @@ const big = buildReport({
 assert.ok(Buffer.byteLength(reportText(big)) <= REPORT_MAX_BYTES, `${Buffer.byteLength(reportText(big))} bytes`);
 assert.equal([...big.note].length, NOTE_MAX);
 assert.equal(cleanNote(' one\u0000\u202e\ntwo\ud800 '), 'one\ntwo');
-assert.equal(buildReport({ facts: { processor: 'x'.repeat(121) } }).system.processor, null, 'no text over 120 characters');
+assert.equal(facts({ processor: `${'CPU '.repeat(30)}CPU` }).processor, null, 'no text over 120 characters');
 assert.doesNotThrow(() => reportText(buildReport({})));
 console.log('workspace-check: all passed');

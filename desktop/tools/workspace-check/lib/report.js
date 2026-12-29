@@ -1,6 +1,6 @@
 // The report. Every field is named here with the shape it may have, and nothing is
 // copied over: a value that does not fit its shape becomes null, and a field that is
-// not in the list cannot get in. Pure code, see tests/report.test.js.
+// not in the list cannot get in. Pure code, see tests/checks.test.js.
 
 import { STATES, UNITS } from './checks.js';
 
@@ -40,13 +40,25 @@ const version = text(/^\d+(\.\d+){1,2}$/);
 const few = number(99);
 const sleep = oneOf(['yes', 'no', 'na', 'challenge', 'inhibited', 'inhibitor-blocked', 'challenge-inhibitor-blocked']);
 
+// A virtual machine can give its processor any name, and a home install takes its version
+// from the nearest tag in git. So both have to look like one of ours, down to each word.
+const CPU_WORDS = new Set(`Intel Intel(R) Core Core(TM) Core(TM)2 Xeon Xeon(R) Pentium Pentium(R) Celeron(R) Atom(TM) Ultra Gen Gold Silver
+    Bronze Platinum Max Duo Quad Extreme AMD Ryzen Threadripper PRO EPYC Athlon Athlon(tm) Phenom(tm) Opteron(tm) FX(tm) AI X2 X4 X6 II HX HS U
+    APU w/ with Radeon Radeon(TM) Vega R2 R3 R4 R5 R6 R7 Graphics Mobile Gfx Six-Core Eight-Core Quad-Core Dual-Core
+    Apple VirtualApple Qualcomm Qualcomm(R) Snapdragon(R) Snapdragon(TM) Elite ARM Cortex-A53 Cortex-A72 Cortex-A76
+    QEMU Virtual Common KVM version processor Processor CPU @`.split(/\s+/));
+const CPU_NUMBER = /^((FX\(tm\)-|[A-Za-z]\d{0,2}-)?[A-Z]{0,2}\d{1,5}([A-Z]{1,2}\d{0,2}[A-Z]?)?|\d{1,2}(st|nd|rd|th)|\d{1,3}-Cores?|\d\.\d{1,2}GHz|\d\.\d\+|v\d)$/;
+const processor = (v) => (text(/./)(v)?.split(/\s+/).every((w) => CPU_WORDS.has(w) || CPU_NUMBER.test(w)) ? v : null);
+// A release, a nightly build, or a commit, maybe after a release.
+const ourVersion = text(/^(v?\d+\.\d+\.\d+(-(alpha|beta|rc)(\.\d+)?)?(\.r\d+\.g[0-9a-f]{7,10})?|nightly(-\d{8}-[0-9a-f]{6,10})?|(?=[0-9a-f]{7,10}(-dirty)?$)[0-9a-f]+)(-\d+-g[0-9a-f]{7,10})?(-dirty)?$/);
+
 const SYSTEM = {
     install: oneOf(['package', 'home', 'source']),
     distribution: text(/^[a-z0-9._-]{1,40}$/),
     distribution_version: text(/^(\d+(\.\d+){0,2}|rolling)$/),
     // A kernel somebody built can carry any name after the numbers.
     kernel: (v) => /^\d+\.\d+(\.\d+)?(-rc\d+)?/.exec(v ?? '')?.[0] ?? null,
-    processor: text(/^[\w ().,@/+-]+$/),
+    processor,
     cores: number(1024), threads: number(1024), memory_gb: number(65536),
 };
 
@@ -86,7 +98,7 @@ export const cleanNote = (note) => [...String(note ?? '').replace(/[\ud800-\udff
 export function buildReport({ facts, results, answers = {}, note = '' }) {
     return {
         schema: 1,
-        workspace: text(/^[\w.+-]{1,80}$/)(facts?.workspace),
+        workspace: ourVersion(facts?.workspace),
         system: object(SYSTEM)(facts),
         checks: Object.fromEntries(Object.entries(CHECK_DATA).map(([id, fields]) => [id,
             { state: oneOf(Object.keys(STATES))(results?.[id]?.state), ...object(fields)(results?.[id]?.data) }])),
