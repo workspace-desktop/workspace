@@ -1670,6 +1670,8 @@ impl Run<'_> {
                 CHANGED,
             )?;
             self.own(&after);
+        } else {
+            self.forget(st);
         }
         Ok(())
     }

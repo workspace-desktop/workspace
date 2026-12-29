@@ -518,10 +518,10 @@ fn list_of_own_changes() {
         let f = Fixture::new();
         let top = f.folder.join("delete-me--file");
         put(&top, "data");
-        let mut st = rustix::fs::stat(&top).unwrap();
+        let st = rustix::fs::stat(&top).unwrap();
         let (file, at) = (
             (st.st_dev, st.st_ino),
-            (0, 0, st.st_ctime, st.st_ctime_nsec),
+            (st.st_mtime, st.st_mtime_nsec, st.st_ctime, st.st_ctime_nsec),
         );
         let list = settings::state().join(format!("changed-{}", f.cfg.identity));
         let known = |text: Value| {
@@ -551,8 +551,28 @@ fn list_of_own_changes() {
         assert!(!known(json!([[st.st_ino, at]])).own_change(&st));
         let run = known(saved);
         assert!(run.own_change(&st));
-        st.st_dev += 1;
-        assert!(!run.own_change(&st));
+        for change in [
+            |st: &mut Stat| st.st_dev += 1,
+            |st: &mut Stat| st.st_mtime -= 1,
+            |st: &mut Stat| st.st_ctime_nsec += 1,
+        ] {
+            let mut other = st;
+            change(&mut other);
+            assert!(!run.own_change(&other));
+        }
+
+        // The entry goes with the last name, because a new file can get the inode.
+        fs::hard_link(&top, f.folder.join("delete-me--link")).unwrap();
+        let fd = File::open(&top).unwrap();
+        for left in [1, 0] {
+            let before = rustix::fs::fstat(&fd).unwrap();
+            let name = ["delete-me--link", "delete-me--file"][left];
+            fs::remove_file(f.folder.join(name)).unwrap();
+            run.record_links(&fd, &before).unwrap();
+            let now = rustix::fs::fstat(&fd).unwrap();
+            assert_eq!(run.changed.borrow().len(), left);
+            assert_eq!(run.own_change(&now), left == 1);
+        }
     });
 }
 

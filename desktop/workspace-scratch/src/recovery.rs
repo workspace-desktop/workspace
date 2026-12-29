@@ -159,21 +159,14 @@ pub fn rest_of_registration(fd: &File, path: &Path) -> Result<bool> {
         && !settings::exists(fd, "objects")?)
 }
 
-/// The times that a cleanup left on a file or folder. For a file only the ctime counts,
-/// because no cleanup writes to one.
+/// The times that a cleanup left on a file or folder.
 pub(super) type Times = (i64, u64, i64, u64);
 
 /// The device and the inode. Every drive counts its inodes from the start.
 pub(super) type FileId = (u64, u64);
 
 fn times(st: &fs::Stat) -> Times {
-    let dir = fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Directory;
-    let (date, nanos) = if dir {
-        (st.st_mtime, st.st_mtime_nsec)
-    } else {
-        (0, 0)
-    };
-    (date, nanos, st.st_ctime, st.st_ctime_nsec)
+    (st.st_mtime, st.st_mtime_nsec, st.st_ctime, st.st_ctime_nsec)
 }
 
 fn list_of(cfg: &Settings) -> PathBuf {
@@ -203,6 +196,11 @@ impl Run<'_> {
         self.changed
             .borrow_mut()
             .insert((st.st_dev, st.st_ino), times(st));
+    }
+
+    /// It is gone, and a new file can get its inode.
+    pub(super) fn forget(&self, st: &fs::Stat) {
+        self.changed.borrow_mut().remove(&(st.st_dev, st.st_ino));
     }
 
     /// Did a cleanup of this space make the last change to it?
