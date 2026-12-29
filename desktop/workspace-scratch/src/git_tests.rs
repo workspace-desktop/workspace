@@ -514,7 +514,7 @@ fn files() {
         }
         let many = f.clone("many", &[]).join("ignored/many");
         fs::create_dir_all(&many).unwrap();
-        for i in 0..1000 {
+        for i in 0..1001 {
             fs::write(many.join(i.to_string()), "").unwrap();
         }
         let path = f.folder.join("many");
@@ -526,7 +526,9 @@ fn files() {
             put(&cached.join(format!("b/{}/{i}", i % 9)), "");
         }
         put(&cached.join("b/CACHEDIR.TAG"), TAG);
-        put(&cached.join("a/file"), "");
+        for i in 0..999 {
+            put(&cached.join(format!("a/{i}")), "");
+        }
         put(&cached.join("c/file"), "");
         f.clone("behind", &[]);
         put(&f.folder.join("behind/ignored/b/CACHEDIR.TAG"), TAG);

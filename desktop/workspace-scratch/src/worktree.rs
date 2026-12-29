@@ -654,7 +654,7 @@ pub fn no_own_files(
     }
     let same = !staged && diff.arg("--").status()?.success();
     problems.note(check(same, DIRTY))?;
-    let left = Cell::new(ENTRIES);
+    let left = Cell::new(ENTRIES + 1);
     let list = |args: &[&str], names: &mut Vec<String>, wanted: &dyn Fn(&[u8]) -> bool| {
         let mut cmd = cmd();
         first(
