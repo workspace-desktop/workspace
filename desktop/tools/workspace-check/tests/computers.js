@@ -16,7 +16,9 @@ const output = (extra) => ({
     name: 'DP-1', make: 'GSM', model: 'DELL U2720Q', serial: 'SN-4711-SECRET', enabled: true, orientation: 'normal', scale: 1,
     current_mode: { width: 2560, height: 1440, refresh_mhz: 143998 }, ...extra,
 });
-export const unit = (name, state = 'active', restarts = 0) => `Id=workspace-${name}.service\nLoadState=loaded\nActiveState=${state}\nNRestarts=${restarts}`;
+export const unit = (name, state = 'active', restarts = 0) => `Id=workspace-${name}.service\nLoadState=loaded\nActiveState=${state}\nNRestarts=${restarts}\n`
+    // One hour, 36 seconds of processor time and 100 MB, or nothing for a part that does not run.
+    + (state === 'active' ? 'ActiveEnterTimestampMonotonic=1000000\nCPUUsageNSec=36000000000\nMemoryPeak=104857600' : 'ActiveEnterTimestampMonotonic=0\nCPUUsageNSec=[not set]\nMemoryPeak=[not set]');
 const audio = (kind, name) => ({ info: { props: { 'media.class': `Audio/${kind}`, 'node.name': name, 'node.description': 'Marlas Headphones' } } });
 
 const PORTAL = ['ScreenCast', 'Screenshot', 'FileChooser', 'Settings'].map((p) => `<interface name="org.freedesktop.portal.${p}">`).join('');
@@ -27,6 +29,7 @@ export function computer(spec) {
     const files = {
         '/etc/os-release': OS(...spec.os), '/proc/sys/kernel/osrelease': `${spec.kernel}\n`, '/proc/cpuinfo': CPU(...spec.cpu),
         '/proc/meminfo': `MemTotal: ${spec.memory * 1024 ** 2} kB\n`, '/etc/hostname': 'marla-thinkpad', '/etc/machine-id': 'deadbeefcafe4711deadbeefcafe4711',
+        [{ arch: '/var/lib/pacman/sync/core.db', fedora: '/usr/lib/sysimage/rpm/rpmdb.sqlite' }[spec.os[0]] ?? '/var/lib/dpkg/status']: '',
         '/proc/bus/input/devices': spec.laptop ? 'N: Name="Lid Switch"\n' : '',
         [`${spec.root}/BUILD-INFO`]: 'version=9-alpha.2\ncommit=abc\n',
         ...spec.files,
@@ -66,13 +69,17 @@ export function computer(spec) {
     let at = 0;
     const frames = () => Math.round(1000 + at * (spec.stats?.fps ?? 0) / 1000);
     const spent = { ms: 0 };
-    const programs = { 'pw-dump': JSON.stringify(spec.audio), eglinfo: spec.egl, 'run-recorder.sh': spec.recorder ?? 'vah264enc\n' };
+    const programs = { 'pw-dump': JSON.stringify(spec.audio), pipewire: 'pipewire\nLinked with libpipewire 1.6.10\n', eglinfo: spec.egl, 'run-recorder.sh': spec.recorder ?? 'vah264enc\n' };
     return {
         root: spec.root,
         read: (path) => files[path] ?? null,
         list: (path) => [...new Set([...Object.keys(files), ...Object.keys(links)].filter((f) => f.startsWith(`${path}/`))
             .map((f) => f.slice(path.length + 1).split('/')[0]))].sort(),
         link: (path) => links[path] ?? null,
+        // 1 May 2026, for every file.
+        changed: (path) => (path in files ? 1_777_636_800 : null),
+        versions: async () => ({ gtk: '4.24.1', gjs: '1.90.1' }),
+        monotonic: () => 3_601_000_000,
         moving: spec.moving !== false,
         spent,
         // `silent` helpers are installed and hang until their limit.
@@ -80,7 +87,7 @@ export function computer(spec) {
         run: async (argv, ms) => {
             spent.ms += ms;
             const name = argv[0].split('/').pop();
-            const stdout = name !== 'systemctl' ? programs[name] : argv.includes('--value') ? `${spec.pipewire ?? 'active'}\n` : spec.units?.join('\n\n');
+            const stdout = name !== 'systemctl' ? programs[name] : argv.includes('--version') ? 'systemd 262 (262.1-1-marla)\n' : argv.includes('--value') ? `${spec.pipewire ?? 'active'}\n` : spec.units?.join('\n\n');
             return spec.silent || stdout === undefined ? { ok: false, stdout: '', timedOut: !!spec.silent } : { ok: true, stdout };
         },
         sleep: async (ms) => { at += ms; spent.ms += ms; },

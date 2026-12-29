@@ -3,6 +3,7 @@
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import System from 'system';
 
 import { parseSmapsRollup, scanShellProcesses } from '../../workspace-monitor/lib/procs.js';
 import { resolveConfigPath } from '../../../workspace-theme/config-path.js';
@@ -105,11 +106,19 @@ export const io = {
         } catch (e) { /* not on this computer */ }
         return names.sort();
     },
+    // When a file last changed, in seconds since 1970.
+    changed: (path) => {
+        try {
+            return Gio.File.new_for_path(path).query_info('time::modified', 0, null).get_attribute_uint64('time::modified');
+        } catch (e) { return null; }
+    },
     link: (path) => {
         try { return GLib.file_read_link(path); } catch (e) { return null; }
     },
     has: (program) => GLib.find_program_in_path(program) !== null,
     run,
+    // Microseconds, the clock systemd uses too. It stops while the computer sleeps.
+    monotonic: () => GLib.get_monotonic_time(),
     sleep: (ms) => new Promise((resolve) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => { resolve(); return GLib.SOURCE_REMOVE; })),
     // The first value of the answer. `args` are strings.
     call: (bus, name, path, iface, method, args = []) => new Promise((resolve, reject) => {
@@ -119,6 +128,12 @@ export const io = {
                 try { resolve(conn.call_finish(res).recursiveUnpack()[0]); } catch (e) { reject(e); }
             });
     }),
+    // GTK is loaded here because most checks do without it, and each one is a process of its own.
+    versions: async () => {
+        const { default: Gtk } = await import('gi://Gtk?version=4.0');
+        return { gtk: [Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version()].join('.'),
+            gjs: [Math.floor(System.version / 10000), Math.floor(System.version / 100) % 100, System.version % 100].join('.') };
+    },
     // Without the windows somebody opened.
     shellMemory: () => scanShellProcesses().filter((p) => !['workspace-check', 'workspace-monitor', 'workspace-settings'].includes(p.name))
         .map((p) => parseSmapsRollup(read(`/proc/${p.pid}/smaps_rollup`) ?? '')),

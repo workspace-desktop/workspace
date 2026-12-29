@@ -26,7 +26,7 @@ if (mode === '--one') {
     io.moving = ARGV[2] === 'moving';
     print(JSON.stringify(await check.run(io)));
 } else if (mode === '--json') {
-    print(reportText(buildReport({ facts: system(io), results: await runAll() })).trimEnd());
+    print(reportText(buildReport({ facts: await system(io), results: await runAll() })).trimEnd());
 } else if (mode === '--cli') {
     const width = Math.max(...CHECKS.map((c) => c.title.length));
     await runAll((check, r) => print(`${STATES[r.state].padEnd(10)}  ${check.title.padEnd(width)}  ${r.detail}`));

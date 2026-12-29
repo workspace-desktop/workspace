@@ -1,5 +1,6 @@
 // The window from start to result, and sending to a server on this computer.
 // Run: python3 -B desktop/workspace-settings/tests/private-buses.py --broadway gjs -m desktop/tools/workspace-check/tests/window.test.gjs
+import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
@@ -87,51 +88,92 @@ const win = checkWindow(app, {
     },
 });
 win.present();
-// Every page stays built. The one on the screen is the newest.
-const now = () => [...walk(win.child.visible_child)];
-const button = (label, n = 0) => now().filter((w) => w instanceof Gtk.Button && w.label === label)[n];
+const stack = [...walk(win)].find((w) => w instanceof Gtk.Stack);
+// The page and what is around it.
+const now = () => [...walk(win.titlebar), ...walk(stack.visible_child), ...walk(win.child).filter((w) => !w.is_ancestor(stack))];
+const button = (label) => now().find((w) => w instanceof Gtk.Button && w.visible && (w.tooltip_text === label || [...walk(w)].some((l) => l instanceof Gtk.Label && l.label === label)));
 const says = (text) => now().some((w) => w instanceof Gtk.Label && w.visible && w.label.includes(text));
-const press = (label, n) => button(label, n).emit('clicked');
-const narrow = (name) => check(win.child.visible_child.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420, `${name} fits 420 px`);
+const press = (label) => button(label).emit('clicked');
+const narrow = (name) => { const need = Math.max(win.titlebar.measure(Gtk.Orientation.HORIZONTAL, -1)[0], win.child.measure(Gtk.Orientation.HORIZONTAL, -1)[0]); check(need <= 420, `${name} fits 420 px (${need})`); };
+const bar = now().find((w) => w instanceof Gtk.ProgressBar);
 
 narrow('The start');
-const start = button('Start');
+check(!button('Back') && !button('Forward') && !bar.visible, 'The start leads only to the checks');
+const first = stack.visible_child;
 press('Start');
-check(!start.sensitive, 'A second press while the page fades starts nothing');
-await until(() => says('The checks are done'), 'The checks run by themselves');
-check(says('Intel card, graphics driver i915') && says('Problem') && says('Not tested'), 'Each check has its line and its state');
-narrow('The list');
-press('Next');
-check(says('Touchpad gestures') && says('Microphone'), 'The questions fit the laptop');
-narrow('The questions');
-press('Play a sound');
-check(played === 1, 'The button plays the sound');
-button('Works').set_active(true);
-button('Problem', 1).set_active(true);
-press('Next');
-narrow('The result');
-check(says('You chose Problem.') && says('7 fine, 4 with a problem, 1 not there, 1 not tested'), 'The result names the problems');
+check(!first.can_target, 'A second press while the page fades starts nothing');
+await until(() => says('4 problems found'), 'The checks run by themselves');
+check(says('Intel UHD Graphics 620') && says('The bridge for older apps does not run') && says('Not tested'), 'Each check has its tile and its state');
+narrow('The tiles');
+check(button('Back').sensitive && button('Forward').sensitive && !button('Skip') && bar.visible, 'The title bar leads on and back');
+press('Back');
+check(says('What works on this computer?') && button('Check again') && !button('Back').sensitive, 'Back to the start');
+press('Forward');
 
-const note = now().find((w) => w instanceof Gtk.TextView);
+// The grid folds up, and no tile lies on another one.
+const grid = now().find((w) => w.layout_manager?.constructor.name.includes('Bento'));
+for (const [width, columns] of [[1032, 4], [600, 2], [372, 1]]) {
+    const [height] = grid.measure(Gtk.Orientation.VERTICAL, width);
+    grid.size_allocate(new Gdk.Rectangle({ width, height }), -1);
+    const tiles = [];
+    for (let t = grid.get_first_child(); t; t = t.get_next_sibling()) tiles.push(t.compute_bounds(grid)[1]);
+    const on = (a, b) => a.get_x() < b.get_x() + b.get_width() && b.get_x() < a.get_x() + a.get_width() && a.get_y() < b.get_y() + b.get_height() && b.get_y() < a.get_y() + a.get_height();
+    check(new Set(tiles.map((t) => t.get_x())).size === columns && tiles.every((t) => t.get_x() + t.get_width() <= width && t.get_y() + t.get_height() <= height)
+        && !tiles.some((a, i) => tiles.slice(i + 1).some((b2) => on(a, b2))), `${width} px: ${columns} columns`);
+}
+
+press('Answer 10 questions');
+check(says('Do you hear the sound?') && says('Question 1 of 10'), 'One question at a time');
+narrow('A question');
+press('Play');
+check(played === 1, 'The button plays the sound');
+press('Yes');
+check(says('Can others hear you?'), 'An answer leads to the next question');
+press('Back');
+press('Back');
+check(says('4 problems found') && says('Intel UHD Graphics 620'), 'Back leads to the tiles again');
+press('Forward');
+check(button('Yes').has_css_class('chosen') && bar.fraction === 0.1, 'and the answer is still there');
+press('Forward');
+press('Back');
+check(button('Yes').has_css_class('chosen'), 'The arrows change no answer');
+press('Yes');
+press('No');
+press('Skip');
+await until(() => says('5 problems found'), 'The result');
+check(!button('Forward').sensitive && !button('Skip') && !bar.visible, 'The result is the end');
+narrow('The result');
+check(says('Can others hear you? You said no.') && says('7 of 13 checks are fine. You answered 2 of 10 questions.'), 'It names the problems');
+check(says('What went wrong?') && button('Get help on GitHub'), 'It offers help');
+check(says('Intel UHD Graphics 620, Mesa 26.0.3') && says('1 May 2026'), 'It says in words what is in the report');
+
+let note = now().find((w) => w instanceof Gtk.TextView);
 note.buffer.text = 'It hums.';
-press('Show the report');
+press('Show the checks');
+check(says('Intel UHD Graphics 620'), 'From the result to the tiles');
+press('Forward');
+press('Skip');
+await until(() => says('5 problems found'), 'and back');
+note = now().find((w) => w instanceof Gtk.TextView);
+check(note.buffer.text === 'It hums.', 'with the text as it was');
+press('Show the exact text');
 const shown = now().find((w) => w instanceof Gtk.Label && w.label.startsWith('{')).label;
 const report = JSON.parse(shown);
 check(report.answers.sound === 'works' && report.answers.microphone === 'problem' && report.answers.game === 'not tried' && report.note === 'It hums.', 'The report holds the answers and the note');
-narrow('The report');
+narrow('The exact text');
 
-check(says('PostHog in the EU'), 'It says who gets the report');
+check(says('PostHog keeps it in the EU'), 'It says who gets the report');
 for (const [code, words] of [[500, 'could not be sent'], [503, 'not open yet']]) {
     status = code;
-    press('Send');
+    press('Send the report');
     await until(() => says(words), `${code}: it says so`);
-    check(button('Send').sensitive && note.editable, 'and Send works again');
+    check(button('Send the report').sensitive && note.editable, 'and Send works again');
 }
 requests.length = 0;
 status = 200;
-press('Send');
+press('Send the report');
 await until(() => says('Sent. Thank you.'), 'It sends');
-check(!button('Send').sensitive && !note.editable && requests.length === 1, 'only once');
+check(!button('Send the report').sensitive && !note.editable && requests.length === 1, 'only once');
 check(requests[0].body === shown, 'It sends exactly what it shows');
 
 const folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) ?? GLib.get_home_dir();
@@ -142,12 +184,12 @@ const reports = () => {
     return names;
 };
 const older = reports();
-press('Save');
-press('Save');
+press('Save as a file');
+press('Save as a file');
 const saved = reports().filter((name) => !older.includes(name));
 check(saved.length === 2, 'Two in one second are two files');
 check(saved.every((name) => new TextDecoder().decode(GLib.file_get_contents(`${folder}/${name}`)[1]) === shown), 'Save writes the same text');
-press('Open');
+press('Get help on GitHub');
 check(opened === 'https://github.com/workspace-desktop/workspace/issues/new', 'The issue page gets no report in its address');
 win.destroy();
 

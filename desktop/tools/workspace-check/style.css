@@ -1,7 +1,26 @@
 /* The hardware check, on top of the style sheet of Settings. */
-.check-state { border-radius: 99px; padding: 2px 10px; font-size: 0.8em; font-weight: 700; background: alpha(currentColor, 0.1); }
-.check-works { background: alpha(#2ec27e, 0.2); color: mix(@workspace_panel_fg, #33b249, 0.45); }
-.check-problem { background: alpha(#f66151, 0.24); color: mix(@workspace_panel_fg, #e03c3c, 0.45); }
+.check-tile { padding: 14px 16px; border-radius: inherit; transition: opacity 200ms ease-out, background-color 200ms ease-out; }
+.check-tile.waiting { opacity: 0.45; }
+.check-tile.problem { background-color: alpha(#f66151, 0.16); }
+.check-title { font-size: 0.92em; }
+.check-title > label, .check-title > image:first-child { opacity: 0.75; }
+.check-heading { font-weight: 700; }
+.check-large { font-size: 1.25em; font-weight: 700; }
+.check-number { font-size: 3.6em; font-weight: 800; font-feature-settings: "tnum"; }
+.check-small { font-size: 0.88em; opacity: 0.8; }
+.check-mark { border-radius: 99px; padding: 3px; -gtk-icon-size: 12px; background: alpha(currentColor, 0.12); }
+.works .check-mark, .check-bubble.works { background: alpha(#2ec27e, 0.22); color: mix(@workspace_panel_fg, #33b249, 0.45); }
+.problem .check-mark, .check-bubble.problem { background: alpha(#f66151, 0.26); color: mix(@workspace_panel_fg, #e03c3c, 0.45); }
+.check-bubble { border-radius: 99px; padding: 20px; background: alpha(currentColor, 0.09); }
+.check-status { padding: 10px 24px; border-top: 1px solid alpha(currentColor, 0.08); }
+.check-progress { margin: 0 24px 16px; }
+.check-progress > trough, .check-progress > trough > progress { min-height: 8px; border-radius: 99px; }
+.check-start { padding: 10px 36px; margin-top: 6px; }
+.check-button { min-height: 24px; padding: 6px 16px; }
+.check-answer { padding: 14px 16px; }
+window.workspace-check .check-answer.chosen { background: alpha(@workspace_accent, 0.35); }
+.check-play { margin: 6px 120px 0; }
+.check-help-button { margin-top: 6px; }
 .check-note, .check-note text { background: transparent; color: inherit; caret-color: currentColor; }
 .check-note { padding: 12px 16px; min-height: 72px; }
-.check-report > label { font-family: monospace; font-size: 0.9em; }
+.check-report { font-family: monospace; font-size: 0.85em; padding: 12px 16px; }

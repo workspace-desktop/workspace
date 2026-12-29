@@ -9,16 +9,16 @@ export const REPORT_MAX_BYTES = 16 * 1024;
 
 /** The questions only a person can answer. `fits` gets the data of the checks. */
 export const QUESTIONS = [
-    { id: 'sound', title: 'Sound', hint: 'Press the button. Do you hear it?', fits: (d) => d.sound?.outputs !== 0 },
-    { id: 'microphone', title: 'Microphone', hint: 'Can others hear you in a call or a recording?', fits: (d) => d.sound?.inputs !== 0 },
-    { id: 'flicker', title: 'Picture', hint: 'Is it calm, without flicker or torn lines when windows move?' },
-    { id: 'lock', title: 'Lock and unlock', hint: 'Lock the screen and come back.' },
-    { id: 'sleep', title: 'Sleep and wake up', hint: 'Do the picture, the sound and the network come back?', fits: (d) => !['no', 'na', null, undefined].includes(d.power?.sleep) },
-    { id: 'second_screen', title: 'A second screen', hint: 'Plug one in and take it out again.', fits: (d) => d.screens?.connectors > 1 },
-    { id: 'gestures', title: 'Touchpad gestures', hint: 'Swipe with three or four fingers.', fits: (d) => d.input?.touchpads > 0 },
-    { id: 'video', title: 'Video in the browser', hint: 'Does it play without stutter, also in full screen?' },
-    { id: 'game', title: 'A game', hint: 'Does it start and run well?', fits: (d) => d.graphics?.renderer !== 'software' },
-    { id: 'x11', title: 'An X11 app', hint: 'Steam or GIMP 2, for example. Does it open and look right?', fits: (d) => d.x11?.installed === true },
+    { id: 'sound', title: 'Sound', icon: 'audio-volume-high-symbolic', ask: 'Do you hear the sound?', hint: 'Press Play. If it is quiet, turn the volume up first.', fits: (d) => d.sound?.outputs !== 0 },
+    { id: 'microphone', title: 'Microphone', icon: 'audio-input-microphone-symbolic', ask: 'Can others hear you?', hint: 'In a call, or in something you recorded.', fits: (d) => d.sound?.inputs !== 0 },
+    { id: 'flicker', title: 'Picture', icon: 'video-display-symbolic', ask: 'Is the picture calm?', hint: 'No flicker and no torn lines, also while you move a window around.' },
+    { id: 'lock', title: 'Lock and unlock', icon: 'system-lock-screen-symbolic', ask: 'Can you lock the screen and come back?', hint: 'Lock it, then type your password.' },
+    { id: 'sleep', title: 'Sleep and wake up', icon: 'weather-clear-night-symbolic', ask: 'Does it wake up well?', hint: 'After sleep, the picture, the sound and the network are back.', fits: (d) => !['no', 'na', null, undefined].includes(d.power?.sleep) },
+    { id: 'second_screen', title: 'A second screen', icon: 'video-joined-displays-symbolic', ask: 'Does a second screen work?', hint: 'Plug one in, and take it out again.', fits: (d) => d.screens?.connectors > 1 },
+    { id: 'gestures', title: 'Touchpad gestures', icon: 'input-touchpad-symbolic', ask: 'Do touchpad gestures work?', hint: 'Swipe with three or four fingers.', fits: (d) => d.input?.touchpads > 0 },
+    { id: 'video', title: 'Video in the browser', icon: 'media-playback-start-symbolic', ask: 'Do videos play well?', hint: 'In the browser, without stutter, also in full screen.' },
+    { id: 'game', title: 'A game', icon: 'input-gaming-symbolic', ask: 'Does a game run well?', hint: 'It starts, and it is as fast as you expect.', fits: (d) => d.graphics?.renderer !== 'software' },
+    { id: 'x11', title: 'An older app', icon: 'application-x-executable-symbolic', ask: 'Does an older app open and look right?', hint: 'Steam or GIMP 2, for example. They still use X11.', fits: (d) => d.x11?.installed === true },
 ];
 export const ANSWERS = ['works', 'problem', 'not tried'];
 
@@ -37,6 +37,7 @@ const list = (shape, max) => (v) => (Array.isArray(v) ? v.slice(0, max).map(shap
 const pci = text(/^[0-9a-f]{4}$/i);
 const driver = text(/^[a-z][a-z0-9_-]{1,31}$/i);
 const version = text(/^\d+(\.\d+){1,2}$/);
+const day = text(/^20\d\d-[01]\d-[0-3]\d$/);
 const few = number(99);
 const sleep = oneOf(['yes', 'no', 'na', 'challenge', 'inhibited', 'inhibitor-blocked', 'challenge-inhibitor-blocked']);
 
@@ -53,6 +54,10 @@ const processor = (v) => {
     const name = typeof v === 'string' ? v.slice(0, 120).replace(/\((R|TM)\)/gi, '').replace(/ CPU(?= )(?! version)/g, ' ').replace(/\s+/g, ' ').trim() : '';
     return (CPU.exec(name) ?? VIRTUAL_CPU.exec(name))?.[0] ?? null;
 };
+// The graphics card in the same way.
+const CARD = new RegExp(`^(?:AMD|ATI|NVIDIA|Intel|Apple)(?: (?:${`Radeon GeForce Quadro Tesla TITAN Arc Iris Xe Plus Pro PRO Max HD UHD FirePro Custom Vega Graphics GPU
+    RTX GTX GTS GT RX WX XT XTX XTXH GRE Ti SUPER Xp X Laptop Mobile Series Ultra`.split(/\s+/).join('|')}|(?:MX|[ABKMPRTVW])?\\d{1,5}[A-Z]{0,3}))*(?= |$)`);
+const card = (v) => (typeof v === 'string' ? CARD.exec(v.slice(0, 120))?.[0] ?? null : null);
 // Somebody who builds a system of their own can give it their own name.
 const DISTRIBUTIONS = `almalinux alpine arch archarm artix aurora bazzite bluefin cachyos centos chimera debian deepin elementary endeavouros
     fedora garuda gentoo kali kubuntu linuxmint manjaro mageia neon nixos nobara opensuse-leap opensuse-slowroll opensuse-tumbleweed
@@ -67,13 +72,15 @@ const SYSTEM = {
     distribution_version: text(/^(\d+(\.\d+){0,2}|rolling)$/),
     // A kernel somebody built can carry any name after the numbers.
     kernel: (v) => (typeof v === 'string' ? /^\d{1,3}\.\d{1,3}(\.\d{1,4})?(-rc\d{1,2})?/.exec(v)?.[0] ?? null : null),
+    packages: day,
+    versions: object({ gtk: version, gjs: version, pipewire: version, systemd: text(/^\d{3}$/) }),
     processor,
     cores: number(1024), threads: number(1024), memory_gb: number(65536),
 };
 
 const CHECK_DATA = {
-    graphics: { cards: list(object({ vendor: pci, device: pci, driver }), 4), mesa: version, nvidia: version, renderer: oneOf(['hardware', 'software', 'unknown']) },
-    drawing: { moving: bool, frames: number(1e6), fps: number(10000), average_ms: number(10000, 1), slowest_ms: number(10000, 1) },
+    graphics: { cards: list(object({ vendor: pci, device: pci, driver }), 4), name: card, mesa: version, nvidia: version, renderer: oneOf(['hardware', 'software', 'unknown']) },
+    drawing: { moving: bool, frames: number(1e6), fps: number(10000), average_ms: number(10000, 1), slowest_ms: number(10000, 1), hz: number(2000, 1) },
     screens: {
         connectors: few,
         screens: list(object({ width: number(65536), height: number(65536), hz: number(2000, 1), scale: number(10, 2), rotation: text(/^[a-z0-9-]{1,16}$/) }), 8),
@@ -90,8 +97,9 @@ const CHECK_DATA = {
     x11: { installed: bool, unit: oneOf(['active', 'inactive', 'activating', 'deactivating', 'reloading', 'failed']) },
     portals: { answers: bool, missing: list(oneOf(['ScreenCast', 'Screenshot', 'FileChooser', 'Settings']), 4), screen_sources: few },
     shell: {
-        memory_mb: number(1e6), swapped_mb: number(1e6), unread: few,
-        parts: list(object({ name: oneOf(UNITS), state: oneOf(['active', 'inactive', 'activating', 'deactivating', 'reloading', 'failed']), restarts: number(1e6) }), UNITS.length),
+        cpu_percent: number(1e5, 1), memory_mb: number(1e6), swapped_mb: number(1e6), unread: few,
+        parts: list(object({ name: oneOf(UNITS), state: oneOf(['active', 'inactive', 'activating', 'deactivating', 'reloading', 'failed']), restarts: number(1e6),
+            hours: number(1e6, 1), cpu_percent: number(1e5, 1), peak_mb: number(1e7) }), UNITS.length),
     },
     agents: { installed: bool, on: bool },
 };

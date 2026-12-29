@@ -14,7 +14,7 @@ async function look(name, extra) {
         assert.doesNotMatch(r.detail, /undefined|NaN|null|\[object/, `${name}: ${id}`);
     }
     const states = Object.fromEntries(Object.entries(results).map(([id, r]) => [id, r.state]));
-    return { results, states, report: buildReport({ facts: system(io), results }), asked: questionsFor(results).map((q) => q.id) };
+    return { results, states, report: buildReport({ facts: await system(io), results }), asked: questionsFor(results).map((q) => q.id) };
 }
 
 const desktop = await look('desktop');
@@ -24,11 +24,12 @@ assert.deepEqual(desktop.states, {
 });
 assert.deepEqual(desktop.report.system, {
     install: 'package', distribution: 'fedora', distribution_version: '44', kernel: '7.2.4',
+    packages: '2026-05-01', versions: { gtk: '4.24.1', gjs: '1.90.1', pipewire: '1.6.10', systemd: '262' },
     processor: 'AMD Ryzen 5 5600X', cores: 6, threads: 12, memory_gb: 31,
 });
 assert.equal(desktop.report.workspace, '9-alpha.2');
 assert.deepEqual(desktop.report.checks.graphics, {
-    state: 'works', cards: [{ vendor: '1002', device: '73df', driver: 'amdgpu' }], mesa: '26.1.2', nvidia: null, renderer: 'hardware',
+    state: 'works', cards: [{ vendor: '1002', device: '73df', driver: 'amdgpu' }], name: 'AMD Radeon RX 6700 XT', mesa: '26.1.2', nvidia: null, renderer: 'hardware',
 });
 assert.deepEqual(desktop.report.checks.screens.screens, [{ width: 2560, height: 1440, hz: 144, scale: 1, rotation: 'normal' }], 'a screen that is off is left out');
 assert.equal(desktop.report.checks.screens.connectors, 2);
@@ -37,6 +38,11 @@ assert.equal(desktop.report.checks.sound.outputs, 1, 'the empty output does not 
 const { state: _s, ...inputs } = desktop.report.checks.input;
 assert.deepEqual(inputs, { keyboards: 1, mice: 1, touchpads: 0, touchscreens: 0, pens: 2, controllers: 1 }, 'a mouse with keys is a mouse, and two pens without an address are two');
 assert.equal(desktop.report.checks.shell.memory_mb, 250);
+assert.equal(desktop.report.checks.shell.cpu_percent, 5, 'five parts, 1 % each');
+assert.deepEqual(desktop.report.checks.shell.parts.filter((p) => ['bar', 'recover'].includes(p.name)), [
+    { name: 'bar', state: 'active', restarts: 0, hours: 1, cpu_percent: 1, peak_mb: 100 },
+    { name: 'recover', state: 'inactive', restarts: 0, hours: null, cpu_percent: null, peak_mb: null },
+]);
 assert.ok(!desktop.asked.includes('gestures') && desktop.asked.includes('game') && desktop.asked.includes('second_screen'));
 
 const laptop = await look('laptop');
@@ -185,7 +191,7 @@ const poison = (value, secret) => {
 };
 for (const secret of PRIVATE) {
     const results = poison(laptop.results, secret);
-    const report = buildReport({ facts: poison(system(COMPUTERS.laptop()), secret), results, answers: { sound: secret, lock: 'works', [secret]: 'works' } });
+    const report = buildReport({ facts: poison(await system(COMPUTERS.laptop()), secret), results, answers: { sound: secret, lock: 'works', [secret]: 'works' } });
     quiet(report);
     assert.deepEqual(report.answers, { lock: 'works' });
 }
@@ -216,11 +222,23 @@ for (const [processor, shown] of [
     assert.equal(facts({ processor }).processor, shown, processor);
     assert.equal(facts({ processor: shown }).processor, shown, 'the site reads the report the same way');
 }
+const card = (name) => buildReport({ results: { graphics: { state: 'works', data: { name } } } }).checks.graphics.name;
+for (const name of ['AMD Radeon RX 7900 XTX', 'AMD Radeon 780M Graphics', 'AMD Radeon Vega 8 Graphics', 'AMD Custom GPU 0405', 'AMD Radeon R9 200 Series', 'NVIDIA GeForce RTX 4070 Ti SUPER',
+    'NVIDIA GeForce RTX 3060 Laptop GPU', 'NVIDIA GeForce MX450', 'NVIDIA RTX A2000', 'Intel UHD Graphics 620', 'Intel Arc A770 Graphics', 'Intel Iris Xe Graphics', 'Apple M1']) assert.equal(card(name), name);
+for (const secret of [...PRIVATE, 'SN4711']) assert.deepEqual([card(secret), card(`AMD Radeon RX 580 ${secret}`), card(`Intel ${secret}`)], [null, 'AMD Radeon RX 580', 'Intel'], secret);
+// The day of the packages, one kind of system after the other.
+const from = async (files) => (await system({ ...COMPUTERS.desktop(), read: (f) => files[f] ?? null, list: (dir) => Object.keys(files).filter((f) => f.startsWith(`${dir}/`)).map((f) => f.slice(dir.length + 1)),
+    changed: (f) => (typeof files[f] === 'number' ? files[f] : null) })).packages;
+assert.equal(await from({ '/etc/os-release': 'ID=opensuse-tumbleweed\nVERSION_ID="20261228"\n', '/usr/lib/sysimage/rpm/Packages.db': 1 }), '2026-12-28', 'the snapshot, not the day of the last package');
+assert.equal(await from({ '/etc/os-release': 'ID=nixos\nVERSION_ID="26.11"\n', '/run/current-system/nixos-version': '26.11.20261228.c0e0185' }), '2026-12-28');
+assert.equal(await from({ '/etc/os-release': 'ID=arch\n', '/var/lib/pacman/sync/core.db': 1_777_000_000, '/var/lib/pacman/sync/extra.db': 1_777_636_800, '/var/lib/pacman/sync/extra.db.sig': 1_800_000_000 }), '2026-05-01');
+assert.equal(await from({ '/etc/os-release': 'ID=ubuntu\nVERSION_ID="26.04"\n', '/var/lib/dpkg/status': 1_777_636_800 }), '2026-05-01');
+assert.equal(await from({ '/etc/os-release': 'ID=void\n' }), null);
 for (const workspace of ['1', 'v1', '1.1', '1-alpha', 'v1-alpha.2', '1-alpha-12-gb984a9d9', '1alpha.r2411.gb984a9d', 'nightly-20260910-abc1234', 'preview-20261229-8d23d46ab3', 'nightly-7-gb984a9d9', 'b984a9d9', 'b984a9d9-dirty', 'v1-beta-3-g1234567-dirty']) {
     assert.equal(facts({ workspace }).workspace, workspace);
 }
 // The same facts alone, where the shape of a field could let a single word through.
-const word = buildReport({ facts: system(COMPUTERS.desktop()), results: { shell: { state: 'works', data: { parts: [{ name: 'runner-deadbeefcafe4711deadbeefcafe4711', state: 'active' }] } } } });
+const word = buildReport({ facts: await system(COMPUTERS.desktop()), results: { shell: { state: 'works', data: { parts: [{ name: 'runner-deadbeefcafe4711deadbeefcafe4711', state: 'active' }] } } } });
 quiet(word);
 
 // The size: every list too long, every number large, a note in emoji.

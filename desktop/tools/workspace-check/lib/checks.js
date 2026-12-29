@@ -40,13 +40,15 @@ async function graphics(io) {
     // Without a render node nothing draws in 3D. With one, only eglinfo can tell. It looks at
     // the first card alone, so with two cards its answer could be about the wrong one.
     let renderer = names.some((n) => n.startsWith('renderD')) ? 'unknown' : 'software';
+    let name = null;
     if (renderer === 'unknown' && cards.length === 1) {
         const egl = await io.run(['eglinfo', '-B', '-p', 'gbm'], 3000);
-        const name = egl.ok && /^GBM platform:\n(?:.+\n)*?.*renderer: *(.+)$/m.exec(egl.stdout)?.[1];
-        if (name) renderer = SOFTWARE.test(name) ? 'software' : 'hardware';
+        const drawn = egl.ok && /^GBM platform:\n(?:.+\n)*?.*renderer: *(.+)$/m.exec(egl.stdout)?.[1];
+        if (drawn) renderer = SOFTWARE.test(drawn) ? 'software' : 'hardware';
+        if (renderer === 'hardware') name = drawn.replace(/\((R|TM)\)/gi, '').replace(/^Mesa /, '').replace(/(\/PCIe|\/SSE2| \().*$/, '').trim();
     }
 
-    const data = { cards, mesa, nvidia, renderer };
+    const data = { cards, name, mesa, nvidia, renderer };
     if (!cards.length) return problem('No graphics card found', data);
     const version = (c) => (c.driver === 'nvidia' ? `NVIDIA ${nvidia ?? '(version unknown)'}` : mesa && `Mesa ${mesa}`);
     const text = cards.map((c) => [`${VENDORS[c.vendor] ?? 'Unknown'} card`, `graphics driver ${c.driver ?? 'missing'}`, version(c)]
@@ -83,14 +85,16 @@ async function drawing(io) {
         // Go on while the old pictures can still drop out in time.
     } while (frames() < after.window_frames && waited < DRAWING_MS && (waited < 4000 || frames() / waited * DRAWING_MS >= after.window_frames));
 
-    const data = { moving: io.moving, frames: frames(), fps: frames() ? after.fps : 0, average_ms: after.frame_ms_avg, slowest_ms: after.frame_ms_max };
+    const data = { moving: io.moving, frames: frames(), fps: frames() ? after.fps : 0, average_ms: after.frame_ms_avg, slowest_ms: after.frame_ms_max, hz: rates.length ? Math.max(...rates) : null };
     // The window can be on any screen, so the slowest one says what has to come at least.
     const hz = rates.length ? Math.min(...rates) : 60;
     const fps = Math.round(data.fps);
     // Above 144 Hz nobody sees the difference in a small bar, and GTK may not keep up.
     if (io.moving && data.fps < Math.min(hz, 144) * 2 / 3) return problem(`Only ${count(fps, 'picture')} a second while the bar in this window moved. The screen can show ${Math.round(hz)}`, data);
     if (!data.frames || data.frames < after.window_frames) return untested(`Only ${count(data.frames, 'new picture')}, too few to measure${io.moving ? '' : '. The window of the check moves a bar for this'}`, data);
-    const text = `${count(fps, 'picture')} a second on all screens together. The processor needs ${data.average_ms.toFixed(1)} ms for each, ${data.slowest_ms.toFixed(1)} ms for the slowest`;
+    // Not the pictures a second. They are fewer when less moves, which looks like a fault.
+    const text = `The processor needs ${data.average_ms.toFixed(1)} ms for a picture, ${data.slowest_ms.toFixed(1)} ms for the slowest`
+        + (data.hz ? `. The screen gives ${(1000 / data.hz).toFixed(1)} ms at ${Math.round(data.hz)} Hz` : '');
     return data.average_ms > 16 ? problem(`${text}. The average should stay below 16 ms`, data) : works(text, data);
 }
 
@@ -223,13 +227,26 @@ export const UNITS = ['compositor', 'bar', 'wallpaper', 'widgets', 'notification
 // These run all the time. The others wait for something, or can be turned off.
 const ALWAYS = ['bar', 'wallpaper', 'notifications'];
 
-/** The parts that are installed, or null when systemd gives no answer. */
+/**
+ * The parts that are installed, or null when systemd gives no answer. systemd counts the
+ * processor time and the highest memory of each one from its start, so nothing has to watch.
+ */
 async function units(io) {
-    const show = await io.run(['systemctl', '--user', 'show', '-p', 'Id,LoadState,ActiveState,NRestarts', ...UNITS.map((u) => `workspace-${u}.service`)], 4000);
+    const show = await io.run(['systemctl', '--user', 'show', '-p',
+        'Id,LoadState,ActiveState,NRestarts,ActiveEnterTimestampMonotonic,CPUUsageNSec,MemoryPeak', ...UNITS.map((u) => `workspace-${u}.service`)], 4000);
     if (!show.ok) return null;
     return show.stdout.split('\n\n').map((block) => Object.fromEntries(block.trim().split('\n').map((l) => l.split('='))))
         .filter((u) => u.LoadState === 'loaded')
-        .map((u) => ({ name: u.Id.replace(/^workspace-|\.service$/g, ''), state: u.ActiveState, restarts: Number(u.NRestarts) || 0 }));
+        .map((u) => {
+            const active = u.ActiveState === 'active' ? io.monotonic() - Number(u.ActiveEnterTimestampMonotonic) : 0;
+            return {
+                name: u.Id.replace(/^workspace-|\.service$/g, ''), state: u.ActiveState, restarts: Number(u.NRestarts) || 0,
+                hours: active > 0 ? active / 3.6e9 : null,
+                // Of one processor core, on average since the part started.
+                cpu_percent: active > 0 && /^\d+$/.test(u.CPUUsageNSec) ? Number(u.CPUUsageNSec) / 10 / active : null,
+                peak_mb: /^\d+$/.test(u.MemoryPeak) ? Number(u.MemoryPeak) / 1024 ** 2 : null,
+            };
+        });
 }
 
 const noSession = (parts) => (parts ? 'Workspace does not run as a session' : 'The parts of Workspace could not be listed, because systemctl gave no answer');
@@ -277,7 +294,8 @@ async function shell(io) {
     // One entry for each program, null when its memory cannot be read.
     const memory = io.shellMemory();
     const mb = (field) => Math.round(memory.reduce((kb, m) => kb + (m?.[field] ?? 0), 0) / 1024);
-    const data = { parts, memory_mb: mb('pssKb') || null, swapped_mb: mb('swapPssKb'), unread: memory.filter((m) => !m).length };
+    const cpu = parts.map((u) => u.cpu_percent).filter((n) => n !== null);
+    const data = { parts, cpu_percent: cpu.length ? cpu.reduce((sum, n) => sum + n, 0) : null, memory_mb: mb('pssKb') || null, swapped_mb: mb('swapPssKb'), unread: memory.filter((m) => !m).length };
     const names = (list) => list.map((u) => u.name).join(', ');
     const failed = parts.filter((u) => u.state === 'failed');
     // systemd says the same of a part that waits for its next try after an error.
@@ -287,6 +305,7 @@ async function shell(io) {
     const text = `${count(parts.filter((u) => u.state === 'active').length, 'part')} running`
         + (data.memory_mb ? `, ${data.unread ? 'at least ' : ''}${data.memory_mb} MB of memory` : '')
         + (data.swapped_mb ? ` and ${data.swapped_mb} MB in swap` : '')
+        + (data.cpu_percent === null ? '' : `, ${data.cpu_percent.toFixed(1)} % of one processor core since login`)
         + (restarts ? `, ${count(restarts, 'restart')}` : '');
     if (!failed.length && !off.length) return starting.length ? untested(`${text}. Still starting: ${names(starting)}`, data) : works(text, data);
     return problem([text, failed.length && `Stopped with an error: ${names(failed)}`, off.length && `Not running: ${names(off)}`].filter(Boolean).join('. '), data);
@@ -308,7 +327,7 @@ export const CHECKS = [
     { id: 'network', title: 'Network', run: network },
     { id: 'bluetooth', title: 'Bluetooth', run: bluetooth },
     { id: 'power', title: 'Battery and sleep', run: power },
-    { id: 'input', title: 'Keyboard, mouse and others', run: input },
+    { id: 'input', title: 'Keyboard and mouse', run: input },
     { id: 'x11', title: 'X11 apps', run: x11 },
     { id: 'portals', title: 'Access for apps', run: portals },
     { id: 'shell', title: 'Parts of Workspace', run: shell },
@@ -318,8 +337,23 @@ export const CHECKS = [
 /** The limit of one check in milliseconds. */
 export const limitOf = (check) => check.ms ?? 5000;
 
+/**
+ * The day the packages of this computer are from. A rolling distribution has no version, so
+ * this is what tells an April system from one in May. openSUSE Tumbleweed and NixOS have the
+ * day in their version. pacman gives its lists the time the server made them. The others
+ * have a version, and here comes the day a package last changed.
+ */
+function packagesDay(io, version) {
+    const stamp = /(20\d\d)([01]\d)([0-3]\d)/.exec(`${version} ${io.read('/run/current-system/nixos-version') ?? ''}`);
+    if (stamp) return stamp.slice(1).join('-');
+    const lists = (dir, name) => io.list(dir).filter((n) => name.test(n)).map((n) => `${dir}/${n}`);
+    const times = [lists('/var/lib/pacman/sync', /\.db$/), ['/var/lib/dpkg/status'], lists('/usr/lib/sysimage/rpm', /^(rpmdb\.sqlite|Packages\.db)$/)]
+        .map((files) => Math.max(...files.map((f) => io.changed(f) ?? 0))).filter((t) => t > 0);
+    return times.length ? new Date(times[0] * 1000).toISOString().slice(0, 10) : null;
+}
+
 /** Version, system and processor, for the top of the report. */
-export function system(io) {
+export async function system(io) {
     const pairs = (text) => Object.fromEntries((text ?? '').split('\n').map((l) => /^(\w+)=(.*)$/.exec(l)).filter(Boolean)
         .map(([, k, v]) => [k, v.replace(/^(["'])(.*)\1$/, '$2')]));
     const os = pairs(io.read('/etc/os-release'));
@@ -330,8 +364,16 @@ export function system(io) {
     return {
         workspace: pairs(io.read(`${io.root}/BUILD-INFO`)).version ?? null,
         install: io.root.startsWith('/usr/') ? 'package' : io.root.endsWith('/.local/lib/workspace') ? 'home' : 'source',
+        // The name is for the window. The report takes only the ID.
+        name: os.PRETTY_NAME ?? os.NAME ?? null,
         distribution: os.ID ?? null,
         distribution_version: os.VERSION_ID ?? os.BUILD_ID ?? null,
+        packages: packagesDay(io, os.VERSION_ID),
+        versions: {
+            ...await io.versions(),
+            pipewire: /libpipewire ([\d.]+)$/m.exec((await io.run(['pipewire', '--version'], 1500)).stdout)?.[1] ?? null,
+            systemd: /^systemd (\d+)/.exec((await io.run(['systemctl', '--version'], 1500)).stdout)?.[1] ?? null,
+        },
         kernel: io.read('/proc/sys/kernel/osrelease')?.trim() ?? null,
         processor: values('model name')[0]?.trim() ?? null,
         cores: cores || threads, threads,
