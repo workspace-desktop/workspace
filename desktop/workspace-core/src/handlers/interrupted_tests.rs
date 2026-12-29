@@ -48,6 +48,7 @@ mod belongs;
 mod dialogs;
 mod group;
 mod keyboard;
+mod pictures;
 mod places;
 mod restore;
 mod screens;

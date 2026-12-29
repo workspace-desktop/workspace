@@ -139,6 +139,9 @@ impl CompositorHandler for WorkspaceCore {
                 add_blocker(surface, blocker);
             }
         });
+        add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+            state.hold_big_picture(surface);
+        });
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
@@ -159,6 +162,7 @@ impl CompositorHandler for WorkspaceCore {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        crate::pictures::cut_into_strips(surface);
         on_commit_buffer_handler::<Self>(surface);
         if self.lock.owns_surface(surface) {
             self.queue_redraw();

@@ -280,7 +280,10 @@ CRASHES=5 run_wrapper 1
 RELAUNCH_FAIL=99 CRASHES=1 run_wrapper 1
 [ "$(lines crash ' .*') $(lines end ' rc=0') $(lines end ' rc=0 gave_up=1')" = "8 2 2" ] || fail "the log does not tell that it gave up: $(grep === "$state/session.log")"
 # In a shutdown the user manager can go first. That is no crash, and nothing gave up.
+[ -f "$state/last-crash" ] || fail "a crash leaves no note for the next login"
+mv "$state/last-crash" "$T/crash-note"
 NO_ANSWER=1 RELAUNCH_FAIL=99 run_wrapper 1
+[ ! -e "$state/last-crash" ] || fail "a shutdown leaves the note of a crash"
 [ "$(lines crash ' .*') $(lines end ' rc=0') $(lines end ' rc=0 gave_up=1')" = "8 3 2" ] || fail "a shutdown counts as a crash: $(grep === "$state/session.log")"
 run_wrapper 1 1
 [ "$(lines start '') $(lines end ' rc=1')" = "6 1" ] || fail "a failed start is not in the log: $(grep === "$state/session.log")"

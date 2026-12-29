@@ -498,6 +498,9 @@ fn escape(s: &str, most: usize) -> String {
 /// A desktop notification from the Core. Blocking: call it off the compositor
 /// thread.
 pub(crate) fn notify(summary: &str, body: &str) -> zbus::Result<()> {
+    if cfg!(test) {
+        return Ok(()); // a test must not show anything on the desktop it runs on
+    }
     let hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
     zbus::block_on(async {
         zbus::Connection::session()

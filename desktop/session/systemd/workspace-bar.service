@@ -34,6 +34,8 @@ Environment=WORKSPACE_APP_SLICE=1
 ExecStart=%h/.local/lib/workspace/run-gjs.sh %h/.local/lib/workspace/workspace-bar/bar.js
 Restart=on-failure
 RestartSec=500ms
+# Never into swap, so that a menu opens at once also after a long time.
+MemorySwapMax=0
 
 [Install]
 WantedBy=workspace-session.target
