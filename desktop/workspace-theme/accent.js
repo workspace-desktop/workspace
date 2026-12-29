@@ -257,6 +257,30 @@ export const BASE_WIDGET_CSS = [
     'tooltip.background { background: #2a2a30; color: #f5f5f7; border: 1px solid #4a4a52; border-radius: 8px; box-shadow: none; padding: 0; }',
     'tooltip.background > box { padding: 6px 10px; }',
     'tooltip.background label { color: inherit; opacity: 1; }',
+    // One title bar for every window: 42 px and a line below. It is a little darker
+    // than its window, unless the theme gives it a color.
+    'headerbar { min-height: 42px; padding: 0 9px; background: alpha(#000000, 0.12); color: inherit; border: none; border-bottom: 1px solid alpha(currentColor, 0.08); box-shadow: none; }',
+    'headerbar > windowhandle > box > box { border-spacing: 12px; }',
+    'headerbar button { margin-top: 4px; margin-bottom: 4px; }',
+].join('\n');
+
+/**
+ * The window buttons: a circle of 24 px with a glyph of 16 px. theme.js loads this
+ * above the user theme, because a theme's rule for every button in a window would
+ * change their shape. Glyph and circle have the title bar's color, or the theme's for them.
+ *
+ * The circle is on the image, because the button fills the height of the title bar.
+ * Newer GTK gives the image a minimum size of its own, so it is set here. A button
+ * with the class `window-button` looks the same.
+ */
+export const WINDOW_BUTTON_CSS = [
+    'windowcontrols { margin: 0; border-spacing: 12px; }',
+    'windowcontrols button, button.window-button { min-width: 24px; min-height: 24px; margin: 0; padding: 0; border: none; border-radius: 99px; background: none; box-shadow: none; color: inherit; }',
+    'windowcontrols button > image, button.window-button > image { -gtk-icon-size: 16px; min-width: 16px; min-height: 16px; margin: 0; padding: 4px; border: none; border-radius: 99px; background: alpha(currentColor, 0.1); box-shadow: none; }',
+    'windowcontrols button:hover > image, button.window-button:hover > image { background: alpha(currentColor, 0.2); }',
+    'windowcontrols button:active > image, button.window-button:active > image { background: alpha(currentColor, 0.3); }',
+    'windowcontrols button.close:hover > image { background: #d6303a; color: #ffffff; }',
+    'windowcontrols button.close:active > image { background: #a8232b; color: #ffffff; }',
 ].join('\n');
 
 /**

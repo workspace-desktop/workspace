@@ -8,37 +8,6 @@
  * All corner radii live on plain, state-free selectors (checked by corners.test.js). */
 
 window.workspace-monitor { background: #1e1e22; color: @workspace_panel_fg; }
-window.workspace-monitor headerbar, window.workspace-monitor .titlebar {
-  background: @workspace_backdrop_tint; color: @workspace_panel_fg;
-  border-bottom: 1px solid alpha(currentColor, 0.08); box-shadow: none; min-height: 42px;
-}
-
-/* Headerbar round icon controls: both windowcontrols (close) and the compact
- * toggle paint the same 24px circular disc on their image node with no outer
- * square button chrome. */
-window.workspace-monitor headerbar windowcontrols button,
-window.workspace-monitor headerbar windowcontrols button:hover,
-window.workspace-monitor headerbar windowcontrols button:active,
-window.workspace-monitor headerbar windowcontrols button:checked,
-window.workspace-monitor headerbar windowcontrols button:backdrop,
-window.workspace-monitor button.monitor-header-round,
-window.workspace-monitor button.monitor-header-round:hover,
-window.workspace-monitor button.monitor-header-round:active,
-window.workspace-monitor button.monitor-header-round:checked,
-window.workspace-monitor button.monitor-header-round:backdrop {
-  color: @workspace_panel_fg; background: none; background-image: none; border: none; box-shadow: none; padding: 0; margin: 0 3px; min-width: 0; min-height: 0;
-}
-window.workspace-monitor button.monitor-header-round { border-radius: 99px; }
-window.workspace-monitor headerbar windowcontrols button image,
-window.workspace-monitor button.monitor-header-round image {
-  -gtk-icon-size: 16px; color: @workspace_panel_fg; background: alpha(currentColor, 0.1); border-radius: 99px; padding: 4px;
-}
-window.workspace-monitor headerbar windowcontrols button:hover image,
-window.workspace-monitor button.monitor-header-round:hover image { background: alpha(currentColor, 0.2); }
-window.workspace-monitor headerbar windowcontrols button:active image,
-window.workspace-monitor button.monitor-header-round:active image { background: alpha(currentColor, 0.3); }
-window.workspace-monitor headerbar windowcontrols button.close:hover image { background: #d6303a; color: #ffffff; }
-window.workspace-monitor headerbar windowcontrols button.close:active image { background: #a8232b; color: #ffffff; }
 
 /* View switcher pills in the header */
 .monitor-switcher button { background: alpha(currentColor, 0.08); color: @workspace_panel_fg; border: none; box-shadow: none; border-radius: 99px; padding: 4px 14px; min-height: 0; }

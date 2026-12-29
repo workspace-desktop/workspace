@@ -533,6 +533,21 @@
      "label": "Desktop"
     },
     {
+     "id": "title-bar-buttons",
+     "title": "Title bar buttons",
+     "keywords": [
+      "minimise",
+      "minimize",
+      "maximise",
+      "maximize",
+      "buttons",
+      "title bar",
+      "close",
+      "left",
+      "right"
+     ]
+    },
+    {
      "id": "windows",
      "title": "Windows",
      "keywords": [
@@ -582,6 +597,11 @@
     {
      "id": "transparency",
      "title": "Transparency",
+     "keywords": []
+    },
+    {
+     "id": "side-of-the-buttons",
+     "title": "Side of the buttons",
      "keywords": []
     },
     {

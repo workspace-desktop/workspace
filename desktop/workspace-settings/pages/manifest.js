@@ -382,6 +382,20 @@ export const PAGE_META = [
         ]
       },
       {
+        "title": "Title bar buttons",
+        "keywords": [
+          "minimise",
+          "minimize",
+          "maximise",
+          "maximize",
+          "buttons",
+          "title bar",
+          "close",
+          "left",
+          "right"
+        ]
+      },
+      {
         "title": "Windows",
         "keywords": [
           "corners",

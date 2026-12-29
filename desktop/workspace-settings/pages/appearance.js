@@ -25,6 +25,7 @@ import { changeLook, switchStyle } from '../../workspace-theme/style-switch.js';
 import { gtkRow, qtRow } from '../../workspace-theme/app-styles.js';
 import { findConflicts } from '../../workspace-theme/app-styles-io.js';
 import { holdClicks } from '../../workspace-theme/clicks.js';
+import { BUTTON_SETS, LAYOUT_KEY, changeLayout, layoutChoice, layoutSettings } from '../../workspace-theme/window-buttons.js';
 import { pathTip } from '../../workspace-theme/tooltip.js';
 import { trialApply } from '../lib/trial.js';
 import { writeSettings } from '../../workspace-theme/config-path.js';
@@ -916,6 +917,41 @@ function translucencyGroup(ctx) {
         syncNote(cur);
     });
     return g;
+}
+
+// The buttons in title bars, in GNOME's key, where GTK apps, Firefox and Chromium read
+// them too. No rows without that key. A mix of buttons that is not on the list gets an
+// entry of its own while it is set, and stays until somebody picks another.
+export function titleBarRows(ctx) {
+    const settings = layoutSettings(Gio);
+    if (!settings) return [];
+    const text = () => settings.get_string(LAYOUT_KEY);
+    const change = (what) => {
+        if (!settings.set_string(LAYOUT_KEY, changeLayout(text(), what)))
+            ctx.oops('Could not change the title bar buttons. The setting is locked by the system.');
+        sync();
+    };
+    const buttons = comboRow('Title bar buttons', 'For Workspace, GTK apps, Firefox and Chromium. Other apps may show their own',
+        ['Close only', 'Minimise and close', 'Minimise, maximise and close'], 0, (i) => {
+            if (BUTTON_SETS[i] && i !== layoutChoice(text()).set) change({ buttons: BUTTON_SETS[i] });
+        });
+    const side = row('Side of the buttons', 'Where the buttons are in the title bar');
+    const sideControl = segmentedControl([{ label: 'Left', value: 'left' }, { label: 'Right', value: 'right' }],
+        { labelWidget: side._title, onSelect: (value) => change({ side: value }) });
+    side.append(sideControl.widget);
+    const sync = () => {
+        const now = layoutChoice(text());
+        const { model } = buttons._dropdown;
+        const other = BUTTON_SETS.length;
+        if (now.set < 0 && model.get_n_items() === other) model.append('Another mix');
+        buttons._dropdown.set_selected(now.set < 0 ? other : now.set);
+        if (now.set >= 0 && model.get_n_items() > other) model.remove(other);
+        sideControl.setValue(now.side);
+    };
+    const watch = settings.connect(`changed::${LAYOUT_KEY}`, sync);
+    ctx.onTeardown?.(() => settings.disconnect(watch));
+    sync();
+    return [buttons, side];
 }
 
 // --- Other apps ---
@@ -2171,7 +2207,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             });
             winGuard.check(ok, () => dd.set_selected(curveIndex(curveNow())));
         });
-    box.append(group('Windows', [radiusR, animR, curveR]));
+    box.append(group('Windows', [...titleBarRows(ctx), radiusR, animR, curveR]));
     yield;
     box.append(introGroup(ctx));
 
@@ -2291,6 +2327,7 @@ export default {
         { title: "A wallpaper for each mode", keywords: ["background", "sun", "moon", "day", "night"] },
         { title: "Wallpaper scaling", keywords: ["zoom", "fit", "stretch", "tile"] },
         { title: "Desktop icons", keywords: ["desktop", "icons", "stacks", "files"] },
+        { title: "Title bar buttons", keywords: ["minimise", "minimize", "maximise", "maximize", "buttons", "title bar", "close", "left", "right"] },
         { title: "Windows", keywords: ["corners", "radius", "animation", "motion", "curve", "easing", "smooth", "springy"] },
         { title: "Intro", keywords: ["login", "animation", "startup", "splash", "boot", "sweep", "wordmark"] },
     ],
