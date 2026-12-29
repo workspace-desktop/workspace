@@ -156,7 +156,8 @@ with subtest("the lock screen knows the password"):
     pause(3)
     machine.send_chars("wrong horse\n")
     machine.wait_until_succeeds("journalctl -b -t workspace-lock | grep 'authentication failure'")
-    pause(2)
+    # PAM and the lock screen make a wrong password wait, and Enter does nothing until then.
+    pause(5)
     machine.screenshot("09-wrong-password")
     machine.succeed("pgrep -x workspace-lock")
     machine.send_chars("correct horse\n")
@@ -174,8 +175,9 @@ with subtest("the DNS resolver can be switched on and off"):
     assert '"enabled":false,"active":false' in machine.succeed(status)
 
 with subtest("Settings changes the accent, and a new login keeps it"):
-    machine.succeed(user(f"timeout 10 {LIB}/workspace-settings/run-settings.sh appearance"))
-    pause(5)
+    machine.succeed(user(f"{LIB}/workspace-settings/run-settings.sh appearance > /tmp/settings.txt 2>&1 &"))
+    wait_window("Settings")
+    pause(3)
     machine.screenshot("10-wallpapers")
     move(876, 600)
     for _ in range(8):
