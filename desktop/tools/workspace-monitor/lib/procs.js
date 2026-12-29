@@ -8,6 +8,9 @@ import Gio from 'gi://Gio';
 /** Linux USER_HZ for /proc/<pid>/stat tick counts. */
 export const CLK_TCK = 100;
 
+/** Smaller amounts would show as "0.0 MB", so labels leave them out. */
+export const MIN_SHOWN_KB = 102.4;
+
 /** Interpreters whose first non-flag argument is the launched script. */
 const INTERPRETERS = new Set(['sh', 'bash', 'dash', 'zsh', 'fish', 'python3', 'python', 'node']);
 
@@ -430,17 +433,21 @@ export function sameProcess(prev, stat) {
  * add up cleanly to total PSS. Processes whose smaps_rollup cannot be read
  * (for example a different UID) are tracked separately in `unreadableCount` and
  * `unreadableRssKb` instead of mixing RSS into PSS or Private totals.
+ *
+ * PSS counts the pages in RAM only. `totalSwapKb` is the same processes' share of
+ * the pages in swap (SwapPss). What the shell needs is the two together.
  */
 export function summarizeMemory(procs) {
     const kinds = ['rust', 'js', 'x11', 'other'];
     const totals = Object.fromEntries(
-        kinds.map((k) => [k, { cpu: 0, rssKb: 0, pssKb: 0, privateKb: 0, sharedKb: 0, n: 0, unreadableCount: 0 }])
+        kinds.map((k) => [k, { cpu: 0, rssKb: 0, pssKb: 0, privateKb: 0, sharedKb: 0, swapKb: 0, n: 0, unreadableCount: 0 }])
     );
     let totalCpu = 0;
     let totalRssKb = 0;
     let totalPssKb = 0;
     let totalPrivateKb = 0;
     let totalSharedKb = 0;
+    let totalSwapKb = 0;
     let readableCount = 0;
     let unreadableCount = 0;
     let unreadableRssKb = 0;
@@ -464,9 +471,11 @@ export function summarizeMemory(procs) {
             t.pssKb += pss;
             t.privateKb += priv;
             t.sharedKb += sh;
+            t.swapKb += p.swapPssKb ?? 0;
             totalPssKb += pss;
             totalPrivateKb += priv;
             totalSharedKb += sh;
+            totalSwapKb += p.swapPssKb ?? 0;
             readableCount += 1;
         } else {
             t.unreadableCount += 1;
@@ -482,6 +491,7 @@ export function summarizeMemory(procs) {
         totalPssKb,
         totalPrivateKb,
         totalSharedKb,
+        totalSwapKb,
         readableCount,
         unreadableCount,
         unreadableRssKb,
@@ -497,7 +507,7 @@ export function buildSharedRow(procs, summary) {
     const parts = [];
     for (const [k, label] of [['js', 'JS'], ['rust', 'Rust'], ['x11', 'X11'], ['other', 'Helper']]) {
         const kb = summary.totals[k]?.sharedKb ?? 0;
-        if (kb >= 102.4) parts.push(`${label} ${fmtMb(kb)}`);
+        if (kb >= MIN_SHOWN_KB) parts.push(`${label} ${fmtMb(kb)}`);
     }
     const n = summary.readableCount ?? procs.length;
     return {
@@ -509,6 +519,7 @@ export function buildSharedRow(procs, summary) {
         privateKb: summary.totalSharedKb,
         pssKb: null,
         rssKb: null,
+        swapPssKb: null,
         sharedSliceKb: summary.totalSharedKb,
         threads: 0,
         uptimeSecs: null,
@@ -720,7 +731,7 @@ export class Sampler {
                 pssAnonKb: rollup?.pssAnonKb ?? 0,
                 pssFileKb: rollup?.pssFileKb ?? 0,
                 pssShmemKb: rollup?.pssShmemKb ?? 0,
-                swapPssKb: rollup?.swapPssKb ?? 0,
+                swapPssKb: rollup ? rollup.swapPssKb : null,
                 threads: stat.threads,
                 state: stat.state,
                 stale,

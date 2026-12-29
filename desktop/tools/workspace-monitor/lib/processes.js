@@ -6,7 +6,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 
-import { fmtMb, fmtUptime, formatRecentExit } from './procs.js';
+import { MIN_SHOWN_KB, fmtMb, fmtUptime, formatRecentExit } from './procs.js';
 import { TimeSeriesChart, LegendItem, PALETTE } from './chart.js';
 
 const KIND_LABEL = { rust: 'Rust', js: 'JS', x11: 'X11', other: 'Helper', shared: 'Shared' };
@@ -58,6 +58,15 @@ function tile(label) {
     box.detail = detail;
     box.warn = warn;
     return box;
+}
+
+/** A tile's small memory line: private, swapped when there is any, and RSS. */
+function memDetail(privateKb, swapKb, rssKb) {
+    const parts = [];
+    if (privateKb !== null) parts.push(`${fmtMb(privateKb)} private`);
+    if (swapKb >= MIN_SHOWN_KB) parts.push(`${fmtMb(swapKb)} swapped`);
+    parts.push(`RSS ${fmtMb(rssKb)}`);
+    return parts.join(' · ');
 }
 
 export class ProcessesPage {
@@ -165,6 +174,7 @@ export class ProcessesPage {
             },
         }, numAsc(ramSortVal));
         col('PSS', 84, text((p) => (p.isShared ? '-' : (p.pssKb === null ? '-' : fmtMb(p.pssKb)))), numAsc((p) => (p.isShared ? -1 : (p.pssKb ?? -1))));
+        col('Swap', 76, text((p) => fmtMb(p.swapPssKb)), numAsc((p) => p.swapPssKb ?? -1));
         col('RSS', 84, text((p) => (p.isShared ? '-' : fmtMb(p.rssKb))), numAsc((p) => (p.isShared ? -1 : (p.rssKb ?? -1))));
         col('Threads', 68, text((p) => (p.isShared ? '-' : String(p.threads))), numAsc((p) => (p.isShared ? -1 : p.threads)));
         col('Up', 88, text((p) => (p.isShared ? '-' : fmtUptime(p.uptimeSecs))), numAsc((p) => (p.isShared ? -1 : (p.uptimeSecs ?? -1))));
@@ -252,8 +262,10 @@ export class ProcessesPage {
         }
 
         this.tMem.value.set_label(fmtMb(summary.totalPssKb));
+        this.tMem.sub.set_label(summary.totalSwapKb >= MIN_SHOWN_KB ? `Shell RAM (PSS) + ${fmtMb(summary.totalSwapKb)} swapped` : 'Shell RAM (PSS)');
         this.tMem.detail.set_label(`${fmtMb(summary.totalPrivateKb)} private · ${fmtMb(summary.totalSharedKb)} shared · RSS ${fmtMb(summary.totalRssKb)}`);
         this.tMem.detail.set_visible(true);
+        this.tMem.set_tooltip_text(`${fmtMb(summary.totalPssKb + summary.totalSwapKb)} in RAM and swap together. The target for an idle desktop is 1 GB.`);
         if (summary.unreadableCount > 0) {
             this.tMem.warn.set_label(`+${summary.unreadableCount} unreadable (${fmtMb(summary.unreadableRssKb)} RSS excluded from PSS)`);
             this.tMem.warn.set_visible(true);
@@ -265,8 +277,7 @@ export class ProcessesPage {
         if (core) {
             const coreMem = core.pssKb !== null ? fmtMb(core.pssKb) : `${fmtMb(core.rssKb)} RSS`;
             this.tCore.value.set_label(`${core.cpu.toFixed(1)} % · ${coreMem}`);
-            const corePriv = core.privateKb !== null ? `${fmtMb(core.privateKb)} private · ` : '';
-            this.tCore.detail.set_label(`${corePriv}RSS ${fmtMb(core.rssKb)}`);
+            this.tCore.detail.set_label(memDetail(core.privateKb, core.swapPssKb, core.rssKb));
             this.tCore.detail.set_visible(true);
         } else {
             this.tCore.value.set_label('not running');
@@ -274,7 +285,7 @@ export class ProcessesPage {
         }
 
         this.tJs.value.set_label(`${totals.js.n} procs · ${totals.js.cpu.toFixed(1)} % · ${fmtMb(totals.js.pssKb)}`);
-        this.tJs.detail.set_label(`${fmtMb(totals.js.privateKb)} private · RSS ${fmtMb(totals.js.rssKb)}`);
+        this.tJs.detail.set_label(memDetail(totals.js.privateKb, totals.js.swapKb, totals.js.rssKb));
         this.tJs.detail.set_visible(true);
 
         this.stale.set_visible(procs.some((p) => p.stale));

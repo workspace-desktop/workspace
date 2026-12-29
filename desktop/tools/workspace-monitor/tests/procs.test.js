@@ -190,6 +190,19 @@ check('unreadable smaps_rollup never inflates PSS or Private totals',
 check('total Shared sums shared slices cleanly', sum.totalSharedKb === 38000 && sum.readableCount === 2);
 check('totals by kind carry private and pss', sum.totals.js.privateKb === 32000 && sum.totals.js.pssKb === 40000 && sum.totals.rust.sharedKb === 30000);
 
+// The live desktop on 2026-12-29: most of the shell's memory was in swap.
+{
+    const swapped = summarizeMemory([
+        { kind: 'rust', cpu: 0, rssKb: 40000, pssKb: 15000, privateKb: 14000, sharedSliceKb: 1000, swapPssKb: 76000 },
+        { kind: 'js', cpu: 0, rssKb: 30000, pssKb: 20000, privateKb: 18000, sharedSliceKb: 2000, swapPssKb: 120000 },
+        { kind: 'js', cpu: 0, rssKb: 30000, pssKb: 10000, privateKb: 9000, sharedSliceKb: 1000, swapPssKb: 0 },
+        { kind: 'rust', cpu: 0, rssKb: 4000, pssKb: null, privateKb: null, sharedSliceKb: null, swapPssKb: null },
+    ]);
+    check('swapped memory is summed beside PSS, in total and by kind',
+        swapped.totalSwapKb === 196000 && swapped.totals.js.swapKb === 120000 && swapped.totals.rust.swapKb === 76000
+        && swapped.totalPssKb === 45000);
+}
+
 const sharedRow = buildSharedRow(sampleProcs, sum);
 check('shared row carries exact totalSharedKb and null PSS/RSS', sharedRow.isShared === true && sharedRow.pid === -1 && sharedRow.privateKb === 38000 && sharedRow.pssKb === null && sharedRow.rssKb === null);
 check('shared row names language breakdown and readable process count without inventing libs/buffers',

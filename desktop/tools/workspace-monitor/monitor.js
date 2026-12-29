@@ -19,7 +19,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import system from 'system';
 
-import { Sampler, fmtMb } from './lib/procs.js';
+import { MIN_SHOWN_KB, Sampler, fmtMb } from './lib/procs.js';
 import { CPU_KINDS, MEM_BUCKETS, ProcessesPage } from './lib/processes.js';
 import { TimeSeriesChart, PALETTE } from './lib/chart.js';
 import { LogsView } from './lib/logs.js';
@@ -51,7 +51,7 @@ class CompactView {
         this.mem = new TimeSeriesChart({ ceiling: null, format: (v) => `${(v / 1024).toFixed(0)}M`, height: 108, stacked: true });
         this.widget.append(this.cpu);
         this.widget.append(this.mem);
-        this.line1 = new Gtk.Label({ xalign: 0, css_classes: ['monitor-legend-value'] });
+        this.line1 = new Gtk.Label({ xalign: 0, ellipsize: 3, css_classes: ['monitor-legend-value'] });
         this.line2 = new Gtk.Label({ xalign: 0, ellipsize: 3, css_classes: ['dim-label'] });
         this.widget.append(this.line1);
         this.widget.append(this.line2);
@@ -60,7 +60,8 @@ class CompactView {
     update(sample, hist) {
         const { totals, procs, summary } = sample;
         const core = procs.find((p) => p.name === 'workspace-core');
-        this.line1.set_label(`core ${core ? core.cpu.toFixed(0) : '-'}% · JS ${totals.js.cpu.toFixed(0)}% · ${fmtMb(summary.totalPssKb)} PSS`);
+        const swap = summary.totalSwapKb >= MIN_SHOWN_KB ? ` + ${fmtMb(summary.totalSwapKb)} swap` : '';
+        this.line1.set_label(`core ${core ? core.cpu.toFixed(0) : '-'}% · JS ${totals.js.cpu.toFixed(0)}% · ${fmtMb(summary.totalPssKb)} PSS${swap}`);
         const top = procs.slice(0, 3).map((p) => `${p.name} ${p.cpu.toFixed(0)}%`).join('  ');
         this.line2.set_label(top);
         if (hist) {
