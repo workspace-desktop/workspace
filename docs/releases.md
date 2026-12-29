@@ -60,12 +60,13 @@ and run `bash desktop/session/install-systemd-session.sh --no-build` after insta
 runtime dependencies from [the session guide](../desktop/RUNNING-AS-A-SESSION.md).
 Older distributions may need to build from source.
 
-The workflow does not build packages yet. For a versioned release, a maintainer builds
-them with the [recipes](../packaging/README.md), each on its own system, and tries each
-one in a virtual machine. Then they attach the files to the release, together with a
-`SHA256SUMS` that lists all of them. The [install page](../INSTALL.md) uses these names.
-GitHub writes a dot for the `~` in `0.1.0~alpha.1`, so rename the files that way before
-you make `SHA256SUMS`.
+The workflow does not build packages. For a versioned release, a maintainer runs
+[`packaging/obs/prepare.sh`](../packaging/README.md#for-a-build-service) at its tag and
+uploads the result to the openSUSE Build Service, first to a test project. Each package is
+tried in a virtual machine, as a new install and as an update of the last version. Then the
+same source packages go to the project that people install from. The
+[install page](../INSTALL.md) has the commands, and `workspacedesktop.org/packages/` leads
+to that project.
 
 A failed test or build prevents publication. A failed run can be rerun from Actions.
 
