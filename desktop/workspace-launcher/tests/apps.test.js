@@ -223,7 +223,16 @@ check('a troubleshooting question leaves private arguments and log lines out', (
     eq(launchQuestion({ name: 'Example', signal: 11 }).includes('Signal: 11'), true, 'a crash before the first window');
     const reason = (how, more = {}) => launchQuestion({ name: 'Pin', how, ...more });
     eq(reason('The file was moved or deleted.').includes('Reason: "The file was moved or deleted."'), true, 'what Workspace knows');
-    eq(reason('/home/alex/My Apps/draw was not found.').includes('Reason: "draw was not found."'), true, 'a program without its folder');
+    eq(reason('playrctl was not found.').includes('Reason: "playrctl was not found."'), true, 'a program without a folder');
+    for (const how of ['/home/alex/My Apps/draw was not found.', 'alex/draw was not found.',
+        'Failed to change to directory “/home/alex” (No such file or directory)', 'nothing opens https://example.com/?token=alex',
+        '/home/alex/draw: Permission denied (os error 13)', '~/alex was not found.', '/alex: Permission denied',
+        'Failed to execute child process “alex” (No such file or directory)', 'Failed to execute child process "alex" (Permission denied)'])
+        eq(/Reason: "[^"]+"/.test(reason(how)) && !/alex|draw/.test(reason(how)), true, `no path of ${how}`);
+    for (const folder of ['/home/alex/', '~/alex/', './alex/', '../alex/'])
+        eq(launchQuestion({ name: `Open ${folder}Notes`, code: 1 }).includes('App: "Open Notes"')
+            && launchQuestion({ name: `${folder}Notes`, code: 1 }).includes('App: "Notes"'), true, `a name without ${folder}`);
+    eq(launchQuestion({ name: 'CD/DVD Creator', code: 1 }).includes('"CD/DVD Creator"'), true, 'a slash that is no path');
     eq(reason('It ended right away with exit code 3.', { code: 3 }).includes('Reason'), false, 'the code says it already');
     eq(reason('It ended.', { code: 127, output: 'dlopen(): error loading libfuse.so.2\nprivate' })
         .includes('could not load libfuse'), true, 'an AppImage without libfuse');

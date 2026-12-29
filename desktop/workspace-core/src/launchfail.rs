@@ -234,6 +234,22 @@ fn telling_line(output: &str) -> Option<String> {
     })
 }
 
+/// Whether systemd-run printed `output` and gave up before the command ran. It
+/// becomes the command after that, so its message is all there is.
+fn never_ran(output: &str) -> bool {
+    const GAVE_UP: [&str; 6] = [
+        "Failed to find executable ",
+        "Failed to execute: ",
+        "Failed to start transient scope unit: ",
+        "Failed to create bus connection: ",
+        "Failed to connect to bus: ",
+        "Failed to connect to user scope bus ",
+    ];
+    let mut lines = output.lines().filter(|l| !l.trim().is_empty());
+    let first = lines.next().unwrap_or_default();
+    lines.next().is_none() && GAVE_UP.iter().any(|start| first.starts_with(start))
+}
+
 impl Failure {
     /// The file helper checks the file again before exec. A refusal at
     /// that point has the same result as one at the first check.
@@ -272,15 +288,20 @@ impl Failure {
 
     /// Whether this is something to tell. A signal that asks a program to end
     /// came from the user, the session or force close.
-    fn counts(&self) -> bool {
+    fn counts(&self, output: &str) -> bool {
         if matches!(
             self.signal,
             libc::SIGTERM | libc::SIGINT | libc::SIGHUP | libc::SIGKILL
         ) {
             return false;
         }
-        // The exec step ends with 126 or 127 when there was nothing to run.
-        if self.command && self.pid != 0 && !matches!(self.code, 126 | 127) {
+        // The exec step ends with 126 or 127 when there was nothing to run, and
+        // systemd-run with 1.
+        if self.command
+            && self.pid != 0
+            && !matches!(self.code, 126 | 127)
+            && !(self.code == 1 && never_ran(output))
+        {
             return false;
         }
         (self.pid == 0 || self.code != 0 || self.signal != 0) && !showed_window(self.pid)
@@ -321,11 +342,11 @@ fn display_name(name: &str) -> String {
 /// Tell the user about `f`. Blocks while the notification can be answered: call
 /// it on a thread of its own.
 pub fn report(f: Failure, socket: &std::ffi::OsStr) {
-    if !f.counts() {
+    let output = tail(&f.log);
+    if !f.counts(&output) {
         return;
     }
     let name = display_name(&f.name);
-    let output = tail(&f.log);
     let how = f.how();
     tracing::warn!(app = %name, how, "a launch failed");
     if cfg!(test) {
@@ -499,7 +520,7 @@ fn details(
     }
     if child.wait().ok().and_then(|s| s.code()) == Some(AGAIN) && f.retryable() {
         let dir = (!f.dir.is_empty()).then_some(f.dir.as_str());
-        crate::appsearch::spawn_app(name, &f.argv, dir, socket, &[], &mut |_| {});
+        crate::appsearch::spawn(name, &f.argv, dir, socket, &[], &mut |_| {}, f.command);
     }
 }
 
@@ -688,22 +709,41 @@ mod tests {
             signal,
             ..Failure::default()
         };
-        assert!(f(0, 0, 0).counts());
-        assert!(f(9_999_991, 1, 0).counts() && f(9_999_991, 0, libc::SIGSEGV).counts());
+        assert!(f(0, 0, 0).counts(""));
+        assert!(f(9_999_991, 1, 0).counts("") && f(9_999_991, 0, libc::SIGSEGV).counts(""));
         assert!(
-            !f(9_999_991, 0, 0).counts(),
+            !f(9_999_991, 0, 0).counts(""),
             "it handed over to a running one"
         );
         assert!(
-            !f(9_999_991, 0, libc::SIGTERM).counts() && !f(9_999_991, 0, libc::SIGKILL).counts()
+            !f(9_999_991, 0, libc::SIGTERM).counts("")
+                && !f(9_999_991, 0, libc::SIGKILL).counts("")
         );
         let command = |pid, code, signal| Failure {
             command: true,
             ..f(pid, code, signal)
         };
-        assert!(!command(9_999_991, 1, 0).counts(), "a command answered no");
-        assert!(!command(9_999_991, 0, libc::SIGSEGV).counts());
-        assert!(command(9_999_991, 127, 0).counts() && command(0, 0, 0).counts());
+        assert!(
+            !command(9_999_991, 1, 0).counts(""),
+            "a command answered no"
+        );
+        assert!(!command(9_999_991, 0, libc::SIGSEGV).counts(""));
+        assert!(command(9_999_991, 127, 0).counts("") && command(0, 0, 0).counts(""));
+        // What systemd-run says when it could not start the command.
+        let line = "Failed to find executable playrctl: No such file or directory";
+        assert!(command(9_999_991, 1, 0).counts(line));
+        assert!(command(9_999_991, 1, 0).counts("Failed to execute: Permission denied\n"));
+        assert!(
+            !command(9_999_991, 3, 0).counts(line),
+            "the command's own code"
+        );
+        let player = "Failed to connect to player: Connection refused";
+        assert!(!command(9_999_991, 1, 0).counts(player));
+        let own = format!("Failed to start vpn.service: Unit not found.\n{line}");
+        assert!(
+            !command(9_999_991, 1, 0).counts(&own),
+            "the command's own text"
+        );
         assert_eq!(f(1, 3, 0).how(), "It ended right away with exit code 3.");
         assert_eq!(f(1, 0, libc::SIGSEGV).how(), "It crashed (signal 11).");
         // An incompatible library can also produce exit code 127.

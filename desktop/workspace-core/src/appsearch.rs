@@ -1940,11 +1940,12 @@ pub(crate) fn spawn_command(
     socket: &std::ffi::OsStr,
     on_spawn: &mut dyn FnMut(u32),
 ) -> Option<i32> {
-    let name = argv.first()?;
+    // The name goes into the notice and a question to an assistant.
+    let name = argv.first()?.rsplit('/').next()?;
     spawn(name, argv, None, socket, &[], on_spawn, true)
 }
 
-fn spawn(
+pub(crate) fn spawn(
     name: &str,
     argv: &[String],
     work_dir: Option<&str>,
@@ -2068,6 +2069,7 @@ fn spawn(
                 argv: argv.to_vec(),
                 dir: work_dir.unwrap_or_default().into(),
                 message,
+                command,
                 ..Default::default()
             };
             crate::launchfail::report(failure, socket);
