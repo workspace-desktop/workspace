@@ -588,9 +588,9 @@ The programs contain 480 packages from crates.io. Each text below stands under t
 - xkeysym 0.2.1 (MIT OR Apache-2.0 OR Zlib): Copyright (c) 2022-2023 John Nunley
 - xmlwriter 0.1.0 (MIT): Copyright (c) 2019 Reizner Evgeniy
 - yazi 0.2.1 (Apache-2.0 OR MIT): Copyright (c) 2020 Chad Brokaw
-- zbus 6.9.0 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
-- zbus_macros 6.9.0 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
-- zbus_utils 6.2.0 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
+- zbus 6.11.0 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
+- zbus_macros 6.11.0 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
+- zbus_utils 6.2.1 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 - zcheapstr 1.4.0 (MIT): Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors
 - zeno 0.3.3 (Apache-2.0 OR MIT): Copyright (c) 2020 Chad Brokaw
 - zerocopy 0.8.52 (BSD-2-Clause OR Apache-2.0 OR MIT): Copyright 2023 The Fuchsia Authors
@@ -600,7 +600,7 @@ The programs contain 480 packages from crates.io. Each text below stands under t
 - zeroize_derive 1.5.0 (Apache-2.0 OR MIT): Copyright (c) 2019-2026 The RustCrypto Project Developers
 - zip 9.9.0 (MIT): Copyright (c) 2014 Mathijs van de Nes
 - zmij 1.0.23 (MIT)
-- zocket 0.2.2 (MIT): Copyright (c) 2026 Zeeshan Ali Khan & zocket contributors
+- zocket 0.3.0 (MIT): Copyright (c) 2026 Zeeshan Ali Khan & zocket contributors
 - zune-core 0.5.1 (MIT OR Apache-2.0 OR Zlib): Copyright (c) zune-image developers
 - zune-core 0.5.6 (MIT OR Apache-2.0 OR Zlib): Copyright (c) zune-image developers
 - zune-jpeg 0.5.15 (MIT OR Apache-2.0 OR Zlib): Copyright (c) zune-image developers
@@ -4517,7 +4517,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-- zruntime 0.2.5 (MIT): Copyright (c) 2026 Zeeshan Ali Khan & zruntime contributors
+- zruntime 0.3.1 (MIT): Copyright (c) 2026 Zeeshan Ali Khan & zruntime contributors
 
 ```
 Permission is hereby granted, free of charge, to any
@@ -4544,9 +4544,10 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-The broadcast channel (`src/broadcast.rs`), its tests (`src/tests/broadcast.rs`) and its
-benchmark (`benches/broadcast.rs`) come from the async-broadcast crate
-(https://github.com/smol-rs/async-broadcast), under the license above and this notice:
+The broadcast channel (`src/broadcast/` and `src/sync/broadcast.rs`), its tests
+(`src/tests/broadcast.rs`) and its benchmark (`benches/broadcast.rs`) come from the
+async-broadcast crate (https://github.com/smol-rs/async-broadcast), under the license above and
+this notice:
 
 Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
 ```
