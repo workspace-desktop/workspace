@@ -51,8 +51,8 @@ class CompactView {
         this.mem = new TimeSeriesChart({ ceiling: null, format: (v) => `${(v / 1024).toFixed(0)}M`, height: 108, stacked: true });
         this.widget.append(this.cpu);
         this.widget.append(this.mem);
-        this.line1 = new Gtk.Label({ xalign: 0, ellipsize: 3, css_classes: ['monitor-legend-value'] });
-        this.line2 = new Gtk.Label({ xalign: 0, ellipsize: 3, css_classes: ['dim-label'] });
+        this.line1 = new Gtk.Label({ xalign: 0, ellipsize: 3, css_classes: ['monitor-overlay-line', 'monitor-legend-value'] });
+        this.line2 = new Gtk.Label({ xalign: 0, ellipsize: 3, css_classes: ['monitor-overlay-line', 'dim-label'] });
         this.widget.append(this.line1);
         this.widget.append(this.line2);
     }

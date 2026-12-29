@@ -62,7 +62,8 @@ const show = async (child) => {
     const adj = page.scroller.get_vadjustment();
     check('the table is long enough to scroll', adj.get_upper() - adj.get_page_size() > 100);
     check('the table stays at the top while the order changes', top() === 0);
-    check('the RAM tile names the swapped part', page.tMem.sub.get_label() === 'Shell RAM (PSS) + 60.0 MB swapped');
+    check('the page fits a window 960 pixels wide', page.widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 960);
+    check('the RAM tile names the swapped part', page.tMem.sub.get_label() === 'Shell RAM + 60.0 MB swapped');
     check('the tooltip compares RAM and swap together with 1 GB', page.tMem.get_tooltip_text().startsWith('323.7 MB in RAM and swap together.'));
 
     const columns = page.view.get_columns();

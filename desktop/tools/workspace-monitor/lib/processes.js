@@ -44,7 +44,7 @@ function expectedBadge(p) {
 function tile(label) {
     const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true });
     box.add_css_class('monitor-tile');
-    const value = new Gtk.Label({ label: '-', xalign: 0, css_classes: ['monitor-tile-value'] });
+    const value = new Gtk.Label({ label: '-', xalign: 0, ellipsize: 3, css_classes: ['monitor-tile-value'] });
     const sub = new Gtk.Label({ label, xalign: 0, ellipsize: 3, css_classes: ['monitor-tile-label'] });
     const detail = new Gtk.Label({ label: '', xalign: 0, ellipsize: 3, css_classes: ['monitor-tile-detail'], visible: false });
     const warn = new Gtk.Label({ label: '', xalign: 0, wrap: true, css_classes: ['monitor-tile-warn'], visible: false });
@@ -87,7 +87,7 @@ export class ProcessesPage {
         const tiles = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 10, homogeneous: true });
         this.tCpu = tile('Shell CPU (of 1 core)');
         this.tMem = tile('Shell RAM (PSS)');
-        this.tCore = tile('workspace-core');
+        this.tCore = tile('Compositor');
         this.tJs = tile('JS components');
         for (const t of [this.tCpu, this.tMem, this.tCore, this.tJs]) tiles.append(t);
         this.widget.append(tiles);
@@ -155,13 +155,13 @@ export class ProcessesPage {
             setup: () => new Gtk.Box({}),
             bind: (w, p) => { for (let c = w.get_first_child(); c; c = w.get_first_child()) w.remove(c); w.append(badge(p.kind)); },
         }, (a, b) => a.kind.localeCompare(b.kind));
-        col('PID', 88, text((p) => (p.isShared ? '-' : String(p.pid))), numAsc((p) => (p.isShared ? -1 : p.pid)));
+        col('PID', 76, text((p) => (p.isShared ? '-' : String(p.pid))), numAsc((p) => (p.isShared ? -1 : p.pid)));
         const cpuCol = col('CPU %', 72, text((p) => (p.isShared ? '-' : p.cpu.toFixed(1))), numAsc((p) => (p.isShared ? 0 : p.cpu)));
         col('Expected', 84, {
             setup: () => new Gtk.Box({}),
             bind: (w, p) => { for (let c = w.get_first_child(); c; c = w.get_first_child()) w.remove(c); w.append(expectedBadge(p)); },
         }, (a, b) => Math.sign((a.aboveExpected ? 1 : 0) - (b.aboveExpected ? 1 : 0)) || Math.sign((EXPECTED_RANK[a.expected] ?? 0) - (EXPECTED_RANK[b.expected] ?? 0)));
-        col('RAM', 88, {
+        col('RAM', 80, {
             bind: (w, p) => {
                 if (p.privateKb === null || p.privateKb === undefined) {
                     w.set_label('-');
@@ -172,11 +172,11 @@ export class ProcessesPage {
                 }
             },
         }, numAsc(ramSortVal));
-        col('PSS', 84, text((p) => (p.isShared ? '-' : (p.pssKb === null ? '-' : fmtMb(p.pssKb)))), numAsc((p) => (p.isShared ? -1 : (p.pssKb ?? -1))));
+        col('PSS', 80, text((p) => (p.isShared ? '-' : (p.pssKb === null ? '-' : fmtMb(p.pssKb)))), numAsc((p) => (p.isShared ? -1 : (p.pssKb ?? -1))));
         col('Swap', 76, text((p) => fmtMb(p.swapPssKb)), numAsc((p) => p.swapPssKb ?? -1));
-        col('RSS', 84, text((p) => (p.isShared ? '-' : fmtMb(p.rssKb))), numAsc((p) => (p.isShared ? -1 : (p.rssKb ?? -1))));
+        col('RSS', 80, text((p) => (p.isShared ? '-' : fmtMb(p.rssKb))), numAsc((p) => (p.isShared ? -1 : (p.rssKb ?? -1))));
         col('Threads', 68, text((p) => (p.isShared ? '-' : String(p.threads))), numAsc((p) => (p.isShared ? -1 : p.threads)));
-        col('Up', 88, text((p) => (p.isShared ? '-' : fmtUptime(p.uptimeSecs))), numAsc((p) => (p.isShared ? -1 : (p.uptimeSecs ?? -1))));
+        col('Up', 72, text((p) => (p.isShared ? '-' : fmtUptime(p.uptimeSecs))), numAsc((p) => (p.isShared ? -1 : (p.uptimeSecs ?? -1))));
         col('Role', 150, text((p) => p.role));
         col('Unit', 170, text((p) => p.unit)).set_expand(true);
 
@@ -220,14 +220,15 @@ export class ProcessesPage {
     }
 
     chartBox(title, chart, kinds) {
-        const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 3 });
+        const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 3, vexpand: false });
         box.append(new Gtk.Label({ label: title, xalign: 0, css_classes: ['monitor-section'] }));
-        const leg = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 10 });
+        // Wraps in a narrow window, where the row would keep the page from shrinking.
+        const leg = new Gtk.FlowBox({ selection_mode: Gtk.SelectionMode.NONE, max_children_per_line: kinds.length, column_spacing: 10, halign: Gtk.Align.START, valign: Gtk.Align.START, vexpand: true });
         chart.legend = {};
         for (const k of kinds) {
             const li = new LegendItem(PALETTE[k], KIND_LABEL[k]);
             chart.legend[k] = li;
-            leg.append(li);
+            leg.append(new Gtk.FlowBoxChild({ child: li, focusable: false, css_classes: ['monitor-legend'] }));
         }
         box.append(leg);
         box.append(chart);
@@ -268,7 +269,7 @@ export class ProcessesPage {
         }
 
         this.tMem.value.set_label(fmtMb(summary.totalPssKb));
-        this.tMem.sub.set_label(summary.totalSwapKb >= MIN_SHOWN_KB ? `Shell RAM (PSS) + ${fmtMb(summary.totalSwapKb)} swapped` : 'Shell RAM (PSS)');
+        this.tMem.sub.set_label(summary.totalSwapKb >= MIN_SHOWN_KB ? `Shell RAM + ${fmtMb(summary.totalSwapKb)} swapped` : 'Shell RAM (PSS)');
         this.tMem.detail.set_label(`${fmtMb(summary.totalPrivateKb)} private · ${fmtMb(summary.totalSharedKb)} shared · RSS ${fmtMb(summary.totalRssKb)}`);
         this.tMem.detail.set_visible(true);
         this.tMem.set_tooltip_text(`${fmtMb(summary.totalPssKb + summary.totalSwapKb)} in RAM and swap together. The target for an idle desktop is 1 GB.`);
@@ -289,12 +290,13 @@ export class ProcessesPage {
             this.tCore.detail.set_visible(false);
         }
 
-        this.tCore.sub.set_label(graphics ? `workspace-core + ${fmtMb(graphics.totalKb)} graphics` : 'workspace-core');
+        this.tCore.sub.set_label(graphics ? `Compositor + ${fmtMb(graphics.totalKb)} graphics` : 'Compositor');
         this.tCore.set_tooltip_text(graphics
             ? `${fmtMb(graphics.sharedKb)} of the graphics memory is shared with other programs, such as window contents.`
             : null);
 
-        this.tJs.value.set_label(`${totals.js.n} procs · ${totals.js.cpu.toFixed(1)} % · ${fmtMb(totals.js.pssKb)}`);
+        this.tJs.sub.set_label(`JS components (${totals.js.n} running)`);
+        this.tJs.value.set_label(`${totals.js.cpu.toFixed(1)} % · ${fmtMb(totals.js.pssKb)}`);
         this.tJs.detail.set_label(memDetail(totals.js.privateKb, totals.js.swapKb, totals.js.rssKb));
         this.tJs.detail.set_visible(true);
 
