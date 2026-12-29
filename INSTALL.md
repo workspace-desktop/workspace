@@ -88,7 +88,9 @@ There is no binary cache yet, so your computer builds Workspace itself.
 
 To update, run `nix flake update` in the folder of your configuration and
 `sudo nixos-rebuild switch` again. The update is complete after your next login. Until then
-the session you are in stays on the old version.
+the session you are in stays on the old version. After you change to a new release of NixOS,
+restart the computer right away, because the lock screen of the old session may not know your
+password any more.
 
 Before you take the module out again, turn off the DNS server of Workspace in Settings.
 Otherwise your network keeps asking a server that is gone.

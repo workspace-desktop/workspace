@@ -322,7 +322,9 @@ stdenvNoCC.mkDerivation {
     ln -sf ${programs.workspace-storage}/bin/workspace-tmp "$out/lib/workspace/"
     # For units in the home folder, which name these through the system profile.
     mkdir "$out/lib/workspace/nix"
-    ln -s ${starters}/bin/gjs ${lib.getExe python3} "$out/lib/workspace/nix/"
+    ln -s ${starters}/bin/gjs "$out/lib/workspace/nix/gjs"
+    ln -s ${lib.getExe python3} "$out/lib/workspace/nix/python3"
+    [ -x "$out/lib/workspace/nix/gjs" ] && [ -x "$out/lib/workspace/nix/python3" ]
     runHook postInstall
   '';
 

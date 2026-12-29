@@ -160,6 +160,9 @@ with subtest("a widget runs in its sandbox"):
     seen = machine.succeed(user(f"{widget} check my-look --json"))
     assert "gjs true, system 0" in seen, seen
 
+with subtest("the programs that units in the home folder name are there"):
+    machine.succeed(f"{LIB}/nix/python3 --version && {LIB}/nix/gjs --version")
+
 with subtest("the lock screen knows the password"):
     session = machine.succeed("loginctl list-sessions --no-legend | awk '$4 == \"seat0\" {print $1}'").strip()
     machine.succeed(f"loginctl lock-session {session}")
@@ -230,6 +233,13 @@ with subtest("a new version waits for the next login"):
     pause(2)
     launch("workspace settings", "Settings")
     machine.succeed(f"pgrep -f '{old}/[w]orkspace-settings/settings.js'")
+    # The switch gave the system a new polkit. It has to know who asks for the password.
+    machine.succeed(user("systemd-run --user --collect /run/wrappers/bin/pkexec /run/current-system/sw/bin/touch /root/asked"))
+    pause(3)
+    machine.screenshot("12-password")
+    machine.fail("test -e /root/asked")
+    machine.send_chars("correct horse\n")
+    machine.wait_until_succeeds("test -e /root/asked", timeout=30)
     machine.send_key("meta_l-ctrl-alt-delete")
     machine.wait_until_fails(f"kill -0 {before}")
     # A portal of the old session would tell the new one nothing about fonts.
@@ -242,5 +252,5 @@ with subtest("a new version waits for the next login"):
     machine.succeed(f"grep -q commit=next {LIB}/BUILD-INFO")
     assert machine.succeed(accent).split() == chosen
     assert "Set up Workspace" not in core("Windows", "Windows")
-    machine.screenshot("12-next-login")
+    machine.screenshot("13-next-login")
     no_failures()
