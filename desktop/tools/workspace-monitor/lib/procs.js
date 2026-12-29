@@ -44,6 +44,13 @@ const CORE_HELPERS = new Map([
     ['--magic-request', null],
 ]);
 
+/** The native program a comm names. comm is cut to 15 bytes, for example 'xwayland-satell'. */
+const nativeByComm = (comm) => {
+    if (comm.length < 12) return null;
+    for (const [key, info] of NATIVE) if (key.startsWith(comm)) return info;
+    return null;
+};
+
 const coreHelperFlag = (argv) => {
     const flag = argv[1]?.split('=')[0];
     return CORE_HELPERS.has(flag) ? flag : null;
@@ -127,7 +134,8 @@ export function isAgentCgroup(cgroupText) {
  * Classify a process from its argv and comm. Returns null when it is not part of
  * the shell.
  * @param {string[]} argv  command line, NUL-split
- * @param {string} comm    /proc/<pid>/comm (15 chars max, kernel-truncated)
+ * @param {string} comm    /proc/<pid>/comm (15 chars max, kernel-truncated), or ''
+ *                         when the command line already says which program it is
  * @returns {{name: string, kind: 'rust'|'js'|'x11'|'other', role: string, helper?: boolean}|null}
  */
 export function classify(argv, comm, ctx = {}) {
@@ -138,16 +146,7 @@ export function classify(argv, comm, ctx = {}) {
 
     const exe = argv[0] ?? '';
     const base = exe.split('/').pop() ?? '';
-    let native = NATIVE.get(base) ?? null;
-    // comm is truncated to 15 bytes (for example 'xwayland-satell'): match by prefix.
-    if (!native) {
-        for (const [key, info] of NATIVE) {
-            if (comm.length >= 12 && key.startsWith(comm)) {
-                native = info;
-                break;
-            }
-        }
-    }
+    const native = NATIVE.get(base) ?? nativeByComm(comm);
     if (base === 'exe' || native?.name === 'workspace-core') {
         const flag = coreHelperFlag(argv);
         if (flag) return CORE_HELPERS.get(flag);
@@ -361,28 +360,36 @@ export function parseUnit(cgroupText) {
     return last || '?';
 }
 
+const utf8 = new TextDecoder();
+
 function readText(path) {
     try {
         const [ok, bytes] = GLib.file_get_contents(path);
-        return ok ? new TextDecoder().decode(bytes) : null;
+        return ok ? utf8.decode(bytes) : null;
     } catch (e) {
         return null;
     }
 }
 
-function readArgv(pid) {
-    if (!Number.isInteger(pid) || pid <= 0) return [];
-    const raw = readText(`/proc/${pid}/cmdline`);
-    if (!raw) return [];
-    return raw.split('\0').filter((a, i, arr) => !(i === arr.length - 1 && a === ''));
+const splitArgv = (raw) => (raw.endsWith('\0') ? raw.slice(0, -1) : raw).split('\0');
+
+function readArgv(root, pid) {
+    const raw = Number.isInteger(pid) && pid > 0 ? readText(`${root}/${pid}/cmdline`) : null;
+    return raw ? splitArgv(raw) : [];
 }
 
-/** Enumerate shell processes right now: [{pid, ...classify, comm, argv, unit, stat}]. */
-export function scanShellProcesses() {
+/**
+ * Enumerate shell processes right now: [{pid, ...classify, argv, unit, stat}].
+ *
+ * This looks at every process of the computer once a second, so it reads one file
+ * for most of them. A command line that starts with a path names the program. comm
+ * is only for the others, which may have given themselves another title.
+ */
+export function scanShellProcesses(root = '/proc') {
     const out = [];
     let dir;
     try {
-        dir = GLib.Dir.open('/proc', 0);
+        dir = GLib.Dir.open(root, 0);
     } catch (e) {
         return out;
     }
@@ -391,32 +398,35 @@ export function scanShellProcesses() {
         while ((name = dir.read_name()) !== null) {
             if (!/^\d+$/.test(name)) continue;
             const pid = Number(name);
-            const raw = readText(`/proc/${pid}/cmdline`);
+            const raw = readText(`${root}/${pid}/cmdline`);
             if (!raw) continue;
-            const argv = raw.split('\0').filter((a, i, arr) => !(i === arr.length - 1 && a === ''));
-            const comm = (readText(`/proc/${pid}/comm`) ?? '').trim();
-            const base = (argv[0] ?? '').split('/').pop() ?? '';
-            const candidate = argv.some((a) => a.includes('/lib/workspace/') || a.includes('/desktop/'))
-                || NATIVE.has(base) || (base === 'exe' && coreHelperFlag(argv)) || [...NATIVE.keys()].some((k) => comm.length >= 12 && k.startsWith(comm));
-            if (!candidate) continue;
-            const statText = readText(`/proc/${pid}/stat`);
+            const argv = splitArgv(raw);
+            const base = argv[0].split('/').pop();
+            let comm = '';
+            if (!raw.includes('/lib/workspace/') && !raw.includes('/desktop/') && !NATIVE.has(base)
+                && !(base === 'exe' && coreHelperFlag(argv))) {
+                if (raw.startsWith('/')) continue;
+                comm = (readText(`${root}/${pid}/comm`) ?? '').trim();
+                if (!nativeByComm(comm)) continue;
+            }
+            const statText = readText(`${root}/${pid}/stat`);
             const stat = statText ? parseStat(statText) : null;
             if (!stat) continue;
-            const parentComm = (readText(`/proc/${stat.ppid}/comm`) ?? '').trim();
-            const cgroupText = readText(`/proc/${pid}/cgroup`) ?? '';
+            const parentComm = (readText(`${root}/${stat.ppid}/comm`) ?? '').trim();
+            const cgroupText = readText(`${root}/${pid}/cgroup`) ?? '';
             const unit = parseUnit(cgroupText);
             const ctx = { parentComm, unit, cgroup: cgroupText };
             const isX11Candidate = base === 'xwayland-satellite' || base === 'Xwayland'
                 || comm.startsWith('xwayland-satell') || comm === 'Xwayland';
             if (isX11Candidate) {
-                ctx.parentArgv = readArgv(stat.ppid);
+                ctx.parentArgv = readArgv(root, stat.ppid);
                 if (base === 'Xwayland' || comm === 'Xwayland') {
-                    const parentStatText = readText(`/proc/${stat.ppid}/stat`);
+                    const parentStatText = readText(`${root}/${stat.ppid}/stat`);
                     const parentStat = parentStatText ? parseStat(parentStatText) : null;
-                    ctx.parentUnit = parseUnit(readText(`/proc/${stat.ppid}/cgroup`) ?? '');
+                    ctx.parentUnit = parseUnit(readText(`${root}/${stat.ppid}/cgroup`) ?? '');
                     if (parentStat && parentStat.ppid > 0) {
-                        ctx.grandparentComm = (readText(`/proc/${parentStat.ppid}/comm`) ?? '').trim();
-                        ctx.grandparentArgv = readArgv(parentStat.ppid);
+                        ctx.grandparentComm = (readText(`${root}/${parentStat.ppid}/comm`) ?? '').trim();
+                        ctx.grandparentArgv = readArgv(root, parentStat.ppid);
                     } else {
                         ctx.grandparentComm = '';
                         ctx.grandparentArgv = [];
@@ -425,7 +435,7 @@ export function scanShellProcesses() {
             }
             const info = classify(argv, comm, ctx);
             if (!info) continue;
-            out.push({ pid, comm, argv, unit, stat, ...info });
+            out.push({ pid, argv, unit, stat, ...info });
         }
     } finally {
         dir.close();

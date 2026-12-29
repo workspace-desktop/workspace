@@ -13,6 +13,7 @@ import {
     parseGraphicsFdinfo,
     GraphicsMemory,
     findCompositor,
+    scanShellProcesses,
     parseUnit,
     parseKernelUptimeSecs,
     initialCpuSample,
@@ -243,6 +244,46 @@ check('totals by kind carry private and pss', sum.totals.js.privateKb === 32000 
     sampler.tick();
     ticks = 1000;
     check('a closed monitor window is no exit of the shell', sampler.tick().recentExits.length === 0);
+}
+
+// The scan of /proc, on a made-up one
+{
+    const root = GLib.dir_make_tmp('ws-mon-proc-XXXXXX');
+    const made = [];
+    const proc = (pid, argv, { ppid = 1, comm = null, unit = 'app.scope' } = {}) => {
+        const dir = `${root}/${pid}`;
+        GLib.mkdir_with_parents(dir, 0o700);
+        const files = {
+            cmdline: argv.length ? `${argv.join('\0')}\0` : '',
+            stat: `${pid} (x) S ${ppid} 1 1 0 -1 0 0 0 0 0 3 4 0 0 20 0 2 0 99 0 0`,
+            cgroup: `0::/user.slice/${unit}\n`,
+            ...(comm === null ? {} : { comm: `${comm}\n` }),
+        };
+        for (const [name, text] of Object.entries(files)) {
+            GLib.file_set_contents(`${dir}/${name}`, text);
+            made.push(`${dir}/${name}`);
+        }
+        made.push(dir);
+    };
+    const core = '/home/x/.local/lib/workspace/workspace-core';
+    proc(1, ['/usr/lib/systemd/systemd'], { comm: 'systemd' });
+    proc(10, [core, '--tty'], { comm: 'workspace-core', unit: 'workspace-compositor.service' });
+    proc(11, ['/proc/self/exe', '--workspace-icon-decode'], { ppid: 10, comm: 'exe' });
+    proc(12, [core, '--tty'], { ppid: 10, comm: 'workspace-core' });
+    proc(13, [core, '--agent-worker', 'abc'], { ppid: 10, comm: 'workspace-core' });
+    proc(20, ['gjs', '-m', '/home/x/.local/lib/workspace/workspace-bar/bar.js']);
+    proc(30, []);
+    // A path that is not ours settles it, whatever comm says.
+    proc(31, ['/usr/bin/bash', './workspace-scratch-notes'], { comm: 'workspace-scrat' });
+    proc(32, ['my own title'], { comm: 'workspace-scrat' });
+    proc(33, ['bash'], { comm: 'bash' });
+    const found = scanShellProcesses(root).sort((a, b) => a.pid - b.pid);
+    check('the scan names helpers, skips forks, and reads comm only for a title that is not a path',
+        found.map((p) => `${p.pid} ${p.name}`).join(', ') === '10 workspace-core, 11 icon helper, 20 workspace-bar, 32 workspace-scratch');
+    check('helpers count in the totals',
+        summarizeMemory(found.map((p) => ({ ...p, cpu: 1, rssKb: 10, pssKb: 5, privateKb: 5, sharedSliceKb: 0 }))).totals.rust.n === 3);
+    for (const path of made) if (GLib.file_test(path, GLib.FileTest.IS_DIR)) GLib.rmdir(path); else GLib.unlink(path);
+    GLib.rmdir(root);
 }
 
 // Graphics memory
