@@ -1279,8 +1279,8 @@ fn repositories_nobody_can_check() {
             ),
             ("busy", "Git is using this repository."),
             ("linked", "Another checkout may need this repository."),
-            ("apart", INTERNAL),
-            ("silent", INTERNAL),
+            ("apart", "Another checkout may need this repository."),
+            ("silent", "Another checkout may need this repository."),
         ]);
         for name in ["busy", "linked", "apart", "silent"] {
             assert_eq!(f.kept(&format!("delete-me--{name}")).1, None);

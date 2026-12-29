@@ -917,7 +917,7 @@ impl Run<'_> {
                 if worktree::bare(fd, end) {
                     self.keep(item, Why::Git, &format!("{name} {BARE}"));
                 } else {
-                    item.keep(Why::Firm, INTERNAL);
+                    item.keep(Why::Firm, "Another checkout may need this repository.");
                 }
             }
             each(fd, |name, _| {
