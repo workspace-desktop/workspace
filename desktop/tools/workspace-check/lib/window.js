@@ -441,7 +441,7 @@ export function checkWindow(app, services = {}) {
                 infoRow('System', list(s.distribution && top.name, s.kernel && `kernel ${s.kernel}`)),
                 infoRow('Packages last updated', s.packages ? long(s.packages) : 'Not known'),
                 infoRow('Workspace', s.install === 'source' ? (workspace ? `Source folder at commit ${list(workspace.replace('-dirty', ' with changes'), top.build?.day && `from ${long(top.build.day)}`, top.build?.number && `number ${top.build.number}`)}` : 'Source folder, version not known')
-                    : list(workspace, top.build?.day && `built on ${long(top.build.day)}`)),
+                    : list(workspace ?? 'Version not known', top.build?.day && `built on ${long(top.build.day)}`)),
             ])]);
         };
         const views = new Gtk.Stack({ vhomogeneous: false, vexpand: false, transition_type: CROSSFADE });

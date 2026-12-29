@@ -100,6 +100,8 @@ const MARK = `${STATE}/check-sleep.json`;
 const bootId = () => io.read('/proc/sys/kernel/random/boot_id')?.trim();
 // This clock goes on during sleep. The one of io.monotonic() stands still.
 const uptime = () => Number(io.read('/proc/uptime')?.split(' ')[0]);
+// How often the kernel slept since it started, or 0 where it does not say.
+const sleeps = () => Number(io.read('/sys/power/suspend_stats/success') ?? 0);
 
 const look = async () => {
     const data = async (id) => (await CHECKS.find((c) => c.id === id).run(io)).data ?? {};
@@ -129,9 +131,11 @@ export async function sleepTest(byHand = () => {}) {
     const by = await blockersOf(io);
     if (by.length) return { result: 'held off', by, by_itself: null, seconds: null, lost: [] };
     const before = await look();
-    const start = { up: uptime(), awake: io.monotonic() };
+    const start = { up: uptime(), awake: io.monotonic(), sleeps: sleeps() };
     const awake = () => (io.monotonic() - start.awake) / 1e6;
     const asleep = () => uptime() - start.up - awake();
+    // On some computers both clocks go on during a light sleep. The kernel counts that one too.
+    const slept = () => asleep() >= 2 || sleeps() > start.sleeps;
     const set = uptime();
     await run(['systemctl', '--user', 'stop', `${ALARM}.timer`], 3000);
     await run(['systemd-run', '--user', '--quiet', '--collect', `--unit=${ALARM}`, `--on-active=${SLEEP_S}s`,
@@ -144,15 +148,24 @@ export async function sleepTest(byHand = () => {}) {
     }
     GLib.mkdir_with_parents(STATE, 0o700);
     GLib.file_set_contents_full(MARK, JSON.stringify({ boot: bootId(), at: new Date().toISOString() }), GLib.FileSetContentsFlags.DURABLE, 0o600);
+    let last = uptime();
+    let gap = 0;
+    const wait = async (ms) => {
+        await io.sleep(ms);
+        gap = Math.max(gap, uptime() - last);
+        last = uptime();
+    };
     // The login service answers before the computer is asleep.
     const goes = await login('/org/freedesktop/login1', 'Manager', 'Suspend', new GLib.Variant('(b)', [false]));
     const limit = awake() + (goes ? SLEEP_S + 20 : 0);
-    while (asleep() < 2 && awake() < limit) await io.sleep(500);
-    const seconds = Math.round(asleep());
+    while (!slept() && awake() < limit) await wait(500);
+    // Its count comes a moment after the first programs go on.
+    if (!slept()) await wait(1000);
+    const seconds = Math.round(Math.max(asleep(), gap));
     // Not every computer listens to the timer, and a person can be faster.
     const late = uptime() - set - SLEEP_S;
     await run(['systemctl', '--user', 'stop', `${ALARM}.timer`], 3000);
-    if (seconds < 2) {
+    if (!slept()) {
         forgetSleep();
         return { result: 'no sleep', by_itself: null, seconds: null, lost: [] };
     }
