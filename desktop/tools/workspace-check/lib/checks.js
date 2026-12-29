@@ -2,17 +2,22 @@
 // (lib/io.js), so the tests run it under node with made-up computers.
 //
 // A check gives { state, detail, data }. `detail` is the line for the person at the
-// computer. A problem also gives it in two parts for the window: `headline` says what does
-// not work, `more` why. Only `detail` has the `figures`. "Not there" is for hardware this computer does not have
-// and for parts that are optional. Something that is missing and stops a feature is a
-// problem. Only `data` can reach the report, and lib/report.js picks what does.
+// computer. A problem also gives it in parts: `headline` says what does not work, `more` why,
+// and `next` what the person can do about it. Only `detail` has the `figures`.
+// "Not there" is for hardware this computer does not have and for parts that are optional.
+// Something that is missing and stops a feature is a problem. Only `data` can reach the
+// report, and lib/report.js picks what does.
 
 export const STATES = { works: 'Works', problem: 'Problem', missing: 'Not there', untested: 'Not tested' };
 
 const works = (detail, data) => ({ state: 'works', detail, data });
-const problem = (headline, more, data, figures) => ({ state: 'problem', headline, more, detail: [headline, more, figures].filter(Boolean).join('. '), data });
+const problem = (headline, more, next, data, figures) => ({ state: 'problem', headline, more, next, detail: [headline, more, figures].filter(Boolean).join('. '), data });
 const missing = (headline, data) => ({ state: 'missing', headline, more: '', detail: headline, data });
 export const untested = (detail, data = {}) => ({ state: 'untested', detail, data });
+
+// What helps with more than one problem.
+const LOG_IN = 'When you are done here, log out and in again';
+const REPORT = 'Send the report. It helps us find out why';
 
 const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const upper = (text) => text.charAt(0).toUpperCase() + text.slice(1);
@@ -24,6 +29,7 @@ const VENDORS = {
     '1002': 'AMD', '8086': 'Intel', '10de': 'NVIDIA', '1af4': 'Virtual', '15ad': 'VMware',
     '80ee': 'VirtualBox', '1234': 'QEMU', '1b36': 'QEMU',
 };
+const VIRTUAL = ['1af4', '15ad', '80ee', '1234', '1b36'];
 // The longest look at the drawing speed. A screen with 30 pictures a second fills the 240 of Workspace in it.
 const DRAWING_MS = 8500;
 // The parts inside a check must fit into its limit together.
@@ -53,12 +59,15 @@ async function graphics(io) {
     }
 
     const data = { cards, name, mesa, nvidia, renderer };
-    if (!cards.length) return problem('No graphics card found', '', data);
+    if (!cards.length) return problem('No graphics card found', '', REPORT, data);
     const version = (c) => (c.driver === 'nvidia' ? `NVIDIA ${nvidia ?? '(version unknown)'}` : mesa && `Mesa ${mesa}`);
     const text = cards.map((c) => [`${VENDORS[c.vendor] ?? 'Unknown'} card`, `graphics driver ${c.driver ?? 'missing'}`, version(c)]
         .filter(Boolean).join(', ')).join('. ');
-    if (cards.some((c) => !c.driver)) return problem('The graphics card has no driver', text, data);
-    if (renderer === 'software') return problem('The graphics card is not used', `The processor draws everything, which is slow. ${text}`, data);
+    if (cards.some((c) => !c.driver)) return problem('The graphics card has no driver', text, 'Install the driver that your distribution has for this card, then restart the computer', data);
+    if (renderer === 'software') {
+        return problem('The graphics card is not used', `The processor draws everything, which is slow. ${text}`, cards.every((c) => VIRTUAL.includes(c.vendor))
+            ? 'Turn on 3D acceleration in the settings of the virtual machine' : 'Install Mesa or the driver for this card, then restart the computer', data);
+    }
     if (cards.length > 1) return untested(`${text}. The check cannot see which of them draws`, data);
     if (renderer === 'unknown') return untested(`${text}. ${io.has('eglinfo') ? 'eglinfo gave no answer' : 'eglinfo is not installed'}, so the check cannot tell if the card or the processor draws`, data);
     return works(text, data);
@@ -66,6 +75,8 @@ async function graphics(io) {
 
 const outputs = async (io) => JSON.parse(await io.call('session', CORE, '/org/workspacedesktop/Outputs', 'org.workspacedesktop.Outputs1', 'GetState'))
     .outputs.filter((o) => o.enabled && o.current_mode);
+
+const SLOW = 'Close apps that keep the computer busy and check again. If it stays like this, send the report';
 
 // Workspace gives the pictures a second over the last two seconds, all screens together, and
 // the time over the last `window_frames` pictures, which can be old ones.
@@ -94,10 +105,10 @@ async function drawing(io) {
     const hz = rates.length ? Math.min(...rates) : 60;
     const fps = Math.round(data.fps);
     // Above 144 Hz nobody sees the difference in a small ring, and GTK may not keep up.
-    if (io.moving && data.fps < Math.min(hz, 144) * 2 / 3) return problem('Movement can stutter', `Only ${count(fps, 'picture')} a second came while the ring in this window turned. The screen can show ${Math.round(hz)}`, data);
+    if (io.moving && data.fps < Math.min(hz, 144) * 2 / 3) return problem('Movement can stutter', `Only ${count(fps, 'picture')} a second came while the ring in this window turned. The screen can show ${Math.round(hz)}`, SLOW, data);
     if (!data.frames || data.frames < after.window_frames) return untested(`Only ${count(data.frames, 'new picture')}, too few to measure${io.moving ? '' : '. The window of the check turns a ring for this'}`, data);
     if (data.average_ms > 16) {
-        return problem('Movement can stutter', `A picture takes ${data.average_ms.toFixed(1)} ms on average. It should take less than 16 ms. The slowest took ${data.slowest_ms.toFixed(1)} ms`, data);
+        return problem('Movement can stutter', `A picture takes ${data.average_ms.toFixed(1)} ms on average. It should take less than 16 ms. The slowest took ${data.slowest_ms.toFixed(1)} ms`, SLOW, data);
     }
     // Not the pictures a second. They are fewer when less moves, which looks like a fault.
     return works(`The processor needs ${data.average_ms.toFixed(1)} ms for a picture, ${data.slowest_ms.toFixed(1)} ms for the slowest`
@@ -116,7 +127,7 @@ async function screens(io) {
         scale: o.scale, rotation: o.orientation,
     }));
     const data = { connectors, screens: list };
-    if (!list.length) return problem('No screen is on', '', data);
+    if (!list.length) return problem('No screen is on', '', REPORT, data);
     return works(list.map((s) => `${s.width} × ${s.height} at ${Math.round(s.hz)} Hz, ${Math.round(s.scale * 100)} %`
         + (s.rotation === 'normal' ? '' : ', rotated')).join('. '), data);
 }
@@ -132,13 +143,13 @@ async function recording(io) {
     if (encoder) return works(`Workspace can record the screen. The processor encodes the video (${encoder})`, { encoder });
     const reason = /^none: (.+)$/.exec(probe)?.[1];
     if (!reason) return untested('Recording could not be tested, because the recorder gave no answer', { encoder });
-    return problem('The screen cannot be recorded', `The recorder misses a part: ${reason}`, { encoder, installed: !reason.includes('not installed') });
+    return problem('The screen cannot be recorded', `The recorder misses a part: ${reason}`, reason.includes('not installed') ? 'Install it and check again' : REPORT, { encoder, installed: !reason.includes('not installed') });
 }
 
 async function sound(io) {
     // pw-dump would start PipeWire if only its socket was there.
     const service = (await io.run(['systemctl', '--user', 'show', '-p', 'ActiveState', '--value', 'pipewire.service'], 1500)).stdout.trim();
-    if (service === 'failed') return problem('No sound', 'The sound service (PipeWire) stopped with an error', { answers: false });
+    if (service === 'failed') return problem('No sound', 'The sound service (PipeWire) stopped with an error', LOG_IN, { answers: false });
     if (service !== 'active') return untested('The sound service (PipeWire) does not run, and the check does not start it');
     if (!io.has('pw-dump')) return untested('The sound devices could not be listed, because pw-dump is not installed');
     const dump = await io.run(['pw-dump'], 3000);
@@ -148,7 +159,7 @@ async function sound(io) {
     const number = (kind) => props.filter((p) => [`Audio/${kind}`, 'Audio/Duplex'].includes(p['media.class'])).length;
     const data = { answers: true, outputs: number('Sink'), inputs: number('Source') };
     const text = `${count(data.outputs, 'output')}, ${count(data.inputs, 'input')}`;
-    return data.outputs ? works(text, data) : problem('No speakers or headphones found', `The sound service found ${text}`, data);
+    return data.outputs ? works(text, data) : problem('No speakers or headphones found', `The sound service found ${text}`, 'Plug in speakers or headphones and check again', data);
 }
 
 /** Three name services that everybody can ask. The check opens a connection to each and sends nothing. */
@@ -167,13 +178,13 @@ async function network(io) {
     const answered = times.filter((t) => t !== null);
     const data = { adapters, undriven, answered: answered.length, fastest_ms: answered.length ? Math.min(...answered) : null, ipv6, names };
     const text = adapters.map((a) => `${a.kind === 'wifi' ? 'Wi-Fi' : 'Cable'}, driver ${a.driver}`).join('. ');
-    if (undriven) return problem(`${count(undriven, 'network card')} without a driver`, text, data);
+    if (undriven) return problem(`${count(undriven, 'network card')} without a driver`, text, 'Look for its driver in the packages of your distribution', data);
     if (!answered.length) {
         if (!adapters.length) return missing('No network adapter', data);
         if (!adapters.some((a) => a.up)) return untested(`${text}. Not connected, so the internet could not be tested`, data);
-        return problem('No connection to the internet', `The computer is connected to a network, but ${NAMES} do not answer`, data);
+        return problem('No connection to the internet', `The computer is connected to a network, but ${NAMES} do not answer`, 'Look at the router and the network settings, then check again', data);
     }
-    if (!names) return problem('Websites cannot be found by name', 'The internet answers, but the service that looks up names (DNS) does not', data);
+    if (!names) return problem('Websites cannot be found by name', 'The internet answers, but the service that looks up names (DNS) does not', 'Restart the router, or enter another DNS server in the network settings', data);
     return works(`${text && `${text}. `}${answered.length} of ${times.length} servers answered (${NAMES}), the first after ${Math.round(data.fastest_ms)} ms. IPv6 ${ipv6 ? 'works' : 'gives no answer'}`, data);
 }
 
@@ -206,8 +217,8 @@ async function power(io) {
     const found = parts ? `Found: ${parts}` : 'No battery';
     const text = `${found}. Sleep is ${sleeps ? 'available' : 'not available'}${/inhibit/.test(data.sleep) ? ', but an app holds it off right now' : ''}`;
     if (data.sleep === null) return untested('The login service does not answer', data);
-    if (data.battery && !data.brightness) return problem('The brightness cannot be changed', text, data);
-    return sleeps ? works(text, data) : problem('This computer cannot sleep', found, data);
+    if (data.battery && !data.brightness) return problem('The brightness cannot be changed', text, REPORT, data);
+    return sleeps ? works(text, data) : problem('This computer cannot sleep', found, 'Look for a sleep setting in the BIOS. If there is none, the computer does not support it', data);
 }
 
 const INPUTS = {
@@ -237,7 +248,7 @@ async function input(io) {
     const ONE = { mice: 'mouse', touchscreens: 'touchscreen' };
     const text = Object.entries(data).filter(([, n]) => n).map(([k, n]) => count(n, ONE[k] ?? k.slice(0, -1), k)).join(', ');
     if (!data.keyboards && !data.touchscreens && unknown) return untested(`${count(unknown, 'device')} of an unknown kind, because udev has no notes about ${unknown === 1 ? 'it' : 'them'}`, data);
-    if (!data.keyboards && !data.touchscreens) return problem(text ? 'No keyboard' : 'No keyboard or mouse', text && `Found: ${text}`, data);
+    if (!data.keyboards && !data.touchscreens) return problem(text ? 'No keyboard' : 'No keyboard or mouse', text && `Found: ${text}`, 'Plug one in and check again', data);
     return works(text, data);
 }
 
@@ -281,10 +292,10 @@ async function x11(io) {
     const state = (name) => parts?.find((u) => u.name === name)?.state ?? null;
     const unit = state('xwayland');
     const data = { installed, unit };
-    if (!installed) return problem('Older apps cannot open', 'Steam and other X11 apps need the package xwayland-satellite. It is not installed', data);
+    if (!installed) return problem('Older apps cannot open', 'Steam and other X11 apps need a bridge, and it is not installed', `Install the package xwayland-satellite. ${LOG_IN}`, data);
     // The units are installed too while another desktop runs. The bridge is off then.
     if (state('compositor') !== 'active') return untested(noSession(parts), data);
-    return unit === 'active' ? works('The bridge for older apps runs', data) : problem('Older apps cannot open', 'Steam and other X11 apps need a bridge (xwayland-satellite), and it does not run. Log out and in again to start it', data);
+    return unit === 'active' ? works('The bridge for older apps runs', data) : problem('Older apps cannot open', 'Steam and other X11 apps need a bridge (xwayland-satellite), and it does not run', LOG_IN, data);
 }
 
 const PORTALS = { ScreenCast: 'share the screen', Screenshot: 'take screenshots', FileChooser: 'open and save files', Settings: 'follow the dark or light style' };
@@ -299,7 +310,7 @@ async function portals(io) {
         // The first app that needs it starts it. The check does not.
         const known = await io.call('session', 'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'ListActivatableNames').catch(() => []);
         return known.includes('org.freedesktop.portal.Desktop') ? untested('The service that gives apps files and screens has not started yet', data)
-            : problem('Some apps cannot open files or share the screen', `${PORTAL} is not installed or does not answer`, data);
+            : problem('Some apps cannot open files or share the screen', `${PORTAL} is not installed or does not answer`, `Install the package xdg-desktop-portal if it is missing. ${LOG_IN}`, data);
     }
     const gone = Object.keys(PORTALS).filter((p) => !xml.includes(`"org.freedesktop.portal.${p}"`));
     // It can offer screen sharing and still have no screen to give.
@@ -308,8 +319,8 @@ async function portals(io) {
     const data = { answers: true, missing: gone, screen_sources: sources };
     if (sources === null && !gone.length) return untested('The service that gives apps files and screens did not say which screens it has', data);
     // 1 stands for whole screens, 2 for windows, 4 for screens made for it.
-    if (!gone.length && !(sources & 1)) return problem('Apps cannot share the screen', `${PORTAL} has no screen to offer`, data);
-    return gone.length ? problem(`Some apps cannot ${gone.map((p) => PORTALS[p]).join(' or ')}`, `${PORTAL} does not offer it`, data)
+    if (!gone.length && !(sources & 1)) return problem('Apps cannot share the screen', `${PORTAL} has no screen to offer`, LOG_IN, data);
+    return gone.length ? problem(`Some apps cannot ${gone.map((p) => PORTALS[p]).join(' or ')}`, `${PORTAL} does not offer it`, LOG_IN, data)
         : works('Apps can share the screen, take screenshots, open files and read the style', data);
 }
 
@@ -335,9 +346,8 @@ async function shell(io) {
     if (!failed.length && !off.length) return starting.length ? untested(`${text}. Still starting: ${names(starting)}`, data) : works(text, data);
     const bad = [...failed, ...off];
     const many = bad.length > 1 || ['notifications', 'widgets'].includes(bad[0].name);
-    const [they, them] = many ? ['They', 'them'] : ['It', 'it'];
     return problem(`${upper(names(bad))} ${many ? 'do' : 'does'} not run`,
-        `${failed.length ? `${off.length ? upper(names(failed)) : they} stopped with an error. ` : ''}Log out and in again to start ${them}`, data, text);
+        failed.length ? `${off.length ? upper(names(failed)) : many ? 'They' : 'It'} stopped with an error` : '', LOG_IN, data, text);
 }
 
 const when = (at) => new Date(at).toLocaleString('en-GB', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
@@ -378,11 +388,11 @@ async function starts(io) {
     const day = (list) => when(list.at(-1).at);
     const span = last.length === 1 ? 'last login' : `last ${last.length} logins`;
     const seen = `This is from the ${span}`;
-    if (data.failed) return problem('Workspace could not start', `On ${day(of('failed'))} it stopped again and ended the login`, data, seen);
+    if (data.failed) return problem('Workspace could not start', `On ${day(of('failed'))} it stopped again and ended the login`, REPORT, data, seen);
     const crashed = last.filter((s) => s.crashes.length);
-    if (data.crashes) return problem('Workspace crashed', `The login of ${day(crashed)} had ${count(crashed.at(-1).crashes.length, 'crash', 'crashes')}. Workspace started again by itself`, data, seen);
-    if (data.stopped) return problem('The computer stopped while Workspace ran', `The login of ${day(of('stopped'))} never ended. The computer froze, lost power or was turned off with its button`, data, seen);
-    if (data.killed) return problem('The login ended by itself', `Something ended the login of ${day(of('killed'))}`, data, seen);
+    if (data.crashes) return problem('Workspace crashed', `The login of ${day(crashed)} had ${count(crashed.at(-1).crashes.length, 'crash', 'crashes')}. Workspace started again by itself`, REPORT, data, seen);
+    if (data.stopped) return problem('The computer stopped while Workspace ran', `The login of ${day(of('stopped'))} never ended. The computer froze, lost power or was turned off with its button`, 'If it froze, send the report. It helps us find out why', data, seen);
+    if (data.killed) return problem('The login ended by itself', `Something ended the login of ${day(of('killed'))}`, REPORT, data, seen);
     return works(`No crash in the ${span}`, data);
 }
 

@@ -12,7 +12,8 @@ async function look(name, extra) {
     const results = Object.fromEntries(await Promise.all(CHECKS.map(async (c) => [c.id, await c.run(io)])));
     for (const [id, r] of Object.entries(results)) {
         assert.ok(r.state in STATES && r.detail && r.data, `${name}: ${id} answers in full`);
-        assert.doesNotMatch(r.detail, /undefined|NaN|null|\[object/, `${name}: ${id}`);
+        assert.doesNotMatch(`${r.detail} ${r.next}`.replace(/ undefined$/, ''), /undefined|NaN|null|\[object/, `${name}: ${id}`);
+        assert.equal(r.state === 'problem', !!r.next, `${name}: ${id} says what to do about a problem, and only then`);
         const [large, small] = wordsOf(TILES.find((t) => t.id === id), r);
         assert.ok(large && large.length < 50, `${name}: ${id} has a short headline`);
         assert.doesNotMatch(`${large} ${small}`, /undefined|NaN|null|false|\[object/, `${name}: the tile of ${id}`);
@@ -96,8 +97,8 @@ for (const id of ['x11', 'shell']) assert.match((await only(id, other)).detail, 
 assert.equal((await only('x11', COMPUTERS.desktop({ units: [unit('compositor'), unit('xwayland', 'inactive')] }))).state, 'problem');
 for (const name of ['bar', 'wallpaper', 'notifications']) {
     const io = COMPUTERS.desktop({ units: ['compositor', 'bar', 'wallpaper', 'notifications', 'recover'].map((n) => unit(n, [name, 'recover'].includes(n) ? 'inactive' : 'active')) });
-    const { state, detail } = await only('shell', io);
-    assert.deepEqual([state, new RegExp(`^The ${name} do(es)? not run\\. Log out and in again to start (it|them)\\. \\d`).test(detail)], ['problem', true], detail);
+    const { state, detail, next } = await only('shell', io);
+    assert.deepEqual([state, new RegExp(`^The ${name} do(es)? not run\\. \\d`).test(detail), /log out and in again$/.test(next)], ['problem', true, true], detail);
 }
 for (const [restarts, state, end] of [[0, 'untested', 'Still starting: the bar'], [3, 'problem', 'The bar does not run']]) {
     const found = await only('shell', COMPUTERS.desktop({ units: [unit('compositor'), unit('bar', 'activating', restarts), unit('wallpaper'), unit('notifications')] }));

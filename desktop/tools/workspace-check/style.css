@@ -1,7 +1,7 @@
 /* The hardware check, on top of the style sheet of Settings. */
 .check-tile { padding: 14px 16px; border-radius: inherit; transition: opacity 200ms ease-out, background-color 200ms ease-out; }
 .check-tile.waiting { opacity: 0.6; }
-.check-tile.problem { background-color: alpha(#f66151, 0.16); }
+.check-tile.problem { background-color: alpha(#f66151, 0.19); }
 .check-tile.help { background-color: alpha(@workspace_accent, 0.13); }
 .check-warning { color: mix(@workspace_panel_fg, #e03c3c, 0.6); }
 .check-title > label, .check-title > image:first-child { color: alpha(currentColor, 0.75); }
@@ -21,11 +21,14 @@ window.workspace-check .check-start { padding: 10px 44px; margin-top: 6px; }
 /* The title bar stays as high as in every other window. */
 window.workspace-check headerbar button.check-button, window.workspace-check headerbar button.check-arrow { min-height: 28px; padding: 0 12px; margin: 7px 0; }
 window.workspace-check headerbar button.check-arrow { min-width: 28px; padding: 0; }
+/* It has a line around it. */
+window.workspace-check headerbar button.check-skip { margin: 6px 0; }
 .check-button { min-height: 24px; padding: 6px 16px; }
 .check-answer { padding: 14px 12px; }
 window.workspace-check .check-answer.chosen { background: alpha(@workspace_accent, 0.35); }
 .check-play { margin-top: 6px; }
 .check-found, .check-notice { font-weight: 700; }
+.check-next { margin-top: 3px; font-weight: 500; }
 .check-level > trough, .check-level > trough > progress { min-height: 6px; border-radius: 99px; }
 .check-help-button { margin-top: 6px; }
 .check-note, .check-note text { background: transparent; color: inherit; caret-color: currentColor; }
@@ -33,5 +36,5 @@ window.workspace-check .check-answer.chosen { background: alpha(@workspace_accen
 .check-field { border: 1px solid alpha(currentColor, 0.3); border-radius: 10px; background: @workspace_panel_tint; }
 .check-field:focus-within { border-color: @workspace_accent; }
 /* A page that goes on below says so. */
-.check-page > undershoot.bottom { background: none; box-shadow: inset 0 -26px 18px -18px alpha(#000000, 0.28); }
+.check-page > undershoot.bottom { background: none; box-shadow: inset 0 -22px 16px -18px alpha(#000000, 0.16); }
 .check-report { font-family: monospace; font-size: 0.85em; padding: 12px 16px; }

@@ -13,9 +13,9 @@ import { installUserTheme } from '../../../workspace-theme/theme.js';
 import { Bento } from './bento.js';
 import { CHECKS, STATES, system } from './checks.js';
 import { ROOT, io, runAll, stopAll } from './io.js';
-import { NOTE_MAX, QUESTIONS, buildReport, questionsFor, reportText } from './report.js';
+import { NOTE_MAX, buildReport, questionsFor, reportText } from './report.js';
 import { sendReport } from './send.js';
-import { TILES, stop, turned, wordsOf } from './tiles.js';
+import { TILES, listed, sleepWords, stop, turned, wordsOf } from './tiles.js';
 import { SLEEP_S, forgetSleep, lastSleep, lockScreen, playBack, playSound, record, sleepTest } from './try.js';
 
 const ISSUES = 'https://github.com/workspace-desktop/workspace/issues/new';
@@ -126,17 +126,6 @@ function tileFor(spec, title) {
     return tile;
 }
 
-const listed = (names) => names.join(', ').replace(/, ([^,]+)$/, ' and $1');
-
-/** What the sleep test found, in words. */
-function sleepWords({ result, seconds, lost }) {
-    if (result === 'no wake') return 'The last sleep test did not end. The computer had to be started again.';
-    if (result === 'closed') return 'The last sleep test did not end, because this window closed before it was over.';
-    if (result === 'no sleep') return 'The computer did not fall asleep. An app can hold that off, for example one that plays a video.';
-    const names = { network: 'the network', sound: 'the sound', screens: 'a screen' };
-    return `It slept for ${plural(seconds, 'second')}. ${lost.length ? `Not back yet: ${listed(lost.map((l) => names[l]))}.` : 'The screens, the sound and the network are back.'}`;
-}
-
 /** `services` replaces everything that reaches out of the window in the tests. */
 export function checkWindow(app, services = {}) {
     const { all, play, send, facts, open, hear, back, lock, sleep, unfinished, forget, elsewhere } = {
@@ -168,7 +157,7 @@ export function checkWindow(app, services = {}) {
         header.pack_start(arrow);
         return arrow;
     });
-    const skip = button('Skip all', () => finish(SLIDE_LEFT).catch(logError), ['flat', 'check-skip']);
+    const skip = button('Skip all', () => finish(SLIDE_LEFT).catch(logError), ['check-skip']);
     skip.set_tooltip_text('Skip the questions that are left');
     header.pack_start(skip);
     const bar = new Gtk.ProgressBar({ css_classes: ['check-progress'] });
@@ -220,8 +209,6 @@ export function checkWindow(app, services = {}) {
         answers.sleep = 'problem';
         tests.sleep = { result: asleep.result, by_itself: null, seconds: null, lost: [] };
     }
-    // Every check and every question is one step.
-    const progress = (steps) => steps / (CHECKS.length + (results ? questions : QUESTIONS).length);
 
     /** The tiles, empty before the checks and full after them. */
     function overview() {
@@ -240,7 +227,7 @@ export function checkWindow(app, services = {}) {
             next.set_visible(true);
             for (const [id, tile] of tiles) tile._urgent = results[id].state === 'problem';
             grid.queue_resize();
-            frame({ back: () => home(SLIDE_RIGHT), forward: () => ask(0, SLIDE_LEFT), fraction: progress(CHECKS.length) });
+            frame({ back: () => home(SLIDE_RIGHT), forward: () => ask(0, SLIDE_LEFT), fraction: 1 });
         };
         const words = box([heading, below], { spacing: 2 });
         // As wide as the last tile next to it, and below the words in a narrow window.
@@ -268,7 +255,7 @@ export function checkWindow(app, services = {}) {
         results = await all((c, result) => {
             tiles.get(c.id)._done(result);
             tiles.get(CHECKS[CHECKS.indexOf(c) + 1]?.id)?._busy();
-            bar.set_fraction(progress(CHECKS.indexOf(c) + 1));
+            bar.set_fraction((CHECKS.indexOf(c) + 1) / CHECKS.length);
         }, true);
         if (!results) return; // The window closed.
         questions = questionsFor(results);
@@ -282,10 +269,10 @@ export function checkWindow(app, services = {}) {
 
     // What a person can try right on the page of a question. `say` changes the line above the button.
     const TRY = {
-        sound: { text: 'Play', icon: 'media-playback-start-symbolic', run: async (tell) => {
+        sound: { text: 'Play', again: 'Play again', icon: 'media-playback-start-symbolic', run: async (tell) => {
             if (!await play()) tell('The sound could not be played.');
         } },
-        microphone: { text: 'Record', icon: 'media-record-symbolic', run: async (tell, level) => {
+        microphone: { text: 'Record', again: 'Record again', icon: 'media-record-symbolic', run: async (tell, level) => {
             tell('Say something now.');
             level.set_opacity(1);
             const { sound, loudest } = await hear(4, (loud) => level.set_fraction(Math.min(1, loud * 1.5)));
@@ -296,10 +283,10 @@ export function checkWindow(app, services = {}) {
             tell('This is what it heard.');
             return tell(await back(sound) ? 'Did you hear yourself?' : 'It heard something, but that could not be played.');
         } },
-        lock: { text: 'Lock the screen', icon: 'system-lock-screen-symbolic', run: async (tell) => {
+        lock: { text: 'Lock the screen', again: 'Lock it again', icon: 'system-lock-screen-symbolic', run: async (tell) => {
             if (!await lock()) tell('The screen could not be locked.');
         } },
-        sleep: { text: 'Put it to sleep', icon: 'weather-clear-night-symbolic', run: async (tell) => {
+        sleep: { text: 'Put it to sleep', again: 'Try it again', icon: 'weather-clear-night-symbolic', run: async (tell) => {
             tell(`Going to sleep. It wakes up by itself after about ${SLEEP_S} seconds.`);
             tests.sleep = await sleep(() => tell('Going to sleep. This computer cannot wake up by itself, so press a key after a while.'));
             tell(sleepWords(tests.sleep));
@@ -326,18 +313,25 @@ export function checkWindow(app, services = {}) {
             start.set_sensitive(false);
             await trial.run((words) => found.set({ label: words, visible: true }), level).catch(logError);
             start.set_sensitive(true);
+            tried();
         }, ['check-play', 'suggested-action'], trial.icon);
         start?.set_halign(Gtk.Align.CENTER);
+        // After the test the answer comes next, not the test once more.
+        const tried = () => {
+            start.remove_css_class('suggested-action');
+            start.child.get_last_child().set_label(trial.again);
+        };
+        if (tests[q.id]) tried();
         const choices = box([['Yes', 'works', MARKS.works], ['No', 'problem', 'window-close-symbolic'], ['Not tried', 'not tried', MARKS.untested]]
             .map(([text, value, icon]) => button(text, () => choose(value), ['check-answer', ...(answers[q.id] === value && value !== 'not tried' ? ['chosen'] : [])], icon)),
         { orientation: Gtk.Orientation.HORIZONTAL, spacing: 10, homogeneous: true, margin_top: 10 });
         show(single([
             bubble(q.icon),
             label(q.ask, ['settings-page-title'], { justify: Gtk.Justification.CENTER, xalign: 0.5 }), hint,
-            found, level, start, choices,
+            level, start, found, choices,
         ]), transition);
         frame({
-            name: `Question ${n + 1} of ${questions.length}`, fraction: progress(CHECKS.length + n), questions: true,
+            name: `Question ${n + 1} of ${questions.length}`, fraction: (n + 1) / questions.length, questions: true,
             back: () => (n ? ask(n - 1, SLIDE_RIGHT) : showChecks()), forward: () => ask(n + 1, SLIDE_LEFT),
         });
     }
@@ -350,11 +344,18 @@ export function checkWindow(app, services = {}) {
 
         const bad = CHECKS.filter((c) => results[c.id].state === 'problem');
         const no = questions.filter((q) => answers[q.id] === 'problem');
+        // What does not work, why, and what to do about it.
         const wrong = [
-            ...bad.map((c) => row(results[c.id].headline, stop(results[c.id].more))),
-            ...no.map((q) => row(q.no, q.id === 'sleep' && tests.sleep ? sleepWords(tests.sleep) : `Your answer to "${q.ask}"`)),
-        ];
-        for (const r of wrong) r.prepend(new Gtk.Image({ icon_name: MARKS.problem, valign: Gtk.Align.CENTER, css_classes: ['check-warning'] }));
+            ...bad.map((c) => results[c.id]).map(({ headline, more, next }) => [headline, stop(more), stop(next)]),
+            ...no.map((q) => [q.no, q.id === 'sleep' && tests.sleep ? sleepWords(tests.sleep) : 'This was your answer.', 'Tell us more under "What went wrong?".']),
+        ].map(([what, why, next]) => {
+            const r = row(what, why);
+            const words = r.get_first_child();
+            words.get_first_child().add_css_class('check-heading');
+            words.append(label(next, ['settings-row-subtitle', 'check-next']));
+            r.prepend(new Gtk.Image({ icon_name: MARKS.problem, valign: Gtk.Align.CENTER, css_classes: ['check-warning'] }));
+            return r;
+        });
         const states = (state) => CHECKS.filter((c) => results[c.id].state === state).length;
         const be = (n, words) => n && `${plural(n, 'check')} ${n === 1 ? 'is' : 'are'} ${words}`;
         const unsaid = questions.filter((q) => answers[q.id] === 'not tried');
@@ -363,6 +364,7 @@ export function checkWindow(app, services = {}) {
             wrong.length && `${listed([bad.length && plural(bad.length, 'check'), no.length && plural(no.length, 'answer')].filter(Boolean))} ${wrong.length === 1 ? 'shows' : 'show'} a problem.`,
             `${listed([be(states('works'), 'fine'), be(states('missing'), 'about parts this computer does not have'), be(states('untested'), 'without a result')].filter(Boolean))}.`,
             `You answered ${questions.length - unsaid.length} of ${plural(questions.length, 'question')}.`,
+            'Nothing is sent until you press "Send report".',
         ].filter(Boolean).join(' ');
 
         const typed = new Gtk.TextView({ wrap_mode: Gtk.WrapMode.WORD_CHAR, accepts_tab: false, css_classes: ['check-note'] });
@@ -389,7 +391,7 @@ export function checkWindow(app, services = {}) {
         };
         const views = new Gtk.Stack({ vhomogeneous: false, vexpand: false, transition_type: CROSSFADE });
         views.add_named(inWords(), 'words');
-        views.add_named(box([new Gtk.ScrolledWindow({ child: exact, hscrollbar_policy: Gtk.PolicyType.NEVER, min_content_height: 280, vexpand: true, css_classes: ['check-page'] })], { css_classes: ['settings-card'] }), 'exact');
+        views.add_named(box([new Gtk.ScrolledWindow({ child: exact, hscrollbar_policy: Gtk.PolicyType.NEVER, min_content_height: 280, vexpand: true, css_classes: ['check-page'] })], { css_classes: ['settings-card'], overflow: Gtk.Overflow.HIDDEN }), 'exact');
         const update = () => { exact.set_label(text()); };
         const toggle = button('Show the exact text', () => {
             const name = views.visible_child_name === 'words' ? 'exact' : 'words';
@@ -436,7 +438,7 @@ export function checkWindow(app, services = {}) {
             wrong.length && words,
             box([
                 label('This is what we get', ['check-heading']),
-                dim(`"Send the report" gives the Workspace project your hardware, the results, your answers and what you write under "${noteTitle}". It holds no name, no address, no serial number, and nothing about what you have open. PostHog, a statistics service, keeps it on servers in the EU.`),
+                dim(`"Send report" gives the Workspace project your hardware, the results, your answers and what you write under "${noteTitle}". It holds no name, no address, no serial number, and nothing about what you have open. PostHog, a statistics service, keeps it on servers in the EU.`),
             ], { spacing: 4 }),
             views,
             box([
@@ -453,7 +455,7 @@ export function checkWindow(app, services = {}) {
         const halves = box([first, second]);
         halves.set_layout_manager(new Bento(32));
 
-        const sendButton = button('Send the report', async () => {
+        const sendButton = button('Send report', async () => {
             sendButton.set_sensitive(false);
             // The report on the screen stays the one that was sent.
             typed.set_editable(false);
@@ -483,7 +485,7 @@ export function checkWindow(app, services = {}) {
             asleep && tests.sleep?.result === asleep.result && label(`${sleepWords(tests.sleep)} It began on ${new Date(asleep.at).toLocaleString('en-GB', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}. The report will say so.`, ['check-notice'], middle),
             elsewhere && label('This is another desktop. The check can tell why Workspace did not start, but not how fast it draws.', ['check-notice'], middle),
             start,
-            label('To test the network, it asks whether servers of Cloudflare, Quad9 and Google answer. No report is sent until you press Send.', ['dim-label'], middle),
+            label('To test the network, it asks whether servers of Cloudflare, Quad9 and Google answer. No report is sent until you press "Send report" at the end.', ['dim-label'], middle),
         ]), transition);
         frame({ forward: results && (() => showChecks(SLIDE_LEFT)) });
         start.grab_focus();
