@@ -67,10 +67,16 @@ one in a virtual machine. Then they attach the files to the release, together wi
 GitHub writes a dot for the `~` in `0.1.0~alpha.1`, so rename the files that way before
 you make `SHA256SUMS`.
 
-A failed test or build prevents publication. A failed run can be rerun from
-Actions. The rolling nightly uses separate delete and create operations. If publication
-fails between them, its URL can be unavailable or point to an incomplete release.
-Start a manual run on `develop` with `force` enabled to rebuild and replace it.
+A failed test or build prevents publication. A failed run can be rerun from Actions.
+
+GitHub does not let the workflow publish a commit when the workflow files on `develop` have
+changed since then. A nightly run fails in that case, and the last nightly stays. A preview
+has the same limit: do not merge changes to workflow files into `develop` until its build
+is published.
+
+The rolling nightly uses separate delete and create operations. If publication fails
+between them, its URL can be unavailable or point to an incomplete release. Start a manual
+run on `develop` with `force` enabled to rebuild and replace it.
 Existing preview and stable releases are not overwritten by reruns.
 If a publication needs repair, inspect its tag, source commit, and assets before
 making a manual correction. Do not move stable tags to different source commits.
