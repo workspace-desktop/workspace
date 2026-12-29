@@ -51,19 +51,22 @@ export const readFile = (path) => {
 // locale because callers parse the output, and nmcli, bluetoothctl and localectl
 // translate theirs. `timeoutMs` (0 = wait forever) kills the child and adds
 // `timedOut: true`. Anything that changes the system needs it: `bluetoothctl connect`
-// on a device that is off never returns, and the page would stay busy.
+// on a device that is off never returns, and the page would stay busy. A `cancellable`
+// kills the child too. The promise resolves once the child is gone.
 export const READ_TIMEOUT_MS = 8_000;
 export const MUTATE_TIMEOUT_MS = 30_000;
 // A polkit-gated command blocks until a HUMAN answers the authorization prompt.
 // Anything shorter than this would kill a legitimate password entry mid-typing.
 export const PRIVILEGED_TIMEOUT_MS = 180_000;
 
-const execCmd = (argv, input, { timeoutMs = 0, env = null } = {}) => new Promise((resolve) => {
+const execCmd = (argv, input, { timeoutMs = 0, env = null, cancellable = null } = {}) => new Promise((resolve) => {
     let done = false;
     let timer = 0;
+    let stop = 0;
     const finish = (result) => {
         if (done) return;
         done = true;
+        if (stop) cancellable.disconnect(stop);
         if (timer) GLib.source_remove(timer);
         timer = 0;
         resolve(result);
@@ -78,6 +81,7 @@ const execCmd = (argv, input, { timeoutMs = 0, env = null } = {}) => new Promise
         // an argument (workspace-resolver reads $WORKSPACE_RESOLVER_CONFIG).
         for (const [key, value] of Object.entries(env || {})) launcher.setenv(key, value, true);
         const proc = launcher.spawnv(argv);
+        stop = cancellable?.connect(() => proc.force_exit()) ?? 0;
         if (timeoutMs > 0) {
             timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
                 timer = 0;

@@ -46,9 +46,10 @@ if (ARGV[0] !== '--child') {
     const { default: Gdk } = await import('gi://Gdk?version=4.0');
     const { AskDialog } = await import('../lib/dialog.js');
     const { buildScratch } = await import('../pages/scratch.js');
-    const { page } = await import('../lib/widgets.js');
+    const { page, runCmd } = await import('../lib/widgets.js');
     const agentTools = await import('../lib/scratch-agents.js');
     const { lastBuilds } = await import('../lib/storage.js');
+    const { quoted } = await import('../../workspace-assistant/troubleshoot.js');
     check(Gtk.init_check(), 'private display');
     Gtk.Settings.get_default().gtk_enable_animations = false;
     const style = new Gtk.CssProvider();
@@ -84,7 +85,7 @@ if (ARGV[0] !== '--child') {
     let lookups = 0;
     const help = async () => ({
         helper: async () => { lookups++; return assistant; },
-        quoted: (await import('../../workspace-assistant/troubleshoot.js')).quoted,
+        quoted,
         openDraft: async (recipient, prompt) => {
             if (draftError) return { ok: false, error: draftError };
             drafts.push({ recipient, prompt });
@@ -104,8 +105,20 @@ if (ARGV[0] !== '--child') {
     const describe = s => s.raw ? { name: s.raw.name, error: 'unknown field' } : { settings: s, last: null, free: 200 * gb, total: 500 * gb, reads,
         ...(only ? { only_marked: only } : {}),
         ...(s.drive ? { drive: { free: 1, total: 2, areas: areas.map(a => ({ ...a, enabled: !a.own && s.drive[a.name] === a.key, new: !a.own && !(a.name in s.drive) })) } } : {}) };
-    const mock = async (op, value, number) => {
+    // How many checks run now, and how many somebody stopped.
+    let checking = 0;
+    let stopped = 0;
+    let endless = false;
+    const mock = async (op, value, number, stop) => {
         calls.push(op === 'status' ? op : [op, copy(value), number]);
+        if (op === 'preview' && endless) {
+            check(++checking === 1, 'one check at a time');
+            while (!stop.is_cancelled()) await wait(5);
+            await wait(20);
+            checking--;
+            stopped++;
+            throw Error('stopped');
+        }
         await wait((op === 'status' && slow.shift()) || 1);
         if (fail) throw new Error(fail);
         if (op === 'clean' && cleanError) throw Error(cleanError);
@@ -628,6 +641,31 @@ if (ARGV[0] !== '--child') {
     dialog.answer(1);
     await wait(40);
     check(spaces.length === 2 && !line('Big drive') && errors.join() === left, 'removed, and says what is left');
+
+    // Nobody waits for a check after leaving, and a new one starts after the old one ended.
+    endless = true;
+    await press(line('Builds'), 'a slow check');
+    check(checking === 1 && !stopped, 'the check runs');
+    button('Refresh').emit('clicked');
+    button('Refresh').emit('clicked');
+    await wait(80);
+    check(checking === 1 && stopped === 1, 'only the last of several checks goes on');
+    widget.unmap();
+    await wait(60);
+    check(checking === 0 && stopped === 2, 'leaving the page stops the check');
+    widget.map();
+    await wait(60);
+    check(checking === 1, 'and coming back starts it again');
+    await press(button('Scratch space'), 'back to the list');
+    await wait(60);
+    check(checking === 0 && stopped === 3, 'so does going back to the list');
+    endless = false;
+    const stop = new Gio.Cancellable();
+    const began = GLib.get_monotonic_time();
+    const slowest = runCmd(['sleep', '60'], { cancellable: stop });
+    await wait(30);
+    stop.cancel();
+    check(!(await slowest).ok && GLib.get_monotonic_time() - began < 3e7, 'cancelling ends the process');
 
     // Settings nobody can read.
     spaces = [];

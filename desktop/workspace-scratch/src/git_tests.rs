@@ -940,6 +940,17 @@ fn git_that_hangs() {
         let hangs = "Checking this clone took too long.".to_owned();
         assert!(report.items.contains(&("delete-me--hangs".into(), hangs)));
         assert!(f.folder.join("delete-me--hangs/tracked").exists());
+
+        // Git also ends with the helper, here with the thread that started it.
+        let admin = f.folder.join("delete-me--hangs/.git");
+        let start = move || {
+            let end = Instant::now() + Duration::from_secs(60);
+            worktree::git(&admin, end).arg("status").spawn().unwrap()
+        };
+        let began = Instant::now();
+        let mut left = std::thread::spawn(start).join().unwrap();
+        assert!(!left.wait().unwrap().success());
+        assert!(began.elapsed().as_secs() < 30);
     });
 }
 

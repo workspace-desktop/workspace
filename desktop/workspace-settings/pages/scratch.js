@@ -59,7 +59,7 @@ const wrap = r => {
 };
 const vertical = spacing => new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing });
 
-async function helper(op, data, page = 0) {
+async function helper(op, data, page = 0, cancellable = null) {
     const binary = GLib.build_filenamev([ROOT, 'workspace-scratch']);
     // In a checkout this is the source folder, and a folder counts as executable too.
     if (!GLib.file_test(binary, GLib.FileTest.IS_REGULAR) || !GLib.file_test(binary, GLib.FileTest.IS_EXECUTABLE))
@@ -67,7 +67,7 @@ async function helper(op, data, page = 0) {
     const result = op === 'status'
         ? await runCmd([binary, op], { timeoutMs: 8000 })
         : await runCmdWithInput(op === 'preview' && page ? [binary, op, String(page)] : [binary, op],
-            JSON.stringify(data), { timeoutMs: 125000 });
+            JSON.stringify(data), { timeoutMs: 125000, cancellable });
     if (!result.ok) throw new Error(result.stderr.trim() || 'The scratch helper stopped. Refresh to check the folder.');
     return JSON.parse(result.stdout);
 }
@@ -181,8 +181,17 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
     let busy = false;
     let cleaning = false;
     let revision = 0;
+    /** The last check and the promise for its end. A check reads the whole folder, so only
+     *  one runs at a time, and only while somebody looks. */
+    let scan = null;
+    const stopScan = () => {
+        revision++;
+        scan?.stop.cancel();
+        return scan?.ended;
+    };
     ctx.onTeardown(() => {
         cancel.cancel();
+        stopScan();
         for (const id of timers) GLib.source_remove(id);
         timers.clear();
     });
@@ -207,6 +216,7 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
 
     function show(next) {
         const old = widget.get_visible_child();
+        stopScan();
         view = next;
         widget.add_child(next.widget);
         widget.set_visible_child(next.widget);
@@ -903,17 +913,23 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
         };
 
         async function preview(asked = false, number = 0) {
-            const token = ++revision;
-            items.visible = run.visible = false;
-            if (asked) await load(false);
-            if (cancel.is_cancelled() || view !== next) return;
+            const ended = stopScan();
+            const token = revision;
             const stale = () => cancel.is_cancelled() || token !== revision || view !== next;
+            items.visible = run.visible = false;
+            if (!widget.get_mapped()) return;
+            if (asked) await load(false);
+            await ended;
+            if (stale()) return;
             if (space.error) { refresh._subtitle.label = 'Workspace cannot check this space right now.'; return; }
             if (saved.drive && !on().length) { refresh._subtitle.label = 'No folder is on.'; return; }
             if (saved.drive && !asked) { refresh._subtitle.label = 'Refresh to check the folders that are on.'; return; }
             refresh._subtitle.label = 'Checking…';
             try {
-                const report = await request('preview', saved, number);
+                const stop = new Gio.Cancellable();
+                const checking = request('preview', saved, number, stop);
+                scan = { stop, ended: checking.catch(() => {}) };
+                const report = await checking;
                 if (!stale()) showReport(report, number);
             } catch (e) { if (!stale()) refresh._subtitle.label = e.message; }
         }
@@ -1125,6 +1141,7 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
 
     state.loading = true;
     showList();
+    widget.connect('unmap', stopScan);
     widget.connect('map', () => { load().then(() => { if (!cancel.is_cancelled()) view.preview?.(); }); });
     return widget;
 }

@@ -4,11 +4,12 @@ use crate::{
     Result,
 };
 use rustix::fs::{fstat, renameat_with, FileType, OFlags, RenameFlags};
+use rustix::process::{set_parent_process_death_signal, Signal};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Seek};
 use std::os::fd::AsRawFd;
-use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -154,6 +155,10 @@ pub fn git(dir: &Path, end: Instant) -> Command {
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
+    // Settings stops a check that nobody waits for any more. `timeout` passes this on to Git.
+    unsafe {
+        cmd.pre_exec(|| Ok(set_parent_process_death_signal(Some(Signal::TERM))?));
+    }
     cmd
 }
 
