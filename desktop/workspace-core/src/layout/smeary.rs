@@ -1181,6 +1181,7 @@ impl Layout for Smeary {
             if self.active != i {
                 // The view is still the one of the other lane ([`Self::put_back`]).
                 (self.active, self.view_off) = (i, 0.0);
+                self.glide = None;
             }
             return false;
         }
