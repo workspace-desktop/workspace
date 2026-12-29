@@ -28,9 +28,12 @@ impl Manager {
     // registers the slice for StopUnit and checks the worker is still live.
     pub(crate) fn prepare_live_launch(self: &Arc<Self>, id: &str) -> bool {
         // Voice waits with the screens, also in a run that works on in the dark.
+        let screens = || self.slot.lock().unwrap().epoch;
+        let before = screens();
         systemd::running()
+            && before.is_multiple_of(2)
             && zbus::block_on(self.request("launch", id, "", |_| Ok(()))).is_ok()
-            && self.slot.lock().unwrap().epoch.is_multiple_of(2)
+            && screens() == before
     }
 
     pub(crate) fn create_live(self: &Arc<Self>) -> io::Result<async_channel::Receiver<OwnedRun>> {
@@ -40,13 +43,13 @@ impl Manager {
             .name("live-start".into())
             .spawn(move || {
                 let (reply, result) = async_channel::bounded(1);
-                let Ok(epoch) = manager.slot.lock().map(|slot| slot.epoch) else {
+                let Ok(asked) = manager.slot.lock().map(|slot| slot.pauses()) else {
                     return;
                 };
-                if epoch % 2 != 0 || tx.is_closed() {
+                if tx.is_closed() {
                     return;
                 }
-                let Ok(id) = manager.reserve_run(epoch, reply, true, false) else {
+                let Ok(id) = manager.reserve_run(asked, reply, true, false) else {
                     return;
                 };
                 let owner = OwnedRun { id, manager };

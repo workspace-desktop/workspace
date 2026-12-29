@@ -412,14 +412,18 @@ impl Slot {
         waits(self.suspension, !private && self.config.work_while_dark)
     }
 
-    /// Changes with every pause a new run would have waited for, so one asked
-    /// for before a pause does not start after it.
-    fn pauses(&self, private: bool) -> u64 {
-        if !private && self.config.work_while_dark {
-            self.consoles
-        } else {
-            self.epoch
-        }
+    /// What to remember when a run is asked for, see [`Slot::paused_since`].
+    fn pauses(&self) -> (u64, u64) {
+        (self.epoch, self.consoles)
+    }
+
+    /// Whether a new run would have had to wait at any time since `asked`, by the
+    /// setting as it is now. One asked for before a pause does not start after it.
+    fn paused_since(&self, asked: (u64, u64), private: bool) -> bool {
+        let goes_on = !private && self.config.work_while_dark;
+        self.new_run_paused(private)
+            || self.consoles != asked.1
+            || (!goes_on && self.epoch != asked.0)
     }
 
     /// Gives each run whose pause changed a new epoch. True if any did.
@@ -859,10 +863,10 @@ impl Manager {
     }
 
     /// Starts a run. Its first epoch is 0, and its start job carries that.
-    /// `pauses` is [`Slot::pauses`] from when the run was asked for.
+    /// `asked` is [`Slot::pauses`] from when the run was asked for.
     fn reserve_run(
         self: &Arc<Self>,
-        pauses: u64,
+        asked: (u64, u64),
         reply: async_channel::Sender<Reply>,
         private: bool,
         want_gpu: bool,
@@ -878,7 +882,7 @@ impl Manager {
         if slot.exiting || slot.runs.contains_key(&id) {
             return Err("Unavailable");
         }
-        if pauses != slot.pauses(private) || slot.new_run_paused(private) {
+        if slot.paused_since(asked, private) {
             return Err("Suspended");
         }
         let config = slot.config;
@@ -1078,9 +1082,9 @@ impl Manager {
                 if slot.open_runs() >= usize::from(slot.config.count) {
                     return Err("NoCapacity");
                 }
-                let pauses = slot.pauses(false);
+                let asked = slot.pauses();
                 drop(slot);
-                generation = self.reserve_run(pauses, reply, false, action == "start-gpu")?;
+                generation = self.reserve_run(asked, reply, false, action == "start-gpu")?;
                 epoch = 0;
             } else {
                 let held = slot.holds(id);
@@ -1175,7 +1179,10 @@ impl Manager {
             if !suspended {
                 return Err("UnknownRun");
             }
-            if action == "input" && result.is_ok() {
+            // Also when only the picture after it failed: sending it again would
+            // do it twice.
+            let sent = |e: &&str| e.starts_with("InputSentBut");
+            if action == "input" && (result.is_ok() || result.as_ref().is_err_and(sent)) {
                 return Err("InputSentButSuspended");
             }
             if matches!(action, "start" | "start-gpu") {

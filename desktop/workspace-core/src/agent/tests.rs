@@ -619,7 +619,7 @@ fn list_starting() {
     }
     let manager = Arc::new(single_run());
     let (reply, _rx) = async_channel::bounded(1);
-    let id = manager.reserve_run(0, reply, false, false).unwrap();
+    let id = manager.reserve_run((0, 0), reply, false, false).unwrap();
     assert!(
         manager.keeps_awake(),
         "the next run of an agent is on its way"
@@ -2838,6 +2838,20 @@ fn deliver(
     )
 }
 
+/// Takes the next job in place of a worker.
+fn next_job(manager: &Manager, id: &str) -> Job {
+    let end = Instant::now() + DEADLINE;
+    loop {
+        let mut slot = manager.slot.lock().unwrap();
+        if let Some(job) = slot.runs.get_mut(id).unwrap().pending.pop_front() {
+            return job;
+        }
+        drop(slot);
+        assert!(Instant::now() < end, "nobody asked");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// The user's window stays, so the worker goes on after a stop.
 #[test]
 fn stop_ends_what_the_agent_waits_for() {
@@ -2853,19 +2867,7 @@ fn stop_ends_what_the_agent_waits_for() {
         let (manager, id) = (manager.clone(), id.clone());
         std::thread::spawn(move || call(&manager, "windows", &id, ""))
     };
-    let next = || {
-        let end = Instant::now() + DEADLINE;
-        loop {
-            let mut slot = manager.slot.lock().unwrap();
-            let run = slot.runs.get_mut(&id).unwrap();
-            if let Some(job) = run.pending.pop_front() {
-                return job;
-            }
-            drop(slot);
-            assert!(Instant::now() < end, "nobody asked");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    };
+    let next = || next_job(&manager, &id);
     let text = input::Gesture::Type("text".into());
     let (_caller, input) =
         input_request(&manager, &id, &format!("{id}-1"), 1, text, false).unwrap();
@@ -3229,46 +3231,90 @@ fn dark_screens() {
 #[test]
 fn a_short_pause_ends_requests_on_their_way() {
     let manager = Arc::new(Manager::default());
-    let pauses = |private| manager.slot.lock().unwrap().pauses(private);
-    let start = |pauses, private| {
+    let asked = || manager.slot.lock().unwrap().pauses();
+    let start = |asked, private| {
         let (reply, _rx) = async_channel::bounded(1);
-        manager.reserve_run(pauses, reply, private, false)
+        manager.reserve_run(asked, reply, private, false).map(drop)
     };
+    let short = |reason| {
+        manager.suspend(reason, true);
+        manager.suspend(reason, false);
+    };
+    let works = |work_while_dark| {
+        manager.configure(AgentWorkspacesCfg {
+            enabled: true,
+            count: 3,
+            work_while_dark,
+            ..Default::default()
+        });
+    };
+    works(true);
     for (reason, agents_go_on) in [
         (Suspension::BLANK, true),
         (Suspension::LOCK, true),
         (Suspension::VT, false),
     ] {
-        let (agent, voice) = (pauses(false), pauses(true));
+        let before = asked();
         let listed = manager.list(|_| {
-            manager.suspend(reason, true);
-            manager.suspend(reason, false);
+            short(reason);
             Ok(())
         });
         assert_eq!(listed.is_ok(), agents_go_on);
-        assert_eq!(pauses(false) == agent, agents_go_on);
-        assert_eq!(start(voice, true), Err("Suspended"));
-        if !agents_go_on {
-            assert_eq!(start(agent, false), Err("Suspended"));
-        }
+        assert_eq!(start(before, true), Err("Suspended"));
+        assert_eq!(start(before, false).is_ok(), agents_go_on);
     }
     // Also when the screen was dark before the console changed.
     manager.suspend(Suspension::BLANK, true);
-    let agent = pauses(false);
-    manager.suspend(Suspension::VT, true);
-    manager.suspend(Suspension::VT, false);
-    assert_eq!(start(agent, false), Err("Suspended"));
+    let before = asked();
+    short(Suspension::VT);
+    assert_eq!(start(before, false), Err("Suspended"));
     manager.suspend(Suspension::BLANK, false);
     // An agent set to wait is like Voice.
-    manager.configure(AgentWorkspacesCfg {
-        enabled: true,
-        work_while_dark: false,
-        ..Default::default()
-    });
-    let agent = pauses(false);
-    manager.suspend(Suspension::LOCK, true);
-    manager.suspend(Suspension::LOCK, false);
-    assert_eq!(start(agent, false), Err("Suspended"));
+    works(false);
+    let before = asked();
+    short(Suspension::LOCK);
+    assert_eq!(start(before, false), Err("Suspended"));
+    // The setting that counts is the one when the run starts.
+    let before = asked();
+    works(true);
+    assert_eq!(start(before, false), Ok(()));
+    works(false);
+    let before = asked();
+    short(Suspension::VT);
+    works(true);
+    assert_eq!(start(before, false), Err("Suspended"));
+    let before = asked();
+    short(Suspension::BLANK);
+    works(false);
+    assert_eq!(start(before, false), Err("Suspended"));
+}
+
+/// The app got the input, and the run began to wait before the answer came.
+#[test]
+fn input_before_a_pause_is_not_sent_again() {
+    let manager = Arc::new(single_run());
+    let id = "a".repeat(32);
+    manager.test_live_run(&id, 1);
+    for (answer, told) in [
+        (Ok(Payload::Bytes(vec![1])), "InputSentButSuspended"),
+        (Err("InputSentButWindowClosed"), "InputSentButSuspended"),
+        (Err("InputSentButPictureTooLarge"), "InputSentButSuspended"),
+        (Err("PartialInput"), "PartialInput"),
+        (Err("InvalidWindow"), "Suspended"),
+    ] {
+        let enter = input::Gesture::Key("Enter".into());
+        let window = format!("{id}-1");
+        let (_caller, input) = input_request(&manager, &id, &window, 1, enter, false).unwrap();
+        let sent = std::thread::spawn({
+            let (manager, id) = (manager.clone(), id.clone());
+            move || deliver(&manager, &id, input)
+        });
+        let job = next_job(&manager, &id);
+        manager.suspend(Suspension::VT, true);
+        manager.suspend(Suspension::VT, false);
+        let _ = job.reply.try_send(answer);
+        assert_eq!(sent.join().unwrap(), Err(told));
+    }
 }
 
 mod taken;
