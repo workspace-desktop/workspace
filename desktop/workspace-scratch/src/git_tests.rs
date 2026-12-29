@@ -524,10 +524,13 @@ fn files() {
         for i in 0..1001 {
             put(&most.join(i.to_string()), "");
         }
-        // Only this clone ignores the folders. Builds in there do not count.
+        // Only this clone ignores the folders. A folder that also everybody else ignores, or
+        // that is itself for builds, does not count.
         for (name, key) in [
-            ("folder", "private/x/my.key"),
-            ("built", "private/dist/my.key"),
+            ("folder", "vendor/private/x/my.key"),
+            ("built", "vendor/private/dist/my.key"),
+            ("alone", "private/vendor/my.key"),
+            ("inner", "private/node_modules/x/my.key"),
         ] {
             let path = f.clone(name, &[]);
             put(&path.join("vendor/code"), "code");
@@ -536,10 +539,11 @@ fn files() {
             sent(&path, "origin/main", PUSH);
             put(
                 &path.join(".git/info/exclude"),
-                "/vendor/private/\n/vendor/build/\n",
+                "/private/\n/vendor/private/\n/vendor/build/\n",
             );
-            put(&path.join("vendor").join(key), "KEY");
+            put(&path.join(key), "KEY");
             put(&path.join("vendor/build/x/my.key"), "KEY");
+            put(&path.join("private/dist/out"), "out");
         }
         // A cache does not count. The files around it do.
         let cached = f.clone("cached", &[]).join("ignored");
@@ -632,7 +636,9 @@ fn files() {
             ("lone", "can be the only copy, vendor/app/deep/.env."),
             ("cached", ""),
             ("folder", "can be the only copy, vendor/private/x/my.key."),
-            ("built", ""),
+            ("built", "can be the only copy, vendor/private/dist/my.key."),
+            ("alone", "can be the only copy, private/vendor/my.key."),
+            ("inner", ""),
             ("behind", "can be the only copy, ignored/c/.env."),
             ("many", "can be the only copy, vendor/my.key."),
             ("most", "This clone has too many ignored files to check."),

@@ -724,9 +724,8 @@ pub fn no_own_files(
         left.set(left.get() - 1);
         secret(name)
     };
-    // The folders that Git ignores as a whole, and those in build folders that only
-    // `info/exclude` names.
-    let (whole, hidden) = (RefCell::new(HashSet::new()), RefCell::new(HashSet::new()));
+    // The folders that Git ignores as a whole, without and with `info/exclude`.
+    let (whole, all) = (RefCell::new(HashSet::new()), RefCell::new(HashSet::new()));
     let folder = |name: &[u8]| {
         let path = Path::new(OsStr::from_bytes(name));
         name.ends_with(b"/").then(|| path.to_owned())
@@ -737,19 +736,18 @@ pub fn no_own_files(
     };
     // A key next to tracked files in a build folder is not on the first lists.
     let key = |name: &[u8]| {
-        hidden.borrow_mut().extend(folder(name).filter(|path| {
-            let inside = path.parent().is_some_and(|dir| dir.iter().any(built));
-            inside && !path.file_name().is_some_and(built) && !whole.borrow().contains(path)
-        }));
+        all.borrow_mut().extend(folder(name));
         listed(name) && secret(name)
     };
+    // Git names no file in a folder that only `info/exclude` names.
+    let hidden = |dir: &Path| !dir.file_name().is_some_and(built) && !whole.borrow().contains(dir);
     let inside = |name: &[u8]| {
         let path = Path::new(OsStr::from_bytes(name));
-        let hidden = hidden.borrow();
         let mut dirs = path.ancestors().skip(1);
-        let first = dirs.find(|dir| hidden.contains(*dir) || dir.file_name().is_some_and(built));
-        secret(name)
-            && first.is_some_and(|dir| hidden.contains(dir))
+        let ignored = |dir: &&Path| all.borrow().contains(*dir) || whole.borrow().contains(*dir);
+        listed(name)
+            && secret(name)
+            && dirs.find(ignored).is_some_and(hidden)
             && !path.ancestors().skip(1).any(|dir| tagged(&dir))
     };
     // The first list leaves these to a later one, which an error can prevent.
@@ -770,7 +768,7 @@ pub fn no_own_files(
         copy(common, temp.path(), "info/exclude")?;
         list(&[standard], &mut names, &listed)?;
         list(&[standard, "--ignored", "--directory"], &mut keys, &key)?;
-        if !hidden.borrow().is_empty() {
+        if all.borrow().iter().any(|dir| hidden(dir)) {
             list(&[standard, "--ignored"], &mut keys, &inside)?;
         }
         check(few, "{} has too many ignored files to check.")
