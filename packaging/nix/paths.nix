@@ -343,6 +343,11 @@ in
         "startsWith('/usr/')"
         "startsWith('${builtins.storeDir}/')"
       ]
+      # NixOS has no list of packages that changes with an update.
+      [
+        ", lists('/usr/lib/sysimage/rpm', /^(rpmdb\\.sqlite|Packages\\.db)$/)"
+        ""
+      ]
     ];
     "desktop/workspace-bar/pins.js" = [
       [
