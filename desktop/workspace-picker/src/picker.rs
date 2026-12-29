@@ -289,10 +289,16 @@ impl Picker {
         }
     }
 
-    /// The one file that is chosen.
+    /// The one file that is chosen. The cursor can be on another one, which somebody took back.
     pub fn single(&self) -> Option<&Entry> {
-        let file = self.file(self.cursor?)?;
-        (self.chosen.len() == 1 && self.chosen.contains(&file.path)).then_some(file)
+        let path = self
+            .chosen
+            .iter()
+            .next()
+            .filter(|_| self.chosen.len() == 1)?;
+        let is_it = |file: &&Entry| file.path.as_os_str() == path.as_os_str();
+        let at_cursor = self.cursor.and_then(|at| self.file(at)).filter(is_it);
+        at_cursor.or_else(|| (0..self.len()).filter_map(|at| self.file(at)).find(is_it))
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -655,9 +661,15 @@ impl Picker {
             }
             Next::Open(folder) => self.go(ctx, Source::Folder(folder)),
             Next::Chosen => {
+                // The app only gets the kind that it asked for.
+                let folders = self.ask.what.folders();
                 let chosen = (0..self.len()).filter_map(|at| self.file(at));
                 let chosen = chosen.filter(|file| self.chosen.contains(&file.path));
-                self.finish(chosen.map(|file| file.path.clone()).collect());
+                let chosen = chosen.filter(|file| file.is_folder() == folders);
+                let chosen: Vec<PathBuf> = chosen.map(|file| file.path.clone()).collect();
+                if !chosen.is_empty() {
+                    self.finish(chosen);
+                }
             }
             Next::Shown(folder) => self.finish(vec![folder]),
             Next::Save(folder) => self.save(ctx, &folder),
@@ -824,7 +836,8 @@ impl Picker {
         // this folder.
         if let (Some(folder), Some(shown)) = (self.folder(), self.shown_path()) {
             if let Some(rest) = typed.strip_prefix(&shown) {
-                return folders::tidy(&folder.join(rest.trim().trim_start_matches('/')));
+                // A name can start with a space.
+                return folders::tidy(&folder.join(rest.trim_end().trim_start_matches('/')));
             }
         }
         full_in(self.folder().unwrap_or(&folders::home()), typed)
@@ -891,7 +904,9 @@ impl Picker {
     }
 
     pub fn ask_new_folder(&mut self, ctx: &Context) {
-        if self.ask.what.saves() || self.ask.what.folders() {
+        // Starred and Recent are no places for one.
+        let place = self.folder().is_some();
+        if place && (self.ask.what.saves() || self.ask.what.folders()) {
             self.drop_check();
             self.question = Some(Question::NewFolder(String::new()));
             focus(ctx, Field::NewFolder);
@@ -1844,6 +1859,9 @@ mod tests {
         assert!(made.is_dir());
         desk.press(Key::Enter);
         assert_eq!(desk.answer().unwrap(), ["made/x"]);
+        desk.picker.source = Source::Starred;
+        desk.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(desk.picker.question.is_none());
     }
 
     #[test]
@@ -2588,6 +2606,54 @@ mod tests {
         desk.type_in("in");
         desk.press(Key::Enter);
         desk.until(|picker| picker.folder() == Some(&odd.join("in")));
+    }
+
+    #[test]
+    fn a_typed_name_can_start_with_a_space() {
+        let mut desk = Desk::ready("space", &["b", " b"], json!({"what": "open"}));
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.type_in(" b");
+        desk.press(Key::Enter);
+        assert_eq!(desk.answer().unwrap(), [" b"]);
+    }
+
+    #[test]
+    fn a_folder_that_comes_late_is_no_answer_for_files() {
+        let call = json!({"what": "open", "several": true});
+        let mut desk = Desk::ready("late-folder", &["in/", "b"], call);
+        let ctx = desk.ctx.clone();
+        let (folders, files): (Vec<_>, Vec<_>) = desk
+            .picker
+            .files
+            .iter()
+            .cloned()
+            .partition(Entry::is_folder);
+        desk.picker.go(&ctx, Source::Folder(desk.folder.join("in")));
+        desk.until(|picker| !picker.loading);
+        desk.picker.up(&ctx);
+        // Only what this test sends comes.
+        desk.picker.load += 1;
+        let send = |desk: &mut Desk, files| {
+            let (load, letters) = (desk.picker.load, BTreeSet::new());
+            let news = News::Files {
+                load,
+                files,
+                letters,
+            };
+            desk.picker.tx.send(Message::News(news)).unwrap();
+            desk.frame(vec![]);
+        };
+        send(&mut desk, files);
+        desk.pick("b", Modifiers::COMMAND);
+        desk.pick("b", Modifiers::COMMAND);
+        send(&mut desk, folders);
+        desk.frame(vec![]);
+        // The folder that somebody came up from is chosen, and the cursor is still on the file.
+        let sub = desk.folder.join("in");
+        assert_eq!(desk.picker.chosen, HashSet::from([sub.clone()]));
+        assert_eq!(desk.picker.next(Way::Button), Next::Open(sub));
+        desk.picker.accept(&ctx, Way::Button);
+        assert!(!desk.asked());
     }
 
     #[test]
