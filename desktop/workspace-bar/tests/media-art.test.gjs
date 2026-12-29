@@ -8,7 +8,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GdkPixbuf from 'gi://GdkPixbuf?version=2.0';
 import Soup from 'gi://Soup?version=3.0';
 import system from 'system';
-import { artLoader, artRedirect, ART_MAX_BYTES, ART_MAX_PIXELS } from '../media-core.js';
+import { artLoader, artRedirect, playerCover, sharedArt, ART_MAX_BYTES, ART_MAX_PIXELS } from '../media-core.js';
 
 const check = (c, m) => {
     if (!c) {
@@ -81,6 +81,13 @@ serve('/race.png', (m) => {
     heldReply = m;
     m.pause();
 });
+const held = []; // requests the test answers itself
+for (const p of ['/first.png', '/second.png']) {
+    serve(p, (m) => {
+        held.push(m);
+        m.pause();
+    });
+}
 serve('/missing.png', (m) => reply(m, 404, null));
 serve('/auth.png', (m) => {
     m.get_response_headers().append('WWW-Authenticate', 'Basic realm="x"');
@@ -197,6 +204,35 @@ ok(http('/a.png'), 112, 'http png');
     art.load(http('/missing.png'), 168, 'race', (t) => { answer = t; });
     check(until(() => answer !== undefined) && answer === small, 'the smaller one answers for it');
     check(art.madeFor.get(small) === 168, 'and nobody asks for the sharper one again');
+}
+// Bars on two screens with different scales load the same cover at two sizes. One load
+// fails and the other does not: both bars show the cover, whichever ends first.
+for (const [name, failsFirst] of [['/first.png', true], ['/second.png', false]]) {
+    const uses = [];
+    const shared = { alive: () => true, onCleanup: (f) => uses.push(f) };
+    const arts = sharedArt(ctx, shared);
+    const player = { busName: 'org.mpris.MediaPlayer2.nobody', desktopEntry: '', artUrl: http(name), webArt: true };
+    const covers = [1, 2].map((scale) => {
+        const image = {
+            shows: null, get_scale_factor: () => scale, set_pixel_size: () => {}, clear: () => { image.shows = null; },
+            set_from_paintable: (t) => { image.shows = t; }, set_from_gicon: () => { image.shows = 'icon'; }, set_from_icon_name: () => { image.shows = 'icon'; },
+        };
+        const frame = { add_css_class: () => {}, remove_css_class: () => {} };
+        const cover = playerCover(ctx, arts, { image, frame, side: () => 32, iconSide: () => 24 });
+        const count = held.length;
+        cover.load(player);
+        check(until(() => held.length === count + 1), `${name}: the bar at scale ${scale} asks`);
+        return { image, cover };
+    });
+    const answer = [() => reply(held.at(-2), 404, null), () => reply(held.at(-1), 200, pngBytes)];
+    for (const [i, step] of (failsFirst ? [0, 1] : [1, 0]).entries()) {
+        answer[step]();
+        held.at(step - 2).unpause();
+        if (i === 0) spin(300);
+    }
+    check(until(() => covers.every(({ image }) => image.shows instanceof Gdk.Texture)), `${name}: both show the cover`);
+    for (const { cover } of covers) cover.dispose();
+    for (const f of uses) f();
 }
 const req = requests.find((r) => r.path === '/a.png');
 check(req.ua === 'Workspace-shell' && req.cookie === null && req.auth === null && req.accept === 'image/*',

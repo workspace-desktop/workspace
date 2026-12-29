@@ -103,6 +103,33 @@ conn3.register_object('/org/mpris/MediaPlayer2', iface, null, (c, s, p, i, prop)
 spin(1500);
 check(shown() === 'Late Song', `a failed first read is retried: ${shown()}`);
 
+// A player that says its title changed and does not answer is asked again, without
+// another signal from it.
+{
+  const c = connect();
+  let refuse = false, name = 'One';
+  c.register_object('/org/mpris/MediaPlayer2', Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.freedesktop.DBus.Properties"><method name="GetAll"><arg type="s" direction="in"/><arg type="a{sv}" direction="out"/></method></interface></node>').interfaces[0],
+    (_c, _s, _p, _i, _m, _args, inv) => {
+      if (refuse) inv.return_dbus_error('org.freedesktop.DBus.Error.Failed', 'busy');
+      else inv.return_value(new GLib.Variant('(a{sv})', [{ Metadata: new GLib.Variant('a{sv}', { 'xesam:title': new GLib.Variant('s', name) }), PlaybackStatus: new GLib.Variant('s', 'Playing') }]));
+    }, null, null);
+  ownOn(c, 'org.mpris.MediaPlayer2.busy');
+  spin(300);
+  check(shown() === 'Late Song,One', `it is there: ${shown()}`);
+  for (const next of ['Two', 'Three']) {
+    refuse = true;
+    c.emit_signal(null, '/org/mpris/MediaPlayer2', 'org.freedesktop.DBus.Properties', 'PropertiesChanged', new GLib.Variant('(sa{sv}as)', ['org.mpris.MediaPlayer2.Player', {}, ['Metadata']]));
+    spin(200);
+    refuse = false;
+    name = next;
+    spin(1200);
+    check(shown() === `Late Song,${next}`, `asked again: ${shown()}`);
+  }
+  c.close_sync(null);
+  spin(200);
+  check(shown() === 'Late Song', 'gone with its connection');
+}
+
 // A player that takes a call and never answers has nothing to show, and is asked one
 // question at a time however often it signals.
 const hung = connect();

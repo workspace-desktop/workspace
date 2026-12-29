@@ -1,6 +1,7 @@
 //! What a bar gets while a fullscreen window covers it.
 use super::*;
 use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Anchor;
+use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
 impl Desk {
     /// A bar on the main screen that reserves 32 pixels.
@@ -104,11 +105,51 @@ fn a_covered_bar_waits_for_its_next_frame_until_it_shows() {
     layer.set_layer(Layer::Top);
     assert!(desk.draw_bar(&bar), "what it drew has to go");
     assert!(!desk.draw_bar(&bar));
+    layer.set_layer(Layer::Overlay);
+    layer.set_exclusive_zone(40);
+    assert!(desk.draw_bar(&bar), "a new layer and less space at once");
+    layer.set_layer(Layer::Top);
+    assert!(desk.draw_bar(&bar), "that has to go as well");
+    assert!(!desk.draw_bar(&bar));
+    assert_eq!(desk.frame(), 0);
 
     desk.windows[slot].2.unset_fullscreen();
     desk.pump();
     assert!(desk.repaints(), "a frame comes on its own");
     desk.state().ws_slide = None;
-    assert_eq!(desk.frame(), 2, "the answers it waited for");
+    assert_eq!(desk.frame(), 5, "the answers it waited for");
     assert!(desk.draw_bar(&bar));
+}
+
+#[test]
+fn a_covered_bar_that_moves_what_shows_repaints_the_screen() {
+    let mut desk = Desk::new("floating");
+    // Keeps out of the way of bars, and shows in front of everything.
+    let (note, front) = desk.bar();
+    front.set_layer(Layer::Overlay);
+    front.set_exclusive_zone(0);
+    desk.draw_bar(&note);
+    let (bar, layer) = desk.bar();
+    layer.set_exclusive_zone(-1);
+    desk.draw_bar(&bar);
+    let (slot, _) = desk.open();
+    desk.windows[slot].2.set_fullscreen(None);
+    desk.pump();
+    desk.draw(slot);
+    desk.state().ws_slide = None;
+    crate::barhide::note_change(desk.state());
+    assert!(!desk.draw_bar(&bar), "nothing of it shows");
+
+    let top = |desk: &mut Desk| {
+        let output = desk.state().primary_output().unwrap();
+        let map = smithay::desktop::layer_map_for_output(&output);
+        let note = map.layers().find(|l| l.layer() == WlrLayer::Overlay);
+        map.layer_geometry(note.unwrap()).unwrap().loc.y
+    };
+    assert_eq!(top(&mut desk), 0);
+    layer.set_exclusive_zone(32);
+    bar.commit();
+    desk.pump();
+    assert_eq!(top(&mut desk), 32);
+    assert!(desk.repaints(), "the one in front made room");
 }

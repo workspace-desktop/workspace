@@ -737,9 +737,11 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
         };
         // Reads every property, one call at a time. A name can appear before the
         // player has any, so an empty answer or none is asked for again for a few
-        // seconds: it may never send a signal.
-        const fetch = () => {
+        // seconds: it may never send a signal. The same goes for a player that said
+        // something changed and then gave no answer. `again` is such another try.
+        const fetch = (again = false) => {
             stopRetry();
+            if (!again) retries = 0;
             if (fetching) {
                 fetchAgain = true;
                 return;
@@ -752,7 +754,8 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
                 const late = newer;
                 newer = null;
                 const all = reply?.get_child_value(0);
-                if (all && (fetched || all.n_children() > 0)) {
+                const read = !!all && (fetched || all.n_children() > 0);
+                if (read) {
                     props.clear();
                     take(all);
                     for (const [k, v] of late) props.set(k, v);
@@ -769,10 +772,10 @@ export function watchMpris(ctx, life, on, { procDir = '/proc', retryDelays = PRO
                 if (fetchAgain) {
                     fetchAgain = false;
                     fetch();
-                } else if (!fetched && retries < retryDelays.length) {
+                } else if (!read && retries < retryDelays.length) {
                     retryId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, retryDelays[retries++], () => {
                         retryId = 0;
-                        if (life.alive()) fetch();
+                        if (life.alive()) fetch(true);
                         return GLib.SOURCE_REMOVE;
                     });
                 }
@@ -1331,6 +1334,7 @@ function startSharedArt({ Gio, GLib, Gdk }) {
                 mine.cancel = loader.load(url, px, url, (tex) => {
                     if (jobs.get(url) === mine) jobs.delete(url);
                     for (const fn of [...mine.waiting]) fn(tex);
+                    if (tex) for (const c of covers) c.arrived(url, tex);
                 });
                 jobs.set(url, mine);
                 job = mine;
@@ -1475,6 +1479,13 @@ export function playerCover(ctx, art, { image, frame, side, iconSide }) {
     };
     const cover = {
         uses: (url) => wanted === url || shown === url,
+        // `url` arrived for another cover. This one's own load, for a screen with
+        // another scale, may have failed before that.
+        arrived: (url, tex) => {
+            if (wanted !== url || shown === url || stopLoad) return;
+            failed = false;
+            show(tex, url);
+        },
         // `retry` asks again for a cover whose last load ran out of time.
         load: (p, retry = false) => {
             player = p;
