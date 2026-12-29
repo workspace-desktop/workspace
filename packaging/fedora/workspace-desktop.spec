@@ -107,3 +107,9 @@ packaging/stage.sh %{buildroot} --pam fedora
 %config(noreplace) %{_sysconfdir}/pam.d/workspace-lock
 %dir %{_sysconfdir}/xdg/xdg-desktop-portal-wlr
 %config(noreplace) %{_sysconfdir}/xdg/xdg-desktop-portal-wlr/Workspace
+%if 0%{?suse_version}
+# openSUSE refuses a package with a folder that no installed package owns.
+%dir %{_datadir}/wayland-sessions
+%dir %{_datadir}/xdg-desktop-portal
+%dir %{_datadir}/xdg-desktop-portal/portals
+%endif
