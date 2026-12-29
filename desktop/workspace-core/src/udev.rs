@@ -4379,7 +4379,7 @@ pub(crate) fn rehome_stranded(
     let mut moved = Vec::with_capacity(stranded.len());
     for window in stranded {
         let loc = space.element_location(&window).unwrap_or_default();
-        let size = window.bbox().size;
+        let size = window.geometry().size;
         let new_loc = shifted_into(loc, size, dead_geo, target_geo);
         // The last commit of a finished resize would put it back on the dead screen.
         crate::grabs::resize_grab::cancel(&window);
@@ -4461,7 +4461,7 @@ pub(crate) fn rehome_stashed(
         for (window, loc) in &mut ws.stashed {
             // Same rule as the mapped windows.
             if goes_with(dead_geo, box_at(held, window, *loc, screens), screens) {
-                *loc = shifted_into(*loc, window.bbox().size, dead_geo, target_geo);
+                *loc = shifted_into(*loc, window.geometry().size, dead_geo, target_geo);
                 // The size it was given for the other screen can be too large for this one.
                 let given = crate::layout::held_size(held, window)
                     .map(|size| smithay::utils::Rectangle::new(*loc, size));

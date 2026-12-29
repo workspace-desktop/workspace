@@ -213,6 +213,27 @@ fn a_tile_that_was_seen_meanwhile_has_a_layout_when_its_monitor_is_back() {
     }
 }
 
+/// The picture of an app can be larger than its window, because of a shadow. The window goes to
+/// the same place on the next screen all the same.
+#[test]
+fn a_shadow_does_not_move_a_window_whose_monitor_goes() {
+    for hidden in [false, true] {
+        let mut desk = Desk::new("floating");
+        let it = desk.float((300, 200), (1280 + 970, 590));
+        let (_, xdg, _) = &desk.windows[it.0];
+        xdg.set_window_geometry(50, 50, 300, 200);
+        desk.draw_as(it.0, (400, 300));
+        assert_eq!(it.1.geometry().size, (300, 200).into());
+        if hidden {
+            desk.state().activate_workspace(1);
+        }
+        desk.screen_goes("DP-2", Some("DP-1"));
+        desk.state().activate_workspace(0);
+        desk.pump();
+        assert_eq!(desk.at(&it.1), Some((970, 590).into()), "hidden {hidden}");
+    }
+}
+
 /// The app draws a smaller size after the last movement of the pointer. Then the user lets go.
 #[test]
 fn a_dropped_window_is_at_the_pointer() {
