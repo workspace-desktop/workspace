@@ -69,6 +69,13 @@ installed:
 packaging/debian/build-deb.sh 0.1.0-alpha.1 dist --bin target/release
 ```
 
+Neither has `xwayland-satellite`, the bridge for X11 apps. `build-xwayland-satellite.sh`
+makes its package and names what it needs. Add it to the same release or repository:
+
+```sh
+packaging/debian/build-xwayland-satellite.sh dist
+```
+
 Fedora or openSUSE. The first command makes a source archive that holds every
 crate, so the second one needs no network. COPR and the openSUSE Build Service can
 use the same two files.
@@ -126,6 +133,21 @@ read-only there, so Settings switches the DNS resolver on with the file
 `/etc/workspace/resolver.on`, and the unit looks for it.
 
 `nix flake update` moves `flake.lock` to a newer nixpkgs.
+
+## For a build service
+
+The openSUSE Build Service compiles for Arch, Fedora, openSUSE and Ubuntu and signs a
+repository for each, so new versions come with the updates of the system. It has no
+network while it builds. This makes source packages that hold every crate:
+
+```sh
+packaging/obs/prepare.sh 0.1.0-alpha.1 dist/obs
+```
+
+`dist/obs` gets three folders, one for each package of the project there. The service
+takes the RPM recipe for Fedora and openSUSE, the `.dsc` for Ubuntu and the `PKGBUILD`
+for Arch. Build `xwayland-satellite` only for Ubuntu and `gtk4-layer-shell` only for Leap.
+`arch/source-package.sh` and `debian/source-package.sh` make the parts for one system.
 
 ## Not supported
 

@@ -507,6 +507,7 @@ jobs:
       - name: Session script tests
         run: |
           $AS_RUNNER bash packaging/tests/resolver-off.test.sh
+          $AS_RUNNER bash packaging/tests/arch-source-package.test.sh
           $AS_RUNNER bash desktop/session/tests/run-gjs.test.sh
           $AS_RUNNER bash desktop/session/tests/autostart-show-in.test.sh
           $AS_RUNNER bash desktop/workspace-shot/tests/run-output-chooser.test.sh
