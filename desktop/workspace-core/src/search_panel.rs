@@ -8,8 +8,8 @@
 //! - tiling, layout modes, the screenshot tool, the app grid and log out run here;
 //! - the other actions run in `desktop/workspace-search/run-action.js`, a short-lived
 //!   helper (GSettings, the notification daemon, nmcli, bluetoothctl, logind).
-//!   Log out, restart and power off ask on the system prompt first, and the
-//!   helper only gets `--confirmed` after the user said yes.
+//!   Log out asks on the system prompt first. Sleep, restart and power off are in
+//!   [`crate::power_action`].
 //!
 //! The Core makes no network requests. When currency conversion is on and the
 //! rates are due, it starts `desktop/workspace-search/fetch-rates.js`, which downloads
@@ -53,8 +53,10 @@ const HELPER_TOGGLES: [&str; 5] = ["dark-style", "night-light", "dnd", "wifi", "
 pub enum PanelEvent {
     /// The toggles' states from `run-action.js --state`.
     States(HashMap<String, bool>),
-    /// The system prompt's answer for a confirm action.
-    Answer { id: String, confirmed: bool },
+    /// What a sleep, restart or power off came to, and which one it was.
+    Power(u64, crate::power_action::Step),
+    /// The system prompt's answer about a log out.
+    LogOut(bool),
     /// fetch-rates.js exited.
     RatesFetched,
 }
@@ -413,7 +415,7 @@ fn dark_style(on: bool) -> Command {
 }
 
 impl WorkspaceCore {
-    fn panel_sender(&mut self) -> Option<Sender<PanelEvent>> {
+    pub(crate) fn panel_sender(&mut self) -> Option<Sender<PanelEvent>> {
         if let Some(tx) = &self.overview.search_panel.tx {
             return Some(tx.clone());
         }
@@ -435,9 +437,13 @@ impl WorkspaceCore {
             PanelEvent::States(states) => {
                 self.overview.search_panel.toggles.extend(states);
             }
-            PanelEvent::Answer { id, confirmed } => {
-                if confirmed {
-                    self.run_confirmed_action(&id);
+            PanelEvent::Power(run, step) => {
+                self.power_step(run, step);
+                return;
+            }
+            PanelEvent::LogOut(yes) => {
+                if yes {
+                    self.start_shutdown_fade();
                 }
                 return;
             }
@@ -726,6 +732,11 @@ impl WorkspaceCore {
         let Some(def) = search::action(id) else {
             return;
         };
+        if crate::power_action::is_power(id) {
+            self.set_overview(false, true);
+            self.start_power_action(id);
+            return;
+        }
         match def.kind {
             ActionKind::Toggle => {
                 if id == "tiling" {
@@ -746,25 +757,9 @@ impl WorkspaceCore {
                 self.queue_redraw();
             }
             ActionKind::Confirm => {
-                let Some(tx) = self.panel_sender() else {
-                    return;
-                };
                 self.set_overview(false, true);
-                let (title, body) = def
-                    .confirm
-                    .clone()
-                    .unwrap_or_else(|| (def.title.clone(), String::new()));
-                let (reply, answer) = async_channel::bounded::<String>(1);
-                self.spawn_prompt_ui(&title, &body, reply, crate::bus::PromptMode::Confirm);
-                let id = id.to_string();
-                let spawned = std::thread::Builder::new()
-                    .name("search-confirm".into())
-                    .spawn(move || {
-                        let confirmed = answer.recv_blocking().is_ok_and(|a| a == "confirm");
-                        let _ = tx.send(PanelEvent::Answer { id, confirmed });
-                    });
-                if let Err(e) = spawned {
-                    tracing::warn!(error = %e, "search: could not wait for the prompt");
+                if id == "logout" {
+                    self.ask_on_prompt(id, None, PanelEvent::LogOut);
                 }
             }
             ActionKind::Action => {
@@ -780,23 +775,44 @@ impl WorkspaceCore {
                         self.spawn_shot_ui();
                     }
                     "lock" => self.request_lock(),
-                    "suspend" => {
-                        self.set_overview(false, true);
-                        self.run_helper(&["suspend"]);
-                    }
                     _ => self.set_overview(false, true),
                 }
             }
         }
     }
 
-    /// The user said yes on the system prompt for `id`.
-    fn run_confirmed_action(&mut self, id: &str) {
-        match id {
-            "logout" => self.start_shutdown_fade(),
-            "restart" | "power-off" => self.run_helper(&[id, "--confirmed"]),
-            _ => {}
+    /// Ask on the system prompt before `id`, with the action's own words unless there is
+    /// a `body`. `event` gets whether the answer was yes. False when nobody could be asked.
+    pub(crate) fn ask_on_prompt(
+        &mut self,
+        id: &str,
+        body: Option<&str>,
+        event: impl FnOnce(bool) -> PanelEvent + Send + 'static,
+    ) -> bool {
+        let (Some(tx), Some(def)) = (self.panel_sender(), search::action(id)) else {
+            return false;
+        };
+        let (title, plain) = def
+            .confirm
+            .clone()
+            .unwrap_or_else(|| (def.title.clone(), String::new()));
+        let (reply, answer) = async_channel::bounded::<String>(1);
+        let spawned = std::thread::Builder::new()
+            .name("search-confirm".into())
+            .spawn(move || {
+                let _ = tx.send(event(answer.recv_blocking().is_ok_and(|a| a == "confirm")));
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "search: could not wait for the prompt");
+            return false;
         }
+        self.spawn_prompt_ui(
+            &title,
+            body.unwrap_or(&plain),
+            reply,
+            crate::bus::PromptMode::Confirm,
+        );
+        true
     }
 }
 

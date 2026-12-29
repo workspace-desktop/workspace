@@ -338,7 +338,7 @@ fn describe(target: Option<Target>) -> Found {
 }
 
 fn notice(summary: &str, body: &str) {
-    if let Err(e) = crate::gpureset::notify(summary, &crate::gpureset::escape_markup(body)) {
+    if let Err(e) = crate::gpureset::notify(summary, &crate::gpureset::escape_markup(body), false) {
         tracing::warn!(error = %e, "force close: no notification");
     }
 }

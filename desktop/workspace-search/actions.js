@@ -2,7 +2,7 @@
 // settings use: the GNOME interface GSettings key, `nightLight` in the shell's
 // config.json (the Core warms the screens), the shell's notification daemon, nmcli, bluetoothctl, the Core's bus interfaces and
 // logind. Destructive actions (log out, restart, power off) always ask on the
-// Core's system prompt first.
+// Core's system prompt first. power.js has everything about sleep, restart and power off.
 //
 // Pure: every system call goes through `backend`, so tests can check that
 // each action reaches the right one. actions-gio.js has the real backend.
@@ -18,6 +18,9 @@
 //   tilingMode()                     the mode the Tiling toggle turns on
 //   gone(error)                      whether `call` failed because the other side
 //                                    ended before it answered (not a promise)
+//   uid                              the number of the user (not a promise)
+//   variant(signature, value)        a value for a field that takes any type (not a
+//                                    promise)
 //   nightLight()                     `nightLight` from the config in use; fails
 //                                    when the config cannot be read
 //   setNightLight(patch)             merge `patch` into it; resolves to
@@ -27,12 +30,13 @@
 // Core runs its own (tiling, layouts, screenshot, app grid, log out) and
 // starts run-action.js for the rest (`coreOwns` below).
 
+import { POWER_IDS, runPower } from './power.js';
+
 const IFACE = 'org.gnome.desktop.interface';
 const NOTIFY = ['org.workspacedesktop.Notifications', '/org/workspacedesktop/Notifications', 'org.workspacedesktop.Notifications1'];
 const CORE = ['org.workspacedesktop.Core', '/org/workspacedesktop/Core', 'org.workspacedesktop.Core1'];
 const WORKSPACES = ['org.workspacedesktop.Core', '/org/workspacedesktop/Workspaces', 'org.workspacedesktop.Workspaces1'];
 const OVERVIEW = ['org.workspacedesktop.Core', '/org/workspacedesktop/Overview', 'org.workspacedesktop.Overview1'];
-const LOGIND = ['org.freedesktop.login1', '/org/freedesktop/login1', 'org.freedesktop.login1.Manager'];
 
 /** Toggles whose state the overview reads through run-action.js --state. */
 export const HELPER_TOGGLES = ['dark-style', 'night-light', 'dnd', 'wifi', 'bluetooth'];
@@ -53,8 +57,6 @@ export function tilingModeFor(layout) {
     const pick = (v) => (typeof v === 'string' && TILING_MODES.includes(v.toLowerCase()) ? v.toLowerCase() : 'chill');
     return typeof l.tilingMode === 'string' ? pick(l.tilingMode) : pick(l.newWorkspaces);
 }
-
-const LOGIND_METHODS = { suspend: 'Suspend', restart: 'Reboot', 'power-off': 'PowerOff' };
 
 // The active workspace and its layout mode, from Workspaces1's properties.
 async function activeLayout(backend) {
@@ -167,6 +169,7 @@ export async function runAction(backend, action) {
         const ok = await setToggle(backend, id, !now);
         return { ok, state: ok ? !now : now };
     }
+    if (POWER_IDS.includes(id)) return runPower(backend, id, { title: action.confirm?.title ?? action.title });
     if (action.kind === 'confirm' && !(await confirm(backend, action))) return { ok: false, cancelled: true };
     try {
         if (action.layout) {
@@ -182,9 +185,6 @@ export async function runAction(backend, action) {
             await backend.call('session', ...CORE, 'Lock', null);
         } else if (id === 'logout') {
             await backend.call('session', ...CORE, 'Quit', null);
-        } else if (LOGIND_METHODS[id]) {
-            // interactive = true: polkit may ask, on the shell's own agent.
-            await backend.call('system', ...LOGIND, LOGIND_METHODS[id], { sig: '(b)', values: [true] });
         } else {
             return { ok: false };
         }
@@ -192,17 +192,6 @@ export async function runAction(backend, action) {
     } catch (e) {
         // The Core can end before it answers Quit: that is success.
         return { ok: id === 'logout' && backend.gone?.(e) === true };
-    }
-}
-
-/** The run-action.js part of an action, for the Core: the logind call without asking again. */
-export async function runConfirmed(backend, id) {
-    if (!LOGIND_METHODS[id]) return false;
-    try {
-        await backend.call('system', ...LOGIND, LOGIND_METHODS[id], { sig: '(b)', values: [true] });
-        return true;
-    } catch (e) {
-        return false;
     }
 }
 
@@ -256,7 +245,7 @@ export async function setBrightness(backend, to) {
     for (const { name, now, max } of panels) {
         const raw = Math.max(1, Math.round((target(now * 100 / max) * max) / 100));
         try {
-            await backend.call('system', LOGIND[0], '/org/freedesktop/login1/session/auto',
+            await backend.call('system', 'org.freedesktop.login1', '/org/freedesktop/login1/session/auto',
                 'org.freedesktop.login1.Session', 'SetBrightness', { sig: '(ssu)', values: ['backlight', name, raw] });
             done.push(true);
         } catch (e) {
