@@ -165,6 +165,7 @@ pub fn git(dir: &Path, end: Instant) -> Command {
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     // Settings stops a check that nobody waits for any more. `timeout` passes this on to Git.
+    // If the helper ends just before this call, `timeout` still ends Git when the time is up.
     unsafe {
         cmd.pre_exec(|| Ok(set_parent_process_death_signal(Some(Signal::TERM))?));
     }
