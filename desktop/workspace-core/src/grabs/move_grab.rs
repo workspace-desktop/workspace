@@ -56,6 +56,9 @@ impl MoveSurfaceGrab {
         if pointer != self.start_data.location && (held.x > size.w || held.y > size.h) {
             let place = self.place(pointer);
             data.space.map_element(self.window.clone(), place, true);
+            // Where everything floats, nothing after the drop does this.
+            data.queue_redraw();
+            data.needs_pointer_refresh = true;
         }
     }
 }

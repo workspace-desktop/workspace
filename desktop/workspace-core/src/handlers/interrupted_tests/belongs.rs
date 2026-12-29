@@ -266,7 +266,10 @@ fn a_dropped_window_is_at_the_pointer() {
     assert!(desk.state().start_window_move(it.1.clone(), start, serial));
     desk.point((950.0, 650.0));
     desk.draw_as(it.0, (300, 200));
+    desk.state().dirty_all = false;
     desk.button(ButtonState::Released);
+    assert!(desk.state().dirty_all, "nothing draws it at its new place");
+    assert!(desk.state().needs_pointer_refresh);
     desk.pump();
     let at = Rectangle::new(desk.at(&it.1).unwrap(), it.1.geometry().size);
     let mut under = at;
