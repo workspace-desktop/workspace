@@ -1658,16 +1658,50 @@ fn unchecked_repositories_do_not_change_the_offer() {
 fn leftover_git_folders() {
     in_home("sweep::tests::repos::leftover_git_folders", || {
         let f = Fixture::new();
-        let mine = worktree::private(&"0".repeat(40)).unwrap().keep();
+        let make = || worktree::private(&"0".repeat(40));
+        let mine = make().unwrap().keep();
+        let folder = mine.parent().unwrap();
+        assert_eq!(folder, settings::state().join("git"));
+        assert_eq!(
+            fs::metadata(folder).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         let mut other = Command::new("true").spawn().unwrap();
         other.wait().unwrap();
-        let name = mine.file_name().unwrap().to_str().unwrap();
-        let id = std::process::id().to_string();
-        let old = name.replacen(&id, &other.id().to_string(), 1);
-        assert_ne!(old, name);
-        let old = mine.with_file_name(old);
+        let id = other.id();
+        let old = folder.join(format!("{id}-aB3xYz"));
         put(&old.join("info/exclude"), "");
+        // Everything else belongs to somebody.
+        let named = |name: &str| format!("{id}-{name}");
+        let temp = std::env::temp_dir().join(format!("workspace-scratch-git-{id}-aB3xYz"));
+        let kept = [
+            temp,
+            f.home.join("target"),
+            folder.join(named("backup1")),
+            folder.join(named("a.b_cd")),
+            folder.join("notes"),
+        ];
+        for path in &kept {
+            put(&path.join("file"), "mine");
+        }
+        let link = folder.join(named("linked"));
+        std::os::unix::fs::symlink(&kept[1], &link).unwrap();
+        put(&folder.join(named("single")), "mine");
         scan(&f.cfg, false).unwrap();
         assert!(mine.exists() && !old.exists());
+        assert!(kept.iter().all(|path| path.join("file").exists()));
+        assert!(link.symlink_metadata().is_ok() && folder.join(named("single")).exists());
+
+        // The folder itself cannot lead somewhere else, or be open to others.
+        let moved = f.home.join("moved");
+        fs::rename(folder, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, folder).unwrap();
+        put(&moved.join(named("aB3xYz")).join("file"), "mine");
+        scan(&f.cfg, false).unwrap();
+        assert!(make().is_err() && moved.join(named("aB3xYz/file")).exists());
+        fs::remove_file(folder).unwrap();
+        fs::rename(&moved, folder).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(make().is_err());
     });
 }

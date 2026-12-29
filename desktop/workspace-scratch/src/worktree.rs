@@ -10,7 +10,8 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Seek};
 use std::os::fd::AsRawFd;
-use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -509,22 +510,35 @@ pub fn head(admin: &Path, end: Instant) -> Result<String> {
     Ok(oid.to_owned())
 }
 
-const PRIVATE: &str = "workspace-scratch-git-";
+/// The folder for the private Git directories. Only the helper uses it.
+fn private_folder() -> Result<PathBuf> {
+    let folder = settings::state().join("git");
+    let mut make = fs::DirBuilder::new();
+    make.recursive(true).mode(0o700).create(&folder)?;
+    let st = folder.symlink_metadata()?;
+    let mine = st.uid() == rustix::process::getuid().as_raw();
+    check(st.is_dir() && mine && st.mode() & 0o077 == 0, UNKNOWN)?;
+    Ok(folder)
+}
 
-/// Delete the private Git directories of runs that somebody stopped. The name has the
-/// number of the process.
+/// The process that made a private Git directory, from a name such as `1234-aB3xYz`.
+fn maker(name: &OsStr) -> Option<u32> {
+    let (id, rest) = name.to_str()?.split_once('-')?;
+    let own = rest.len() == 6
+        && (id.to_owned() + rest)
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric());
+    id.parse().ok().filter(|_| own)
+}
+
+/// Delete the private Git directories of runs that somebody stopped.
 pub fn leftovers() {
-    let uid = rustix::process::getuid().as_raw();
-    for entry in fs::read_dir(std::env::temp_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let name = entry.file_name();
-        let rest = name.to_str().and_then(|name| name.strip_prefix(PRIVATE));
-        let process = rest.and_then(|rest| rest.split('-').next()?.parse::<u32>().ok());
-        let ended = process.is_some_and(|id| !Path::new(&format!("/proc/{id}")).exists());
-        if ended && entry.metadata().is_ok_and(|m| m.is_dir() && m.uid() == uid) {
+    let entries = private_folder().and_then(fs::read_dir);
+    for entry in entries.into_iter().flatten().flatten() {
+        let ended =
+            maker(&entry.file_name()).is_some_and(|id| !Path::new(&format!("/proc/{id}")).exists());
+        // This is the type of the entry itself, so never of what a link leads to.
+        if ended && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
@@ -533,8 +547,11 @@ pub fn leftovers() {
 /// An empty Git directory. With the objects of a repository it answers questions
 /// about its commits and files, and no setting, filter or hook of it can run.
 pub fn private(oid: &str) -> Result<tempfile::TempDir> {
-    let name = format!("{PRIVATE}{}-", std::process::id());
-    let temp = tempfile::Builder::new().prefix(&name).tempdir()?;
+    let name = format!("{}-", std::process::id());
+    let temp = tempfile::Builder::new()
+        .prefix(&name)
+        .rand_bytes(6)
+        .tempdir_in(private_folder()?)?;
     for dir in ["refs", "objects", "info"] {
         fs::create_dir(temp.path().join(dir))?;
     }
