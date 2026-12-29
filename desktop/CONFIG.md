@@ -481,7 +481,8 @@ last result is in `$XDG_STATE_HOME/workspace/scratch/`. The preview shows up
 to 50 items per page. Changing pages checks the space again. If the time
 runs out, the next cleanup continues where this one stopped. It starts with an
 item that had too little time to be checked. Previews
-never change that position. The helper estimates sizes from allocated blocks
+never change that position, and show everything after a cleanup that got to
+the end. The helper estimates sizes from allocated blocks
 and can count hard links more than once.
 
 If a run stops while it removes a folder, some contents may already be gone.

@@ -1015,7 +1015,15 @@ fn git_that_hangs() {
         assert!(f.folder.join("delete-me--hangs/tracked").exists());
         // It had only a part of the time, so the next run starts with it, but not every run.
         let position = settings::state().join(format!("position-{}", f.cfg.identity));
-        assert_eq!(fs::read(&position).unwrap(), b"delete-me--hangs");
+        assert_eq!(fs::read(&position).unwrap(), b"\0delete-me--hangs");
+        // A preview still has everything.
+        put(&f.folder.join("delete-me--three"), "");
+        put(&f.folder.join("delete-me--four"), "");
+        let mut run = f.run();
+        run.delete = false;
+        run.start -= Duration::from_secs(limit() - 8);
+        let report = run.finish(&directory(&f.folder).unwrap()).unwrap();
+        assert_eq!((report.resumed, report.ready, report.kept), (false, 2, 1));
         let mut run = f.run();
         run.start -= Duration::from_secs(limit() - 8);
         assert!(run.finish(&directory(&f.folder).unwrap()).unwrap().resumed);

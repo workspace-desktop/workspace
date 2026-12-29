@@ -1242,7 +1242,13 @@ impl Run<'_> {
     fn finish(mut self, root: &File) -> Result<Report> {
         let position = settings::state().join(format!("position-{}", self.cfg.identity));
         if let Ok(bytes) = crate::read_small(&position, 16384) {
-            self.cursor = PathBuf::from(OsStr::from_bytes(&bytes));
+            // After a run that got to the end, only the next cleanup starts somewhere else.
+            let path = match bytes.strip_prefix(b"\0") {
+                Some(path) if self.delete => path,
+                Some(_) => b"",
+                None => &bytes,
+            };
+            self.cursor = PathBuf::from(OsStr::from_bytes(path));
             self.report.resumed = !self.cursor.as_os_str().is_empty();
         }
         let from = self.cursor.clone();
@@ -1276,7 +1282,11 @@ impl Run<'_> {
             self.cursor.clear();
         }
         if self.delete && (self.report.resumed || !self.cursor.as_os_str().is_empty()) {
-            settings::replace(&position, self.cursor.as_os_str().as_bytes())?;
+            let mut bytes = self.cursor.as_os_str().as_bytes().to_vec();
+            if !self.report.incomplete && !bytes.is_empty() {
+                bytes.insert(0, 0);
+            }
+            settings::replace(&position, &bytes)?;
         }
         Ok(self.report)
     }
