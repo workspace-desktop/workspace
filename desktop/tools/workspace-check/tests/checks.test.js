@@ -26,7 +26,7 @@ assert.deepEqual(desktop.report.system, {
     install: 'package', distribution: 'fedora', distribution_version: '44', kernel: '7.2.4',
     processor: 'AMD Ryzen 5 5600X', cores: 6, threads: 12, memory_gb: 31,
 });
-assert.equal(desktop.report.workspace, '0.9.0-alpha.1');
+assert.equal(desktop.report.workspace, '9-alpha.2');
 assert.deepEqual(desktop.report.checks.graphics, {
     state: 'works', cards: [{ vendor: '1002', device: '73df', driver: 'amdgpu' }], mesa: '26.1.2', nvidia: null, renderer: 'hardware',
 });
@@ -196,7 +196,7 @@ for (const secret of PRIVATE) {
         [`Intel(R) Core(TM) i5-8250U CPU @ ${secret}`, 'Intel Core i5-8250U'], [`AMD Ryzen 5 5600X 6-Core Processor ${secret}`, 'AMD Ryzen 5 5600X']]) {
         assert.equal(facts({ processor }).processor, shown, processor);
     }
-    for (const workspace of [secret, `${secret}-3-g1234567`, `local/${secret}`, `0.9.0-${secret}`, `0.9.0-alpha.1-${secret}`, `nightly-${secret}`, `preview-${secret}`]) {
+    for (const workspace of [secret, `${secret}-3-g1234567`, `local/${secret}`, `1-${secret}`, `1-alpha.2-${secret}`, `nightly-${secret}`, `preview-${secret}`]) {
         assert.equal(facts({ workspace }).workspace, null, workspace);
     }
     assert.equal(facts({ distribution: secret }).distribution, 'other', 'a system somebody built and named');
@@ -216,7 +216,7 @@ for (const [processor, shown] of [
     assert.equal(facts({ processor }).processor, shown, processor);
     assert.equal(facts({ processor: shown }).processor, shown, 'the site reads the report the same way');
 }
-for (const workspace of ['0.1.0', 'v0.1.0', '0.9.0-alpha.1', '0.9.0-alpha.1-12-gb984a9d9', '0.1.0.r2411.gb984a9d', 'nightly-20260910-abc1234', 'preview-20261229-8d23d46ab3', 'nightly-7-gb984a9d9', 'b984a9d9', 'b984a9d9-dirty', 'v0.1.0-3-g1234567-dirty']) {
+for (const workspace of ['1', 'v1', '1.1', '1-alpha', 'v1-alpha.2', '1-alpha-12-gb984a9d9', '1alpha.r2411.gb984a9d', 'nightly-20260910-abc1234', 'preview-20261229-8d23d46ab3', 'nightly-7-gb984a9d9', 'b984a9d9', 'b984a9d9-dirty', 'v1-beta-3-g1234567-dirty']) {
     assert.equal(facts({ workspace }).workspace, workspace);
 }
 // The same facts alone, where the shape of a field could let a single word through.
@@ -226,7 +226,7 @@ quiet(word);
 // The size: every list too long, every number large, a note in emoji.
 const long = Array(500);
 const big = buildReport({
-    facts: Object.fromEntries(Object.keys(desktop.report.system).map((k) => [k, 1e9]).concat([['processor', 'Processor '.repeat(12)], ['workspace', '0.9.0-alpha.1']])),
+    facts: Object.fromEntries(Object.keys(desktop.report.system).map((k) => [k, 1e9]).concat([['processor', 'Processor '.repeat(12)], ['workspace', '9-alpha.2']])),
     results: {
         graphics: { state: 'untested', data: { cards: long.fill({ vendor: 'ffff', device: 'ffff', driver: 'x'.repeat(32) }) } },
         screens: { state: 'untested', data: { screens: Array(500).fill({ width: 65536, height: 65536, hz: 1999.9, scale: 9.99, rotation: 'x'.repeat(16) }) } },

@@ -61,50 +61,48 @@ class ReleaseSourceTests(unittest.TestCase):
         self.assertEqual(result['build'], 'true')
 
     def test_stable_accepts_commit_on_main(self):
-        self.git('tag', '-am', 'release', 'v1.2.3')
-        result = release_source.select('push', 'refs/tags/v1.2.3')
-        self.assertEqual(result['tag'], 'v1.2.3')
-        self.assertEqual(result['version'], 'v1.2.3')
+        self.git('tag', '-am', 'release', 'v1.2')
+        result = release_source.select('push', 'refs/tags/v1.2')
+        self.assertEqual(result['tag'], 'v1.2')
+        self.assertEqual((result['version'], result['name']), ('v1.2', '1.2'))
         self.assertEqual(result['channel'], 'stable')
 
     def test_versions_before_a_release_follow_the_same_rules(self):
-        for tag in ('v1.2.3-alpha.1', 'v1.2.3-beta.2', 'v1.2.3-rc.10'):
+        for tag, name in (('v1-alpha', '1 Alpha'), ('v1-alpha.2', '1 Alpha 2'), ('v12-beta.10', '12 Beta 10')):
             with self.subTest(tag=tag):
                 self.git('tag', tag, self.main)
                 result = release_source.select('push', f'refs/tags/{tag}')
-                self.assertEqual((result['tag'], result['version'], result['channel']), (tag, tag, 'stable'))
+                self.assertEqual((result['tag'], result['version'], result['name'], result['channel']), (tag, tag, name, 'stable'))
         self.git('checkout', '-qb', 'feature/test')
         self.git('commit', '-qm', 'unreviewed', '--allow-empty')
-        self.git('tag', 'v1.2.4-alpha.1')
+        self.git('tag', 'v2-alpha')
         with self.assertRaisesRegex(ValueError, 'commit on main'):
-            release_source.select('push', 'refs/tags/v1.2.4-alpha.1')
+            release_source.select('push', 'refs/tags/v2-alpha')
 
     def test_stable_accepts_older_main_commit(self):
-        self.git('tag', 'v1.2.3')
+        self.git('tag', 'v1.2')
         self.git('commit', '-qm', 'next', '--allow-empty')
         self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         self.git('checkout', '-q', self.main)
-        self.assertEqual(release_source.select('push', 'refs/tags/v1.2.3')['sha'], self.main)
+        self.assertEqual(release_source.select('push', 'refs/tags/v1.2')['sha'], self.main)
 
     def test_stable_rejects_tag_moved_since_event(self):
-        self.git('tag', 'v1.2.3')
+        self.git('tag', 'v1.2')
         self.git('commit', '-qm', 'next', '--allow-empty')
         self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         with self.assertRaisesRegex(ValueError, 'changed'):
-            release_source.select('push', 'refs/tags/v1.2.3')
+            release_source.select('push', 'refs/tags/v1.2')
 
     def test_stable_rejects_unmerged_commit(self):
         self.git('checkout', '-qb', 'feature/test')
         self.git('commit', '-qm', 'unreviewed', '--allow-empty')
         with self.assertRaisesRegex(ValueError, 'commit on main'):
-            release_source.select('push', 'refs/tags/v1.2.3')
+            release_source.select('push', 'refs/tags/v1.2')
 
     def test_rejects_other_events_and_malformed_versions(self):
-        for event, ref in [('pull_request', 'refs/heads/develop'), ('push', 'refs/heads/develop'),
-                           ('push', 'refs/tags/v1.2.3-rc1'), ('push', 'refs/tags/v1.2'),
-                           ('push', 'refs/tags/v1.2.3-alpha'), ('push', 'refs/tags/v1.2.3-alpha.0'),
-                           ('push', 'refs/tags/v1.2.3-gamma.1'), ('push', 'refs/tags/v1.2.3-alpha.1\n'),
-                           ('push', 'refs/tags/v01.2.3'), ('push', 'refs/tags/v1.2.3\n')]:
+        for event, ref in [('pull_request', 'refs/heads/develop'), ('push', 'refs/heads/develop')] + [
+                ('push', f'refs/tags/{tag}') for tag in ('v1.2.3', 'v0', 'v01', 'v1.0', 'v1.01', 'v1.1-alpha', 'v1-rc', 'v1-gamma', 'v1-alpha1',
+                                                         'v1-alpha.0', 'v1-alpha.1', 'v1-alpha.02', 'v1-alpha.2.1', 'v1-alpha\n', 'v1\n', '1')]:
             with self.subTest(event=event, ref=ref), self.assertRaises(ValueError):
                 release_source.select(event, ref)
 
@@ -171,14 +169,14 @@ class WorkflowCommandTests(unittest.TestCase):
                           "    sys.exit(1)\n")
             gh.chmod(0o755)
             for channel, tag in [('nightly', 'nightly'), ('preview', 'preview'),
-                                 ('stable', 'v1.2.3'), ('stable', 'v1.2.3-alpha.1')]:
+                                 ('stable', 'v1.2'), ('stable', 'v1-alpha')]:
                 with self.subTest(channel=channel, tag=tag):
                     calls = root / 'calls'
                     calls.write_text('')
                     env = {'PATH': f'{root}/bin:{os.defpath}', 'CALLS': str(calls),
                            'GH_REPO': 'example/repo', 'CHANNEL': channel,
                            'TAG': tag,
-                           'VERSION': 'test', 'SHA': 'a' * 40, 'BUILT': 'd' * 40, 'NOW': 'd' * 40,
+                           'NAME': 'test', 'SHA': 'a' * 40, 'BUILT': 'd' * 40, 'NOW': 'd' * 40,
                            'TAG_OID': 'b' * 40, 'REMOTE_TAG': 'b' * 40, 'MAIN_STATUS': 'identical'}
                     result = subprocess.run(['bash', '-c', self.publish_script], cwd=root,
                                             env=env, capture_output=True, text=True, check=False)
@@ -187,8 +185,8 @@ class WorkflowCommandTests(unittest.TestCase):
                     create = next(command for command in commands if command[:2] == ['release', 'create'])
                     self.assertEqual('--verify-tag' in create, channel == 'stable')
                     self.assertEqual('--target' in create, channel != 'stable')
-                    self.assertEqual('--prerelease' in create, tag != 'v1.2.3')
-                    self.assertEqual('--latest=false' in create, tag != 'v1.2.3')
+                    self.assertEqual('--prerelease' in create, tag != 'v1.2')
+                    self.assertEqual('--latest=false' in create, tag != 'v1.2')
                     self.assertEqual(create[-2:], ['dist/archive.tar.zst', 'dist/archive.tar.zst.sha256'])
                     if channel == 'nightly':
                         for built in ['e' * 40, '']:

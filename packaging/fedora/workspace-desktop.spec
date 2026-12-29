@@ -5,8 +5,8 @@
 %global __requires_exclude ^(/usr)?/bin/.*$
 %bcond_with prebuilt
 
-# RPM allows no hyphen, and sorts 0.1.0~alpha.1 before 0.1.0.
-%global upstream 0.1.0-alpha.1
+# RPM allows no hyphen, and sorts 1~alpha before 1.
+%global upstream 1-alpha
 
 Name:           workspace-desktop
 Version:        %(echo %{upstream} | tr - '~')

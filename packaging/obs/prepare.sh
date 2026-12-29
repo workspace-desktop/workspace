@@ -23,7 +23,7 @@ ARCHIVE="$("$HERE/source.sh" "$VERSION" "$DESKTOP")"
 sed -E -e "s/^(%global upstream ).*/\1$VERSION/" -e "s/^(Version: *).*/\1${VERSION//-/\~}/" \
     "$HERE/fedora/workspace-desktop.spec" > "$DESKTOP/workspace-desktop.spec"
 grep -qFx "%global upstream $VERSION" "$DESKTOP/workspace-desktop.spec" &&
-    sed -E 's/^Version: +/Version: /' "$DESKTOP/workspace-desktop.spec" | grep -qFx "Version: ${VERSION//-/\~}" || {
+    [ "$(sed -nE 's/^Version: +//p' "$DESKTOP/workspace-desktop.spec")" = "${VERSION//-/\~}" ] || {
     echo 'prepare: fedora/workspace-desktop.spec has its version in a way this script does not know' >&2; exit 1; }
 "$HERE/arch/source-package.sh" "$VERSION" "$DESKTOP" "$ARCHIVE"
 "$HERE/debian/source-package.sh" workspace-desktop "$VERSION" "$DESKTOP" "$ARCHIVE"

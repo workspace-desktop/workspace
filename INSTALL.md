@@ -107,7 +107,8 @@ xwayland-satellite` removes the bridge for X11 apps too. On Leap, the two extra 
 To take out the repository, delete `/etc/yum.repos.d/workspace-fedora.repo` on Fedora,
 `/etc/apt/sources.list.d/workspace-desktop.sources` on Ubuntu, or the lines of
 `[workspace-desktop]` in `/etc/pacman.conf` on Arch. On openSUSE, run
-`sudo zypper removerepo workspace-desktop`.
+`sudo zypper removerepo workspace-desktop`. On Arch, also take the key out again with
+`sudo pacman-key --delete 640851E3AA19FBF54DA4DFDF39A4B71B221B4E0B`.
 
 Your settings stay in `~/.config/workspace`, logs and snapshots in
 `~/.local/state/workspace`, extensions and other downloads in `~/.local/share/workspace`,

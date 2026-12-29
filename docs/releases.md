@@ -8,13 +8,26 @@ is the default branch and contains work accepted for integration.
 | --- | --- | --- |
 | `develop` | Integrate reviewed changes | Nightly at 03:30 UTC when the source commit has changed |
 | `preview` | Test a selected release candidate | A separate prerelease for each passing preview push |
-| `main` | Record accepted releases | A versioned release when a maintainer pushes `vMAJOR.MINOR.PATCH`, or a prerelease for `v0.1.0-alpha.1`, `-beta.1` and `-rc.1` |
+| `main` | Record accepted releases | A versioned release when a maintainer pushes a tag like `v1` or `v1.1`, or a prerelease for `v1-alpha` and `v1-beta` |
 
 Nightly is a build channel, not a branch. Its rolling `nightly` tag is replaced
 on each successful publication. Preview tags include the full source commit and
-remain available for testers to identify their build. Stable tags use versions
-such as `v0.1.0`, or `v0.1.0-alpha.1` before that. The workflow rejects both kinds when
-the commit is not on `main`.
+remain available for testers to identify their build. The workflow rejects a version
+tag when its commit is not on `main`.
+
+A version is one number, like in GNOME. Before it is finished it is an alpha, then a beta.
+The first of each has no number of its own, and fixes come after a dot:
+
+| people read | tag | pacman | RPM and dpkg |
+| --- | --- | --- | --- |
+| Workspace 1 Alpha | `v1-alpha` | `1alpha` | `1~alpha` |
+| Workspace 1 Alpha 2 | `v1-alpha.2` | `1alpha.2` | `1~alpha.2` |
+| Workspace 1 Beta | `v1-beta` | `1beta` | `1~beta` |
+| Workspace 1 | `v1` | `1` | `1` |
+| Workspace 1.1 | `v1.1` | `1.1` | `1.1` |
+| Workspace 2 Alpha | `v2-alpha` | `2alpha` | `2~alpha` |
+
+Every package manager sorts them in this order.
 
 All three branches run CI on pushes. Pull requests run CI against their proposed
 merge commit. Release builds run the same CI workflow against the exact source

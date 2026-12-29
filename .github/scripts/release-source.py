@@ -29,7 +29,7 @@ def select(event, ref, force=False):
         tag = f'preview-{sha}'
         version = f'preview-{date}-{sha[:10]}'
         build = True
-    elif event == 'push' and re.fullmatch(r'refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[1-9][0-9]*)?', ref):
+    elif event == 'push' and re.fullmatch(r'refs/tags/v[1-9][0-9]*(\.[1-9][0-9]*|-(alpha|beta)(\.([2-9]|[1-9][0-9]+))?)?', ref):
         if subprocess.run(['git', 'merge-base', '--is-ancestor', sha, 'refs/remotes/origin/main'], check=False).returncode != 0:
             raise ValueError('Release tags must point to a commit on main')
         if git('rev-parse', f'{ref}^{{commit}}') != sha:
@@ -40,8 +40,10 @@ def select(event, ref, force=False):
         version = tag
         build = True
     else:
-        raise ValueError('Use develop for manual nightlies, preview pushes, or vMAJOR.MINOR.PATCH tags on main, maybe with -alpha.N, -beta.N or -rc.N')
-    return {'sha': sha, 'channel': channel, 'tag': tag, 'version': version, 'build': str(build).lower(), 'tag_oid': tag_oid}
+        raise ValueError('Use develop for manual nightlies, preview pushes, or tags on main like v1-alpha, v1-alpha.2, v1-beta, v1 and v1.1')
+    # What people read: "1 Alpha 2" for v1-alpha.2.
+    name = re.sub(r'-(alpha|beta)\.?', lambda m: f' {m[1].title()} ', version[1:]).strip() if channel == 'stable' else version
+    return {'sha': sha, 'channel': channel, 'tag': tag, 'version': version, 'name': name, 'build': str(build).lower(), 'tag_oid': tag_oid}
 
 
 if __name__ == '__main__':
