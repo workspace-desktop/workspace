@@ -180,7 +180,7 @@ export function checkWindow(app, services = {}) {
     }
 
     show('start', page('Hardware check', [
-        new Gtk.Label({ xalign: 0, wrap: true, label: 'See which parts of this computer work with Workspace. The checks take about ten seconds. Keep this window in view until then. A few questions follow.' }),
+        new Gtk.Label({ xalign: 0, wrap: true, label: 'See which parts of this computer work with Workspace. The checks take about ten seconds, or up to a minute and a half when something hangs. Keep this window in view until then. A few questions follow.' }),
         dim('The report holds your hardware, the versions of your system, the results and your answers. Nothing is sent until you press Send.'),
     ], [step('Start', () => check().catch(logError))]));
     return win;

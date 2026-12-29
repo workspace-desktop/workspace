@@ -71,6 +71,8 @@ window.workspace-monitor headerbar windowcontrols button.close:active image { ba
 .monitor-note { font-size: 11px; }
 
 .monitor-chart { border-radius: 10px; }
+.monitor-legend { padding: 0; }
+.monitor-legend label, .monitor-overlay-line { font-size: 12px; }
 .monitor-legend-value { font-weight: 700; font-variant-numeric: tabular-nums; }
 .monitor-section { font-weight: 700; font-size: 13px; margin-top: 2px; }
 .monitor-th { font-weight: 600; font-size: 11px; }

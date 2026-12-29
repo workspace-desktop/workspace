@@ -6,8 +6,10 @@ import {
     buildBarFallback,
     buildComponentInventory,
     buildGridFallback,
+    createFrameRate,
     createRefreshCoalescer,
     formatIdleStatus,
+    formatStrikes,
     isWidgetHostRunning,
     overviewStageName,
     parseAgentListText,
@@ -15,6 +17,7 @@ import {
     parseGridInspectReply,
     prepareConfigDocument,
     readDesktopWidgets,
+    sameText,
     summarizeAgentWorkspaces,
     utf16ToCharMapper,
     workspaceFileEntries,
@@ -38,6 +41,8 @@ const coreRow = inv.find((r) => r.name === 'workspace-core');
 const gridRow = inv.find((r) => r.name === 'workspace-grid');
 const barRow = inv.find((r) => r.name === 'workspace-bar');
 const settingsRow = inv.find((r) => r.name === 'workspace-settings');
+check('the order of keys does not count, that of lists does',
+    sameText([{ id: 1, at: { x: 1, y: 2 } }]) === sameText([{ at: { y: 2, x: 1 }, id: 1 }]) && sameText([1, 2]) !== sameText([2, 1]) && sameText({ a: null }) !== sameText({}));
 check('core is loaded with busOwned true', coreRow?.status === 'loaded' && coreRow.busOwned === true && coreRow.pssKb === 50000);
 check('grid is flagged pre-warmed without live Grid1', gridRow?.status === 'pre-warmed' && gridRow.busOwned === true);
 check('stopped bar is marked stopped', barRow?.status === 'stopped' && barRow.busOwned === false);
@@ -135,6 +140,23 @@ check('formatIdleStatus combines screen-wake app and sleep blocker',
     && formatIdleStatus(['', true, 'Updating', false]) === 'Updating'
     && formatIdleStatus(['firefox', true, 'Updating', false]) === 'Screen awake (firefox) · Updating'
     && formatIdleStatus(['', true, '', false]) === 'No wake blocker');
+
+check('formatStrikes writes crashes and slow callbacks in words',
+    formatStrikes(1, 2) === '1 crash, 2 slow' && formatStrikes(3, 0) === '3 crashes'
+    && formatStrikes(0, 1) === '1 slow' && formatStrikes(0, 0) === '');
+
+// The frame rate goes idle when the Core has drawn nothing since the last poll
+{
+    let now = 100;
+    const rate = createFrameRate(() => now);
+    const seen = [];
+    for (const [at, frames_total] of [[100, 10], [105, 90], [105.3, 90], [110, 90], [115, 90], [120, 91]]) {
+        now = at;
+        seen.push(rate({ fps: 59.94, frames_total }));
+    }
+    check('frame rate reads idle while frames_total stands still',
+        seen.join() === '59.9 fps,59.9 fps,59.9 fps,idle,idle,59.9 fps');
+}
 
 // UTF-16 to Unicode code-point mapper for GTK TextBuffer highlighting after emoji
 const emojiText = '{\n  "icon": "📁",\n  "name": "work"\n}';

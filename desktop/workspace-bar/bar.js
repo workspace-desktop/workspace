@@ -34,7 +34,7 @@ import LayerShell from 'gi://Gtk4LayerShell';
 import system from 'system';
 
 import { ExtensionHost, initFaultLedger, inspectQuarantined } from './extensions.js';
-import { buildBarInspection, exportBarInspector } from './inspect.js';
+import { buildBarInspection, exportBarInspector, inspectBar } from './inspect.js';
 import { startWatchdog } from './faults.js';
 import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit, deleteBar, resolveBar } from './config.js';
 import { applyLayerShell, updateLayerShell, namespaceFor } from './surface.js';
@@ -1078,22 +1078,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             connector: home.connector,
             orphanOf: home.orphanOf,
             /// Read-only live snapshot for Bar1.Inspect.
-            inspect() {
-                return {
-                    key,
-                    id: liveCfg.id,
-                    connector: home.connector,
-                    orphanOf: home.orphanOf,
-                    edge: liveCfg.edge,
-                    mode: liveCfg.mode,
-                    length: liveCfg.length,
-                    reveal: liveCfg.reveal,
-                    size: Number.isFinite(liveCfg.size) ? liveCfg.size : 0,
-                    margin: liveCfg.margin,
-                    visible: win.get_visible(),
-                    ...host.inspectState(),
-                };
-            },
+            inspect: () => inspectBar({ key, cfg: liveCfg, home, win, host }),
         };
         return instance;
     }

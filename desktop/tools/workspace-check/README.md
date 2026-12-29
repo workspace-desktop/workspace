@@ -27,8 +27,8 @@ drawing speed after 13. A check that hangs or crashes says "Not tested", and so 
 is missing or gives no answer. Closing the window ends the check that runs and every program it started.
 
 "Drawing speed" is measured while the bar in the window moves, so keep the window in view. There are two
-reasons for a problem. Either fewer pictures come than two thirds of what the slowest screen can show, or
-the processor needs more than 16 ms for each on average. The compositor averages its last 240 pictures.
+reasons for a problem. Either fewer pictures come than two thirds of what the slowest screen can show, with
+a screen above 144 Hz counted as 144, or the processor needs more than 16 ms for each on average. The compositor averages its last 240 pictures.
 The check waits until all of them are new, and says "Not tested" when they take too long.
 `--cli` and `--json` move nothing on the screen, so they never judge the number of pictures.
 

@@ -1,14 +1,17 @@
 // Headless: gjs -m desktop/tools/workspace-monitor/tests/procs.test.js
+import GLib from 'gi://GLib';
 import System from 'system';
 import {
     classify,
     expectedUsage,
     isAgentCgroup,
     parseStat,
-    parseRssKb,
     parseRssKbOrNull,
-    parsePssKb,
     parseSmapsRollup,
+    parseGraphicsFdinfo,
+    GraphicsMemory,
+    findCompositor,
+    scanShellProcesses,
     parseUnit,
     parseKernelUptimeSecs,
     initialCpuSample,
@@ -34,6 +37,18 @@ check('workspace-core agent worker with equals form is excluded',
     classify(['/home/test-user/.local/lib/workspace/workspace-core', '--agent-worker=run-123'], 'workspace-core') === null);
 check('workspace-core magic-request subreaper is excluded from compositor accounting',
     classify(['/home/test-user/.local/lib/workspace/workspace-core', '--magic-request'], 'workspace-core') === null);
+const helper = classify(['/proc/self/exe', '--workspace-icon-decode'], '', { parentComm: 'workspace-core' });
+check('an icon helper has its own name, under both ways to start it', helper?.name === 'icon helper' && helper.kind === 'rust'
+    && classify(['/home/test-user/.local/lib/workspace/workspace-core', '--workspace-icon-decode'], 'workspace-core')?.name === 'icon helper');
+check('the step that starts a file has its own name',
+    classify(['/proc/1735615/exe', '--workspace-run-file', '/home/x/A.AppImage'], '')?.name === 'file starter');
+check('helper flags count as the first argument only, and only for the Core',
+    classify(['/usr/lib/workspace/workspace-core', '--tty', '--workspace-icon-decode'], '')?.name === 'workspace-core'
+    && classify(['/proc/self/exe', '--type=renderer'], '') === null && classify(['/usr/bin/x', '--workspace-icon-decode'], '') === null);
+check('a child the compositor has just forked is not a second compositor',
+    classify(['/usr/lib/workspace/workspace-core', '--tty'], '', { parentComm: 'workspace-core', forked: true }) === null);
+check('a compositor in a window of the first one is a compositor',
+    classify(['/usr/lib/workspace/workspace-core'], '', { parentComm: 'workspace-core', forked: false })?.name === 'workspace-core');
 const bar = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/workspace-bar/bar.js'], 'gjs');
 check('the bar is JS, named by component dir', bar?.kind === 'js' && bar.name === 'workspace-bar' && bar.role === 'component');
 const grid = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/workspace-grid/grid.js', '--start-hidden'], 'gjs');
@@ -155,25 +170,17 @@ check('stat: too few fields gives null', parseStat('1 (x) S 1') === null);
 check('CLK_TCK is Linux USER_HZ', CLK_TCK === 100);
 
 // Memory parsing
-check('VmRSS parses', parseRssKb('Name:\tworkspace-core\nVmRSS:\t  147812 kB\nThreads:\t18\n') === 147812);
-check('VmRSS absent gives 0', parseRssKb('Name:\tx\n') === 0);
-check('Pss parses', parsePssKb('Rss:   147812 kB\nPss:    67939 kB\n') === 67939);
-check('Pss absent gives null', parsePssKb('') === null);
+check('smaps_rollup without Pss gives null', parseSmapsRollup('') === null && parseSmapsRollup('Rss: 5 kB\n') === null);
 
 const rollup = parseSmapsRollup([
     'Rss:              100000 kB',
     'Pss:               60000 kB',
-    'Pss_Anon:          35000 kB',
-    'Pss_File:          15000 kB',
-    'Pss_Shmem:         10000 kB',
-    'Shared_Clean:      45000 kB',
-    'Shared_Dirty:      15000 kB',
     'Private_Clean:      5000 kB',
     'Private_Dirty:     35000 kB',
     'SwapPss:             512 kB',
 ].join('\n'));
 check('smaps_rollup parses private + shared = PSS', rollup?.pssKb === 60000 && rollup.privateKb === 40000 && rollup.sharedSliceKb === 20000);
-check('smaps_rollup parses file and shmem', rollup?.pssFileKb === 15000 && rollup.pssShmemKb === 10000 && rollup.swapPssKb === 512);
+check('smaps_rollup parses the swapped part', rollup?.swapPssKb === 512);
 const clamped = parseSmapsRollup('Rss: 1000 kB\nPss: 500 kB\nPrivate_Clean: 400 kB\nPrivate_Dirty: 200 kB\n');
 check('smaps_rollup clamps private to PSS on kernel rounding jitter', clamped?.privateKb === 500 && clamped.sharedSliceKb === 0);
 
@@ -189,6 +196,136 @@ check('unreadable smaps_rollup never inflates PSS or Private totals',
     sum.totalPssKb === 100000 && sum.totalPrivateKb === 62000 && sum.unreadableCount === 1 && sum.unreadableRssKb === 4000 && sum.totalRssKb === 184000);
 check('total Shared sums shared slices cleanly', sum.totalSharedKb === 38000 && sum.readableCount === 2);
 check('totals by kind carry private and pss', sum.totals.js.privateKb === 32000 && sum.totals.js.pssKb === 40000 && sum.totals.rust.sharedKb === 30000);
+
+// The live desktop on 2026-12-29: most of the shell's memory was in swap.
+{
+    const swapped = summarizeMemory([
+        { kind: 'rust', cpu: 0, rssKb: 40000, pssKb: 15000, privateKb: 14000, sharedSliceKb: 1000, swapPssKb: 76000 },
+        { kind: 'js', cpu: 0, rssKb: 30000, pssKb: 20000, privateKb: 18000, sharedSliceKb: 2000, swapPssKb: 120000 },
+        { kind: 'js', cpu: 0, rssKb: 30000, pssKb: 10000, privateKb: 9000, sharedSliceKb: 1000, swapPssKb: 0 },
+        { kind: 'rust', cpu: 0, rssKb: 4000, pssKb: null, privateKb: null, sharedSliceKb: null, swapPssKb: null },
+    ]);
+    check('swapped memory is summed beside PSS, in total and by kind',
+        swapped.totalSwapKb === 196000 && swapped.totals.js.swapKb === 120000 && swapped.totals.rust.swapKb === 76000
+        && swapped.totalPssKb === 45000);
+}
+
+// The monitor watches the shell and is not part of it
+{
+    const own = { pid: 9, name: 'workspace-monitor', kind: 'js', cpu: 30, rssKb: 150000, pssKb: 90000, privateKb: 80000, sharedSliceKb: 10000, swapPssKb: 500 };
+    const withOwn = summarizeMemory([...sampleProcs, own]);
+    check('the monitor itself is in none of the totals', JSON.stringify(withOwn) === JSON.stringify(sum));
+    check('the shared row does not count the monitor', buildSharedRow([...sampleProcs, own], withOwn).unit === 'split across 2 processes');
+
+    let ticks = 0;
+    const argv = ['gjs', '-m', '/usr/lib/workspace/tools/workspace-monitor/monitor.js'];
+    const sampler = new Sampler({
+        scan: () => (ticks > 300 ? [] : [{
+            pid: 9, argv, unit: 'app.scope', ...classify(argv, 'gjs'),
+            stat: { state: 'R', ppid: 1, utime: ticks += 100, stime: 0, threads: 1, starttime: 1 },
+        }]),
+        readStatus: () => 'VmRSS:\t 150000 kB\n',
+        readRollup: () => 'Rss: 150000 kB\nPss: 90000 kB\nPrivate_Dirty: 80000 kB\n',
+        readUptime: () => '1000 0\n',
+        nowFn: () => ticks / 50,
+    });
+    sampler.tick();
+    const own2 = sampler.tick();
+    check('its row stays, with its CPU, but is no peak of the shell',
+        own2.procs.length === 1 && own2.procs[0].cpu > 0 && own2.summary.totalCpu === 0 && own2.recentPeak === null);
+    sampler.tick();
+    ticks = 1000;
+    check('a closed monitor window is no exit of the shell', sampler.tick().recentExits.length === 0);
+}
+
+// The scan of /proc, on a made-up one
+{
+    const root = GLib.dir_make_tmp('ws-mon-proc-XXXXXX');
+    const made = [];
+    const proc = (pid, argv, { ppid = 1, comm = null, unit = 'app.scope', flags = 0x400000 } = {}) => {
+        const dir = `${root}/${pid}`;
+        GLib.mkdir_with_parents(dir, 0o700);
+        const files = {
+            cmdline: argv.length ? `${argv.join('\0')}\0` : '',
+            stat: `${pid} (x) S ${ppid} 1 1 0 -1 ${flags} 0 0 0 0 3 4 0 0 20 0 2 0 99 0 0`,
+            cgroup: `0::/user.slice/${unit}\n`,
+            ...(comm === null ? {} : { comm: `${comm}\n` }),
+        };
+        for (const [name, text] of Object.entries(files)) {
+            GLib.file_set_contents(`${dir}/${name}`, text);
+            made.push(`${dir}/${name}`);
+        }
+        made.push(dir);
+    };
+    const core = '/home/x/.local/lib/workspace/workspace-core';
+    proc(1, ['/usr/lib/systemd/systemd'], { comm: 'systemd' });
+    proc(10, [core, '--tty'], { comm: 'workspace-core', unit: 'workspace-compositor.service' });
+    proc(11, ['/proc/self/exe', '--workspace-icon-decode'], { ppid: 10, comm: 'exe' });
+    proc(12, [core, '--tty'], { ppid: 10, comm: 'workspace-core', flags: 0x400040 });
+    proc(14, [core], { ppid: 10, comm: 'workspace-core' });
+    proc(13, [core, '--agent-worker', 'abc'], { ppid: 10, comm: 'workspace-core' });
+    proc(20, ['gjs', '-m', '/home/x/.local/lib/workspace/workspace-bar/bar.js']);
+    proc(30, []);
+    // A path that is not ours settles it, whatever comm says.
+    proc(31, ['/usr/bin/bash', './workspace-scratch-notes'], { comm: 'workspace-scrat' });
+    proc(32, ['my own title'], { comm: 'workspace-scrat' });
+    proc(33, ['bash'], { comm: 'bash' });
+    proc(34, ['my own title', '/tmp/desktop/file'], { comm: 'workspace-scrat' });
+    const found = scanShellProcesses(root).sort((a, b) => a.pid - b.pid);
+    check('the scan names helpers, skips forks, and reads comm only for a title that is not a path',
+        found.map((p) => `${p.pid} ${p.name}`).join(', ') === '10 workspace-core, 11 icon helper, 14 workspace-core, 20 workspace-bar, 32 workspace-scratch, 34 workspace-scratch');
+    check('helpers count in the totals',
+        summarizeMemory(found.map((p) => ({ ...p, cpu: 1, rssKb: 10, pssKb: 5, privateKb: 5, sharedSliceKb: 0 }))).totals.rust.n === 5);
+    for (const path of made) if (GLib.file_test(path, GLib.FileTest.IS_DIR)) GLib.rmdir(path); else GLib.unlink(path);
+    GLib.rmdir(root);
+}
+
+// Graphics memory
+{
+    const amdgpu = (client, total, shared) => `pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t${client}\ndrm-pdev:\t0000:0d:00.0\n`
+        + `drm-total-vram:\t${total} KiB\ndrm-shared-vram:\t${shared} KiB\ndrm-memory-vram:\t${total} KiB\n`;
+    const one = parseGraphicsFdinfo(amdgpu(7, 533308, 283344));
+    check('graphics memory reads the total once, not also its older drm-memory name', one?.totalKb === 533308 && one.sharedKb === 283344);
+    const old = parseGraphicsFdinfo('drm-client-id:\t3\ndrm-memory-vram:\t2 MiB\n');
+    check('graphics memory accepts drm-memory-vram alone and MiB', old?.totalKb === 2048);
+    check('a driver that says nothing about shared memory gives none', old?.sharedKb === null);
+    check('files that are not a GPU give no graphics memory',
+        parseGraphicsFdinfo('pos:\t0\nflags:\t02\n') === null && parseGraphicsFdinfo(null) === null
+        && parseGraphicsFdinfo('drm-client-id:\t3\ndrm-total-gtt:\t9 KiB\n') === null);
+
+    const root = GLib.dir_make_tmp('ws-mon-fdinfo-XXXXXX');
+    const dir = `${root}/42/fdinfo`;
+    GLib.mkdir_with_parents(dir, 0o700);
+    const files = { 0: 'pos:\t0\n', 9: amdgpu(7, 1000, 400), 10: amdgpu(7, 1000, 400), 11: amdgpu(8, 50, 0) };
+    for (const [fd, text] of Object.entries(files)) GLib.file_set_contents(`${dir}/${fd}`, text);
+    const reader = new GraphicsMemory(root);
+    const sumOf = (r) => `${r?.totalKb}/${r?.sharedKb}`;
+    check('each GPU client counts once however many files it has open', sumOf(reader.read(42)) === '1050/400');
+    check('only the GPU files are read again', reader.fds.size === 2 && sumOf(reader.read(42)) === '1050/400');
+    const seven = [...reader.fds].find(([, client]) => client.endsWith(' 7'))[0];
+    GLib.unlink(`${dir}/${seven}`);
+    check('a client whose file closed is found by its other one', sumOf(reader.read(42)) === '1050/400');
+    GLib.file_set_contents(`${dir}/11`, 'drm-client-id:\t8\ndrm-memory-vram:\t50 KiB\n');
+    check('shared memory is unknown when one client does not tell', sumOf(reader.read(42)) === '1050/null');
+    for (const fd of [9, 10, 11]) if (String(fd) !== seven) GLib.unlink(`${dir}/${fd}`);
+    GLib.file_set_contents(`${dir}/12`, amdgpu(9, 70, 0));
+    check('a reopened GPU file is found again at once', sumOf(reader.read(42)) === '70/0');
+    // A driver that reports nothing: the files are not all read again every time.
+    GLib.file_set_contents(`${dir}/12`, 'drm-client-id:\t9\n');
+    const none = new GraphicsMemory(root);
+    let lists = 0;
+    const list = none._list;
+    none._list = () => { lists++; return list.call(none); };
+    for (let i = 0; i < 12; i++) none.read(42);
+    check('without graphics figures the whole list is read once in twelve', lists === 1 && none.read(42) === null && lists === 2);
+    check('a process that is gone has no graphics memory', reader.read(43) === null);
+    for (const f of ['42/fdinfo/0', '42/fdinfo/12']) GLib.unlink(`${root}/${f}`);
+    for (const d of ['42/fdinfo', '42', '']) GLib.rmdir(`${root}/${d}`);
+
+    const nested = { pid: 5, name: 'workspace-core', unit: 'app.scope' };
+    const session = { pid: 6, name: 'workspace-core', unit: 'workspace-compositor.service' };
+    check('the session compositor wins over a nested one', findCompositor([nested, session]) === session && findCompositor([nested]) === nested && findCompositor([]) === null);
+}
 
 const sharedRow = buildSharedRow(sampleProcs, sum);
 check('shared row carries exact totalSharedKb and null PSS/RSS', sharedRow.isShared === true && sharedRow.pid === -1 && sharedRow.privateKb === 38000 && sharedRow.pssKb === null && sharedRow.rssKb === null);

@@ -5,8 +5,14 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+/** This program. It is a tool, not part of the desktop, so totals leave it out. */
+export const MONITOR_NAME = 'workspace-monitor';
+
 /** Linux USER_HZ for /proc/<pid>/stat tick counts. */
 export const CLK_TCK = 100;
+
+/** Smaller amounts would show as "0.0 MB", so labels leave them out. */
+export const MIN_SHOWN_KB = 102.4;
 
 /** Interpreters whose first non-flag argument is the launched script. */
 const INTERPRETERS = new Set(['sh', 'bash', 'dash', 'zsh', 'fish', 'python3', 'python', 'node']);
@@ -24,6 +30,31 @@ const NATIVE = new Map([
     ['xwayland-satellite', { name: 'xwayland-satellite', kind: 'x11', role: 'X11 bridge' }],
     ['Xwayland', { name: 'Xwayland', kind: 'x11', role: 'X server' }],
 ]);
+
+/**
+ * First arguments that make the Core's program something other than the compositor
+ * (workspace-core main.rs). It starts itself as /proc/self/exe or /proc/<pid>/exe,
+ * so neither the path nor comm names it. null: belongs to an AI workspace or a
+ * Magic Cursor request, not to the desktop.
+ */
+const CORE_HELPERS = new Map([
+    ['--workspace-icon-decode', { name: 'icon helper', kind: 'rust', role: 'decodes one icon', helper: true }],
+    ['--workspace-run-file', { name: 'file starter', kind: 'rust', role: 'starts one file', helper: true }],
+    ['--agent-worker', null],
+    ['--magic-request', null],
+]);
+
+/** The native program a comm names. comm is cut to 15 bytes, for example 'xwayland-satell'. */
+const nativeByComm = (comm) => {
+    if (comm.length < 12) return null;
+    for (const [key, info] of NATIVE) if (key.startsWith(comm)) return info;
+    return null;
+};
+
+const coreHelperFlag = (argv) => {
+    const flag = argv[1]?.split('=')[0];
+    return CORE_HELPERS.has(flag) ? flag : null;
+};
 
 // Expected CPU profile per component so an unexpectedly hot process (such as a
 // runaway extension inside workspace-bar) stands out immediately.
@@ -57,6 +88,8 @@ const EXPECTED_BY_NAME = new Map([
     ['workspace-storage', { level: 'burst', warnCpu: 120 }],
     ['workspace-voice', { level: 'burst', warnCpu: 120 }],
     ['workspace-usage', { level: 'burst', warnCpu: 120 }],
+    ['icon helper', { level: 'burst', warnCpu: 120 }],
+    ['file starter', { level: 'burst', warnCpu: 120 }],
 ]);
 
 /**
@@ -70,10 +103,6 @@ export function expectedUsage(name) {
 
 const isAgentWorkerArgv = (args) => Array.isArray(args)
     && args.some((a) => a === '--agent-worker' || a.startsWith('--agent-worker='));
-
-const isExcludedCoreArgv = (args) => Array.isArray(args) && args.some((a) =>
-    a === '--agent-worker' || a.startsWith('--agent-worker=')
-    || a === '--magic-request' || a.startsWith('--magic-request='));
 
 const isAgentProxyArgv = (args) => Array.isArray(args) && args.some((a) =>
     a === '--agent-web' || a.startsWith('--agent-web=')
@@ -105,8 +134,9 @@ export function isAgentCgroup(cgroupText) {
  * Classify a process from its argv and comm. Returns null when it is not part of
  * the shell.
  * @param {string[]} argv  command line, NUL-split
- * @param {string} comm    /proc/<pid>/comm (15 chars max, kernel-truncated)
- * @returns {{name: string, kind: 'rust'|'js'|'x11'|'other', role: string}|null}
+ * @param {string} comm    /proc/<pid>/comm (15 chars max, kernel-truncated), or ''
+ *                         when the command line already says which program it is
+ * @returns {{name: string, kind: 'rust'|'js'|'x11'|'other', role: string, helper?: boolean}|null}
  */
 export function classify(argv, comm, ctx = {}) {
     // Anything running inside a Workspace agent slice (including --agent-web
@@ -116,22 +146,15 @@ export function classify(argv, comm, ctx = {}) {
 
     const exe = argv[0] ?? '';
     const base = exe.split('/').pop() ?? '';
-    let native = NATIVE.get(base) ?? null;
-    // comm is truncated to 15 bytes (for example 'xwayland-satell'): match by prefix.
-    if (!native) {
-        for (const [key, info] of NATIVE) {
-            if (comm.length >= 12 && key.startsWith(comm)) {
-                native = info;
-                break;
-            }
-        }
+    const native = NATIVE.get(base) ?? nativeByComm(comm);
+    if (base === 'exe' || native?.name === 'workspace-core') {
+        const flag = coreHelperFlag(argv);
+        if (flag) return CORE_HELPERS.get(flag);
+        // A child that has only just forked still has the compositor's command line.
+        // It is about to become another program.
+        if (ctx.forked) return null;
     }
     if (native) {
-        // Hidden agent workers and Magic Sheet subreaper wrappers reuse the
-        // workspace-core binary and are excluded from compositor accounting.
-        if (native.name === 'workspace-core' && isExcludedCoreArgv(argv)) {
-            return null;
-        }
         if (native.name === 'workspace-agent' && isAgentProxyArgv(argv)) {
             return null;
         }
@@ -165,7 +188,7 @@ export function classify(argv, comm, ctx = {}) {
             ?? script.match(/\/desktop\/(?:tools\/)?(workspace-[^/]+)\/[^/]+\.js$/);
         if (m) {
             const hidden = argv.includes('--start-hidden') || argv.includes('--prewarm');
-            const role = m[1] === 'workspace-monitor' ? 'monitor' : (hidden ? 'pre-warmed' : 'component');
+            const role = m[1] === MONITOR_NAME ? 'monitor' : (hidden ? 'pre-warmed' : 'component');
             return { name: m[1], kind: 'js', role };
         }
         return null;
@@ -190,6 +213,8 @@ export function parseStat(text) {
     return {
         state: rest[0],
         ppid: Number(rest[1]),
+        // PF_FORKNOEXEC: it has not started a program of its own yet.
+        forked: (Number(rest[6]) & 0x40) !== 0,
         utime: Number(rest[11]),
         stime: Number(rest[12]),
         threads: Number(rest[17]),
@@ -202,11 +227,6 @@ export function parseRssKbOrNull(statusText) {
     if (typeof statusText !== 'string' || !statusText) return null;
     const m = statusText.match(/^VmRSS:\s+(\d+)\s+kB/m);
     return m ? Number(m[1]) : null;
-}
-
-/** VmRSS in kB from /proc/<pid>/status text, or 0. */
-export function parseRssKb(statusText) {
-    return parseRssKbOrNull(statusText) ?? 0;
 }
 
 /**
@@ -224,8 +244,6 @@ export function parseSmapsRollup(rollupText) {
     const rssKb = readField('Rss') ?? pssKb;
     const privClean = readField('Private_Clean') ?? 0;
     const privDirty = readField('Private_Dirty') ?? 0;
-    const sharedClean = readField('Shared_Clean') ?? 0;
-    const sharedDirty = readField('Shared_Dirty') ?? 0;
     // Clamp privateKb to pssKb so rounding jitter never breaks Private + Shared = PSS.
     const privateKb = Math.min(pssKb, privClean + privDirty);
     const sharedSliceKb = Math.max(0, pssKb - privateKb);
@@ -234,17 +252,94 @@ export function parseSmapsRollup(rollupText) {
         pssKb,
         privateKb,
         sharedSliceKb,
-        sharedMappedKb: sharedClean + sharedDirty,
-        pssAnonKb: readField('Pss_Anon') ?? 0,
-        pssFileKb: readField('Pss_File') ?? 0,
-        pssShmemKb: readField('Pss_Shmem') ?? 0,
         swapPssKb: readField('SwapPss') ?? 0,
     };
 }
 
-/** Pss in kB from /proc/<pid>/smaps_rollup text, or null when unavailable. */
-export function parsePssKb(rollupText) {
-    return parseSmapsRollup(rollupText)?.pssKb ?? null;
+/**
+ * Graphics memory held by one open GPU file, from /proc/<pid>/fdinfo/<fd> text.
+ * `sharedKb` is the part another program can also use, such as window contents.
+ * It is null when the driver does not report that part.
+ * Returns null for any other file, or a driver that reports nothing.
+ * @returns {{client: string, totalKb: number, sharedKb: number|null}|null}
+ */
+export function parseGraphicsFdinfo(text) {
+    if (!text || !text.includes('drm-client-id:')) return null;
+    const client = `${text.match(/^drm-pdev:\s*(\S+)/m)?.[1] ?? ''} ${text.match(/^drm-client-id:\s*(\d+)/m)?.[1]}`;
+    const sum = (key) => {
+        let kb = null;
+        for (const m of text.matchAll(new RegExp(`^drm-${key}-(?:vram|local)\\d*:\\s*(\\d+) ?(KiB|MiB)?`, 'gm'))) {
+            kb = (kb ?? 0) + Number(m[1]) * (m[2] === 'MiB' ? 1024 : (m[2] === 'KiB' ? 1 : 1 / 1024));
+        }
+        return kb;
+    };
+    const totalKb = sum('total') ?? sum('memory');
+    return totalKb === null ? null : { client, totalKb, sharedKb: sum('shared') };
+}
+
+/**
+ * Reads one process's graphics memory. The compositor has some 250 open files and
+ * only a few belong to the GPU, so `read()` keeps to those and goes through the
+ * whole list only every twelfth time, or when one of them is gone or another file.
+ */
+export class GraphicsMemory {
+    constructor(root = '/proc') {
+        this.root = root;
+        this.pid = 0;
+        this.fds = new Map(); // fd -> the client it was, or null when not read yet
+        this.reads = 0;
+    }
+
+    /** @returns {{totalKb: number, sharedKb: number|null}|null} */
+    read(pid) {
+        const all = pid !== this.pid || this.reads % 12 === 0;
+        this.pid = pid;
+        this.reads += 1;
+        if (all) this.fds = this._list();
+        let { found, changed } = this._sum();
+        if (changed) {
+            this.fds = this._list();
+            ({ found } = this._sum());
+        }
+        return found;
+    }
+
+    _list() {
+        const fds = new Map();
+        try {
+            const dir = GLib.Dir.open(`${this.root}/${this.pid}/fdinfo`, 0);
+            for (let fd = dir.read_name(); fd !== null; fd = dir.read_name()) fds.set(fd, null);
+            dir.close();
+        } catch (e) { /* gone, or another user's */ }
+        return fds;
+    }
+
+    _sum() {
+        // Several files can be one client, and each reports that client's whole memory.
+        const clients = new Map();
+        const gpu = new Map();
+        let changed = false;
+        for (const [fd, was] of this.fds) {
+            const info = parseGraphicsFdinfo(readText(`${this.root}/${this.pid}/fdinfo/${fd}`));
+            if (was !== null && info?.client !== was) changed = true;
+            if (!info || clients.has(info.client)) continue;
+            clients.set(info.client, info);
+            gpu.set(fd, info.client);
+        }
+        this.fds = gpu;
+        const values = [...clients.values()];
+        const found = values.length ? {
+            totalKb: values.reduce((s, c) => s + c.totalKb, 0),
+            sharedKb: values.some((c) => c.sharedKb === null) ? null : values.reduce((s, c) => s + c.sharedKb, 0),
+        } : null;
+        return { found, changed };
+    }
+}
+
+/** The compositor of this session among the sampled processes, or null. */
+export function findCompositor(procs) {
+    const cores = procs.filter((p) => p.name === 'workspace-core');
+    return cores.find((p) => p.unit === 'workspace-compositor.service') ?? cores[0] ?? null;
 }
 
 /** The systemd unit a cgroup line places the process in, e.g. `workspace-bar.service`. */
@@ -254,28 +349,36 @@ export function parseUnit(cgroupText) {
     return last || '?';
 }
 
+const utf8 = new TextDecoder();
+
 function readText(path) {
     try {
         const [ok, bytes] = GLib.file_get_contents(path);
-        return ok ? new TextDecoder().decode(bytes) : null;
+        return ok ? utf8.decode(bytes) : null;
     } catch (e) {
         return null;
     }
 }
 
-function readArgv(pid) {
-    if (!Number.isInteger(pid) || pid <= 0) return [];
-    const raw = readText(`/proc/${pid}/cmdline`);
-    if (!raw) return [];
-    return raw.split('\0').filter((a, i, arr) => !(i === arr.length - 1 && a === ''));
+const splitArgv = (raw) => (raw.endsWith('\0') ? raw.slice(0, -1) : raw).split('\0');
+
+function readArgv(root, pid) {
+    const raw = Number.isInteger(pid) && pid > 0 ? readText(`${root}/${pid}/cmdline`) : null;
+    return raw ? splitArgv(raw) : [];
 }
 
-/** Enumerate shell processes right now: [{pid, ...classify, comm, argv, unit, stat}]. */
-export function scanShellProcesses() {
+/**
+ * Enumerate shell processes right now: [{pid, ...classify, argv, unit, stat}].
+ *
+ * This looks at every process of the computer once a second, so it reads one file
+ * for most of them. A command line that starts with a path names the program. comm
+ * is only for the others, which may have given themselves another title.
+ */
+export function scanShellProcesses(root = '/proc') {
     const out = [];
     let dir;
     try {
-        dir = GLib.Dir.open('/proc', 0);
+        dir = GLib.Dir.open(root, 0);
     } catch (e) {
         return out;
     }
@@ -284,32 +387,34 @@ export function scanShellProcesses() {
         while ((name = dir.read_name()) !== null) {
             if (!/^\d+$/.test(name)) continue;
             const pid = Number(name);
-            const raw = readText(`/proc/${pid}/cmdline`);
+            const raw = readText(`${root}/${pid}/cmdline`);
             if (!raw) continue;
-            const argv = raw.split('\0').filter((a, i, arr) => !(i === arr.length - 1 && a === ''));
-            const comm = (readText(`/proc/${pid}/comm`) ?? '').trim();
-            const base = (argv[0] ?? '').split('/').pop() ?? '';
-            const candidate = argv.some((a) => a.includes('/lib/workspace/') || a.includes('/desktop/'))
-                || NATIVE.has(base) || [...NATIVE.keys()].some((k) => comm.length >= 12 && k.startsWith(comm));
-            if (!candidate) continue;
-            const statText = readText(`/proc/${pid}/stat`);
+            const argv = splitArgv(raw);
+            const base = argv[0].split('/').pop();
+            let comm = '';
+            if (!NATIVE.has(base) && !(base === 'exe' && coreHelperFlag(argv))) {
+                const ours = raw.includes('/lib/workspace/') || raw.includes('/desktop/');
+                if (!raw.startsWith('/')) comm = (readText(`${root}/${pid}/comm`) ?? '').trim();
+                if (!ours && !nativeByComm(comm)) continue;
+            }
+            const statText = readText(`${root}/${pid}/stat`);
             const stat = statText ? parseStat(statText) : null;
             if (!stat) continue;
-            const parentComm = (readText(`/proc/${stat.ppid}/comm`) ?? '').trim();
-            const cgroupText = readText(`/proc/${pid}/cgroup`) ?? '';
+            const parentComm = (readText(`${root}/${stat.ppid}/comm`) ?? '').trim();
+            const cgroupText = readText(`${root}/${pid}/cgroup`) ?? '';
             const unit = parseUnit(cgroupText);
-            const ctx = { parentComm, unit, cgroup: cgroupText };
+            const ctx = { parentComm, forked: stat.forked, unit, cgroup: cgroupText };
             const isX11Candidate = base === 'xwayland-satellite' || base === 'Xwayland'
                 || comm.startsWith('xwayland-satell') || comm === 'Xwayland';
             if (isX11Candidate) {
-                ctx.parentArgv = readArgv(stat.ppid);
+                ctx.parentArgv = readArgv(root, stat.ppid);
                 if (base === 'Xwayland' || comm === 'Xwayland') {
-                    const parentStatText = readText(`/proc/${stat.ppid}/stat`);
+                    const parentStatText = readText(`${root}/${stat.ppid}/stat`);
                     const parentStat = parentStatText ? parseStat(parentStatText) : null;
-                    ctx.parentUnit = parseUnit(readText(`/proc/${stat.ppid}/cgroup`) ?? '');
+                    ctx.parentUnit = parseUnit(readText(`${root}/${stat.ppid}/cgroup`) ?? '');
                     if (parentStat && parentStat.ppid > 0) {
-                        ctx.grandparentComm = (readText(`/proc/${parentStat.ppid}/comm`) ?? '').trim();
-                        ctx.grandparentArgv = readArgv(parentStat.ppid);
+                        ctx.grandparentComm = (readText(`${root}/${parentStat.ppid}/comm`) ?? '').trim();
+                        ctx.grandparentArgv = readArgv(root, parentStat.ppid);
                     } else {
                         ctx.grandparentComm = '';
                         ctx.grandparentArgv = [];
@@ -318,7 +423,7 @@ export function scanShellProcesses() {
             }
             const info = classify(argv, comm, ctx);
             if (!info) continue;
-            out.push({ pid, comm, argv, unit, stat, ...info });
+            out.push({ pid, argv, unit, stat, ...info });
         }
     } finally {
         dir.close();
@@ -430,22 +535,29 @@ export function sameProcess(prev, stat) {
  * add up cleanly to total PSS. Processes whose smaps_rollup cannot be read
  * (for example a different UID) are tracked separately in `unreadableCount` and
  * `unreadableRssKb` instead of mixing RSS into PSS or Private totals.
+ *
+ * PSS counts the pages in RAM only. `totalSwapKb` is the same processes' share of
+ * the pages in swap (SwapPss). What the shell needs is the two together.
+ *
+ * The monitor's own process is left out: watching must not change the figures.
  */
 export function summarizeMemory(procs) {
     const kinds = ['rust', 'js', 'x11', 'other'];
     const totals = Object.fromEntries(
-        kinds.map((k) => [k, { cpu: 0, rssKb: 0, pssKb: 0, privateKb: 0, sharedKb: 0, n: 0, unreadableCount: 0 }])
+        kinds.map((k) => [k, { cpu: 0, rssKb: 0, pssKb: 0, privateKb: 0, sharedKb: 0, swapKb: 0, n: 0, unreadableCount: 0 }])
     );
     let totalCpu = 0;
     let totalRssKb = 0;
     let totalPssKb = 0;
     let totalPrivateKb = 0;
     let totalSharedKb = 0;
+    let totalSwapKb = 0;
     let readableCount = 0;
     let unreadableCount = 0;
     let unreadableRssKb = 0;
 
     for (const p of procs) {
+        if (p.name === MONITOR_NAME) continue;
         const t = totals[p.kind] ?? totals.other;
         const hasPss = p.pssKb !== null && p.pssKb !== undefined;
 
@@ -464,9 +576,11 @@ export function summarizeMemory(procs) {
             t.pssKb += pss;
             t.privateKb += priv;
             t.sharedKb += sh;
+            t.swapKb += p.swapPssKb ?? 0;
             totalPssKb += pss;
             totalPrivateKb += priv;
             totalSharedKb += sh;
+            totalSwapKb += p.swapPssKb ?? 0;
             readableCount += 1;
         } else {
             t.unreadableCount += 1;
@@ -482,6 +596,7 @@ export function summarizeMemory(procs) {
         totalPssKb,
         totalPrivateKb,
         totalSharedKb,
+        totalSwapKb,
         readableCount,
         unreadableCount,
         unreadableRssKb,
@@ -497,7 +612,7 @@ export function buildSharedRow(procs, summary) {
     const parts = [];
     for (const [k, label] of [['js', 'JS'], ['rust', 'Rust'], ['x11', 'X11'], ['other', 'Helper']]) {
         const kb = summary.totals[k]?.sharedKb ?? 0;
-        if (kb >= 102.4) parts.push(`${label} ${fmtMb(kb)}`);
+        if (kb >= MIN_SHOWN_KB) parts.push(`${label} ${fmtMb(kb)}`);
     }
     const n = summary.readableCount ?? procs.length;
     return {
@@ -509,6 +624,7 @@ export function buildSharedRow(procs, summary) {
         privateKb: summary.totalSharedKb,
         pssKb: null,
         rssKb: null,
+        swapPssKb: null,
         sharedSliceKb: summary.totalSharedKb,
         threads: 0,
         uptimeSecs: null,
@@ -558,6 +674,7 @@ export class Sampler {
         readStatus = null,
         readRollup = null,
         readUptime = null,
+        readGraphics = null,
         nowFn = null,
     } = {}) {
         this.history = history;
@@ -565,6 +682,9 @@ export class Sampler {
         this._readStatus = readStatus ?? ((pid) => readText(`/proc/${pid}/status`) ?? '');
         this._readRollup = readRollup ?? ((pid) => readText(`/proc/${pid}/smaps_rollup`) ?? '');
         this._readUptime = readUptime ?? (() => readText('/proc/uptime') ?? '');
+        const graphics = new GraphicsMemory();
+        this._readGraphics = readGraphics ?? ((pid) => graphics.read(pid));
+        this.lastGraphics = null; // {totalKb, sharedKb} of the compositor
         this._nowFn = nowFn ?? (() => GLib.get_monotonic_time() / 1e6);
         this.prev = new Map(); // pid -> {ticks, at, starttime, name, kind, peakCpu, peakPssKb, peakRssKb}
         this.series = new Map(); // pid -> {cpu: number[], pss: number[], priv: number[], rss: number[]}
@@ -581,6 +701,7 @@ export class Sampler {
     }
 
     _recordExit(pid, info, now) {
+        if (info.name === MONITOR_NAME) return;
         this.exitTimes.set(processKey(pid, info.starttime), now);
         const notableCpu = info.peakCpu !== null && info.peakCpu !== undefined && info.peakCpu >= 5.0;
         const memPeakKb = info.peakPssKb !== null && info.peakPssKb !== undefined
@@ -600,7 +721,7 @@ export class Sampler {
         }
     }
 
-    /** @returns {{procs: object[], totals: object, summary: object, sharedRow: object, recentPeak: object|null, recentExits: object[]}} */
+    /** @returns {{procs: object[], totals: object, summary: object, sharedRow: object, compositor: object|null, graphics: object|null, recentPeak: object|null, recentExits: object[]}} */
     tick() {
         this.tickCount += 1;
         const now = this._nowFn();
@@ -682,7 +803,7 @@ export class Sampler {
                 peakRssKb,
             });
 
-            if (measured && eventCpu >= 1.0) {
+            if (measured && eventCpu >= 1.0 && p.name !== MONITOR_NAME) {
                 this.cpuEvents.push({ at: now, pid: p.pid, starttime: stat.starttime, name: p.name, kind: p.kind, cpu: eventCpu });
             }
 
@@ -717,10 +838,7 @@ export class Sampler {
                 pssKb,
                 privateKb,
                 sharedSliceKb,
-                pssAnonKb: rollup?.pssAnonKb ?? 0,
-                pssFileKb: rollup?.pssFileKb ?? 0,
-                pssShmemKb: rollup?.pssShmemKb ?? 0,
-                swapPssKb: rollup?.swapPssKb ?? 0,
+                swapPssKb: rollup ? rollup.swapPssKb : null,
                 threads: stat.threads,
                 state: stat.state,
                 stale,
@@ -752,6 +870,11 @@ export class Sampler {
         procs.sort((a, b) => b.cpu - a.cpu || (b.privateKb ?? b.rssKb) - (a.privateKb ?? a.rssKb) || a.name.localeCompare(b.name));
         const sharedRow = buildSharedRow(procs, summary);
 
+        const compositor = findCompositor(procs);
+        if (!compositor) this.lastGraphics = null;
+        else if (this.tickCount % 5 === 1 || compositor.pid !== this.graphicsPid) this.lastGraphics = this._readGraphics(compositor.pid);
+        this.graphicsPid = compositor?.pid ?? 0;
+
         const recentPeak = summarizeRecentPeak(this.cpuEvents, seenStarttimes, this.exitTimes, now);
 
         const recentExits = this.recentExits.map((e) => ({
@@ -765,6 +888,8 @@ export class Sampler {
             totals: summary.totals,
             summary,
             sharedRow,
+            compositor,
+            graphics: this.lastGraphics,
             recentPeak,
             recentExits,
         };

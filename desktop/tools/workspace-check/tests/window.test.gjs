@@ -134,12 +134,17 @@ await until(() => says('Sent. Thank you.'), 'It sends');
 check(!button('Send').sensitive && !note.editable && requests.length === 1, 'only once');
 check(requests[0].body === shown, 'It sends exactly what it shows');
 
-press('Save');
-press('Save');
 const folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) ?? GLib.get_home_dir();
-const dir = GLib.Dir.open(folder, 0);
-const saved = [];
-for (let name; (name = dir.read_name());) if (name.startsWith('workspace-hardware-check-')) saved.push(name);
+const reports = () => {
+    const dir = GLib.Dir.open(folder, 0);
+    const names = [];
+    for (let name; (name = dir.read_name());) if (name.startsWith('workspace-hardware-check-')) names.push(name);
+    return names;
+};
+const older = reports();
+press('Save');
+press('Save');
+const saved = reports().filter((name) => !older.includes(name));
 check(saved.length === 2, 'Two in one second are two files');
 check(saved.every((name) => new TextDecoder().decode(GLib.file_get_contents(`${folder}/${name}`)[1]) === shown), 'Save writes the same text');
 press('Open');
