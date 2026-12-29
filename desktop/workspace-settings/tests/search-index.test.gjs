@@ -10,6 +10,7 @@ import System from 'system';
 import { currentIndexText, formatManifest, loadAllPages, INDEX_PATH, MANIFEST_PATH } from '../tools/gen-search-index.js';
 import { PAGES } from '../pages/index.js';
 import { rowTitles, sectionLabel, slug } from '../lib/search-index.js';
+import { findRows } from '../lib/find-rows.js';
 
 let failures = 0;
 const check = (name, ok, detail = '') => {
@@ -37,7 +38,13 @@ check('bar edge is a row of bars', row('bars', 'bar-edge')?.keywords.includes('p
 check('appearance has a Theme row', !!row('appearance', 'theme'));
 check('tailscale rows need the program', row('network', 'tailscale')?.requires === 'tailscale');
 check('the search page lists currency', !!row('search', 'currency-conversion'));
-// The same test as the search field in settings.js.
+// The search field of Settings.
+const all = index.pages.map((p) => ({ page: p.id, rows: p.rows }));
+const first = (q) => { const m = findRows(all, q)[0]; return m && `${m.page}/${m.row.id}`; };
+for (const [q, want] of [['scale', 'displays/scale'], ['tailscale', 'network/tailscale'], ['night light', 'displays/night-light'], ['currency', 'search/currency']])
+    check(`"${q}" finds ${want} first, not ${first(q)}`, first(q) === want);
+check('every setting is found by its own title', all.every(({ rows }) => rows.every((r) => findRows(all, r.title.toLowerCase()).some((m) => m.row === r))));
+check('nothing is found without a word, or for one that is nowhere', !findRows(all, '').length && !findRows(all, 'qqq').length);
 const scratch = PAGES.find((p) => p.id === 'scratch');
 for (const q of ['temp', 'tmp', 'cache', 'build', 'disk full', 'AI agent', 'clean up'])
     check(`"${q}" finds Scratch space`, scratch.keywords.some((k) => k.includes(q.toLowerCase())));

@@ -1,0 +1,65 @@
+// The search field in the real Settings window.
+//   python3 -B desktop/workspace-settings/tests/private-buses.py --broadway \
+//     gjs -m desktop/workspace-settings/tests/search-field.test.gjs
+
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Gtk from 'gi://Gtk?version=4.0';
+import System from 'system';
+
+let failures = 0;
+const check = (name, ok, detail = '') => {
+    print(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok || !detail ? '' : `  (${detail})`}`);
+    if (!ok) failures++;
+};
+const wait = (ms) => new Promise((done) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+    done();
+    return GLib.SOURCE_REMOVE;
+}));
+const until = async (test) => {
+    for (let i = 0; i < 100; i++) {
+        const got = test();
+        if (got) return got;
+        await wait(50);
+    }
+    return null;
+};
+function* below(widget) {
+    for (let w = widget.get_first_child(); w; w = w.get_next_sibling()) {
+        yield w;
+        yield* below(w);
+    }
+}
+const labels = (widget) => [...below(widget)].filter((w) => w instanceof Gtk.Label).map((w) => w.label);
+
+async function run() {
+    const win = await until(() => Gtk.Window.list_toplevels().find((w) => w.has_css_class('workspace-settings')));
+    const all = [...below(win)];
+    const search = all.find((w) => w instanceof Gtk.SearchEntry);
+    const [nav, results] = ['navigation-sidebar', 'settings-search-results'].map((c) => all.find((w) => w instanceof Gtk.ListBox && w.has_css_class(c)));
+    const rows = (list) => [...below(list)].filter((w) => w instanceof Gtk.ListBoxRow && w.get_child_visible()).map((w) => labels(w));
+    const page = () => labels(nav.get_selected_row())[0];
+
+    search.set_text('scale');
+    const found = await until(() => rows(results).length && rows(results));
+    check('"scale" lists the Scale setting of Displays first', `${found?.[0]}` === 'Scale,Displays', JSON.stringify(found));
+    check('the pages with a fitting setting stay in the list', rows(nav).some(([title]) => title === 'Displays'), JSON.stringify(rows(nav)));
+
+    nav.select_row(nav.get_row_at_index(0));
+    search.set_text('currency');
+    search.emit('activate');
+    check('Enter opens the page of the best setting', page() === 'Search', page());
+
+    search.set_text('network');
+    search.emit('activate');
+    check('a page of that name comes before a setting', page() === 'Network', page());
+
+    search.set_text('qqq');
+    check('a word that is nowhere lists nothing', await until(() => !results.get_visible() && !rows(nav).length));
+}
+
+run().catch((e) => check('the test ran to its end', false, `${e}\n${e.stack}`))
+    .finally(() => Gio.Application.get_default().quit());
+await import('../settings.js');   // Runs the app until it quits.
+print(failures ? `${failures} failed` : 'all passed');
+System.exit(failures ? 1 : 0);
