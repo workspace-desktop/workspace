@@ -179,11 +179,7 @@ impl WorkspaceCore {
         }
         if self.power_action.now.is_some() {
             tracing::debug!(id, "power: another action is not over yet");
-            show_notice(
-                BUSY,
-                "Workspace is still busy with your last request.",
-                false,
-            );
+            show_notice(BUSY, "Workspace is still busy with your last request.");
             return;
         }
         let Some(tx) = self.panel_sender() else {
@@ -256,11 +252,7 @@ impl WorkspaceCore {
 fn power_failed(id: &str) {
     tracing::warn!(id, "power: the helper failed");
     if let Some((_, title)) = ACTIONS.iter().find(|(a, _)| *a == id) {
-        show_notice(
-            title,
-            "Something went wrong in Workspace. Try it again.",
-            true,
-        );
+        show_notice(title, "Something went wrong in Workspace. Try it again.");
     }
 }
 
@@ -268,11 +260,11 @@ fn power_failed(id: &str) {
 use tests::show_notice;
 
 #[cfg(not(test))]
-fn show_notice(title: &'static str, body: &'static str, urgent: bool) {
+fn show_notice(title: &'static str, body: &'static str) {
     let spawned = std::thread::Builder::new()
         .name("power-failed".into())
         .spawn(move || {
-            if let Err(e) = crate::gpureset::notify(title, body, urgent) {
+            if let Err(e) = crate::gpureset::notify(title, body, true) {
                 tracing::warn!(error = %e, "power: could not show the notice");
             }
         });
@@ -291,7 +283,7 @@ mod tests {
 
     thread_local!(static NOTICES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) });
 
-    pub(super) fn show_notice(title: &'static str, _body: &'static str, _urgent: bool) {
+    pub(super) fn show_notice(title: &'static str, _body: &'static str) {
         NOTICES.with_borrow_mut(|n| n.push(title));
     }
 

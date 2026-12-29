@@ -159,7 +159,8 @@ for (const [version, refusal] of [['257', BLOCKED_257], ['262', BLOCKED]]) {
     for (const can of ['yes', 'challenge', undefined]) {
         const nameless = logind({ rows: null, can, refuse: () => refusal });
         const r = await runPower(nameless, 'suspend');
-        check(`${version}, Can* ${can}: one question and one notice when nothing names the app`, !r.ok && nameless.did().length === 2
+        check(`${version}, Can* ${can}: one question and one notice when nothing names the app`, !r.ok
+            && same(nameless.did().map(([m]) => m), ['Suspend', 'Suspend', 'SuspendWithFlags'])
             && same(nameless.asked().map(([, q]) => q), ['An app blocks sleep.\n\nSleep anyway?'])
             && same(nameless.told().map((n) => n[4]), ['An app blocks sleep.']), JSON.stringify(nameless.log));
     }
@@ -180,6 +181,15 @@ for (const [version, refusal] of [['257', BLOCKED_257], ['262', BLOCKED]]) {
     const lost = logind({ rows: (n) => (n > 1 ? undefined : [T3]), can: 'inhibited' });
     check('a yes for one app does not count for an unknown one', (await runPower(lost, 'suspend')).ok && lost.did().length === 1
         && same(lost.asked().map(([, q]) => q.split('\n')[0]), ['"T3 Code" blocks sleep: "Agents are working".', 'An app blocks sleep.']), JSON.stringify(lost.log));
+    // The same, and Can* says yes. Only the refusal shows that something blocks it.
+    const quiet = logind({ rows: (n) => (n > 1 ? undefined : [T3]), refuse: (m) => (m === 'Suspend' ? BLOCKED : undefined) });
+    check('also when only the refusal tells of it', (await runPower(quiet, 'suspend')).ok
+        && same(quiet.did().map(([m]) => m), ['Suspend', 'Suspend', 'SuspendWithFlags'])
+        && same(quiet.asked().map(([, q]) => q.split('\n')[0]), ['"T3 Code" blocks sleep: "Agents are working".', 'An app blocks sleep.']), JSON.stringify(quiet.log));
+    // A lock that came just before the call and is gone after the question.
+    const brief = logind({ rows: (n) => (n === 2 ? [T3] : []), refuse: (m, n) => (m === 'Suspend' && n === 1 ? BLOCKED : undefined) });
+    check('a lock that is gone asks nothing again', (await runPower(brief, 'suspend')).ok && brief.asked().length === 1
+        && same(brief.did().map(([m]) => m), ['Suspend', 'Suspend']), JSON.stringify(brief.log));
 }
 {
     // The helper of the overview: the Core shows the questions.

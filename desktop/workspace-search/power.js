@@ -221,17 +221,21 @@ export async function runPower(backend, id, { title = '', confirm } = {}) {
                 return backend.gone(e) ? { ok: false } : tell(backend, id, 'Workspace could not ask you first.');
             }
             asked = one;
-            if (question) continue; // that took a while, so look again
+            if (question) {
+                refused = false; // that took a while, so look again
+                continue;
+            }
         }
         try {
-            await callLogind(backend, id, asked.blocked);
+            // Only what it says now counts: a plain call finds a lock that nobody told us of.
+            await callLogind(backend, id, one.blocked);
             return { ok: true };
         } catch (e) {
             // The computer can be on its way down before the answer arrives.
             if (backend.gone(e)) return { ok: true };
             const message = `${e?.message ?? e}`;
             const blocked = REFUSED_BY_LOCK.test(message);
-            if (blocked && !asked.blocked) {
+            if (blocked && !one.blocked) {
                 refused = true;
                 continue;
             }
