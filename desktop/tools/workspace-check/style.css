@@ -5,7 +5,8 @@
 .check-tile.help { background-color: alpha(@workspace_accent, 0.13); }
 .check-warning { color: mix(@workspace_panel_fg, #e03c3c, 0.6); }
 .check-title > label, .check-title > image:first-child { color: alpha(currentColor, 0.75); }
-.check-title > spinner { color: @workspace_accent; opacity: 1; }
+@keyframes check-turn { to { transform: rotate(1turn); } }
+.check-ring { min-width: 12px; min-height: 12px; border-radius: 99px; border: 2px solid alpha(@workspace_accent, 0.25); border-top-color: @workspace_accent; animation: check-turn 900ms linear infinite; }
 .check-heading { font-weight: 700; }
 .check-large { font-size: 1.25em; font-weight: 700; }
 .check-number { font-size: 3.6em; font-weight: 800; font-feature-settings: "tnum"; }

@@ -72,11 +72,12 @@ function screenPicture(screens) {
 
 function tileFor(spec, title) {
     const mark = new Gtk.Image({ visible: false });
-    const spinner = new Gtk.Spinner({ visible: false });
+    // GTK's own spinner is too pale to see on a light card.
+    const ring = new Gtk.Box({ visible: false, valign: Gtk.Align.CENTER, css_classes: ['check-ring'] });
     const words = box([], { spacing: 2, valign: Gtk.Align.END, hexpand: true });
     const body = box([words], { orientation: Gtk.Orientation.HORIZONTAL, spacing: 16, vexpand: true });
     const inner = box([
-        box([Gtk.Image.new_from_icon_name(spec.icon), label(title, [], { hexpand: true, wrap: false, ellipsize: Pango.EllipsizeMode.END }), spinner, mark],
+        box([Gtk.Image.new_from_icon_name(spec.icon), label(title, [], { hexpand: true, wrap: false, ellipsize: Pango.EllipsizeMode.END }), ring, mark],
             { orientation: Gtk.Orientation.HORIZONTAL, spacing: 8, css_classes: ['check-title'] }), body,
     ], { spacing: 10, css_classes: ['check-tile', 'waiting'] });
     // The theme draws the card. The color of a problem lies over it.
@@ -85,13 +86,13 @@ function tileFor(spec, title) {
     tile._busy = () => {
         inner.remove_css_class('waiting');
         words.append(label('Checking', ['check-small']));
-        spinner.set({ visible: true, spinning: true });
+        ring.set_visible(true);
     };
     tile._done = (result) => {
         const { state, data } = result;
         inner.remove_css_class('waiting');
         inner.add_css_class(state);
-        spinner.set({ visible: false, spinning: false });
+        ring.set_visible(false);
         mark.set({ visible: true, icon_name: MARKS[state], tooltip_text: STATES[state], css_classes: ['check-mark'] });
         mark.update_property([Gtk.AccessibleProperty.LABEL], [STATES[state]]);
         for (let w; (w = words.get_first_child());) words.remove(w);
