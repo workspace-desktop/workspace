@@ -135,11 +135,13 @@ check(!button('Send').sensitive && !note.editable && requests.length === 1, 'onl
 check(requests[0].body === shown, 'It sends exactly what it shows');
 
 press('Save');
+press('Save');
 const folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) ?? GLib.get_home_dir();
 const dir = GLib.Dir.open(folder, 0);
-let name;
-while ((name = dir.read_name()) && !name.startsWith('workspace-hardware-check-'));
-check(new TextDecoder().decode(GLib.file_get_contents(`${folder}/${name}`)[1]) === shown, 'Save writes the same text');
+const saved = [];
+for (let name; (name = dir.read_name());) if (name.startsWith('workspace-hardware-check-')) saved.push(name);
+check(saved.length === 2, 'Two in one second are two files');
+check(saved.every((name) => new TextDecoder().decode(GLib.file_get_contents(`${folder}/${name}`)[1]) === shown), 'Save writes the same text');
 press('Open');
 check(opened === 'https://github.com/workspace-desktop/workspace/issues/new', 'The issue page gets no report in its address');
 win.destroy();

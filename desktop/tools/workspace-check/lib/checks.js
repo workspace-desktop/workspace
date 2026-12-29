@@ -86,7 +86,8 @@ async function drawing(io) {
     // The window can be on any screen, so the slowest one says what has to come at least.
     const hz = rates.length ? Math.min(...rates) : 60;
     const fps = Math.round(data.fps);
-    if (io.moving && data.fps < hz * 2 / 3) return problem(`Only ${count(fps, 'picture')} a second while the bar in this window moved. The screen can show ${Math.round(hz)}`, data);
+    // Above 144 Hz nobody sees the difference in a small bar, and GTK may not keep up.
+    if (io.moving && data.fps < Math.min(hz, 144) * 2 / 3) return problem(`Only ${count(fps, 'picture')} a second while the bar in this window moved. The screen can show ${Math.round(hz)}`, data);
     if (data.frames < after.window_frames) return untested(`Only ${count(data.frames, 'new picture')}, too few to measure${io.moving ? '' : '. The window of the check moves a bar for this'}`, data);
     const text = `${count(fps, 'picture')} a second on all screens together. The processor needs ${data.average_ms.toFixed(1)} ms for each, ${data.slowest_ms.toFixed(1)} ms for the slowest`;
     return data.average_ms > 16 ? problem(`${text}. The average should stay below 16 ms`, data) : works(text, data);
@@ -190,12 +191,14 @@ const INPUTS = {
 
 async function input(io) {
     const found = Object.fromEntries(Object.keys(INPUTS).map((k) => [k, new Set()]));
+    let unknown = 0;
     for (const n of io.list('/sys/class/input').filter((e) => /^event\d+$/.test(e))) {
         const dir = `/sys/class/input/${n}`;
         const path = io.link(dir) ?? '';
         // Programs make devices too. Bluetooth ones come through uhid and are real.
         if (path.includes('/virtual/') && !path.includes('/uhid/')) continue;
         const kinds = io.read(`/run/udev/data/c${io.read(`${dir}/dev`)?.trim()}`) ?? '';
+        if (!kinds) unknown++;
         // One device often has several entries. They share this key, which stays in here.
         const key = `${(io.read(`${dir}/device/phys`)?.trim() || n).replace(/\/input\d+$/, '')} ${io.read(`${dir}/device/uniq`) ?? ''}`;
         for (const [kind, name] of Object.entries(INPUTS)) if (kinds.includes(`E:ID_INPUT_${name}=1`)) found[kind].add(key);
@@ -208,6 +211,7 @@ async function input(io) {
         mice: mice.size, keyboards: keyboards.size || Math.min(1, found.keyboards.size) };
     const ONE = { mice: 'mouse', touchscreens: 'touchscreen' };
     const text = Object.entries(data).filter(([, n]) => n).map(([k, n]) => count(n, ONE[k] ?? k.slice(0, -1), k)).join(', ');
+    if (!data.keyboards && !data.touchscreens && unknown) return untested(`${count(unknown, 'device')} of an unknown kind, because udev has no notes about ${unknown === 1 ? 'it' : 'them'}`, data);
     if (!data.keyboards && !data.touchscreens) return problem(text ? `${text}. No keyboard` : 'No keyboard or mouse', data);
     return works(text, data);
 }
@@ -256,7 +260,9 @@ async function portals(io) {
     const sources = await io.call('session', 'org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop', 'org.freedesktop.DBus.Properties', 'Get',
         ['org.freedesktop.portal.ScreenCast', 'AvailableSourceTypes']).catch(() => null);
     const data = { answers: true, missing: gone, screen_sources: sources };
-    if (sources === 0 && !gone.length) return problem('Apps cannot share the screen, because the service has no screen to offer', data);
+    if (sources === null && !gone.length) return untested('The service that gives apps files and screens did not say which screens it has', data);
+    // 1 stands for whole screens, 2 for windows, 4 for screens made for it.
+    if (!gone.length && !(sources & 1)) return problem('Apps cannot share the screen, because the service has no screen to offer', data);
     return gone.length ? problem(`Apps have to do without ${gone.map((p) => PORTALS[p]).join(', ')}`, data)
         : works('Apps can share the screen, take screenshots, open files and read the style', data);
 }

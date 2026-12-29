@@ -180,7 +180,7 @@ export function checkWindow(app, services = {}) {
     }
 
     show('start', page('Hardware check', [
-        new Gtk.Label({ xalign: 0, wrap: true, label: 'See which parts of this computer work with Workspace. The checks take about ten seconds, then you answer a few questions.' }),
+        new Gtk.Label({ xalign: 0, wrap: true, label: 'See which parts of this computer work with Workspace. The checks take about ten seconds. Keep this window in view until then. A few questions follow.' }),
         dim('The report holds your hardware, the versions of your system, the results and your answers. Nothing is sent until you press Send.'),
     ], [step('Start', () => check().catch(logError))]));
     return win;
@@ -189,10 +189,12 @@ export function checkWindow(app, services = {}) {
 // Straight into a folder: a file dialog needs the portal, which may be what is broken.
 function save(text) {
     const folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) ?? GLib.get_home_dir();
-    const name = `workspace-hardware-check-${GLib.DateTime.new_now_local().format('%Y-%m-%d-%H%M%S')}.json`;
+    const name = `${folder}/workspace-hardware-check-${GLib.DateTime.new_now_local().format('%Y-%m-%d-%H%M%S')}`;
+    let path = `${name}.json`;
+    for (let n = 2; GLib.file_test(path, GLib.FileTest.EXISTS); n++) path = `${name}-${n}.json`;
     GLib.mkdir_with_parents(folder, 0o755);
-    GLib.file_set_contents(`${folder}/${name}`, text);
-    return `${folder}/${name}`.replace(GLib.get_home_dir(), '~');
+    GLib.file_set_contents(path, text);
+    return path.replace(GLib.get_home_dir(), '~');
 }
 
 /** Runs until the window closes. `services`: see checkWindow. */

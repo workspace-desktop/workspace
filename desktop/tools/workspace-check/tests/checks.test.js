@@ -109,6 +109,7 @@ assert.equal((await draw({ fps: 144, frame_ms_avg: 17 })).state, 'problem');
 assert.equal((await draw({ fps: 144 })).state, 'works');
 const slowScreen = (hz) => ({ outputs: [144000, hz * 1000].map((refresh_mhz) => ({ enabled: true, orientation: 'normal', scale: 1, current_mode: { width: 1, height: 1, refresh_mhz } })) });
 assert.equal((await draw({ fps: 60 }, slowScreen(60))).state, 'works', 'the window can be on the slowest screen');
+assert.equal((await draw({ fps: 100 }, { outputs: slowScreen(480).outputs.slice(1) })).state, 'works', 'nobody misses 480 pictures a second');
 assert.equal((await draw({ fps: 30 }, slowScreen(30))).state, 'works', 'the limit is long enough for 30 pictures a second');
 const few = await draw({ fps: 24 }, slowScreen(24));
 assert.equal(few.state, 'untested', 'old pictures would still count');
@@ -124,6 +125,20 @@ for (const name of ['org.freedesktop.UPower.PowerProfiles', 'net.hadess.PowerPro
 }
 const sources = await look('desktop', { sources: 0 });
 assert.deepEqual([sources.states.portals, sources.report.checks.portals.screen_sources], ['problem', 0]);
+assert.equal((await look('desktop', { sources: 2 })).states.portals, 'problem', 'single windows only');
+{
+    const io = COMPUTERS.desktop();
+    const { call } = io;
+    io.call = (...a) => (a[5]?.[1] === 'AvailableSourceTypes' ? Promise.reject(new Error('no answer in time')) : call(...a));
+    const { state, data } = await only('portals', io);
+    assert.deepEqual([state, data.screen_sources], ['untested', null], 'no answer is no screen that works');
+}
+{
+    const io = COMPUTERS.desktop();
+    const { read } = io;
+    io.read = (path) => (path.startsWith('/run/udev/') ? null : read(path));
+    assert.equal((await only('input', io)).state, 'untested', 'devices without the notes of udev');
+}
 for (const [pipewire, state] of [['inactive', 'untested'], ['failed', 'problem']]) {
     const io = COMPUTERS.desktop({ pipewire });
     const { run } = io;
@@ -160,20 +175,22 @@ for (const secret of PRIVATE) {
     assert.deepEqual(report.answers, { lock: 'works' });
 }
 // The processor and the version, which others can name.
-const facts = (f) => { const r = buildReport({ facts: f }); return { processor: r.system.processor, workspace: r.workspace }; };
+const facts = (f) => { const r = buildReport({ facts: f }); return { processor: r.system.processor, workspace: r.workspace, distribution: r.system.distribution }; };
 for (const secret of PRIVATE) {
-    for (const processor of [secret, `AMD Ryzen ${secret}`, `QEMU Virtual CPU version ${secret}`, `Intel(R) Core(TM) i5-8250U CPU @ ${secret}`]) {
+    for (const processor of [secret, `AMD Ryzen ${secret}`, `QEMU Virtual CPU version ${secret}`, `Intel(R) Core(TM) i5-8250U CPU @ ${secret}`,
+        'QEMU Virtual CPU version 2.5+ SN4711', 'QEMU Virtual CPU version 2.5+ 4711', 'AMD Ryzen SN4711']) {
         assert.equal(facts({ processor }).processor, null, processor);
     }
     for (const workspace of [secret, `${secret}-3-g1234567`, `local/${secret}`, `0.9.0-${secret}`, `0.9.0-alpha.1-${secret}`, `nightly-${secret}`]) {
         assert.equal(facts({ workspace }).workspace, null, workspace);
     }
+    assert.equal(facts({ distribution: secret }).distribution, 'other', 'a system somebody built and named');
 }
 for (const processor of ['Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz', '13th Gen Intel(R) Core(TM) i7-1360P', 'Intel(R) Core(TM) Ultra 7 155H', '11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz',
     'Intel(R) Xeon(R) CPU E5-2670 v3 @ 2.30GHz', 'Intel(R) Xeon(R) Gold 6248R CPU @ 3.00GHz', 'Intel(R) N100', 'Intel(R) Celeron(R) N4020 CPU @ 1.10GHz', 'Intel(R) Core(TM) m3-7Y30 CPU @ 1.00GHz',
     'Intel(R) Atom(TM) x5-Z8350 CPU @ 1.44GHz', 'Intel(R) Core(TM)2 Duo CPU T7500 @ 2.20GHz', 'Intel(R) Core(TM) i9-14900K', 'Intel(R) Core(TM) 5 210H', 'AMD Ryzen 7 7800X3D 8-Core Processor', 'AMD Ryzen 9 3900X 12-Core Processor',
     'AMD Ryzen AI 9 HX 370 w/ Radeon 890M', 'AMD Ryzen 5 PRO 4650U with Radeon Graphics', 'AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx', 'AMD Ryzen Threadripper PRO 5995WX 64-Cores', 'AMD EPYC 7763 64-Core Processor',
-    'AMD FX(tm)-8350 Eight-Core Processor', 'AMD A10-7850K APU with Radeon(TM) R7 Graphics', 'AMD Athlon(tm) II X4 640 Processor', 'AMD Ryzen Z1 Extreme', 'QEMU Virtual CPU version 2.5+', 'Common KVM processor']) {
+    'AMD FX(tm)-8350 Eight-Core Processor', 'AMD A10-7850K APU with Radeon(TM) R7 Graphics', 'AMD Athlon(tm) II X4 640 Processor', 'AMD Ryzen Z1 Extreme', 'AMD Custom APU 0405', 'AMD Ryzen AI MAX+ 395 w/ Radeon 8060S', 'Intel(R) Core(TM)2 Duo CPU L9400 @ 1.86GHz', 'QEMU Virtual CPU version 2.5+', 'Common KVM processor']) {
     assert.equal(facts({ processor }).processor, processor);
 }
 for (const workspace of ['0.1.0', 'v0.1.0', '0.9.0-alpha.1', '0.9.0-alpha.1-12-gb984a9d9', '0.1.0.r2411.gb984a9d', 'nightly-20260910-abc1234', 'nightly-7-gb984a9d9', 'b984a9d9', 'b984a9d9-dirty', 'v0.1.0-3-g1234567-dirty']) {
