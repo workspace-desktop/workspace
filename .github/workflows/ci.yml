@@ -511,6 +511,7 @@ jobs:
           $AS_RUNNER bash desktop/workspace-grid/tests/run-grid.test.sh
           $AS_RUNNER bash desktop/workspace-shot/tests/run-recorder.test.sh
           $AS_RUNNER bash desktop/session/tests/session-wrapper.test.sh
+          $AS_RUNNER bash desktop/session/tests/snapshot.test.sh
           $AS_RUNNER bash desktop/session/tests/recover-components.test.sh
           $AS_RUNNER bash desktop/session/tests/dev-supervisor-relaunch.test.sh
           $AS_RUNNER bash desktop/session/tests/x11-bridge.test.sh

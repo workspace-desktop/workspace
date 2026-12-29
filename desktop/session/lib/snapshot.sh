@@ -27,6 +27,15 @@ snap_target() {
         *)               printf '%s\n' "$SNAP_CONFIG_DIR/$1" ;;
     esac
 }
+# Where a restore writes: the end of the links, so a linked dotfile (stow, chezmoi) stays
+# a link. Fails when the links lead nowhere: a loop, or more of them than the kernel follows.
+snap_dest() {
+    local at end
+    at="$(snap_target "$1")"
+    end="$(readlink -m -- "$at")" && [ ! -L "$end" ] || return 1
+    if [ -e "$end" ] && [ ! -e "$at" ]; then return 1; fi
+    printf '%s\n' "$end"
+}
 SNAP_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/workspace/snapshots"
 # The four files that ARE the arrangement. Anything else under the config dir is either
 # derived or belongs to something that can rebuild it.
@@ -143,13 +152,14 @@ snapshot_restore() {
     restored=0
     while IFS= read -r f; do
         if [ -f "$dir/$f" ]; then
-            dest="$(snap_target "$f")"
+            dest="$(snap_dest "$f")" || { echo "the links at $(snap_target "$f") lead nowhere; not restored" >&2; continue; }
             mkdir -p "$(dirname "$dest")" 2>/dev/null || true
             cp -p "$dir/$f" "$dest.restore-tmp" 2>/dev/null || continue
+            [ ! -e "$dest" ] || chmod --reference="$dest" "$dest.restore-tmp" 2>/dev/null || true
             mv -f "$dest.restore-tmp" "$dest" 2>/dev/null && restored=$((restored + 1))
         elif [ -f "$dir/.absent" ] && grep -qx "$f" "$dir/.absent" 2>/dev/null; then
             # Absent when the point was taken: remove what was created since.
-            dest="$(snap_target "$f")"
+            dest="$(snap_dest "$f")" || continue
             if [ ! -e "$dest" ] || rm -f "$dest" 2>/dev/null; then restored=$((restored + 1)); fi
         fi
     done <<EOF
