@@ -1322,13 +1322,27 @@ if (!DRY_RUN && !await undoLeftover()) {
             open.present();
             return;
         }
+        // A screen can wake later than the session starts. Opened before it, the window
+        // would keep a size made for no screen.
+        const screens = Gdk.Display.get_default().get_monitors();
+        if (screens.get_n_items() === 0) {
+            app.hold();
+            const woke = screens.connect('items-changed', () => {
+                if (screens.get_n_items() === 0) return;
+                screens.disconnect(woke);
+                app.activate();
+                app.release();
+            });
+            return;
+        }
         // Before any page exists: the pages show the current settings as their starting
         // state, and the baseline is what Skip has to put back.
         takeBaseline();
 
         const win = new Gtk.ApplicationWindow({
             application: app, title: 'Set up Workspace',
-            default_width: 700, default_height: 690,
+            // As wide as the widest page, or the window grows right after it opened.
+            default_width: 720, default_height: 690,
         });
 
         win.add_css_class('workspace-setup');
