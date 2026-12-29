@@ -1,26 +1,25 @@
 version: 2
+
+# One pull request a month with every update in it. A fix for a security hole does not wait
+# for that: GitHub opens its own pull request, and cargo-deny fails the checks.
+multi-ecosystem-groups:
+  monthly:
+    schedule:
+      interval: monthly
+
 updates:
   - package-ecosystem: cargo
-    directory: /desktop/workspace-core
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    # Patch bumps of a dozen transitive crates each week is noise that trains people
-    # to ignore the bot. Group them; a real advisory arrives through cargo-deny.
-    groups:
-      cargo-minor-and-patch:
-        update-types: [minor, patch]
-
-  - package-ecosystem: cargo
-    directory: /desktop/workspace-resolver
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      cargo-minor-and-patch:
-        update-types: [minor, patch]
+    directories:
+      - /desktop/workspace-core
+      - /desktop/workspace-resolver
+    patterns: ["*"]
+    multi-ecosystem-group: monthly
+    ignore:
+      # winit 0.30 needs x11rb 0.13. With 0.14 Workspace would ship both.
+      - dependency-name: x11rb
+        versions: ["0.14.x"]
 
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: weekly
+    patterns: ["*"]
+    multi-ecosystem-group: monthly
