@@ -149,7 +149,7 @@ export function showLaunchError(app, text, retry, { helper, openDraft } = troubl
             const edit = new Gtk.TextView({
                 wrap_mode: Gtk.WrapMode.WORD_CHAR, top_margin: 12, bottom_margin: 12, left_margin: 14, right_margin: 14,
             });
-            edit.buffer.text = launchQuestion(text);
+            edit.buffer.text = launchQuestion({ ...text, name: text.full_name ?? text.name });
             edit.update_property([Gtk.AccessibleProperty.LABEL], ['Question for your assistant']);
             draft.append(new Gtk.ScrolledWindow({
                 child: edit, vexpand: true, min_content_height: 150, max_content_height: 260,

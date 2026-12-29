@@ -1773,6 +1773,24 @@ fn usable_work_dir(dir: Option<&str>) -> Option<&Path> {
     (p.is_absolute() && p.is_dir()).then_some(p)
 }
 
+/// Why `program` can't start from `dir`, looked up as exec does it. systemd-run
+/// looks for it too, but only writes what it finds into the log of the launch.
+fn cannot_start(program: &str, dir: Option<&Path>) -> Option<std::io::Error> {
+    let files: Vec<PathBuf> = if program.contains('/') {
+        vec![dir.unwrap_or(Path::new("")).join(program)]
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|folder| folder.join(program))
+            .collect()
+    };
+    if files.iter().any(|file| is_executable_file(file)) {
+        return None;
+    }
+    let there = files.iter().any(|file| file.is_file());
+    let code = if there { libc::EACCES } else { libc::ENOENT };
+    Some(std::io::Error::from_raw_os_error(code))
+}
+
 /// Whether launched apps should be placed in a transient app.slice scope so
 /// they outlive a compositor restart. True only when the session marked us as
 /// systemd-managed AND `systemd-run` is on PATH (so the fallback stays clean on
@@ -1972,7 +1990,8 @@ pub(crate) fn spawn(
     // (via systemd-run) so apps live OUTSIDE the compositor's cgroup and a
     // crash+restart leaves them running. Falls back to spawning the argv
     // directly when not under systemd (the dev-supervisor / nested path).
-    let mut cmd = if launch_into_app_slice() {
+    let scope = launch_into_app_slice();
+    let mut cmd = if scope {
         let mut c = std::process::Command::new("systemd-run");
         c.args([
             "--user",
@@ -1995,7 +2014,8 @@ pub(crate) fn spawn(
     };
     // Path= is the directory the entry asks to start in. One that is relative,
     // missing or not a directory is ignored: the app still starts, from ours.
-    if let Some(dir) = usable_work_dir(work_dir) {
+    let dir = usable_work_dir(work_dir);
+    if let Some(dir) = dir {
         cmd.current_dir(dir);
     }
     cmd.env("WAYLAND_DISPLAY", socket);
@@ -2025,7 +2045,12 @@ pub(crate) fn spawn(
         .map_or("", |(_, name)| name.as_str())
         .to_string();
     let since = std::time::Instant::now();
-    let spawned = cmd.spawn();
+    let refused = if scope {
+        cannot_start(program, dir)
+    } else {
+        None
+    };
+    let spawned = refused.map_or_else(|| cmd.spawn(), Err);
     // Only the app keeps the file open, so it can go when the app ends.
     drop(cmd);
     drop(log);
@@ -2052,6 +2077,7 @@ pub(crate) fn spawn(
                     pid,
                     log: log_name,
                     command,
+                    scope,
                     ..Default::default()
                 };
                 crate::launchfail::ended(app, status, after, socket);
@@ -2218,6 +2244,22 @@ mod tests {
             names(&interim_list(&desktop, None)),
             ["New"],
             "a first build has none to keep"
+        );
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_is_known_before_its_scope() {
+        let why = |program: &str, dir: Option<&Path>| cannot_start(program, dir).map(|e| e.kind());
+        assert_eq!(why("sh", None), None);
+        assert_eq!(why("/bin/sh", None), None);
+        assert_eq!(why("./sh", Some(Path::new("/bin"))), None);
+        let missing = Some(std::io::ErrorKind::NotFound);
+        assert_eq!(why("no-such-program-here", None), missing);
+        assert_eq!(why("/no/such/program", None), missing);
+        assert_eq!(why("/bin", None), missing, "a folder");
+        assert_eq!(
+            why("/etc/passwd", None),
+            Some(std::io::ErrorKind::PermissionDenied)
         );
     }
 

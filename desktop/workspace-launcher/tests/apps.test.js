@@ -227,15 +227,25 @@ check('a troubleshooting question leaves private arguments and log lines out', (
     for (const how of ['/home/alex/My Apps/draw was not found.', 'alex/draw was not found.',
         'Failed to change to directory “/home/alex” (No such file or directory)', 'nothing opens https://example.com/?token=alex',
         '/home/alex/draw: Permission denied (os error 13)', '~/alex was not found.', '/alex: Permission denied',
-        'Failed to execute child process “alex” (No such file or directory)', 'Failed to execute child process "alex" (Permission denied)'])
+        'Failed to execute child process “alex” (No such file or directory)', 'Failed to execute child process "alex" (Permission denied)',
+        'Uitvoeren van dochterproces ‘alex’ is mislukt', '無法執行子進程「alex」', "Failed to execute child process 'alex'", 'C:\\alex: Permission denied'])
         eq(/Reason: "[^"]+"/.test(reason(how)) && !/alex|draw/.test(reason(how)), true, `no path of ${how}`);
-    for (const folder of ['/home/alex/', '~/alex/', './alex/', '../alex/'])
+    for (const folder of ['/home/alex/', '~/alex/', './alex/', '../alex/', '~alex/', '$HOME/alex/', '${HOME}/alex/', '/home/alex/My Apps/',
+        '~/Private Work/', '/home/alex/a /home/alex/b/', 'file:///home/alex/', 'C:\\Users\\alex\\', '//server/alex/'])
         eq(launchQuestion({ name: `Open ${folder}Notes`, code: 1 }).includes('App: "Open Notes"')
             && launchQuestion({ name: `${folder}Notes`, code: 1 }).includes('App: "Notes"'), true, `a name without ${folder}`);
-    eq(launchQuestion({ name: 'CD/DVD Creator', code: 1 }).includes('"CD/DVD Creator"'), true, 'a slash that is no path');
+    for (const [name, shown] of [['Open "/home/alex/Notes"', /App: "[^"]*Open [^/]*Notes/], ['Notes (/home/alex/x/Notes)', /App: "Notes \(Notes\)"/],
+        ['Open /home/alex/Private Work/Notes', /App: "Open Notes"/], ['Notes [~/alex/Notes]', /App: "Notes \[Notes\]"/]]) {
+        const question = launchQuestion({ name, code: 1 });
+        eq(shown.test(question) && !/alex|home|Private/.test(question), true, `${name}: ${question}`);
+    }
+    eq(launchQuestion({ name: `Open /home/${'alex/'.repeat(30)}Notes`, code: 1 }).includes('App: "Open Notes"'), true, 'the folders go before the name is cut');
+    for (const name of ['CD/DVD Creator', '24/7 Radio', 'Input / Output', 'Ärzte/Praxis'])
+        eq(launchQuestion({ name, code: 1 }).includes(`"${name}"`), true, `${name} has a slash that starts no path`);
     eq(reason('It ended right away with exit code 3.', { code: 3 }).includes('Reason'), false, 'the code says it already');
     eq(reason('It ended.', { code: 127, output: 'dlopen(): error loading libfuse.so.2\nprivate' })
         .includes('could not load libfuse'), true, 'an AppImage without libfuse');
+    eq(reason('It ended.', { code: 127, output: 'error loading libfuse3.so.3' }).includes('could not load libfuse'), true, 'or without the newer one');
     eq(launchQuestion({ name: 'Example', output: 'error while loading shared libraries: /secret/libx.so:' })
         .includes('secret'), false, 'only a library name');
 });

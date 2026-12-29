@@ -56,6 +56,8 @@ pub struct Failure {
     pub message: String,
     /// A command the user bound, not an app: an error at its end is its answer.
     pub command: bool,
+    /// Started through systemd-run, which can fail before the command runs.
+    pub scope: bool,
 }
 
 struct Pending {
@@ -234,8 +236,8 @@ fn telling_line(output: &str) -> Option<String> {
     })
 }
 
-/// Whether systemd-run printed `output` and gave up before the command ran. It
-/// becomes the command after that, so its message is all there is.
+/// Whether systemd-run printed the end of `output` and gave up before the command
+/// ran. It becomes the command after that, so nothing follows its message.
 fn never_ran(output: &str) -> bool {
     const GAVE_UP: [&str; 6] = [
         "Failed to find executable ",
@@ -246,8 +248,8 @@ fn never_ran(output: &str) -> bool {
         "Failed to connect to user scope bus ",
     ];
     let mut lines = output.lines().filter(|l| !l.trim().is_empty());
-    let first = lines.next().unwrap_or_default();
-    lines.next().is_none() && GAVE_UP.iter().any(|start| first.starts_with(start))
+    let last = lines.next_back().unwrap_or_default();
+    GAVE_UP.iter().any(|start| last.starts_with(start))
 }
 
 impl Failure {
@@ -300,7 +302,7 @@ impl Failure {
         if self.command
             && self.pid != 0
             && !matches!(self.code, 126 | 127)
-            && !(self.code == 1 && never_ran(output))
+            && !(self.code == 1 && self.scope && never_ran(output))
         {
             return false;
         }
@@ -323,10 +325,11 @@ pub fn ended(
 }
 
 /// A shortcut can supply an executable path as the name. Drop its folders
-/// before shortening it for the notification and the assistant question. Other
-/// names keep a slash, as in "CD/DVD Creator".
+/// before shortening it for the notification. Other names keep a slash, as in
+/// "CD/DVD Creator".
 fn display_name(name: &str) -> String {
-    let name = if name.starts_with('/') {
+    let path = ["/", "~/", "./", "../"].iter().any(|p| name.starts_with(p));
+    let name = if path {
         name.rsplit('/').next().unwrap_or_default()
     } else {
         name
@@ -498,7 +501,7 @@ fn details(
         "workspace-launcher/run-launch-error.sh",
     );
     let text = serde_json::json!({
-        "name": name, "how": how, "output": output,
+        "name": name, "full_name": f.name, "how": how, "output": output,
         "command": f.shown_argv().join(" "), "again": f.retryable(),
         "ask": action == Action::Ask, "code": f.code, "signal": f.signal,
     })
@@ -520,7 +523,7 @@ fn details(
     }
     if child.wait().ok().and_then(|s| s.code()) == Some(AGAIN) && f.retryable() {
         let dir = (!f.dir.is_empty()).then_some(f.dir.as_str());
-        crate::appsearch::spawn(name, &f.argv, dir, socket, &[], &mut |_| {}, f.command);
+        crate::appsearch::spawn(&f.name, &f.argv, dir, socket, &[], &mut |_| {}, f.command);
     }
 }
 
@@ -638,7 +641,9 @@ mod tests {
     #[test]
     fn a_long_shortcut_path_never_supplies_a_folder_as_the_app_name() {
         let parent = "/private".repeat(12);
-        assert_eq!(display_name(&format!("{parent}/Draw")), "Draw");
+        for start in ["", "~", ".", ".."] {
+            assert_eq!(display_name(&format!("{start}{parent}/Draw")), "Draw");
+        }
         assert_eq!(display_name("My\nApp"), "MyApp");
         assert_eq!(display_name("CD/DVD Creator"), "CD/DVD Creator");
         assert_eq!(display_name(&format!("{parent}/")), "The app");
@@ -721,6 +726,7 @@ mod tests {
         );
         let command = |pid, code, signal| Failure {
             command: true,
+            scope: true,
             ..f(pid, code, signal)
         };
         assert!(
@@ -739,11 +745,18 @@ mod tests {
         );
         let player = "Failed to connect to player: Connection refused";
         assert!(!command(9_999_991, 1, 0).counts(player));
-        let own = format!("Failed to start vpn.service: Unit not found.\n{line}");
+        let warned = format!("ld.so: object 'x.so' cannot be preloaded: ignored.\n{line}\n");
+        assert!(command(9_999_991, 1, 0).counts(&warned));
+        let own = format!("{line}\nTrying the next player.");
         assert!(
             !command(9_999_991, 1, 0).counts(&own),
             "the command's own text"
         );
+        let direct = Failure {
+            scope: false,
+            ..command(9_999_991, 1, 0)
+        };
+        assert!(!direct.counts(line), "there was no systemd-run");
         assert_eq!(f(1, 3, 0).how(), "It ended right away with exit code 3.");
         assert_eq!(f(1, 0, libc::SIGSEGV).how(), "It crashed (signal 11).");
         // An incompatible library can also produce exit code 127.
@@ -778,7 +791,13 @@ mod tests {
             let exe = dir.join("xwayland-satellite");
             std::fs::copy("/bin/sleep", &exe).unwrap();
             let child = std::process::Command::new(&exe).arg("30").spawn();
-            child.unwrap()
+            let child = child.unwrap();
+            // The kernel gives it its name a moment after spawn() returned.
+            let comm = format!("/proc/{}/comm", child.id());
+            while !std::fs::read(&comm).unwrap().starts_with(b"xwayland") {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            child
         };
         let dir = std::env::temp_dir().join(format!("launch-x11-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
