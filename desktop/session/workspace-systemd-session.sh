@@ -74,13 +74,24 @@ fi
 # manager never handed off); one that fails after it is ours to explain.
 # The umask makes a new log 0600. The units open it with O_APPEND later and keep
 # whatever mode it already has.
-(umask 077 && printf '=== workspace session start: %s ===\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" >> "$_log") 2>/dev/null || true
+#
+# The end and every crash of the compositor get a line too, with the same boot and
+# process ID. The hardware check reads them. A start without an end says that the
+# computer stopped, or that something killed the session.
+_boot="$(tr -d - 2>/dev/null < /proc/sys/kernel/random/boot_id)" || _boot=""
+_log_session() { # $1 = start, crash or end, the rest = facts as name=value
+    local what="$1"
+    shift
+    (umask 077 && printf '=== workspace session %s: %s boot=%s pid=%s%s ===\n' "$what" \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" "${_boot:0:8}" "$$" "${*:+ $*}" \
+        >> "$_log") 2>/dev/null || true
+}
+_log_session start
 for _f in "$_log" "$_log.1"; do
     # -f and not -L: chmod follows a symlink, and the log must never be one.
     [ -f "$_f" ] && [ ! -L "$_f" ] && chmod 0600 "$_f" 2>/dev/null
 done
-unset _sz _log _log_max _f
+unset _sz _log_max _f
 
 # X11 bridge, part 1. DISPLAY starts out unset everywhere: a GDM-inherited or
 # stale value would point X11 clients at a server that is not ours. Part 2, just
@@ -317,7 +328,7 @@ cleanup_units() {
 # socket and every component survived the logout. The next login then found
 # workspace-session.target already active, started nothing, and adopted the old
 # VT-switched-away compositor: a desktop that could never draw again.
-trap 'rc=$?; cleanup_units; exit $rc' EXIT
+trap 'rc=$?; _log_session end "rc=$rc"; cleanup_units; exit $rc' EXIT
 trap 'exit 0' INT TERM HUP
 
 # Never inherit a previous session. The trap above is the first line of defence,
@@ -563,6 +574,7 @@ status=%s
 when=%s
 '             "$result" "$status" "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"             > "$_sd/last-crash" 2>/dev/null || true
     }
+    _log_session crash "result=$result" "status=$status"
     crashes=$((crashes + 1))
 
     # THE WAY OUT. Three crashes in a row is not bad luck, and by far the likeliest

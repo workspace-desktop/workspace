@@ -2,24 +2,26 @@
 // copied over: a value that does not fit its shape becomes null, and a field that is
 // not in the list cannot get in. Pure code, see tests/checks.test.js.
 
-import { ENCODERS, STATES, UNITS } from './checks.js';
+import { ENCODERS, MAKER_NAMES, STATES, UNITS } from './checks.js';
 
 export const NOTE_MAX = 500;
 export const REPORT_MAX_BYTES = 16 * 1024;
 
-/** The questions only a person can answer. `fits` gets the data of the checks. */
+/** The questions only a person can answer. `no` says what does not work. `fits` gets the data of the checks. */
 export const QUESTIONS = [
-    { id: 'sound', title: 'Sound', icon: 'audio-volume-high-symbolic', ask: 'Do you hear the sound?', hint: 'Press Play. If it is quiet, turn the volume up first.', fits: (d) => d.sound?.outputs !== 0 },
-    { id: 'microphone', title: 'Microphone', icon: 'audio-input-microphone-symbolic', ask: 'Can others hear you?', hint: 'In a call, or in something you recorded.', fits: (d) => d.sound?.inputs !== 0 },
-    { id: 'flicker', title: 'Picture', icon: 'video-display-symbolic', ask: 'Is the picture calm?', hint: 'No flicker and no torn lines, also while you move a window around.' },
-    { id: 'lock', title: 'Lock and unlock', icon: 'system-lock-screen-symbolic', ask: 'Can you lock the screen and come back?', hint: 'Lock it, then type your password.' },
-    { id: 'sleep', title: 'Sleep and wake up', icon: 'weather-clear-night-symbolic', ask: 'Does it wake up well?', hint: 'After sleep, the picture, the sound and the network are back.', fits: (d) => !['no', 'na', null, undefined].includes(d.power?.sleep) },
-    { id: 'second_screen', title: 'A second screen', icon: 'video-joined-displays-symbolic', ask: 'Does a second screen work?', hint: 'Plug one in, and take it out again.', fits: (d) => d.screens?.connectors > 1 },
-    { id: 'gestures', title: 'Touchpad gestures', icon: 'input-touchpad-symbolic', ask: 'Do touchpad gestures work?', hint: 'Swipe with three or four fingers.', fits: (d) => d.input?.touchpads > 0 },
-    { id: 'video', title: 'Video in the browser', icon: 'media-playback-start-symbolic', ask: 'Do videos play well?', hint: 'In the browser, without stutter, also in full screen.' },
-    { id: 'game', title: 'A game', icon: 'input-gaming-symbolic', ask: 'Does a game run well?', hint: 'It starts, and it is as fast as you expect.', fits: (d) => d.graphics?.renderer !== 'software' },
-    { id: 'x11', title: 'An older app', icon: 'application-x-executable-symbolic', ask: 'Does an older app open and look right?', hint: 'Steam or GIMP 2, for example. They still use X11.', fits: (d) => d.x11?.installed === true },
+    { id: 'sound', title: 'Sound', icon: 'audio-volume-high-symbolic', ask: 'Do you hear the sound?', no: 'You hear no sound', hint: 'Press Play. If it is quiet, turn the volume up first.', fits: (d) => d.sound?.outputs !== 0 },
+    { id: 'microphone', title: 'Microphone', icon: 'audio-input-microphone-symbolic', ask: 'Does the microphone work?', no: 'The microphone does not work', hint: 'Press Record and say something. After four seconds you hear it back. The recording is not saved or sent.', fits: (d) => d.sound?.inputs !== 0 },
+    { id: 'flicker', title: 'Picture', icon: 'video-display-symbolic', ask: 'Is the picture calm?', no: 'The picture is not calm', hint: 'No flicker and no torn lines, also while you move a window around.' },
+    { id: 'lock', title: 'Lock and unlock', icon: 'system-lock-screen-symbolic', ask: 'Can you lock the screen and come back?', no: 'Locking the screen does not work', hint: 'Lock it, then type your password.' },
+    { id: 'sleep', title: 'Sleep and wake up', icon: 'weather-clear-night-symbolic', ask: 'Does it wake up well after sleep?', no: 'It does not wake up well', hint: 'Save your work first. The computer sleeps and wakes up by itself after about 40 seconds. If it stays dark, hold the power button until it turns off and open this check again. It will know.', fits: (d) => !['no', 'na', null, undefined].includes(d.power?.sleep) },
+    { id: 'second_screen', title: 'A second screen', icon: 'video-joined-displays-symbolic', ask: 'Does a second screen work?', no: 'A second screen does not work', hint: 'Plug one in, and take it out again.', fits: (d) => d.screens?.connectors > 1 },
+    { id: 'gestures', title: 'Touchpad gestures', icon: 'input-touchpad-symbolic', ask: 'Do touchpad gestures work?', no: 'Touchpad gestures do not work', hint: 'Swipe with three or four fingers.', fits: (d) => d.input?.touchpads > 0 },
+    { id: 'video', title: 'Video in the browser', icon: 'media-playback-start-symbolic', ask: 'Do videos play well?', no: 'Videos do not play well', hint: 'In the browser, without stutter, also in full screen.' },
+    { id: 'game', title: 'A game', icon: 'input-gaming-symbolic', ask: 'Does a game run well?', no: 'A game does not run well', hint: 'It starts, and it is as fast as you expect.', fits: (d) => d.graphics?.renderer !== 'software' },
+    { id: 'x11', title: 'An older app', icon: 'application-x-executable-symbolic', ask: 'Does an older app open and look right?', no: 'An older app does not open or looks wrong', hint: 'Steam or GIMP 2, for example. They still use X11.', fits: (d) => d.x11?.installed === true },
 ];
+/** How a sleep test can end. "no wake": the computer was started again. "closed": only this window was. */
+export const SLEEP_RESULTS = ['woke', 'no sleep', 'no wake', 'closed'];
 export const ANSWERS = ['works', 'problem', 'not tried'];
 
 export const questionsFor = (results) => {
@@ -78,6 +80,10 @@ const SYSTEM = {
     cores: number(1024), threads: number(1024), memory_gb: number(65536),
 };
 
+// The names a maker gave the computer, the board and the BIOS. Seven digits in a row look like a serial number.
+const named = (v) => (typeof v === 'string' && /^[A-Za-z0-9][\w +.,()/&-]{0,59}$/.test(v) && !/\d{7}|[0-9a-f]{12}/i.test(v) ? v : null);
+const maker = oneOf(MAKER_NAMES);
+
 const CHECK_DATA = {
     graphics: { cards: list(object({ vendor: pci, device: pci, driver }), 4), name: card, mesa: version, nvidia: version, renderer: oneOf(['hardware', 'software', 'unknown']) },
     drawing: { moving: bool, frames: number(1e6), fps: number(10000), average_ms: number(10000, 1), slowest_ms: number(10000, 1), hz: number(2000, 1) },
@@ -85,9 +91,13 @@ const CHECK_DATA = {
         connectors: few,
         screens: list(object({ width: number(65536), height: number(65536), hz: number(2000, 1), scale: number(10, 2), rotation: text(/^[a-z0-9-]{1,16}$/) }), 8),
     },
+    firmware: {
+        maker, model: named, board_maker: maker, board: named, bios: named, bios_date: day, uefi: bool, secure_boot: bool, tpm: few, virtualization: bool, iommu: bool,
+        threads: oneOf(['on', 'off', 'forceoff', 'notsupported', 'notimplemented']), sleep: oneOf(['deep', 's2idle', 'shallow']), largest_bar_mb: number(1e7),
+    },
     recording: { encoder: oneOf(ENCODERS), installed: bool },
     sound: { answers: bool, outputs: few, inputs: few },
-    network: { adapters: list(object({ kind: oneOf(['wifi', 'cable']), driver }), 8), undriven: few },
+    network: { adapters: list(object({ kind: oneOf(['wifi', 'cable']), driver, up: bool }), 8), undriven: few, answered: few, fastest_ms: number(10000), ipv6: bool, names: bool },
     bluetooth: { adapters: few, driver },
     power: {
         battery: bool, brightness: bool, lid: bool, sleep, hibernate: sleep,
@@ -97,11 +107,17 @@ const CHECK_DATA = {
     x11: { installed: bool, unit: oneOf(['active', 'inactive', 'activating', 'deactivating', 'reloading', 'failed']) },
     portals: { answers: bool, missing: list(oneOf(['ScreenCast', 'Screenshot', 'FileChooser', 'Settings']), 4), screen_sources: few },
     shell: {
-        cpu_percent: number(1e5, 1), memory_mb: number(1e6), swapped_mb: number(1e6), unread: few,
+        agents: bool, agents_on: bool, cpu_percent: number(1e5, 1), memory_mb: number(1e6), swapped_mb: number(1e6), unread: few,
         parts: list(object({ name: oneOf(UNITS), state: oneOf(['active', 'inactive', 'activating', 'deactivating', 'reloading', 'failed']), restarts: number(1e6),
             hours: number(1e6, 1), cpu_percent: number(1e5, 1), peak_mb: number(1e7) }), UNITS.length),
     },
-    agents: { installed: bool, on: bool },
+    starts: { sessions: few, failed: few, stopped: few, killed: few, crashes: few, result: oneOf(['exit-code', 'signal', 'core-dump', 'watchdog', 'timeout', 'oom-kill', 'resources', 'protocol']), status: number(255) },
+};
+
+// What the buttons on the question pages found out.
+const TESTS = {
+    microphone: { result: oneOf(['heard', 'silent', 'failed']), loudest_percent: number(100) },
+    sleep: { result: oneOf(SLEEP_RESULTS), by_itself: bool, seconds: number(1e6), lost: list(oneOf(['network', 'sound', 'screens']), 3) },
 };
 
 /** What a person typed: one paragraph per line, no control characters. */
@@ -110,9 +126,10 @@ export const cleanNote = (note) => [...String(note ?? '').replace(/[\ud800-\udff
 
 /**
  * The object that Send, Copy, Save and --json give. `facts` is checks.js system(),
- * `results` the checks by id, `answers` the answers by question id.
+ * `results` the checks by id, `answers` the answers by question id, `tests` what the
+ * microphone and the sleep test found.
  */
-export function buildReport({ facts, results, answers = {}, note = '' }) {
+export function buildReport({ facts, results, answers = {}, tests = {}, note = '' }) {
     return {
         schema: 1,
         workspace: ourVersion(facts?.workspace),
@@ -120,6 +137,7 @@ export function buildReport({ facts, results, answers = {}, note = '' }) {
         checks: Object.fromEntries(Object.entries(CHECK_DATA).map(([id, fields]) => [id,
             { state: oneOf(Object.keys(STATES))(results?.[id]?.state), ...object(fields)(results?.[id]?.data) }])),
         answers: Object.fromEntries(QUESTIONS.filter((q) => ANSWERS.includes(answers[q.id])).map((q) => [q.id, answers[q.id]])),
+        tests: Object.fromEntries(Object.entries(TESTS).filter(([id]) => tests[id]).map(([id, fields]) => [id, object(fields)(tests[id])])),
         note: cleanNote(note),
     };
 }

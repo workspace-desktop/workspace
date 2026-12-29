@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { TILES, wordsOf } from '../lib/tiles.js';
 import { CHECKS, STATES, limitOf, system } from '../lib/checks.js';
 import { NOTE_MAX, QUESTIONS, REPORT_MAX_BYTES, buildReport, cleanNote, questionsFor, reportText } from '../lib/report.js';
-import { COMPUTERS, PRIVATE, unit } from './computers.js';
+import { COMPUTERS, PRIVATE, login, unit } from './computers.js';
 
 async function look(name, extra) {
     const io = COMPUTERS[name](extra);
@@ -25,7 +25,7 @@ async function look(name, extra) {
 const desktop = await look('desktop');
 assert.deepEqual(desktop.states, {
     drawing: 'works', graphics: 'works', screens: 'works', recording: 'works', sound: 'works', network: 'works', bluetooth: 'works',
-    power: 'works', input: 'works', x11: 'works', portals: 'works', shell: 'works', agents: 'untested',
+    power: 'works', input: 'works', x11: 'works', portals: 'works', shell: 'works', firmware: 'works', starts: 'works',
 });
 assert.deepEqual(desktop.report.system, {
     install: 'package', distribution: 'fedora', distribution_version: '44', kernel: '7.2.4',
@@ -97,9 +97,9 @@ assert.equal((await only('x11', COMPUTERS.desktop({ units: [unit('compositor'), 
 for (const name of ['bar', 'wallpaper', 'notifications']) {
     const io = COMPUTERS.desktop({ units: ['compositor', 'bar', 'wallpaper', 'notifications', 'recover'].map((n) => unit(n, [name, 'recover'].includes(n) ? 'inactive' : 'active')) });
     const { state, detail } = await only('shell', io);
-    assert.deepEqual([state, detail.includes(`. Not running: ${name}. `)], ['problem', true], detail);
+    assert.deepEqual([state, new RegExp(`^The ${name} do(es)? not run\\. Log out and in again to start (it|them)\\. \\d`).test(detail)], ['problem', true], detail);
 }
-for (const [restarts, state, end] of [[0, 'untested', 'Still starting: bar'], [3, 'problem', 'Not running: bar']]) {
+for (const [restarts, state, end] of [[0, 'untested', 'Still starting: the bar'], [3, 'problem', 'The bar does not run']]) {
     const found = await only('shell', COMPUTERS.desktop({ units: [unit('compositor'), unit('bar', 'activating', restarts), unit('wallpaper'), unit('notifications')] }));
     assert.deepEqual([found.state, found.detail.includes(end)], [state, true], found.detail);
 }
@@ -128,7 +128,7 @@ const draw = async (stats, extra = {}) => {
 };
 const twelve = await draw({ fps: 12, frame_ms_avg: 80 });
 assert.equal(twelve.state, 'problem');
-assert.match(twelve.detail, /Only 12 pictures a second .* can show 144/);
+assert.match(twelve.detail, /^Movement can stutter\. Only 12 pictures a second .* can show 144/);
 assert.equal((await draw({ fps: 25 })).state, 'problem', '25 pictures a second, 1 ms of the processor for each');
 assert.equal((await draw({ fps: 0 })).state, 'problem', 'a picture that stands still while the bar moves');
 assert.equal((await draw({ fps: 144, frame_ms_avg: 17 })).state, 'problem');
@@ -142,6 +142,49 @@ assert.equal(few.state, 'untested', 'old pictures would still count');
 assert.match(few.detail, /too few to measure/);
 assert.equal((await draw({ fps: 12 }, { moving: false })).state, 'untested', 'without the window nothing has to move');
 assert.equal((await draw({ fps: 0, window_frames: 0 }, { moving: false })).state, 'untested', 'no picture at all since the start');
+
+// The internet. No answer is only a problem when a cable or Wi-Fi is connected.
+assert.deepEqual([desktop.report.checks.network.answered, desktop.report.checks.network.fastest_ms, desktop.report.checks.network.ipv6, desktop.report.checks.network.names], [3, 11, true, true]);
+for (const [extra, state, words] of [[{ online: false }, 'problem', /No connection to the internet/], [{ names: false }, 'problem', /cannot be found by name/], [{ online: false, connected: false }, 'untested', /Not connected/],
+    [{ net: [], online: false }, 'missing', /No network adapter/], [{ net: [] }, 'works', /^3 of 3 servers answered/]]) {
+    const found = await only('network', COMPUTERS.desktop(extra));
+    assert.equal(found.state, state, found.detail);
+    assert.match(found.detail, words);
+}
+
+// The computer and its BIOS.
+assert.deepEqual(desktop.report.checks.firmware, { state: 'works', maker: 'ASUS', model: null, board_maker: 'ASUS', board: 'TUF GAMING B550-PLUS', bios: '2806', bios_date: '2022-10-27',
+    uefi: true, secure_boot: false, tpm: 2, virtualization: true, iommu: false, threads: null, sleep: null, largest_bar_mb: 16384 });
+assert.match(desktop.results.firmware.detail, /^ASUS TUF GAMING B550-PLUS, BIOS 2806 from 2022-10-27, UEFI, Secure Boot off, Resizable BAR on, TPM 2, virtualization on$/);
+assert.deepEqual([laptop.report.checks.firmware.model, laptop.report.checks.firmware.bios, laptop.report.checks.firmware.secure_boot, laptop.report.checks.firmware.sleep], ['ThinkPad T480', 'N24ET76W (1.51)', true, 'deep']);
+assert.equal(virtual.states.firmware, 'missing', 'a computer that tells nothing');
+const model = (name) => buildReport({ results: { firmware: { state: 'works', data: { model: name } } } }).checks.firmware.model;
+for (const name of ['XPS 13 9310', 'HP EliteBook 840 G8 Notebook PC', 'Laptop 13 (AMD Ryzen 7040Series)', 'MacBookPro12,1', 'MS-7C91', 'Swift SF314-43']) assert.equal(model(name), name);
+for (const secret of ['a4c3f0123456', 'deadbeefcafe4711deadbeefcafe4711', '4c4c4544-0042-4b10-8052-b4c04f4d5132', 'PF1234567', 'x'.repeat(70), '/home/marla', 'a\nb']) assert.equal(model(secret), null, secret);
+
+// Starts and crashes, from the lines of the session script.
+const day = (n) => `2026-12-${n}T12:00:00Z`;
+for (const [log, state, words, data] of [
+    [[...login('fine', day(20)), ...login('running', day(21), 7)], 'works', /No crash in the last 2 logins/, { sessions: 2 }],
+    [login('failed', day(22)), 'problem', /^Workspace could not start\. On 22 December.*ended the login/, { failed: 1, crashes: 5, result: 'core-dump', status: 11 }],
+    [login('fine', day(22)).map((l) => l.replace('rc=0', 'rc=1')), 'problem', /^Workspace could not start/, { failed: 1, crashes: 0 }],
+    [[...login('crashed', day(22)), ...login('fine', day(23))], 'problem', /^Workspace crashed\. The login of 22 December.* had 1 crash\. /, { crashes: 1, status: 11 }],
+    [[...login('stopped', day(24)), ...login('running', day(25), 7)], 'problem', /^The computer stopped while Workspace ran\. The login of 24 December/, { stopped: 1 }],
+    [login('killed', day(24)), 'problem', /^The login ended by itself/, { killed: 1 }],
+    [[...login('stopped', day(10)), ...[11, 12, 13, 14, 15].flatMap((d) => login('fine', day(d)))], 'works', /last 5 logins/, { stopped: 0 }],
+    // The next login starts before the last one has ended.
+    [[login('fine', day(20), 1)[0], ...login('fine', day(20), 2), login('fine', day(20), 1)[1]], 'works', /last 2 logins/, {}],
+    // Lines of an older version have no process.
+    [['=== workspace session start: 2026-12-19T12:00:00Z ==='], 'untested', /No start/, null]]) {
+    const io = COMPUTERS.desktop({ log, files: { '/proc/7/stat': '7 (bash) S' } });
+    const found = await only('starts', io);
+    assert.equal(found.state, state, found.detail);
+    assert.match(found.detail, words);
+    const report = buildReport({ results: { starts: found } }).checks.starts;
+    for (const [k, v] of Object.entries(data ?? {})) assert.equal(report[k], v, `${k}: ${found.detail}`);
+}
+const tried = buildReport({ tests: { microphone: { result: 'heard', loudest_percent: 41.7 }, sleep: { result: 'woke', by_itself: true, seconds: 38, lost: ['network'] } } }).tests;
+assert.deepEqual(tried, { microphone: { result: 'heard', loudest_percent: 42 }, sleep: { result: 'woke', by_itself: true, seconds: 38, lost: ['network'] } });
 
 // What the desktop can do without.
 for (const name of ['org.freedesktop.UPower.PowerProfiles', 'net.hadess.PowerProfiles']) {
@@ -197,9 +240,12 @@ const poison = (value, secret) => {
 };
 for (const secret of PRIVATE) {
     const results = poison(laptop.results, secret);
-    const report = buildReport({ facts: poison(await system(COMPUTERS.laptop()), secret), results, answers: { sound: secret, lock: 'works', [secret]: 'works' } });
+    // The one thing a maker writes freely is the name of the computer, the board and the BIOS.
+    for (const name of ['model', 'board', 'bios']) delete results.firmware.data[name];
+    const report = buildReport({ facts: poison(await system(COMPUTERS.laptop()), secret), results, tests: { microphone: { result: secret, loudest_percent: secret }, sleep: { result: secret, lost: [secret], at: secret }, [secret]: {} }, answers: { sound: secret, lock: 'works', [secret]: 'works' } });
     quiet(report);
     assert.deepEqual(report.answers, { lock: 'works' });
+    assert.deepEqual(report.tests, { microphone: { result: null, loudest_percent: null }, sleep: { result: null, by_itself: null, seconds: null, lost: [null] } });
 }
 // The processor and the version, which others can name.
 const facts = (f) => { const r = buildReport({ facts: f }); return { processor: r.system.processor, workspace: r.workspace, distribution: r.system.distribution }; };
@@ -255,6 +301,7 @@ const big = buildReport({
         graphics: { state: 'untested', data: { cards: long.fill({ vendor: 'ffff', device: 'ffff', driver: 'x'.repeat(32) }) } },
         screens: { state: 'untested', data: { screens: Array(500).fill({ width: 65536, height: 65536, hz: 1999.9, scale: 9.99, rotation: 'x'.repeat(16) }) } },
         network: { state: 'untested', data: { adapters: Array(500).fill({ kind: 'cable', driver: 'x'.repeat(32) }) } },
+        firmware: { state: 'untested', data: { maker: 'Supermicro', model: 'x'.repeat(60), board: 'x'.repeat(60), bios: 'x'.repeat(60), largest_bar_mb: 1e7 } },
         shell: { state: 'untested', data: { parts: Array(500).fill({ name: 'trash-cleanup', state: 'deactivating', restarts: 999999 }) } },
     },
     answers: Object.fromEntries(QUESTIONS.map((q) => [q.id, 'not tried'])), note: '😀'.repeat(5000),

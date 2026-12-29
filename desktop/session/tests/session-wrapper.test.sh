@@ -265,6 +265,17 @@ run_wrapper 1
 [ "$(stat -c %a "$state/session.log")" = 600 ] || fail "session.log is $(stat -c %a "$state/session.log")"
 [ "$(stat -c %a "$state/session.log.1")" = 600 ] || fail "session.log.1 is $(stat -c %a "$state/session.log.1")"
 grep -q 'workspace session start' "$state/session.log" || fail "no start marker in the log"
+# The hardware check reads these lines, so their shape is fixed.
+line='^=== workspace session %s: 20[0-9-]*T[0-9:]*Z boot=[0-9a-f]{8} pid=[0-9]+%s ===$'
+lines() { # $1 = start, crash or end, $2 = the facts
+    # shellcheck disable=SC2059
+    grep -cE "$(printf "$line" "$1" "$2")" "$state/session.log" || true
+}
+[ "$(lines start '') $(lines crash '.*') $(lines end ' rc=0')" = "1 0 1" ] || fail "a normal session has not one start and one end: $(grep === "$state/session.log")"
+CRASHES=2 run_wrapper 1
+[ "$(lines start '') $(lines crash ' result=exit-code status=0') $(lines end ' rc=0')" = "2 2 2" ] || fail "two crashes are not in the log: $(grep === "$state/session.log")"
+run_wrapper 1 1
+[ "$(lines start '') $(lines end ' rc=1')" = "3 1" ] || fail "a failed start is not in the log: $(grep === "$state/session.log")"
 
 rm -rf "$T/home"
 run_wrapper 1

@@ -19,6 +19,13 @@ const output = (extra) => ({
 export const unit = (name, state = 'active', restarts = 0) => `Id=workspace-${name}.service\nLoadState=loaded\nActiveState=${state}\nNRestarts=${restarts}\n`
     // One hour, 36 seconds of processor time and 100 MB, or nothing for a part that does not run.
     + (state === 'active' ? 'ActiveEnterTimestampMonotonic=1000000\nCPUUsageNSec=36000000000\nMemoryPeak=104857600' : 'ActiveEnterTimestampMonotonic=0\nCPUUsageNSec=[not set]\nMemoryPeak=[not set]');
+export const BOOT = '0a1b2c3d';
+/** The lines of one login in the session log. `how` is fine, crashed, failed, stopped or running. */
+export const login = (how, at = '2026-12-29T12:00:00Z', pid = 100) => {
+    const line = (what, facts = '') => `=== workspace session ${what}: ${at} boot=${['stopped'].includes(how) ? '99999999' : BOOT} pid=${pid}${facts} ===`;
+    const crash = line('crash', ' result=core-dump status=11');
+    return [line('start'), ...Array(how === 'failed' ? 5 : how === 'crashed' ? 1 : 0).fill(crash), ...(['stopped', 'running', 'killed'].includes(how) ? [] : [line('end', ' rc=0')])];
+};
 const audio = (kind, name) => ({ info: { props: { 'media.class': `Audio/${kind}`, 'node.name': name, 'node.description': 'Marlas Headphones' } } });
 
 const PORTAL = ['ScreenCast', 'Screenshot', 'FileChooser', 'Settings'].map((p) => `<interface name="org.freedesktop.portal.${p}">`).join('');
@@ -32,6 +39,9 @@ export function computer(spec) {
         [{ arch: '/var/lib/pacman/sync/core.db', fedora: '/usr/lib/sysimage/rpm/rpmdb.sqlite' }[spec.os[0]] ?? '/var/lib/dpkg/status']: '',
         '/proc/bus/input/devices': spec.laptop ? 'N: Name="Lid Switch"\n' : '',
         [`${spec.root}/BUILD-INFO`]: 'version=9-alpha.2\ncommit=abc\n',
+        '/proc/sys/kernel/random/boot_id': `${BOOT}-1234-4abc-8def-0123456789ab\n`,
+        ...Object.fromEntries(Object.entries(spec.dmi ?? {}).map(([k, v]) => [`/sys/class/dmi/id/${k}`, `${v}\n`])),
+        '/sys/class/dmi/id/product_uuid': 'deadbeefcafe4711deadbeefcafe4711', '/sys/class/dmi/id/board_serial': 'SN-4711-SECRET',
         ...spec.files,
     };
     const links = {};
@@ -44,6 +54,7 @@ export function computer(spec) {
     for (const c of spec.connectors ?? []) files[`/sys/class/drm/${c}/status`] = 'connected';
     for (const [name, kind, driver] of spec.net ?? []) {
         files[`/sys/class/net/${name}/address`] = 'a4:c3:f0:12:34:56';
+        files[`/sys/class/net/${name}/operstate`] = spec.connected === false ? 'down\n' : 'up\n';
         if (kind === 'wifi') files[`/sys/class/net/${name}/wireless/x`] = '';
         if (driver) links[`/sys/class/net/${name}/device/driver`] = `../../drivers/${driver}`;
     }
@@ -69,7 +80,7 @@ export function computer(spec) {
     let at = 0;
     const frames = () => Math.round(1000 + at * (spec.stats?.fps ?? 0) / 1000);
     const spent = { ms: 0 };
-    const programs = { 'pw-dump': JSON.stringify(spec.audio), pipewire: 'pipewire\nLinked with libpipewire 1.6.10\n', eglinfo: spec.egl, 'run-recorder.sh': spec.recorder ?? 'vah264enc\n' };
+    const programs = { 'pw-dump': JSON.stringify(spec.audio), pipewire: 'pipewire\nLinked with libpipewire 1.6.10\n', eglinfo: spec.egl, 'run-recorder.sh': spec.recorder ?? 'vah264enc\n', grep: (spec.log ?? login('fine')).join('\n') };
     return {
         root: spec.root,
         read: (path) => files[path] ?? null,
@@ -81,6 +92,11 @@ export function computer(spec) {
         versions: async () => ({ gtk: '4.24.1', gjs: '1.90.1' }),
         monotonic: () => 3_601_000_000,
         moving: spec.moving !== false,
+        log: '/home/marla/.local/state/workspace/session.log',
+        internet: async (servers) => {
+            spent.ms += 2500;
+            return { times: servers.map((_, i) => (spec.online === false ? null : 11.4 + i)), ipv6: spec.online !== false, names: spec.names !== false && spec.online !== false };
+        },
         spent,
         // `silent` helpers are installed and hang until their limit.
         has: (name) => (name === 'xwayland-satellite' ? spec.x11 !== false : programs[name] !== undefined),
@@ -121,6 +137,9 @@ export const COMPUTERS = {
         stats: { fps: 143.8, frame_ms_avg: 1.24, frame_ms_max: 6.9 }, outputs: [output({}), output({ enabled: false })],
         egl: EGL('AMD Radeon RX 6700 XT (radeonsi, navi22)'), audio: [...SOUND, audio('Sink', 'auto_null')],
         net: [['enp5s0', 'cable', 'r8169'], ['wlxa4c3f0123456', 'wifi', 'mt7921e'], ['docker0', 'cable', null]], bluetooth: 'btusb',
+        dmi: { sys_vendor: 'ASUS', product_name: 'System Product Name', board_vendor: 'ASUSTeK COMPUTER INC.', board_name: 'TUF GAMING B550-PLUS', bios_version: '2806', bios_date: '10/27/2022' },
+        files: { '/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c': '\x06\0\0\0\0', '/dev/kvm': '', '/sys/class/tpm/tpm0/tpm_version_major': '2\n',
+            '/sys/class/drm/card0/device/resource': '0x0000007000000000 0x00000073ffffffff 0x000000000014220c\n0x0000000000000000 0x0000000000000000 0x0000000000000000\n' },
         input: [KEYBOARD, ...MOUSE, INPUT(['JOYSTICK'], 'a4:c3:f0:12:34:56', 'a4:c3:f0:12:34:56'), INPUT(['TABLET'], ''), INPUT(['TABLET'], '')], units: RUNNING, ...extra,
     }),
     laptop: () => computer({
@@ -130,7 +149,9 @@ export const COMPUTERS = {
         stats: { fps: 58.2, frame_ms_avg: 18.4, frame_ms_max: 41.7 }, outputs: [output({ scale: 1.25, orientation: '90', current_mode: { width: 1920, height: 1080, refresh_mhz: 60008 } })],
         recorder: 'none: the GStreamer gdp plugin is not installed (gst-plugins-bad)\n', audio: SOUND, net: [['wlp2s0', 'wifi', 'iwlwifi']], bluetooth: 'btusb',
         input: [INPUT(['KEYBOARD'], 'isa0060/serio0/input0'), INPUT(['TOUCHPAD'], 'i2c-1'), INPUT(['MOUSE'], 'i2c-1'), INPUT(['KEYBOARD'], 'virtual/ydotool')],
-        units: [...RUNNING.slice(0, 4), unit('xwayland', 'failed', 5)], portal: PORTAL.replace('portal.ScreenCast', 'portal.Camera'),
+        dmi: { sys_vendor: 'LENOVO', product_name: '20L5S00X00', product_version: 'ThinkPad T480', board_vendor: 'LENOVO', board_name: '20L5S00X00', bios_version: 'N24ET76W (1.51 )', bios_date: '02/27/2024' },
+        files: { '/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c': '\x06\0\0\0\x01', '/sys/power/mem_sleep': 's2idle [deep]\n' },
+        units: [...RUNNING.slice(0, 3), unit('notifications', 'failed', 5), unit('xwayland', 'failed', 5)], portal: PORTAL.replace('portal.ScreenCast', 'portal.Camera'),
         memoryKb: [{ pssKb: 300_000, swapPssKb: 51_200 }, null],
     }),
     nvidia: () => computer({

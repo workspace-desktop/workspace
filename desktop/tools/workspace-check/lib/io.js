@@ -1,5 +1,6 @@
-// The real readers behind lib/checks.js. They only read: files, the names on a bus and
-// what a few programs print. Nothing here starts a service or changes a setting.
+// The real readers behind lib/checks.js. They only read: files, the names on a bus, what a
+// few programs print and whether three known servers answer. Nothing here starts a service or
+// changes a setting. What a person tries out with a button is in lib/try.js.
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -11,8 +12,10 @@ import { CALL_MS, CHECKS, limitOf, untested } from './checks.js';
 
 const TOOL = GLib.path_get_dirname(GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]));
 export const ROOT = GLib.path_get_dirname(GLib.path_get_dirname(TOOL));
-// What runs right now, as functions that end it.
-const running = new Set();
+/** The folder for what Workspace remembers. */
+export const STATE = `${GLib.get_user_state_dir()}/workspace`;
+/** What runs right now, as functions that end it. */
+export const running = new Set();
 let stopped = false;
 
 /** End every process of session `sid`, whatever process group it is in. Any sh can do this, pkill is not on every computer. */
@@ -94,7 +97,9 @@ const read = (path) => {
 
 export const io = {
     root: ROOT,
-    // True while the window moves its bar, so few pictures mean something.
+    // Where the session script notes every start and end.
+    log: `${STATE}/session.log`,
+    // True while the window turns a ring, so few pictures mean something.
     moving: false,
     read,
     list: (path) => {
@@ -134,6 +139,26 @@ export const io = {
         return { gtk: [Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version()].join('.'),
             gjs: [Math.floor(System.version / 10000), Math.floor(System.version / 100) % 100, System.version % 100].join('.') };
     },
+    /** Open a connection to each server and close it again. The time each one took in milliseconds, or null. */
+    internet: async (servers) => {
+        // The answer or null, and null after two and a half seconds in any case.
+        const limited = (start) => Promise.race([new Promise(start), io.sleep(2500).then(() => null)]);
+        const client = new Gio.SocketClient({ timeout: 2, enable_proxy: false });
+        const reach = (address) => limited((resolve) => {
+            const from = GLib.get_monotonic_time();
+            client.connect_async(new Gio.InetSocketAddress({ address: Gio.InetAddress.new_from_string(address), port: 443 }), null, (_c, res) => {
+                try {
+                    client.connect_finish(res).close(null);
+                    resolve((GLib.get_monotonic_time() - from) / 1000);
+                } catch (e) { resolve(null); }
+            });
+        });
+        const found = limited((resolve) => Gio.Resolver.get_default().lookup_by_name_async('dns.quad9.net', null, (r, res) => {
+            try { resolve(r.lookup_by_name_finish(res).length > 0); } catch (e) { resolve(false); }
+        }));
+        const [times, ipv6, names] = await Promise.all([Promise.all(servers.map(reach)), reach('2606:4700:4700::1111'), found]);
+        return { times, ipv6: ipv6 !== null, names: names === true };
+    },
     // Without the windows somebody opened.
     shellMemory: () => scanShellProcesses().filter((p) => !['workspace-check', 'workspace-monitor', 'workspace-settings'].includes(p.name))
         .map((p) => parseSmapsRollup(read(`/proc/${p.pid}/smaps_rollup`) ?? '')),
@@ -166,10 +191,4 @@ export async function runAll(onResult = () => {}, moving = false) {
         onResult(check, results[check.id]);
     }
     return results;
-}
-
-/** Plays a short sound. False when nothing on this computer can. */
-export async function playSound() {
-    const player = ['pw-play', 'paplay'].find(io.has);
-    return player !== undefined && (await run([player, `${ROOT}/workspace-theme/sounds/device-added.ogg`], 5000)).ok;
 }

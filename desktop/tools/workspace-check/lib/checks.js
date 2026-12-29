@@ -93,11 +93,11 @@ async function drawing(io) {
     // The window can be on any screen, so the slowest one says what has to come at least.
     const hz = rates.length ? Math.min(...rates) : 60;
     const fps = Math.round(data.fps);
-    // Above 144 Hz nobody sees the difference in a small bar, and GTK may not keep up.
-    if (io.moving && data.fps < Math.min(hz, 144) * 2 / 3) return problem('Drawing is too slow', `Only ${count(fps, 'picture')} a second while the bar in this window moved. The screen can show ${Math.round(hz)}`, data);
-    if (!data.frames || data.frames < after.window_frames) return untested(`Only ${count(data.frames, 'new picture')}, too few to measure${io.moving ? '' : '. The window of the check moves a bar for this'}`, data);
+    // Above 144 Hz nobody sees the difference in a small ring, and GTK may not keep up.
+    if (io.moving && data.fps < Math.min(hz, 144) * 2 / 3) return problem('Movement can stutter', `Only ${count(fps, 'picture')} a second came while the ring in this window turned. The screen can show ${Math.round(hz)}`, data);
+    if (!data.frames || data.frames < after.window_frames) return untested(`Only ${count(data.frames, 'new picture')}, too few to measure${io.moving ? '' : '. The window of the check turns a ring for this'}`, data);
     if (data.average_ms > 16) {
-        return problem('Drawing is too slow', `A picture takes ${data.average_ms.toFixed(1)} ms on average, and more than 16 ms is too long. The slowest took ${data.slowest_ms.toFixed(1)} ms`, data);
+        return problem('Movement can stutter', `A picture takes ${data.average_ms.toFixed(1)} ms on average. It should take less than 16 ms. The slowest took ${data.slowest_ms.toFixed(1)} ms`, data);
     }
     // Not the pictures a second. They are fewer when less moves, which looks like a fault.
     return works(`The processor needs ${data.average_ms.toFixed(1)} ms for a picture, ${data.slowest_ms.toFixed(1)} ms for the slowest`
@@ -132,7 +132,7 @@ async function recording(io) {
     if (encoder) return works(`Workspace can record the screen. The processor encodes the video (${encoder})`, { encoder });
     const reason = /^none: (.+)$/.exec(probe)?.[1];
     if (!reason) return untested('Recording could not be tested, because the recorder gave no answer', { encoder });
-    return problem('The screen cannot be recorded', upper(reason), { encoder, installed: !reason.includes('not installed') });
+    return problem('The screen cannot be recorded', `The recorder misses a part: ${reason}`, { encoder, installed: !reason.includes('not installed') });
 }
 
 async function sound(io) {
@@ -148,20 +148,33 @@ async function sound(io) {
     const number = (kind) => props.filter((p) => [`Audio/${kind}`, 'Audio/Duplex'].includes(p['media.class'])).length;
     const data = { answers: true, outputs: number('Sink'), inputs: number('Source') };
     const text = `${count(data.outputs, 'output')}, ${count(data.inputs, 'input')}`;
-    return data.outputs ? works(text, data) : problem('Nothing to play sound on', text, data);
+    return data.outputs ? works(text, data) : problem('No speakers or headphones found', `The sound service found ${text}`, data);
 }
+
+/** Three name services that everybody can ask. The check opens a connection to each and sends nothing. */
+export const SERVERS = { Cloudflare: '1.1.1.1', Quad9: '9.9.9.9', Google: '8.8.8.8' };
+const NAMES = Object.keys(SERVERS).join(', ').replace(/, (\w+)$/, ' and $1');
 
 async function network(io) {
     const adapters = io.list('/sys/class/net').map((n) => `/sys/class/net/${n}`)
         .map((dir) => ({ dir, driver: base(io.link(`${dir}/device/driver`)) })).filter((a) => a.driver)
-        .map(({ dir, driver }) => ({ kind: io.list(dir).some((f) => f === 'wireless' || f === 'phy80211') ? 'wifi' : 'cable', driver }));
+        .map(({ dir, driver }) => ({ kind: io.list(dir).some((f) => f === 'wireless' || f === 'phy80211') ? 'wifi' : 'cable', driver, up: io.read(`${dir}/operstate`)?.trim() === 'up' }));
     // A network card that no driver took. PCI class 02 is network.
     const undriven = io.list('/sys/bus/pci/devices').map((n) => `/sys/bus/pci/devices/${n}`)
         .filter((dir) => io.read(`${dir}/class`)?.startsWith('0x02') && !io.link(`${dir}/driver`)).length;
-    const data = { adapters, undriven };
+    // The time until each server answers in milliseconds, or null.
+    const { times, ipv6, names } = await io.internet(Object.values(SERVERS));
+    const answered = times.filter((t) => t !== null);
+    const data = { adapters, undriven, answered: answered.length, fastest_ms: answered.length ? Math.min(...answered) : null, ipv6, names };
     const text = adapters.map((a) => `${a.kind === 'wifi' ? 'Wi-Fi' : 'Cable'}, driver ${a.driver}`).join('. ');
     if (undriven) return problem(`${count(undriven, 'network card')} without a driver`, text, data);
-    return adapters.length ? works(text, data) : missing('No network adapter', data);
+    if (!answered.length) {
+        if (!adapters.length) return missing('No network adapter', data);
+        if (!adapters.some((a) => a.up)) return untested(`${text}. Not connected, so the internet could not be tested`, data);
+        return problem('No connection to the internet', `The computer is connected to a network, but ${NAMES} do not answer`, data);
+    }
+    if (!names) return problem('Websites cannot be found by name', 'The internet answers, but the service that looks up names (DNS) does not', data);
+    return works(`${text && `${text}. `}${answered.length} of ${times.length} servers answered (${NAMES}), the first after ${Math.round(data.fastest_ms)} ms. IPv6 ${ipv6 ? 'works' : 'gives no answer'}`, data);
 }
 
 async function bluetooth(io) {
@@ -233,6 +246,10 @@ export const UNITS = ['compositor', 'bar', 'wallpaper', 'widgets', 'notification
 
 // These run all the time. The others wait for something, or can be turned off.
 const ALWAYS = ['bar', 'wallpaper', 'notifications'];
+const PART = { compositor: 'the window manager', bar: 'the bar', wallpaper: 'the wallpaper', widgets: 'the widgets', notifications: 'the notifications',
+    xsettings: 'the look of older apps', recover: 'the repair after a crash', 'trash-cleanup': 'the cleaning of the trash' };
+// "X11 apps" says when their bridge stopped.
+const BRIDGE = ['xwayland', 'x11-hold'];
 
 /**
  * The parts that are installed, or null when systemd gives no answer. systemd counts the
@@ -264,13 +281,14 @@ async function x11(io) {
     const state = (name) => parts?.find((u) => u.name === name)?.state ?? null;
     const unit = state('xwayland');
     const data = { installed, unit };
-    if (!installed) return problem('Older apps cannot open', 'xwayland-satellite is not installed', data);
+    if (!installed) return problem('Older apps cannot open', 'Steam and other X11 apps need the package xwayland-satellite. It is not installed', data);
     // The units are installed too while another desktop runs. The bridge is off then.
     if (state('compositor') !== 'active') return untested(noSession(parts), data);
-    return unit === 'active' ? works('The bridge for older apps runs', data) : problem('Older apps cannot open', 'The bridge for them does not run', data);
+    return unit === 'active' ? works('The bridge for older apps runs', data) : problem('Older apps cannot open', 'Steam and other X11 apps need a bridge (xwayland-satellite), and it does not run. Log out and in again to start it', data);
 }
 
-const PORTALS = { ScreenCast: 'screen sharing', Screenshot: 'screenshots', FileChooser: 'the window to pick files', Settings: 'the dark or light style' };
+const PORTALS = { ScreenCast: 'share the screen', Screenshot: 'take screenshots', FileChooser: 'open and save files', Settings: 'follow the dark or light style' };
+const PORTAL = 'The system service that apps ask for this (xdg-desktop-portal)';
 
 async function portals(io) {
     let xml;
@@ -281,7 +299,7 @@ async function portals(io) {
         // The first app that needs it starts it. The check does not.
         const known = await io.call('session', 'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'ListActivatableNames').catch(() => []);
         return known.includes('org.freedesktop.portal.Desktop') ? untested('The service that gives apps files and screens has not started yet', data)
-            : problem('Apps cannot open files or share the screen', 'The service for it is not installed or does not answer', data);
+            : problem('Some apps cannot open files or share the screen', `${PORTAL} is not installed or does not answer`, data);
     }
     const gone = Object.keys(PORTALS).filter((p) => !xml.includes(`"org.freedesktop.portal.${p}"`));
     // It can offer screen sharing and still have no screen to give.
@@ -290,8 +308,8 @@ async function portals(io) {
     const data = { answers: true, missing: gone, screen_sources: sources };
     if (sources === null && !gone.length) return untested('The service that gives apps files and screens did not say which screens it has', data);
     // 1 stands for whole screens, 2 for windows, 4 for screens made for it.
-    if (!gone.length && !(sources & 1)) return problem('Apps cannot share the screen', 'The service for it has no screen to offer', data);
-    return gone.length ? problem(`Apps have to do without ${gone.map((p) => PORTALS[p]).join(' and ')}`, 'The service for it does not offer this', data)
+    if (!gone.length && !(sources & 1)) return problem('Apps cannot share the screen', `${PORTAL} has no screen to offer`, data);
+    return gone.length ? problem(`Some apps cannot ${gone.map((p) => PORTALS[p]).join(' or ')}`, `${PORTAL} does not offer it`, data)
         : works('Apps can share the screen, take screenshots, open files and read the style', data);
 }
 
@@ -302,9 +320,9 @@ async function shell(io) {
     const memory = io.shellMemory();
     const mb = (field) => Math.round(memory.reduce((kb, m) => kb + (m?.[field] ?? 0), 0) / 1024);
     const cpu = parts.map((u) => u.cpu_percent).filter((n) => n !== null);
-    const data = { parts, cpu_percent: cpu.length ? cpu.reduce((sum, n) => sum + n, 0) : null, memory_mb: mb('pssKb') || null, swapped_mb: mb('swapPssKb'), unread: memory.filter((m) => !m).length };
-    const names = (list) => list.map((u) => u.name).join(', ');
-    const failed = parts.filter((u) => u.state === 'failed');
+    const data = { parts, agents: io.agentInstalled(), agents_on: io.config()?.agentWorkspaces?.enabled === true, cpu_percent: cpu.length ? cpu.reduce((sum, n) => sum + n, 0) : null, memory_mb: mb('pssKb') || null, swapped_mb: mb('swapPssKb'), unread: memory.filter((m) => !m).length };
+    const names = (list) => list.map((u) => PART[u.name] ?? u.name).join(' and ');
+    const failed = parts.filter((u) => u.state === 'failed' && !BRIDGE.includes(u.name));
     // systemd says the same of a part that waits for its next try after an error.
     const starting = parts.filter((u) => ALWAYS.includes(u.name) && u.state === 'activating' && !u.restarts);
     const off = parts.filter((u) => ALWAYS.includes(u.name) && !['active', 'failed'].includes(u.state) && !starting.includes(u));
@@ -315,14 +333,103 @@ async function shell(io) {
         + (data.cpu_percent === null ? '' : `, ${data.cpu_percent.toFixed(1)} % of one processor core since login`)
         + (restarts ? `, ${count(restarts, 'restart')}` : '');
     if (!failed.length && !off.length) return starting.length ? untested(`${text}. Still starting: ${names(starting)}`, data) : works(text, data);
-    return problem(failed.length ? `${count(failed.length, 'part')} stopped with an error` : `${count(off.length, 'part')} ${off.length === 1 ? 'does' : 'do'} not run`,
-        [failed.length && `Stopped: ${names(failed)}`, off.length && `Not running: ${names(off)}`].filter(Boolean).join('. '), data, text);
+    const bad = [...failed, ...off];
+    const many = bad.length > 1 || ['notifications', 'widgets'].includes(bad[0].name);
+    const [they, them] = many ? ['They', 'them'] : ['It', 'it'];
+    return problem(`${upper(names(bad))} ${many ? 'do' : 'does'} not run`,
+        `${failed.length ? `${off.length ? upper(names(failed)) : they} stopped with an error. ` : ''}Log out and in again to start ${them}`, data, text);
 }
 
-async function agents(io) {
-    const data = { installed: io.agentInstalled(), on: io.config()?.agentWorkspaces?.enabled === true };
-    if (!data.installed) return missing('Not installed', data);
-    return untested(data.on ? 'Installed and turned on. The check starts none' : 'Installed and turned off', data);
+const when = (at) => new Date(at).toLocaleString('en-GB', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
+
+/** The sessions in the log, the oldest first. The session script writes one line at a start, a crash and an end. */
+function sessions(log) {
+    const list = [];
+    for (const [, what, at, facts] of log.matchAll(/^=== workspace session (start|crash|end): (\S+) (boot=.*) ===$/gm)) {
+        const fact = Object.fromEntries(facts.split(' ').map((f) => f.split('=')));
+        if (what === 'start') list.push({ at, boot: fact.boot, pid: fact.pid, crashes: [], end: null });
+        // The next login can start before the last one has ended.
+        const own = list.findLast((s) => s.boot === fact.boot && s.pid === fact.pid);
+        if (what === 'crash') own?.crashes.push({ result: fact.result, status: Number(fact.status) });
+        if (what === 'end' && own) own.end = Number(fact.rc);
+    }
+    return list;
+}
+
+// After that many crashes in a row the session script gives up.
+const GIVES_UP = 5;
+const RECENT = 5;
+
+async function starts(io) {
+    const log = await io.run(['grep', '-a', '-h', '^=== workspace session ', io.log], 3000);
+    const all = sessions(log.stdout);
+    if (!all.length) return untested('No start of Workspace is written down yet');
+    const boot = io.read('/proc/sys/kernel/random/boot_id')?.replaceAll('-', '').slice(0, 8);
+    const last = all.slice(-RECENT);
+    const kind = (s) => {
+        if (s.end || s.crashes.length >= GIVES_UP) return 'failed';
+        if (s.end === null && !(s.boot === boot && io.read(`/proc/${s.pid}/stat`) !== null)) return s.boot === boot ? 'killed' : 'stopped';
+        return s.crashes.length ? 'crashed' : 'fine';
+    };
+    const of = (...kinds) => last.filter((s) => kinds.includes(kind(s)));
+    const crashes = last.flatMap((s) => s.crashes);
+    const data = { sessions: last.length, failed: of('failed').length, stopped: of('stopped').length, killed: of('killed').length,
+        crashes: crashes.length, result: crashes.at(-1)?.result ?? null, status: crashes.at(-1)?.status ?? null };
+    const day = (list) => when(list.at(-1).at);
+    const span = last.length === 1 ? 'last login' : `last ${last.length} logins`;
+    const seen = `This is from the ${span}`;
+    if (data.failed) return problem('Workspace could not start', `On ${day(of('failed'))} it stopped again and ended the login`, data, seen);
+    const crashed = last.filter((s) => s.crashes.length);
+    if (data.crashes) return problem('Workspace crashed', `The login of ${day(crashed)} had ${count(crashed.at(-1).crashes.length, 'crash', 'crashes')}. Workspace started again by itself`, data, seen);
+    if (data.stopped) return problem('The computer stopped while Workspace ran', `The login of ${day(of('stopped'))} never ended. The computer froze, lost power or was turned off with its button`, data, seen);
+    if (data.killed) return problem('The login ended by itself', `Something ended the login of ${day(of('killed'))}`, data, seen);
+    return works(`No crash in the ${span}`, data);
+}
+
+const MAKERS = [['ASUS', /^asus/i], ['Lenovo', /^lenovo/i], ['Dell', /^(dell|alienware)/i], ['HP', /^(hp|hewlett)/i], ['Acer', /^acer/i], ['MSI', /^(msi|micro-star)/i],
+    ['Gigabyte', /^gigabyte/i], ['ASRock', /^asrock/i], ['Framework', /^framework/i], ['TUXEDO', /^tuxedo/i], ['Schenker', /^schenker/i], ['Slimbook', /^slimbook/i],
+    ['System76', /^system76/i], ['Razer', /^razer/i], ['Samsung', /^samsung/i], ['Microsoft', /^microsoft/i], ['Apple', /^apple/i], ['Valve', /^valve/i], ['Fujitsu', /^fujitsu/i],
+    ['Toshiba', /^(toshiba|dynabook)/i], ['Huawei', /^huawei/i], ['HONOR', /^honor/i], ['LG', /^lg/i], ['Sony', /^sony/i], ['Google', /^google/i], ['Intel', /^intel/i],
+    ['Medion', /^medion/i], ['Biostar', /^biostar/i], ['Supermicro', /^supermicro/i], ['GPD', /^gpd/i], ['AYANEO', /^ayaneo/i], ['Beelink', /^(beelink|azw)/i],
+    ['Minisforum', /^(minisforum|micro computer)/i], ['Panasonic', /^panasonic/i], ['VirtualBox', /^(innotek|oracle)/i], ['QEMU', /^qemu/i], ['VMware', /^vmware/i]];
+export const MAKER_NAMES = MAKERS.map(([name]) => name);
+// What a maker leaves in when nobody filled in the name.
+const EMPTY = /^(to be filled|system product|system version|default string|not applicable|not specified|none|o\.?e\.?m\.?|invalid|undefined|x\.x|1\.0|\W*$)/i;
+
+/** What the BIOS tells and how it is set, as far as Linux shows it to everybody. */
+async function firmware(io) {
+    const dmi = (file) => {
+        const text = io.read(`/sys/class/dmi/id/${file}`)?.trim();
+        // Lenovo writes "N24ET76W (1.51 )".
+        return text && !EMPTY.test(text) ? text.replace(' )', ')') : null;
+    };
+    const maker = (file) => MAKERS.find(([, name]) => name.test(dmi(file) ?? ''))?.[0] ?? null;
+    const uefi = io.list('/sys/firmware/efi').length > 0;
+    const setting = (path) => io.read(path)?.trim() ?? null;
+    const date = /^([01]\d)\/([0-3]\d)\/(20\d\d)$/.exec(dmi('bios_date') ?? '');
+    // The largest window into the memory of a graphics card. 256 MB without "Resizable BAR".
+    const windows = io.list('/sys/class/drm').filter((n) => /^card\d+$/.test(n))
+        .flatMap((n) => (io.read(`/sys/class/drm/${n}/device/resource`) ?? '').split('\n').map((l) => l.split(' ').map(Number)))
+        .filter(([from, to]) => to > from).map(([from, to]) => (to - from + 1) / 1024 ** 2);
+    const boards = { maker: maker('board_vendor'), name: dmi('board_name') };
+    // Lenovo writes a number where the others have the name.
+    const model = maker('sys_vendor') === 'Lenovo' ? dmi('product_version') : dmi('product_name');
+    const data = {
+        maker: maker('sys_vendor') ?? boards.maker, model, board_maker: boards.maker, board: boards.name,
+        bios: dmi('bios_version'), bios_date: date ? `${date[3]}-${date[1]}-${date[2]}` : null, uefi,
+        // Four bytes come first. The fifth says whether it is on.
+        secure_boot: uefi ? { 0: false, 1: true }[io.read('/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c')?.charCodeAt(4)] ?? null : false,
+        tpm: Number(setting('/sys/class/tpm/tpm0/tpm_version_major')) || null,
+        virtualization: io.list('/dev').includes('kvm'), iommu: io.list('/sys/kernel/iommu_groups').length > 0,
+        threads: setting('/sys/devices/system/cpu/smt/control'),
+        sleep: /\[(\w+)\]/.exec(setting('/sys/power/mem_sleep') ?? '')?.[1] ?? null, largest_bar_mb: windows.length ? Math.max(...windows) : null,
+    };
+    const name = [data.model ? data.maker : boards.maker, data.model ?? boards.name].filter(Boolean).join(' ');
+    if (!name && !data.bios) return missing('This computer does not tell its model', data);
+    const flag = (words, on) => (on === null ? null : `${words} ${on ? 'on' : 'off'}`);
+    return works([name, data.bios && `BIOS ${data.bios}${data.bios_date ? ` from ${data.bios_date}` : ''}`, uefi ? 'UEFI' : 'started the old way, without UEFI',
+        uefi && flag('Secure Boot', data.secure_boot), data.largest_bar_mb > 256 && 'Resizable BAR on', data.tpm && `TPM ${data.tpm}`,
+        flag('virtualization', data.virtualization)].filter(Boolean).join(', '), data);
 }
 
 /** In the order they run. Drawing goes first, before the others keep the computer busy. */
@@ -330,6 +437,7 @@ export const CHECKS = [
     { id: 'drawing', title: 'Drawing speed', run: drawing, ms: 13_000 },
     { id: 'graphics', title: 'Graphics', run: graphics },
     { id: 'screens', title: 'Screens', run: screens },
+    { id: 'firmware', title: 'Computer and BIOS', run: firmware },
     { id: 'recording', title: 'Screen recording', run: recording, ms: 10_000 },
     { id: 'sound', title: 'Sound', run: sound },
     { id: 'network', title: 'Network', run: network },
@@ -339,7 +447,7 @@ export const CHECKS = [
     { id: 'x11', title: 'X11 apps', run: x11 },
     { id: 'portals', title: 'Access for apps', run: portals },
     { id: 'shell', title: 'Parts of Workspace', run: shell },
-    { id: 'agents', title: 'AI workspaces', run: agents },
+    { id: 'starts', title: 'Starts and crashes', run: starts },
 ];
 
 /** The limit of one check in milliseconds. */

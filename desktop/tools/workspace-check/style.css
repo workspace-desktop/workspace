@@ -1,16 +1,15 @@
 /* The hardware check, on top of the style sheet of Settings. */
 .check-tile { padding: 14px 16px; border-radius: inherit; transition: opacity 200ms ease-out, background-color 200ms ease-out; }
-.check-tile.waiting { opacity: 0.45; }
+.check-tile.waiting { opacity: 0.6; }
 .check-tile.problem { background-color: alpha(#f66151, 0.16); }
 .check-tile.help { background-color: alpha(@workspace_accent, 0.13); }
 .check-warning { color: mix(@workspace_panel_fg, #e03c3c, 0.6); }
 .check-title > label, .check-title > image:first-child { color: alpha(currentColor, 0.75); }
-@keyframes check-turn { to { transform: rotate(1turn); } }
-.check-ring { min-width: 12px; min-height: 12px; border-radius: 99px; border: 2px solid alpha(@workspace_accent, 0.25); border-top-color: @workspace_accent; animation: check-turn 900ms linear infinite; }
+.check-ring { color: @workspace_accent; }
 .check-heading { font-weight: 700; }
 .check-large { font-size: 1.25em; font-weight: 700; }
-.check-number { font-size: 3.6em; font-weight: 800; font-feature-settings: "tnum"; }
-.check-small { font-size: 0.88em; color: alpha(currentColor, 0.8); }
+.check-number { font-size: 2.6em; font-weight: 800; font-feature-settings: "tnum"; }
+.check-small { font-size: 0.88em; color: alpha(currentColor, 0.85); }
 .check-mark { border-radius: 99px; padding: 3px; -gtk-icon-size: 12px; background: alpha(currentColor, 0.12); }
 .works .check-mark, .check-bubble.works { background: alpha(#2ec27e, 0.22); color: mix(@workspace_panel_fg, #33b249, 0.45); }
 .problem .check-mark, .check-bubble.problem { background: alpha(#f66151, 0.26); color: mix(@workspace_panel_fg, #e03c3c, 0.45); }
@@ -23,13 +22,15 @@ window.workspace-check .check-start { padding: 10px 44px; margin-top: 6px; }
 window.workspace-check headerbar button.check-button, window.workspace-check headerbar button.check-arrow { min-height: 28px; padding: 0 12px; margin: 7px 0; }
 window.workspace-check headerbar button.check-arrow { min-width: 28px; padding: 0; }
 .check-button { min-height: 24px; padding: 6px 16px; }
-.check-answer { padding: 14px 16px; }
+.check-answer { padding: 14px 12px; }
 window.workspace-check .check-answer.chosen { background: alpha(@workspace_accent, 0.35); }
-.check-play { margin: 6px 120px 0; }
+.check-play { margin-top: 6px; }
+.check-found, .check-notice { font-weight: 700; }
+.check-level > trough, .check-level > trough > progress { min-height: 6px; border-radius: 99px; }
 .check-help-button { margin-top: 6px; }
 .check-note, .check-note text { background: transparent; color: inherit; caret-color: currentColor; }
 .check-note { padding: 10px 12px; min-height: 84px; }
-.check-field { border: 1px solid alpha(currentColor, 0.22); border-radius: 10px; background: alpha(currentColor, 0.04); }
+.check-field { border: 1px solid alpha(currentColor, 0.3); border-radius: 10px; background: @workspace_panel_tint; }
 .check-field:focus-within { border-color: @workspace_accent; }
 /* A page that goes on below says so. */
 .check-page > undershoot.bottom { background: none; box-shadow: inset 0 -26px 18px -18px alpha(#000000, 0.28); }
