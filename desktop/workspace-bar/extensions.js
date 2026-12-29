@@ -1220,7 +1220,7 @@ export class ExtensionHost {
             manifestSlot: this._exts.get(uuid)?.manifest.position ?? null,
             currentSlot: slot ?? 'start',
             currentOrder: order ?? 0,
-            // Stage 1: quarantined after repeated crashes/hangs — the palette can
+            // Stage 1: quarantined after repeated crashes/hangs. The palette can
             // show it as auto-disabled and offer "re-enable" (clearQuarantine).
             quarantined: ledger().isQuarantined(uuid),
             quarantineReason: ledger().isQuarantined(uuid) ? ledger().reason(uuid) : '',

@@ -93,7 +93,7 @@ export class ProcessesPage {
         this.widget.append(tiles);
 
         this.stale = new Gtk.Label({
-            label: 'Installed binary changed since start. Relog to run the new build.',
+            label: 'The installed program changed since it started. Log out and back in to run the new one.',
             halign: Gtk.Align.START,
             visible: false,
         });
