@@ -21,7 +21,7 @@ pub struct Worktree {
     old: PathBuf,
     state: State,
     oid: String,
-    end: Instant,
+    pub end: Instant,
 }
 
 /// What `git add`, a commit or a checkout changes in the registration of a worktree.
@@ -72,7 +72,10 @@ pub fn inspect(
         }
         Worktree::inspect(item, &fd, path, rest, marker, end).map(Some)
     })();
-    result.map_err(|e: Error| {
+    result.map_err(|mut e: Error| {
+        if Instant::now() >= end {
+            e = Error::other("Checking {} took too long.");
+        }
         let name = if top { what.into() } else { display(rest) };
         let text = e.to_string();
         Error::new(
@@ -200,63 +203,15 @@ pub fn no_own_refs(admin: &Path, end: Instant) -> Result<()> {
 }
 
 /// Refuse a busy repository. For a linked worktree, return its checkout pointer.
-pub fn unused(admin: &Path, end: Instant) -> Result<Option<PathBuf>> {
+pub fn unused(admin: &Path) -> Result<Option<PathBuf>> {
     let fd = directory(admin)?;
-    let checkout = check_metadata(admin, &fd, end)?;
+    let checkout = linked(admin, &fd)?;
+    let common = checkout.is_some().then(|| admin.join("../.."));
+    // Its HEAD and its histories are in another format there.
+    let table = common.as_deref().unwrap_or(admin).join("reftable");
+    check(!table.try_exists()?, UNKNOWN)?;
     unused_dir(&fd, "Git is using {}.")?;
     Ok(checkout)
-}
-
-/// A symbolic ref can send Git to a pipe outside the refs we checked.
-/// Check each link in the chain, including HEAD, without following it.
-fn check_ref(fd: &File) -> Result<()> {
-    let mut bytes = vec![];
-    open_regular(fd)?.take(4097).read_to_end(&mut bytes)?;
-    let Some(target) = bytes.strip_prefix(b"ref:") else {
-        return Ok(());
-    };
-    let target = target.trim_ascii();
-    if bytes.len() > 4096
-        || !target.starts_with(b"refs/")
-        || target.iter().any(u8::is_ascii_control)
-        || target
-            .split(|&b| b == b'/')
-            .any(|p| matches!(p, b"" | b"." | b".."))
-    {
-        return Err(Error::new(ErrorKind::InvalidData, UNKNOWN));
-    }
-    Ok(())
-}
-
-/// A linked worktree's object store is outside the item we already walked.
-/// Check object types from directory entries. Only refs need their contents read.
-fn git_files(dir: &File, name: &Path, depth: u8, end: Instant, refs: bool) -> Result<()> {
-    check(depth < 96, UNKNOWN)?;
-    let fd = match child(dir, name, OFlags::PATH) {
-        Err(e) if depth == 0 && e.kind() == ErrorKind::NotFound => return Ok(()),
-        fd => fd?,
-    };
-    match FileType::from_raw_mode(fstat(&fd)?.st_mode) {
-        FileType::RegularFile if depth > 0 && refs => check_ref(&fd),
-        FileType::RegularFile if depth > 0 => Ok(()),
-        FileType::Directory => each(&fd, |entry, kind| {
-            if Instant::now() >= end {
-                return Err(Error::new(ErrorKind::TimedOut, UNKNOWN));
-            }
-            if !refs && kind == FileType::RegularFile {
-                return Ok(());
-            }
-            git_files(&fd, entry, depth + 1, end, refs)
-        }),
-        _ => Err(Error::other(UNKNOWN)),
-    }
-}
-
-fn check_refs(dir: &File, end: Instant) -> Result<()> {
-    // Both the shared repository and the worktree can have their own tables.
-    check(!settings::exists(dir, "reftable")?, UNKNOWN)?;
-    check_ref(&child(dir, Path::new("HEAD"), OFlags::PATH)?)?;
-    git_files(dir, Path::new("refs"), 0, end, true)
 }
 
 /// A linked worktree's registration must point back to a checkout.
@@ -274,49 +229,18 @@ fn checkout_file(admin: &File) -> Result<PathBuf> {
     Ok(PathBuf::from(value))
 }
 
-/// Check Git's files before calling Git. Return the checkout pointer for a linked worktree.
-fn check_metadata(path: &Path, dir: &File, end: Instant) -> Result<Option<PathBuf>> {
-    let readable = |dir: &File, name: &str| match child(dir, Path::new(name), OFlags::PATH) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        fd => open_regular(&fd?).map(drop),
-    };
-    let linked = settings::exists(dir, "commondir")?;
-    check_refs(dir, end)?;
-    let checkout = if linked {
-        Some(checkout_file(dir)?)
-    } else {
-        readable(dir, "gitdir")?;
-        None
-    };
-    readable(dir, "index")?;
-    check_includes(path, dir, !linked && path.ends_with(".git"), end)?;
-    let shared;
-    let repository = if linked {
-        let common = path
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(|| Error::other(UNKNOWN))?;
-        check(line(&path.join("commondir"))? == "../..", UNKNOWN)?;
-        shared = directory(common)?;
-        // Git also runs directly on the common directory. A second pointer
-        // would send it to an unchecked repository.
-        check(!settings::exists(&shared, "commondir")?, UNKNOWN)?;
-        check_refs(&shared, end)?;
-        check_includes(common, &shared, false, end)?;
-        &shared
-    } else {
-        dir
-    };
-    for name in ["packed-refs", "shallow", "info/grafts"] {
-        readable(repository, name)?;
+/// The checkout that the registration of a linked worktree names. Other repositories have none.
+fn linked(path: &Path, admin: &File) -> Result<Option<PathBuf>> {
+    if !settings::exists(admin, "commondir")? {
+        return Ok(None);
     }
-    git_files(repository, Path::new("objects"), 0, end, false)?;
-    // Alternate object stores can in turn name more stores outside this one.
+    // A second pointer would send Git to a repository that nobody checked.
+    let next = path.join("../../commondir");
     check(
-        !settings::exists(repository, "objects/info/alternates")?,
+        line(&path.join("commondir"))? == "../.." && !next.try_exists()?,
         UNKNOWN,
     )?;
-    Ok(checkout)
+    checkout_file(admin).map(Some)
 }
 
 fn unused_dir(admin: &File, reason: &str) -> Result<()> {
@@ -371,94 +295,38 @@ fn inside(item: &File, at: &Path, value: &str) -> bool {
     }
 }
 
-/// Have Git parse only this file. It must not open an include before we
-/// know whether the target is a pipe.
-fn config_fields(mut file: File, end: Instant) -> Result<String> {
-    let mut bytes = vec![];
-    file.by_ref().take((1 << 20) + 1).read_to_end(&mut bytes)?;
-    check(bytes.len() <= 1 << 20, UNKNOWN)?;
-    // Most build caches have neither key. Avoid starting Git for each entry.
-    bytes.make_ascii_lowercase();
-    if !bytes.windows(8).any(|s| s == b"worktree") && !bytes.windows(7).any(|s| s == b"include") {
-        return Ok(String::new());
-    }
-    file.rewind()?;
-    output(
-        git(Path::new("/dev/null"), end)
-            .args(["config", "--file", "-", "--no-includes", "--list", "-z"])
-            .stdin(file),
-    )
-}
-
-fn include(key: &str) -> bool {
-    key == "include.path" || key.starts_with("includeif.") && key.ends_with(".path")
-}
-
-fn config_entries(
-    admin: &File,
-    end: Instant,
-    mut visit: impl FnMut(&str, &str) -> Result<()>,
-) -> Result<()> {
+/// The files of a clone can be in another folder. An include can say so too, and nothing
+/// follows it here. The ordinary clone check reads Git's effective settings.
+fn local_checkout(item: &File, at: &Path, admin: &File, end: Instant) -> Result<()> {
     for name in ["config", "config.worktree"] {
         let fd = match child(admin, Path::new(name), OFlags::PATH) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             fd => fd?,
         };
-        let config = config_fields(open_regular(&fd)?, end)?;
-        for entry in config.split_terminator('\0') {
+        let mut file = open_regular(&fd)?;
+        let mut bytes = vec![];
+        file.by_ref().take((1 << 20) + 1).read_to_end(&mut bytes)?;
+        check(bytes.len() <= 1 << 20, UNKNOWN)?;
+        // Most build caches have neither key. Avoid starting Git for each entry.
+        bytes.make_ascii_lowercase();
+        let has = |key: &[u8]| bytes.windows(key.len()).any(|part| part == key);
+        if !has(b"worktree") && !has(b"include") {
+            continue;
+        }
+        file.rewind()?;
+        let mut cmd = git(Path::new("/dev/null"), end);
+        cmd.args(["config", "--file", "-", "--no-includes", "--list", "-z"]);
+        for entry in output(cmd.stdin(file))?.split_terminator('\0') {
             let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-            visit(key, value)?;
+            let include =
+                key == "include.path" || key.starts_with("includeif.") && key.ends_with(".path");
+            check(
+                !include && (key != "core.worktree" || inside(item, at, value)),
+                "Another checkout may need this repository.",
+            )?;
         }
     }
     Ok(())
-}
-
-/// Check direct includes before any command that reads repository settings.
-/// Leave nested includes and paths that need Git's expansion alone.
-fn check_includes(path: &Path, admin: &File, clone: bool, end: Instant) -> Result<()> {
-    let mut left = 10;
-    config_entries(admin, end, |key, value| {
-        if include(key) {
-            check(
-                left > 0 && !value.is_empty() && !value.starts_with(['~', '%']),
-                UNKNOWN,
-            )?;
-            left -= 1;
-            let target = Path::new(value);
-            let fd = if target.is_relative() {
-                child(admin, target, OFlags::PATH)?
-            } else if let Ok(local) = target.strip_prefix(path) {
-                child(admin, local, OFlags::PATH)?
-            } else {
-                // Ordinary clones can share a settings file in the user's home.
-                // A linked worktree must keep its includes in Git's directory.
-                let home = settings::home();
-                check(clone && home.is_absolute(), UNKNOWN)?;
-                let local = target
-                    .strip_prefix(&home)
-                    .map_err(|_| Error::other(UNKNOWN))?;
-                child(&directory(&home)?, local, OFlags::PATH)?
-            };
-            let fields = config_fields(open_regular(&fd)?, end)?;
-            for entry in fields.split_terminator('\0') {
-                let key = entry.split_once('\n').map_or(entry, |(key, _)| key);
-                check(!include(key), UNKNOWN)?;
-            }
-        }
-        Ok(())
-    })
-}
-
-/// A config include can redirect the checkout too. Do not follow it during
-/// an override. The ordinary clone check reads Git's effective settings.
-fn local_checkout(item: &File, at: &Path, admin: &File, end: Instant) -> Result<()> {
-    let reason = "Another checkout may need this repository.";
-    config_entries(admin, end, |key, value| {
-        check(
-            !include(key) && (key != "core.worktree" || inside(item, at, value)),
-            reason,
-        )
-    })
 }
 
 fn check_checkout(old: &Path, path: &Path, rest: &Path, marker: &str) -> Result<()> {
@@ -530,10 +398,7 @@ pub fn check_idle(
         .join(admin);
     let dir = directory(&path).map_err(|_| Error::other(unknown))?;
     check(settings::git_admin(&dir)?, unknown)?;
-    // Resolve ".." in a relative pointer before comparing absolute includes.
-    let path = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))
-        .map_err(|_| Error::other(unknown))?;
-    if let Some(pointer) = check_metadata(&path, &dir, end).map_err(|_| Error::other(unknown))? {
+    if let Some(pointer) = linked(&path, &dir).map_err(|_| Error::other(unknown))? {
         let rest = at.parent().ok_or_else(|| Error::other(unknown))?;
         let root = original
             .or_else(|| checkout.ancestors().nth(at.components().count()))
@@ -723,7 +588,7 @@ impl Worktree {
             UNKNOWN,
         )?;
         let identity = file_id(&directory(&admin)?)?;
-        let old = unused(&admin, end)?.ok_or_else(|| Error::other(UNKNOWN))?;
+        let old = unused(&admin)?.ok_or_else(|| Error::other(UNKNOWN))?;
         check_checkout(&old, path, rest, marker)?;
         no_submodules(&admin)?;
         no_own_refs(&admin, end)?;
@@ -776,7 +641,7 @@ impl Worktree {
 
     pub fn unchanged(&self) -> Result<()> {
         // `git reset --soft` only moves the branch.
-        let same = unused(&self.admin, self.end).is_ok_and(|old| old.as_ref() == Some(&self.old))
+        let same = unused(&self.admin).is_ok_and(|old| old.as_ref() == Some(&self.old))
             && no_submodules(&self.admin).is_ok()
             && no_own_refs(&self.admin, self.end).is_ok()
             && self.state == state(&self.admin)?
@@ -822,7 +687,7 @@ impl Worktree {
                     OFlags::PATH | OFlags::DIRECTORY,
                 )?)? == self.identity
                     // Git can have written there up to the rename, and to the other branches.
-                    && unused(&moved, self.end).is_ok_and(|old| old.as_ref() == Some(&self.old))
+                    && unused(&moved).is_ok_and(|old| old.as_ref() == Some(&self.old))
                     && no_submodules(&moved).is_ok()
                     && no_own_refs(&moved, self.end).is_ok()
                     && self.state == state(&moved)?

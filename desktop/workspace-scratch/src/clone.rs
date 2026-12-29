@@ -293,7 +293,7 @@ fn received(dir: &Path, name: &str, id: &str, remotes: &[(String, bool)]) -> Res
 pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
     let admin = child(fd, Path::new(".git"), OFlags::PATH | OFlags::DIRECTORY)?;
     check(file_id(&admin)? == file_id(&directory(dir)?)?, UNKNOWN)?;
-    unused(dir, end)?;
+    unused(dir)?;
     no_submodules(dir)?;
     // The files themselves can be in here.
     check(
@@ -317,7 +317,7 @@ pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
                         && !renamed(&checkout, &entry, end)?,
                     NEEDED,
                 )?;
-                unused(&entry, end)?;
+                unused(&entry)?;
                 no_submodules(&entry)?;
                 no_own_refs(&entry, end)?;
                 let commit = head(&entry, end)?;

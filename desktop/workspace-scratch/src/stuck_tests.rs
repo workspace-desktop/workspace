@@ -52,7 +52,7 @@ impl Fixture {
     }
 
     /// Press the button that the preview offers.
-    fn press(&self, name: &str) -> Report {
+    pub fn press(&self, name: &str) -> Report {
         let offer = self.kept(name).1.expect(name);
         assert_eq!(offer.path, name);
         self.confirm(&offer)
@@ -782,23 +782,6 @@ fn interrupted_submodule_cleanup() {
     });
 }
 
-/// Opening the read end even briefly lets the waiting program exit.
-fn waiting_writer(path: &Path) -> Child {
-    let mut command = Command::new("/usr/bin/bash");
-    command.args(["-c", "echo ready; exec 7>\"$1\"", "x"]);
-    command.arg(path).stderr(Stdio::null());
-    ready(command)
-}
-
-fn still_waiting(mut writer: Child) -> bool {
-    if writer.try_wait().unwrap().is_some() {
-        return false;
-    }
-    writer.kill().unwrap();
-    writer.wait().unwrap();
-    true
-}
-
 #[test]
 fn linked_head_and_late_head_change() {
     in_home(
@@ -876,6 +859,12 @@ fn registration_pointer_visible() {
             );
         }
         fs::write(&pointer, valid).unwrap();
+        // This one sends Git to another repository.
+        let second = f.home.join("repo/.git/commondir");
+        put(&second, "/elsewhere\n");
+        assert!(f.kept(name).1.is_none());
+        assert_eq!(f.clean().ready, 0);
+        fs::remove_file(second).unwrap();
         assert_eq!(f.press(name).ready, 1);
     });
 }
@@ -909,237 +898,6 @@ fn registration_pointer_hidden() {
         set(&marked, 0);
         assert_eq!(f.press(name).ready, 1);
         assert!(!marked.exists() && pointer.exists());
-    });
-}
-
-#[test]
-fn pipe_in_registration_metadata() {
-    in_home("sweep::tests::stuck::pipe_in_registration_metadata", || {
-        let f = Fixture::new();
-        let checkout = f.worktree("tree");
-        set(&checkout, 0o555);
-        let marked = f.mark("tree");
-        let admin = f.home.join("repo/.git/worktrees/tree");
-        for field in [
-            "commondir",
-            "gitdir",
-            "HEAD",
-            "index",
-            "config.worktree",
-            "../../config",
-            "../../HEAD",
-            "../../commondir",
-            "../../packed-refs",
-            "../../shallow",
-            "../../info/grafts",
-            "../../objects/info/alternates",
-            "../../objects/info/commit-graph",
-            "../../objects/pack/multi-pack-index",
-            "../../objects/info/commit-graphs/commit-graph-chain",
-            "../../objects/ab/cdef",
-            "../../refs/heads/wait",
-            "refs/worktree/wait",
-        ] {
-            let fifo = admin.join(field);
-            let saved = admin.join("saved");
-            let present = fifo.exists();
-            if present {
-                fs::rename(&fifo, &saved).unwrap();
-            }
-            pipe(&fifo);
-            keeps_git_pipe(&f, "delete-me--tree", &fifo);
-            assert!(marked.exists() && fifo.exists());
-            fs::remove_file(&fifo).unwrap();
-            if present {
-                fs::rename(&saved, &fifo).unwrap();
-                let original = mode(&fifo);
-                set(&fifo, 0);
-                assert!(f.kept("delete-me--tree").1.is_none(), "unreadable {field}");
-                set(&fifo, original);
-            }
-        }
-        // Even a regular file can redirect Git to an unchecked directory.
-        for field in ["../../commondir", "../../objects/info/alternates"] {
-            let pointer = admin.join(field);
-            put(&pointer, "/home/elsewhere\n");
-            assert!(f.kept("delete-me--tree").1.is_none());
-            assert_eq!(f.clean().ready, 0);
-            assert!(marked.exists());
-            fs::remove_file(pointer).unwrap();
-        }
-        assert_eq!(f.clean().ready, 1);
-        assert!(!marked.exists() && !admin.exists());
-    });
-}
-
-fn keeps_git_pipe(f: &Fixture, name: &str, fifo: &Path) {
-    for delete in [false, true] {
-        let mut command = Command::new("/usr/bin/bash");
-        // After a mistaken read, keep the next Git command from blocking.
-        command.args(["-c", r#"echo ready; exec 7>"$1"; mv "$1" "$1.opened"; echo '[invalid' >"$1"; echo '[invalid' >&7"#, "x"]);
-        command.arg(fifo).stderr(Stdio::null());
-        let writer = ready(command);
-        let report = if delete { f.clean() } else { f.preview() };
-        assert!(
-            still_waiting(writer),
-            "Git opened {fifo:?}, delete={delete}"
-        );
-        let (reason, offer) = found(&report, name);
-        assert!(offer.is_none(), "{name}: {reason}");
-        assert_eq!(report.ready, 0, "{:?}", report.items);
-        assert!(f.folder.join(name).exists());
-        assert_eq!(kind(&rustix::fs::lstat(fifo).unwrap()), FileType::Fifo);
-    }
-}
-
-#[test]
-fn pipe_in_clone_ref() {
-    in_home("sweep::tests::stuck::pipe_in_clone_ref", || {
-        let f = Fixture::new();
-        f.clone("clone", &[]);
-        let admin = f.mark("clone").join(".git");
-        let fifo = f.home.join("wait");
-        pipe(&fifo);
-        symlink(&fifo, admin.join("WAIT_HEAD")).unwrap();
-        let head = admin.join("HEAD");
-        let original = fs::read(&head).unwrap();
-        put(&head, "ref: WAIT_HEAD\n");
-        keeps_git_pipe(&f, "delete-me--clone", &fifo);
-        fs::write(&head, original).unwrap();
-        let other = admin.join("refs/heads/another");
-        for target in ["WAIT_HEAD", "refs/../WAIT_HEAD", "refs/heads/a\nb"] {
-            put(&other, &format!("ref: {target}\n"));
-            keeps_git_pipe(&f, "delete-me--clone", &fifo);
-        }
-        fs::remove_file(other).unwrap();
-        fs::remove_file(admin.join("WAIT_HEAD")).unwrap();
-        assert_eq!(f.clean().ready, 1);
-        assert!(fifo.exists());
-    });
-}
-
-#[test]
-fn pipe_in_worktree_ref() {
-    in_home("sweep::tests::stuck::pipe_in_worktree_ref", || {
-        let f = Fixture::new();
-        f.worktree("tree");
-        f.mark("tree");
-        let common = f.home.join("repo/.git");
-        let admin = common.join("worktrees/tree");
-        let fifo = common.join("local/wait");
-        pipe(&fifo);
-        for head in [admin.join("HEAD"), common.join("HEAD")] {
-            let original = fs::read(&head).unwrap();
-            put(&head, "ref: local/wait\n");
-            keeps_git_pipe(&f, "delete-me--tree", &fifo);
-            fs::write(head, original).unwrap();
-        }
-        for path in [
-            common.join("refs/heads/another"),
-            admin.join("refs/worktree/another"),
-        ] {
-            put(&path, "ref: local/wait\n");
-            keeps_git_pipe(&f, "delete-me--tree", &fifo);
-            fs::remove_file(path).unwrap();
-        }
-        assert_eq!(f.clean().ready, 1);
-        assert!(fifo.exists());
-    });
-}
-
-#[test]
-fn pipe_in_worktree_reftable() {
-    in_home("sweep::tests::stuck::pipe_in_worktree_reftable", || {
-        let f = Fixture::new();
-        f.worktree("tree");
-        f.mark("tree");
-        let common = f.home.join("repo/.git");
-        let fifo = common.join("worktrees/tree/reftable/tables.list");
-        pipe(&fifo);
-        put(
-            &common.join("config"),
-            "[core]\n repositoryformatversion = 1\n[extensions]\n refStorage = reftable\n",
-        );
-        keeps_git_pipe(&f, "delete-me--tree", &fifo);
-    });
-}
-
-#[test]
-fn pipe_in_git_include() {
-    in_home("sweep::tests::stuck::pipe_in_git_include", || {
-        let f = Fixture::new();
-        let checkout = f.worktree("tree");
-        set(&checkout, 0o555);
-        f.mark("tree");
-        let common = f.home.join("repo/.git");
-        let config = common.join("config");
-        let original = fs::read_to_string(&config).unwrap();
-        let fifo = common.join("worktrees/tree/local/wait");
-        pipe(&fifo);
-        let direct = "[include]\n path = worktrees/tree/local/wait\n";
-        put(&common.join("more"), direct);
-        for extra in [
-            direct,
-            "[include]\n path = more\n",
-            "[includeIf \"gitdir:**/tree/\"]\n path = worktrees/tree/local/wait\n",
-        ] {
-            put(&config, &format!("{original}\n{extra}"));
-            keeps_git_pipe(&f, "delete-me--tree", &fifo);
-        }
-        let local = common.join("worktrees/tree/config.worktree");
-        put(
-            &config,
-            &format!("{original}\n[extensions]\n worktreeConfig = true\n"),
-        );
-        put(&local, "[include]\n path = local/wait\n");
-        keeps_git_pipe(&f, "delete-me--tree", &fifo);
-        fs::remove_file(local).unwrap();
-        fs::remove_file(fifo).unwrap();
-        let shared = f.home.join("shared");
-        put(&shared, "[user]\n name = Test\n");
-        symlink(&shared, common.join("link")).unwrap();
-        for value in ["../../shared", "link", "~/.gitconfig", "missing"] {
-            put(
-                &config,
-                &format!("{original}\n[include]\n path = {value}\n"),
-            );
-            assert!(f.kept("delete-me--tree").1.is_none(), "{value}");
-            assert_eq!(f.clean().ready, 0);
-        }
-        put(&common.join("more"), "[user]\n name = Test\n");
-        put(&config, &format!("{original}\n[include]\n path = more\n"));
-        assert_eq!(f.clean().ready, 1);
-        let clone = f.clone("clone", &[]);
-        let outside = f.home.join("wait");
-        pipe(&outside);
-        git(
-            &clone,
-            &["config", "include.path", outside.to_str().unwrap()],
-        );
-        f.mark("clone");
-        keeps_git_pipe(&f, "delete-me--clone", &outside);
-    });
-}
-
-#[test]
-fn pipe_in_registration() {
-    in_home("sweep::tests::stuck::pipe_in_registration", || {
-        let f = Fixture::new();
-        let checkout = f.worktree("tree");
-        set(&checkout, 0o555);
-        f.mark("tree");
-        let admin = f.home.join("repo/.git/worktrees/tree");
-        let fifo = admin.join("local/wait");
-        pipe(&fifo);
-        let writer = waiting_writer(&fifo);
-        let report = f.clean();
-        assert!(still_waiting(writer) && fifo.exists() && admin.join("HEAD").exists());
-        assert_eq!(
-            (report.ready, report.prune_failed),
-            (1, 1),
-            "{:?}",
-            report.items
-        );
     });
 }
 

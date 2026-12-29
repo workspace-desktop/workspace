@@ -1348,12 +1348,17 @@ impl Run<'_> {
     ) -> Result<Repos> {
         let at = Instant::now();
         let marker = if loose { "" } else { &self.cfg.marker };
-        let end = self.start + Duration::from_secs(limit());
+        let last = self.start + Duration::from_secs(limit());
+        // Git can hang. The other items need the rest of the time.
+        let end = at + last.saturating_duration_since(at) / 2;
         let mut worktrees = vec![];
         for rest in &list {
             self.current()?;
             let checked = worktree::inspect(fd, &self.cfg.folder.join(path), rest, marker, end);
             worktrees.extend(checked.map_err(|e| self.current().err().unwrap_or(e))?);
+        }
+        for worktree in &mut worktrees {
+            worktree.end = last;
         }
         Ok(Repos {
             list,

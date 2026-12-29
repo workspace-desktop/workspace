@@ -891,6 +891,71 @@ fn settings_run_nothing() {
     });
 }
 
+/// Git waits for ever for a named pipe that a setting names.
+#[test]
+fn git_that_hangs() {
+    in_home("sweep::tests::repos::git_that_hangs", || {
+        let f = Fixture::new();
+        let pipe = f.home.join("pipe");
+        let made = Command::new("/usr/bin/mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        // In any order of the listing, one file comes after the clone.
+        put(&f.folder.join("delete-me--one"), "");
+        let path = f.clone("hangs", &[]);
+        git(&path, &["config", "include.path", pipe.to_str().unwrap()]);
+        f.mark("hangs");
+        put(&f.folder.join("delete-me--two"), "");
+        let mut run = f.run();
+        run.start -= Duration::from_secs(limit() - 24);
+        let report = run.finish(&directory(&f.folder).unwrap()).unwrap();
+        assert!(!report.incomplete);
+        assert_eq!((report.ready, report.kept), (2, 1), "{:?}", report.items);
+        let hangs = "Checking this clone took too long.".to_owned();
+        assert!(report.items.contains(&("delete-me--hangs".into(), hangs)));
+        assert!(f.folder.join("delete-me--hangs/tracked").exists());
+    });
+}
+
+/// The repository of a worktree can borrow objects and settings.
+#[test]
+fn worktrees_of_borrowing_repositories() {
+    const NAME: &str = "sweep::tests::repos::worktrees_of_borrowing_repositories";
+    in_home(NAME, || {
+        let f = Fixture::new();
+        let origin = f.home.join("origin");
+        let origin = origin.to_str().unwrap();
+        let more = f.home.join("more");
+        put(&more, "[user]\n\tname = Test\n");
+        let more = more.to_str().unwrap();
+        let from = format!("file://{origin}");
+        let shared: &[&str] = &["--shared", origin];
+        for (name, args, key) in [
+            ("shared", shared, ""),
+            ("reference", &["--reference", origin, &from], ""),
+            ("include", &[origin], "include.path"),
+            ("include-if", &[origin], "includeIf.gitdir:/home/.path"),
+        ] {
+            git(&f.home, &[&["clone", "-q"], args, &[name]].concat());
+            let repo = f.home.join(name);
+            if !key.is_empty() {
+                git(&repo, &["config", key, more]);
+            }
+            for (part, text) in [("clean", "two"), ("changed", "mine")] {
+                let path = f.folder.join(format!("{name}-{part}"));
+                let at = path.to_str().unwrap();
+                git(&repo, &["worktree", "add", "-q", "--detach", at]);
+                put(&path.join("tracked"), text);
+            }
+            let changed = format!("{name}-changed");
+            f.expect(&[
+                (&format!("{name}-clean"), ""),
+                (&changed, "This worktree has uncommitted changes."),
+            ]);
+            assert_eq!(f.press(&format!("delete-me--{changed}")).ready, 1);
+        }
+    });
+}
+
 #[test]
 fn damaged_branch() {
     in_home("sweep::tests::repos::damaged_branch", || {
