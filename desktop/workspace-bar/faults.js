@@ -431,6 +431,9 @@ export class FaultLedger {
 // ---------------------------------------------------------------------------
 
 const WATCHDOG_MS = 2000;
+// How long systemd waits for a ping of a bar that runs. The start has more time, see
+// WatchdogSec in workspace-bar.service.
+const HANG_MS = 15_000;
 
 // Heartbeat file the dev-supervisor stat()s for staleness (the systemd path uses
 // the sd_notify socket instead, but touching this too is harmless). The supervisor
@@ -505,7 +508,11 @@ export function startWatchdog() {
     if (writeFile) touchHeartbeat();
     // PRIORITY_HIGH so ordinary paint/idle load doesn't delay the ping and trip a
     // false timeout — only a genuine main-loop hang stops it.
+    let starts = true;
     GLib.timeout_add(GLib.PRIORITY_HIGH, WATCHDOG_MS, () => {
+        // The first time here, the bar and its extensions are up.
+        if (starts) sdNotify(`WATCHDOG_USEC=${HANG_MS * 1000}`);
+        starts = false;
         sdNotify('WATCHDOG=1');
         if (writeFile) touchHeartbeat();
         return GLib.SOURCE_CONTINUE;
