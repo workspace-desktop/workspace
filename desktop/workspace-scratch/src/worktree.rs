@@ -1,6 +1,6 @@
 use crate::{
     check, clone, directory, file_id, open_regular, read_small, settings,
-    sweep::{child, display, each, recovery::rest_of_git, CHANGED},
+    sweep::{cache, child, display, each, recovery::rest_of_git, CHANGED},
     Result,
 };
 use rustix::fs::{fstat, renameat_with, FileType, OFlags, RenameFlags};
@@ -489,15 +489,123 @@ pub fn copy(common: &Path, private: &Path, name: &str) -> Result<()> {
     }
 }
 
-/// Files that Git ignores can be made again, except for settings and keys. Those
-/// are often the only copy.
+/// Files that Git ignores can be made again, except for settings, keys, notes and data.
+/// Those are often the only copy.
 fn secret(name: &[u8]) -> bool {
-    let ends = |list: &[&str]| list.iter().any(|end| name.ends_with(end.as_bytes()));
+    const NAMES: &[&str] = &[
+        ".env",
+        ".envrc",
+        ".dev.vars",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".htpasswd",
+        "credentials",
+        "credentials.json",
+        "id_rsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "notes.md",
+        "notes.txt",
+        "todo.md",
+        "todo.txt",
+    ];
+    const ENDS: &[&str] = &[
+        ".env",
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        ".kdbx",
+        ".ppk",
+        ".tfstate",
+        ".tfstate.backup",
+        ".tfvars",
+        ".sqlite",
+        ".sqlite3",
+        ".db",
+    ];
     let name = name.rsplit(|b| *b == b'/').next().unwrap_or(name);
-    match name {
-        b".env" | b".envrc" | b".netrc" | b"id_rsa" | b"id_ecdsa" | b"id_ed25519" => true,
-        _ if name.starts_with(b".env.") => !ends(&[".example", ".sample", ".template", ".dist"]),
-        _ => ends(&[".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"]),
+    let name = String::from_utf8_lossy(name).to_lowercase();
+    let ends = |list: &[&str]| list.iter().any(|end| name.ends_with(end));
+    if name.starts_with(".env.") || name.starts_with(".dev.vars.") {
+        return !ends(&[".example", ".sample", ".template", ".dist"]);
+    }
+    NAMES.contains(&name.as_str()) || ends(ENDS)
+}
+
+/// Programs fill these folders again. Nobody looks for own files in there.
+const BUILT: &[&str] = &[
+    "node_modules",
+    "bower_components",
+    "site-packages",
+    "vendor",
+    "target",
+    "dist",
+    "build",
+    "coverage",
+    "DerivedData",
+    "__pycache__",
+    "venv",
+    ".venv",
+    ".tox",
+    ".nox",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".output",
+    ".turbo",
+    ".cache",
+    ".parcel-cache",
+    ".gradle",
+    ".terraform",
+    ".pnpm-store",
+    ".yarn",
+    ".npm",
+];
+
+fn built(name: &OsStr) -> bool {
+    BUILT.iter().any(|built| name == *built)
+}
+
+/// So many files in ignored folders are fine for one repository.
+const ENTRIES: u32 = if cfg!(test) { 1000 } else { 200_000 };
+
+/// Look for own files in a folder that Git ignores as a whole. `at` is its path.
+fn ignored(
+    dir: &File,
+    at: &Path,
+    end: Instant,
+    left: &mut u32,
+    names: &mut Vec<String>,
+) -> Result<()> {
+    // A repository in there gets a check of its own.
+    if matches!(settings::exists(dir, ".git"), Ok(true)) || cache(dir) {
+        return Ok(());
+    }
+    let walked = each(dir, |name, kind| {
+        *left = left.saturating_sub(1);
+        check(
+            *left > 0 && Instant::now() < end,
+            "{} has too many ignored files to check.",
+        )?;
+        let at = at.join(name);
+        if kind != FileType::Directory {
+            if secret(name.as_os_str().as_bytes()) {
+                names.push(display(&at));
+            }
+        } else if names.len() < 4 && !built(name.as_os_str()) {
+            let sub = child(dir, name, OFlags::PATH | OFlags::DIRECTORY)?;
+            ignored(&sub, &at, end, left, names)?;
+        }
+        Ok(())
+    });
+    match walked {
+        // The user already hears about a folder that nobody can read.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(()),
+        walked => walked,
     }
 }
 
@@ -559,8 +667,7 @@ pub fn no_own_files(
     }
     let same = !staged && diff.arg("--").status()?.success();
     problems.note(check(same, DIRTY))?;
-    let list = |args: &[&str], wanted: fn(&[u8]) -> bool| {
-        let mut names = vec![];
+    let list = |args: &[&str], names: &mut Vec<String>, wanted: &dyn Fn(&[u8]) -> bool| {
         let mut cmd = cmd();
         first(
             cmd.args(["ls-files", "--others", "-z"]).args(args),
@@ -571,20 +678,55 @@ pub fn no_own_files(
                 }
                 names.len() > 3
             },
-        )?;
-        Ok::<_, Error>(names)
+        )
     };
+    let mut names = vec![];
     if !marked {
-        return problems.note(check(list(&[], |_| true)?.is_empty(), DIRTY));
+        list(&[], &mut names, &|_| true)?;
+        return problems.note(check(names.is_empty(), DIRTY));
     }
+    // `info/exclude` is a list that only this repository has. People put their own files
+    // there, so what it names is untracked. Only builds and repositories in there are not.
+    let listed = |name: &[u8]| {
+        let folder = Path::new(OsStr::from_bytes(name)).parent();
+        name.ends_with(b"/") || folder.is_some_and(|folder| folder.iter().any(built))
+    };
+    let standard = "--exclude-standard";
+    list(&[standard], &mut names, &|name| !listed(name))?;
+    let mut keys = vec![];
+    let mut folders: Vec<PathBuf> = vec![];
+    let args = ["ls-files", "--others", "-z", standard, "--ignored"];
+    first(cmd().args(args).arg("--directory"), 0, |name| {
+        let path = Path::new(OsStr::from_bytes(name));
+        // Git also lists what is in a folder that it just listed.
+        if folders.last().is_some_and(|dir| path.starts_with(dir)) {
+            return false;
+        }
+        if !name.ends_with(b"/") {
+            if secret(name) {
+                keys.push(display(path));
+            }
+        } else if !path.file_name().is_some_and(built) {
+            folders.push(path.to_owned());
+        }
+        keys.len() > 3
+    })?;
+    let mut left = ENTRIES;
+    let mut result = Ok(());
+    for at in folders {
+        if result.is_ok() && keys.len() < 4 {
+            let dir = child(fd, &at, OFlags::PATH | OFlags::DIRECTORY)?;
+            result = ignored(&dir, &at, end, &mut left, &mut keys);
+        }
+    }
+    problems.note(result)?;
     copy(common, temp.path(), "info/exclude")?;
-    let names = list(&["--exclude-standard"], |_| true)?;
+    list(&[standard], &mut names, &listed)?;
     problems.note(files("an untracked file,", "untracked files:", &names))?;
-    let names = list(&["--exclude-standard", "--ignored", "--directory"], secret)?;
     problems.note(files(
-        "a file that can hold settings or keys,",
-        "files that can hold settings or keys:",
-        &names,
+        "an ignored file that can be the only copy,",
+        "ignored files that can be the only copy:",
+        &keys,
     ))?;
     // Git does not list files in the folder of a submodule that nobody fetched.
     let mut names = vec![];
@@ -815,4 +957,23 @@ fn private_registration(dir: &File, depth: u8) -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[test]
+fn own_names() {
+    for name in [
+        ".env",
+        "app/prod.env",
+        ".env.local",
+        ".dev.vars",
+        "terraform.tfstate",
+        "data.sqlite",
+        "local/Server.KEY",
+        "NOTES.md",
+    ] {
+        assert!(secret(name.as_bytes()), "{name}");
+    }
+    for name in [".env.example", "a.log", "keys", "main.o", "notes.md.html"] {
+        assert!(!secret(name.as_bytes()), "{name}");
+    }
 }

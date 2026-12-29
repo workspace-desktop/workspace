@@ -519,7 +519,7 @@ struct Repos {
 
 /// Programs put this tag into a folder that they can fill again. A checkout with
 /// the tag is still a checkout.
-fn cache(dir: &File) -> bool {
+pub fn cache(dir: &File) -> bool {
     const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
     let read = || {
         let name = Path::new("CACHEDIR.TAG");

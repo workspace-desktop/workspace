@@ -327,12 +327,25 @@ somebody's work.
   submodules, and while Git is in the middle of something such as a merge.
   A tracked file that is missing keeps nothing, because the commit has it.
 * Files that Git ignores go with the item, as with `git worktree remove`. The
-  `.gitignore` files and `info/exclude` count, your global list does not. A
-  single ignored file that can hold settings or keys keeps the item: `.env`,
-  `.env.*` except `.example`, `.sample`, `.template` and `.dist`, `.envrc`,
-  `.netrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`,
-  `id_rsa`, `id_ecdsa` and `id_ed25519`. Cleanup does not look for these in a
-  folder that Git ignores as a whole, such as `node_modules`.
+  `.gitignore` files count, your global list does not. What only
+  `.git/info/exclude` lists is untracked and keeps the item, unless it is in a
+  build folder.
+* An ignored file that can be the only copy of settings, keys, notes or data
+  keeps the item. Upper and lower case are the same here.
+  * Settings are `.env`, `*.env`, `.envrc`, `.env.*` and `.dev.vars.*` except
+    `.example`, `.sample`, `.template` and `.dist`, `.dev.vars`, `.npmrc`,
+    `.pypirc`, `*.tfstate`, `*.tfstate.backup` and `*.tfvars`.
+  * Keys are `.netrc`, `.htpasswd`, `credentials`, `credentials.json`,
+    `id_rsa`, `id_ecdsa`, `id_ed25519`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+    `*.jks`, `*.keystore`, `*.kdbx` and `*.ppk`.
+  * Notes and data are `notes` and `todo` with `.md` or `.txt`, `*.sqlite`,
+    `*.sqlite3` and `*.db`.
+* Cleanup also looks for these in folders that Git ignores as a whole. It
+  leaves out folders with a valid `CACHEDIR.TAG` and those that programs fill
+  again, such as `node_modules`, `target`, `dist`, `build`, `vendor`, `.venv`
+  and `.next`. The list is `BUILT` in `workspace-scratch/src/worktree.rs`. An
+  item stays when one repository has more than 200,000 other ignored files and
+  folders.
 * What Cargo and uv fetched needs no check. These are the folders `db` and
   `checkouts` in a folder that is named `git` or starts with `git-v`, when that
   folder or one above it in the item has a valid `CACHEDIR.TAG`. Cleanup checks

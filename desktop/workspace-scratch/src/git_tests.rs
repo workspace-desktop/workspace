@@ -468,16 +468,32 @@ fn files() {
             put(&make("local").join("app/.env.local"), "KEY=1");
             put(&make("pem").join("deep/my.pem"), "KEY");
             let ignored = make("ignored");
-            put(&ignored.join("ignored/.env"), "KEY=1");
+            put(&ignored.join("ignored/file"), "out");
+            put(&ignored.join("ignored/target/x/.env"), "KEY=1");
+            put(&ignored.join("ignored/cache/CACHEDIR.TAG"), TAG);
+            put(&ignored.join("ignored/cache/cert.pem"), "KEY");
             put(&ignored.join("node_modules/x/test.pem"), "KEY");
             put(&ignored.join(".env.example"), "KEY=");
+            let inside = make("inside");
+            put(&inside.join("ignored/secrets/.env"), "KEY=1");
+            put(&inside.join("ignored/data.sqlite"), "data");
             put(&ignored.join("a.log"), "log");
             // An interrupted cleanup leaves some files out.
             fs::remove_file(make("missing").join("deep/file")).unwrap();
         }
-        let exclude = f.clone("exclude", &[]);
-        put(&exclude.join(".git/info/exclude"), "/mine\n");
-        put(&exclude.join("mine"), "out");
+        // Only this clone ignores the notes. The rest of the list is for builds.
+        for (name, file) in [("exclude", "NOTES.md"), ("excluded", "app/target/x/a.key")] {
+            let path = f.clone(name, &[]);
+            let list = "# own files\n/NOTES.md\ntarget/\n";
+            put(&path.join(".git/info/exclude"), list);
+            put(&path.join(file), "mine");
+        }
+        put(&f.clone("target", &[]).join("target/file"), "mine");
+        let many = f.clone("many", &[]).join("ignored/many");
+        fs::create_dir_all(&many).unwrap();
+        for i in 0..1000 {
+            fs::write(many.join(i.to_string()), "").unwrap();
+        }
         // Only the list of the user ignores this one.
         let list = f.home.join("list");
         fs::write(&list, "/mine\n").unwrap();
@@ -510,12 +526,13 @@ fn files() {
         assert!(!sparse.join("deep").exists());
         put(&f.clone("lazy", &partial).join("deep/file"), "mine");
 
-        let key = "file that can hold settings or keys, ";
+        let key = "an ignored file that can be the only copy, ";
         let (env, local, pem) = (
             format!("{key}.env."),
             format!("{key}app/.env.local."),
             format!("{key}deep/my.pem."),
         );
+        let inside = "ignored files that can be the only copy: ";
         let tree = "This worktree has uncommitted changes.";
         f.expect(&[
             ("clone-changed", CHANGES),
@@ -529,6 +546,7 @@ fn files() {
             ("clone-local", &local),
             ("clone-pem", &pem),
             ("clone-ignored", ""),
+            ("clone-inside", inside),
             ("clone-missing", ""),
             ("tree-changed", tree),
             ("tree-staged", tree),
@@ -541,8 +559,12 @@ fn files() {
             ("tree-local", &local),
             ("tree-pem", &pem),
             ("tree-ignored", ""),
+            ("tree-inside", inside),
             ("tree-missing", ""),
-            ("exclude", ""),
+            ("exclude", "This clone has an untracked file, NOTES.md."),
+            ("excluded", ""),
+            ("target", "an untracked file, target/file."),
+            ("many", "This clone has too many ignored files to check."),
             ("user", "an untracked file, mine."),
             ("hidden", CHANGES),
             ("skipped", CHANGES),
@@ -994,8 +1016,8 @@ fn every_problem() {
             [
                 super::super::UNREADABLE,
                 "first has an untracked file, mine.",
-                "second has a file that can hold settings or keys, .env.",
                 "second has a stash.",
+                "second has an ignored file that can be the only copy, .env.",
                 "second has commits that no remote has.",
                 "second has untracked files: a, b, c.",
                 "tree has uncommitted changes.",
