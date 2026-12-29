@@ -186,6 +186,11 @@ done
 keys "$(console ge ge,us)" 'LAYOUT=us,ge OPTIONS=grp:shifts_toggle'
 keys "$(console ru ru)
   X11 Options: grp:caps_toggle" 'LAYOUT=us,ru OPTIONS=grp:caps_toggle,grp:shifts_toggle'
+keys "$(console ru ru)
+  X11 Variant: tt" 'LAYOUT=us,ru VARIANT=,tt OPTIONS=grp:shifts_toggle'
+keys "$(console ru ru)" 'LAYOUT=us,ru VARIANT=,tt OPTIONS=grp:shifts_toggle' MANAGER_XKB_VARIANT=tt
+keys "$(console ua ua)
+  X11 Variant: crh" 'LAYOUT=ua VARIANT=crh'
 keys "$(console ru ru,us)
   X11 Options: terminate:ctrl_alt_bksp,grp:alt_shift_toggle" 'LAYOUT=ru,us OPTIONS=grp:alt_shift_toggle'
 keys "$(console ru ru,us)" 'LAYOUT=ru,us OPTIONS=grp:caps_toggle' XKB_DEFAULT_OPTIONS=grp:caps_toggle

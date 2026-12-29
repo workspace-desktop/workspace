@@ -5,7 +5,8 @@
 # An older version of Workspace may have left these words there.
 case "${XKB_DEFAULT_LAYOUT:-}" in '(unset)'|n/a) unset XKB_DEFAULT_LAYOUT ;; esac
 if [ -z "${XKB_DEFAULT_LAYOUT:-}" ] && command -v localectl >/dev/null 2>&1; then
-    _kb_status=$(timeout 5 localectl status 2>/dev/null)
+    _kb_status=$(timeout 5 localectl status 2>/dev/null) \
+        || echo "workspace-session: localectl did not answer, the keyboard is US" >&2
     # A setting without a value is "(unset)", in older versions of systemd "n/a".
     _kb_get() {
         local value
@@ -34,19 +35,25 @@ if [ -z "${XKB_DEFAULT_LAYOUT:-}" ] && command -v localectl >/dev/null 2>&1; the
             *) _kb_switch= ;;
         esac
     fi
+    # A variant that the user set on their own belongs to this layout too.
+    _kb_variant=${XKB_DEFAULT_VARIANT:-$_kb_variant}
     # These have no Latin letters, and a Latin password could not be typed on the lock
     # screen. US comes first, and both Shift keys together switch. A layout of the system
-    # that already has a key for this stays as it is.
-    case "$_kb_switch${_kb_layout%%,*}/$_kb_variant" in
-        ara/*|bg/*|by/*|ge/*|gr/*|il/*|kh/*|kz/*|mk/*|rs/|ru/*|tj/*|ua/*)
-            _kb_layout=us,${_kb_layout%%,*}
-            _kb_variant=
+    # that already has a key for this stays as it is, and so do variants with Latin letters.
+    _kb_name=${_kb_layout%%,*} _kb_v=${_kb_variant%%,*}
+    case "$_kb_switch$_kb_name/$_kb_v" in
+        */*latin*|*/ku|*/ku_alt|*/ku_f|*/crh|*/crh_*|in/eng|*/mara|lk/us|ma/french|ma/rif|ru/ruchey_en) ;;
+        af/*|am/*|ara/*|bd/*|bg/*|brai/*|bt/*|by/*|eg/*|et/*|ge/*|gn/*|gr/*|il/*|in/*|iq/*|\
+        ir/*|kg/*|kh/*|kz/*|la/*|lk/*|ma/*|mk/*|mm/*|mn/*|mv/*|my/*|np/*|pk/*|rs/*|ru/*|sy/*|\
+        th/*|tj/*|tz/*|ua/*|uz/*)
+            _kb_layout=us,$_kb_name
+            _kb_variant=${_kb_v:+,$_kb_v}
             _kb_options=${_kb_options:+$_kb_options,}grp:shifts_toggle ;;
     esac
     case "$_kb_layout$_kb_variant$_kb_options" in *[!A-Za-z0-9_,:.\(\)+-]*) _kb_layout= ;; esac
     if [ -n "$_kb_layout" ]; then
         export XKB_DEFAULT_LAYOUT="$_kb_layout"
-        [ -n "${XKB_DEFAULT_VARIANT:-}" ] || [ -z "$_kb_variant" ] || export XKB_DEFAULT_VARIANT="$_kb_variant"
+        [ -z "$_kb_variant" ] || export XKB_DEFAULT_VARIANT="$_kb_variant"
         for _kb_o in ${_kb_options//,/ }; do
             # Ctrl+Alt+Backspace ends an X server. Here it would only take the key from apps.
             case ",terminate:ctrl_alt_bksp,${XKB_DEFAULT_OPTIONS:-}," in
