@@ -631,8 +631,8 @@ export const StateView = GObject.registerClass(
             const card = this.cards.get(name);
             const text = JSON.stringify(data);
             if (card.data === text) return;
-            card.data = text;
             const next = build();
+            card.data = text;
             for (let c = card.slot.get_first_child(); c; c = card.slot.get_first_child()) card.slot.remove(c);
             card.slot.append(next);
         }

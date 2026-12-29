@@ -5,7 +5,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
 
-import { MIN_SHOWN_KB, MONITOR_NAME, fmtMb, fmtUptime, formatRecentExit } from './procs.js';
+import { MIN_SHOWN_KB, fmtMb, fmtUptime, formatRecentExit } from './procs.js';
 import { TimeSeriesChart, LegendItem, PALETTE } from './chart.js';
 
 const KIND_LABEL = { rust: 'Rust', js: 'JS', x11: 'X11', other: 'Helper', shared: 'Shared' };
@@ -291,7 +291,7 @@ export class ProcessesPage {
         }
 
         this.tCore.sub.set_label(graphics ? `Compositor + ${fmtMb(graphics.totalKb)} graphics` : 'Compositor');
-        this.tCore.set_tooltip_text(graphics
+        this.tCore.set_tooltip_text(graphics && graphics.sharedKb !== null
             ? `${fmtMb(graphics.sharedKb)} of the graphics memory is shared with other programs, such as window contents.`
             : null);
 

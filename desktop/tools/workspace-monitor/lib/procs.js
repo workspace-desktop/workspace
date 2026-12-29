@@ -150,9 +150,9 @@ export function classify(argv, comm, ctx = {}) {
     if (base === 'exe' || native?.name === 'workspace-core') {
         const flag = coreHelperFlag(argv);
         if (flag) return CORE_HELPERS.get(flag);
-        // A child of the compositor with the compositor's own command line has only
-        // just forked and is about to become another program.
-        if (ctx.parentComm === 'workspace-core') return null;
+        // A child that has only just forked still has the compositor's command line.
+        // It is about to become another program.
+        if (ctx.forked) return null;
     }
     if (native) {
         if (native.name === 'workspace-agent' && isAgentProxyArgv(argv)) {
@@ -213,6 +213,8 @@ export function parseStat(text) {
     return {
         state: rest[0],
         ppid: Number(rest[1]),
+        // PF_FORKNOEXEC: it has not started a program of its own yet.
+        forked: (Number(rest[6]) & 0x40) !== 0,
         utime: Number(rest[11]),
         stime: Number(rest[12]),
         threads: Number(rest[17]),
@@ -257,8 +259,9 @@ export function parseSmapsRollup(rollupText) {
 /**
  * Graphics memory held by one open GPU file, from /proc/<pid>/fdinfo/<fd> text.
  * `sharedKb` is the part another program can also use, such as window contents.
- * Returns null for any other file, or a driver that does not report it.
- * @returns {{client: string, totalKb: number, sharedKb: number}|null}
+ * It is null when the driver does not report that part.
+ * Returns null for any other file, or a driver that reports nothing.
+ * @returns {{client: string, totalKb: number, sharedKb: number|null}|null}
  */
 export function parseGraphicsFdinfo(text) {
     if (!text || !text.includes('drm-client-id:')) return null;
@@ -271,41 +274,41 @@ export function parseGraphicsFdinfo(text) {
         return kb;
     };
     const totalKb = sum('total') ?? sum('memory');
-    return totalKb === null ? null : { client, totalKb, sharedKb: sum('shared') ?? 0 };
+    return totalKb === null ? null : { client, totalKb, sharedKb: sum('shared') };
 }
 
 /**
  * Reads one process's graphics memory. The compositor has some 250 open files and
  * only a few belong to the GPU, so `read()` keeps to those and goes through the
- * whole list only every twelfth time, or when one of them is gone.
+ * whole list only every twelfth time, or when one of them is gone or another file.
  */
 export class GraphicsMemory {
     constructor(root = '/proc') {
         this.root = root;
         this.pid = 0;
-        this.fds = [];
+        this.fds = new Map(); // fd -> the client it was, or null when not read yet
         this.reads = 0;
     }
 
-    /** @returns {{totalKb: number, sharedKb: number}|null} */
+    /** @returns {{totalKb: number, sharedKb: number|null}|null} */
     read(pid) {
         const all = pid !== this.pid || this.reads % 12 === 0;
         this.pid = pid;
         this.reads += 1;
         if (all) this.fds = this._list();
-        let found = this._sum();
-        if (!found && !all) {
+        let { found, changed } = this._sum();
+        if (changed) {
             this.fds = this._list();
-            found = this._sum();
+            ({ found } = this._sum());
         }
         return found;
     }
 
     _list() {
-        const fds = [];
+        const fds = new Map();
         try {
             const dir = GLib.Dir.open(`${this.root}/${this.pid}/fdinfo`, 0);
-            for (let fd = dir.read_name(); fd !== null; fd = dir.read_name()) fds.push(fd);
+            for (let fd = dir.read_name(); fd !== null; fd = dir.read_name()) fds.set(fd, null);
             dir.close();
         } catch (e) { /* gone, or another user's */ }
         return fds;
@@ -314,20 +317,22 @@ export class GraphicsMemory {
     _sum() {
         // Several files can be one client, and each reports that client's whole memory.
         const clients = new Map();
-        const gpu = [];
-        for (const fd of this.fds) {
+        const gpu = new Map();
+        let changed = false;
+        for (const [fd, was] of this.fds) {
             const info = parseGraphicsFdinfo(readText(`${this.root}/${this.pid}/fdinfo/${fd}`));
+            if (was !== null && info?.client !== was) changed = true;
             if (!info || clients.has(info.client)) continue;
             clients.set(info.client, info);
-            gpu.push(fd);
+            gpu.set(fd, info.client);
         }
         this.fds = gpu;
-        if (!gpu.length) return null;
         const values = [...clients.values()];
-        return {
+        const found = values.length ? {
             totalKb: values.reduce((s, c) => s + c.totalKb, 0),
-            sharedKb: values.reduce((s, c) => s + c.sharedKb, 0),
-        };
+            sharedKb: values.some((c) => c.sharedKb === null) ? null : values.reduce((s, c) => s + c.sharedKb, 0),
+        } : null;
+        return { found, changed };
     }
 }
 
@@ -387,11 +392,10 @@ export function scanShellProcesses(root = '/proc') {
             const argv = splitArgv(raw);
             const base = argv[0].split('/').pop();
             let comm = '';
-            if (!raw.includes('/lib/workspace/') && !raw.includes('/desktop/') && !NATIVE.has(base)
-                && !(base === 'exe' && coreHelperFlag(argv))) {
-                if (raw.startsWith('/')) continue;
-                comm = (readText(`${root}/${pid}/comm`) ?? '').trim();
-                if (!nativeByComm(comm)) continue;
+            if (!NATIVE.has(base) && !(base === 'exe' && coreHelperFlag(argv))) {
+                const ours = raw.includes('/lib/workspace/') || raw.includes('/desktop/');
+                if (!raw.startsWith('/')) comm = (readText(`${root}/${pid}/comm`) ?? '').trim();
+                if (!ours && !nativeByComm(comm)) continue;
             }
             const statText = readText(`${root}/${pid}/stat`);
             const stat = statText ? parseStat(statText) : null;
@@ -399,7 +403,7 @@ export function scanShellProcesses(root = '/proc') {
             const parentComm = (readText(`${root}/${stat.ppid}/comm`) ?? '').trim();
             const cgroupText = readText(`${root}/${pid}/cgroup`) ?? '';
             const unit = parseUnit(cgroupText);
-            const ctx = { parentComm, unit, cgroup: cgroupText };
+            const ctx = { parentComm, forked: stat.forked, unit, cgroup: cgroupText };
             const isX11Candidate = base === 'xwayland-satellite' || base === 'Xwayland'
                 || comm.startsWith('xwayland-satell') || comm === 'Xwayland';
             if (isX11Candidate) {

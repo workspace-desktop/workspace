@@ -75,9 +75,15 @@ same('the extensions', Object.fromEntries(listed.map((e) => [e.uuid, [e.name, e.
 same('the quarantine', snapshot.quarantined, [{ uuid: 'broken@test', name: 'Broken', code: 'crashed', hardStrikes: 3, softStrikes: 0 }]);
 if (/private/.test(JSON.stringify(snapshot))) failures.push('Inspect gives away settings or an error text');
 
-// The editor works with the same list.
-same('the editor', host.listExtensions().map((e) => [e.uuid, e.mounted, e.enabled]).sort(),
-    listed.map((e) => [e.uuid, e.mounted, e.enabled]).sort());
+// The editor works with the same list, in the order the bar found them. It takes the
+// start and 0 where there is no place yet.
+same('the editor', host.listExtensions().map((e) => [e.uuid, e.name, e.mounted, e.enabled, e.currentSlot, e.currentOrder]), [
+    ['clock@test', 'Clock', true, true, 'center', 2],
+    ['moved@test', 'Moved', true, true, 'end', 7],
+    ['hidden@test', 'Hidden', false, false, 'start', 5],
+    ['optin@test', 'Opt in', false, false, 'start', 0],
+    ['broken@test', 'Broken', false, true, 'start', 0],
+]);
 
 // The next call sees the window, the config and the mounted extensions as they are then.
 win.present();

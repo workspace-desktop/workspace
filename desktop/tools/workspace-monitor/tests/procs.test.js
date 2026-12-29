@@ -46,7 +46,9 @@ check('helper flags count as the first argument only, and only for the Core',
     classify(['/usr/lib/workspace/workspace-core', '--tty', '--workspace-icon-decode'], '')?.name === 'workspace-core'
     && classify(['/proc/self/exe', '--type=renderer'], '') === null && classify(['/usr/bin/x', '--workspace-icon-decode'], '') === null);
 check('a child the compositor has just forked is not a second compositor',
-    classify(['/usr/lib/workspace/workspace-core', '--tty'], '', { parentComm: 'workspace-core' }) === null);
+    classify(['/usr/lib/workspace/workspace-core', '--tty'], '', { parentComm: 'workspace-core', forked: true }) === null);
+check('a compositor in a window of the first one is a compositor',
+    classify(['/usr/lib/workspace/workspace-core'], '', { parentComm: 'workspace-core', forked: false })?.name === 'workspace-core');
 const bar = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/workspace-bar/bar.js'], 'gjs');
 check('the bar is JS, named by component dir', bar?.kind === 'js' && bar.name === 'workspace-bar' && bar.role === 'component');
 const grid = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/workspace-grid/grid.js', '--start-hidden'], 'gjs');
@@ -240,12 +242,12 @@ check('totals by kind carry private and pss', sum.totals.js.privateKb === 32000 
 {
     const root = GLib.dir_make_tmp('ws-mon-proc-XXXXXX');
     const made = [];
-    const proc = (pid, argv, { ppid = 1, comm = null, unit = 'app.scope' } = {}) => {
+    const proc = (pid, argv, { ppid = 1, comm = null, unit = 'app.scope', flags = 0x400000 } = {}) => {
         const dir = `${root}/${pid}`;
         GLib.mkdir_with_parents(dir, 0o700);
         const files = {
             cmdline: argv.length ? `${argv.join('\0')}\0` : '',
-            stat: `${pid} (x) S ${ppid} 1 1 0 -1 0 0 0 0 0 3 4 0 0 20 0 2 0 99 0 0`,
+            stat: `${pid} (x) S ${ppid} 1 1 0 -1 ${flags} 0 0 0 0 3 4 0 0 20 0 2 0 99 0 0`,
             cgroup: `0::/user.slice/${unit}\n`,
             ...(comm === null ? {} : { comm: `${comm}\n` }),
         };
@@ -259,7 +261,8 @@ check('totals by kind carry private and pss', sum.totals.js.privateKb === 32000 
     proc(1, ['/usr/lib/systemd/systemd'], { comm: 'systemd' });
     proc(10, [core, '--tty'], { comm: 'workspace-core', unit: 'workspace-compositor.service' });
     proc(11, ['/proc/self/exe', '--workspace-icon-decode'], { ppid: 10, comm: 'exe' });
-    proc(12, [core, '--tty'], { ppid: 10, comm: 'workspace-core' });
+    proc(12, [core, '--tty'], { ppid: 10, comm: 'workspace-core', flags: 0x400040 });
+    proc(14, [core], { ppid: 10, comm: 'workspace-core' });
     proc(13, [core, '--agent-worker', 'abc'], { ppid: 10, comm: 'workspace-core' });
     proc(20, ['gjs', '-m', '/home/x/.local/lib/workspace/workspace-bar/bar.js']);
     proc(30, []);
@@ -267,11 +270,12 @@ check('totals by kind carry private and pss', sum.totals.js.privateKb === 32000 
     proc(31, ['/usr/bin/bash', './workspace-scratch-notes'], { comm: 'workspace-scrat' });
     proc(32, ['my own title'], { comm: 'workspace-scrat' });
     proc(33, ['bash'], { comm: 'bash' });
+    proc(34, ['my own title', '/tmp/desktop/file'], { comm: 'workspace-scrat' });
     const found = scanShellProcesses(root).sort((a, b) => a.pid - b.pid);
     check('the scan names helpers, skips forks, and reads comm only for a title that is not a path',
-        found.map((p) => `${p.pid} ${p.name}`).join(', ') === '10 workspace-core, 11 icon helper, 20 workspace-bar, 32 workspace-scratch');
+        found.map((p) => `${p.pid} ${p.name}`).join(', ') === '10 workspace-core, 11 icon helper, 14 workspace-core, 20 workspace-bar, 32 workspace-scratch, 34 workspace-scratch');
     check('helpers count in the totals',
-        summarizeMemory(found.map((p) => ({ ...p, cpu: 1, rssKb: 10, pssKb: 5, privateKb: 5, sharedSliceKb: 0 }))).totals.rust.n === 3);
+        summarizeMemory(found.map((p) => ({ ...p, cpu: 1, rssKb: 10, pssKb: 5, privateKb: 5, sharedSliceKb: 0 }))).totals.rust.n === 5);
     for (const path of made) if (GLib.file_test(path, GLib.FileTest.IS_DIR)) GLib.rmdir(path); else GLib.unlink(path);
     GLib.rmdir(root);
 }
@@ -282,7 +286,9 @@ check('totals by kind carry private and pss', sum.totals.js.privateKb === 32000 
         + `drm-total-vram:\t${total} KiB\ndrm-shared-vram:\t${shared} KiB\ndrm-memory-vram:\t${total} KiB\n`;
     const one = parseGraphicsFdinfo(amdgpu(7, 533308, 283344));
     check('graphics memory reads the total once, not also its older drm-memory name', one?.totalKb === 533308 && one.sharedKb === 283344);
-    check('graphics memory accepts drm-memory-vram alone and MiB', parseGraphicsFdinfo('drm-client-id:\t3\ndrm-memory-vram:\t2 MiB\n')?.totalKb === 2048);
+    const old = parseGraphicsFdinfo('drm-client-id:\t3\ndrm-memory-vram:\t2 MiB\n');
+    check('graphics memory accepts drm-memory-vram alone and MiB', old?.totalKb === 2048);
+    check('a driver that says nothing about shared memory gives none', old?.sharedKb === null);
     check('files that are not a GPU give no graphics memory',
         parseGraphicsFdinfo('pos:\t0\nflags:\t02\n') === null && parseGraphicsFdinfo(null) === null
         && parseGraphicsFdinfo('drm-client-id:\t3\ndrm-total-gtt:\t9 KiB\n') === null);
@@ -295,10 +301,23 @@ check('totals by kind carry private and pss', sum.totals.js.privateKb === 32000 
     const reader = new GraphicsMemory(root);
     const sumOf = (r) => `${r?.totalKb}/${r?.sharedKb}`;
     check('each GPU client counts once however many files it has open', sumOf(reader.read(42)) === '1050/400');
-    check('only the GPU files are read again', reader.fds.length === 2 && sumOf(reader.read(42)) === '1050/400');
-    for (const fd of [9, 10, 11]) GLib.unlink(`${dir}/${fd}`);
+    check('only the GPU files are read again', reader.fds.size === 2 && sumOf(reader.read(42)) === '1050/400');
+    const seven = [...reader.fds].find(([, client]) => client.endsWith(' 7'))[0];
+    GLib.unlink(`${dir}/${seven}`);
+    check('a client whose file closed is found by its other one', sumOf(reader.read(42)) === '1050/400');
+    GLib.file_set_contents(`${dir}/11`, 'drm-client-id:\t8\ndrm-memory-vram:\t50 KiB\n');
+    check('shared memory is unknown when one client does not tell', sumOf(reader.read(42)) === '1050/null');
+    for (const fd of [9, 10, 11]) if (String(fd) !== seven) GLib.unlink(`${dir}/${fd}`);
     GLib.file_set_contents(`${dir}/12`, amdgpu(9, 70, 0));
     check('a reopened GPU file is found again at once', sumOf(reader.read(42)) === '70/0');
+    // A driver that reports nothing: the files are not all read again every time.
+    GLib.file_set_contents(`${dir}/12`, 'drm-client-id:\t9\n');
+    const none = new GraphicsMemory(root);
+    let lists = 0;
+    const list = none._list;
+    none._list = () => { lists++; return list.call(none); };
+    for (let i = 0; i < 12; i++) none.read(42);
+    check('without graphics figures the whole list is read once in twelve', lists === 1 && none.read(42) === null && lists === 2);
     check('a process that is gone has no graphics memory', reader.read(43) === null);
     for (const f of ['42/fdinfo/0', '42/fdinfo/12']) GLib.unlink(`${root}/${f}`);
     for (const d of ['42/fdinfo', '42', '']) GLib.rmdir(`${root}/${d}`);
