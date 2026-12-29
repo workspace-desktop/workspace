@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The keyboard of the system for workspace-core. It reads XKB_DEFAULT_* and has a US
-# keyboard without them. A layout that is already in the environment wins.
+# keyboard without them. A layout that is already in the environment wins. Options from
+# there stay, and those of the system come after them.
 if [ -z "${XKB_DEFAULT_LAYOUT:-}" ] && command -v localectl >/dev/null 2>&1; then
     _kb_status=$(timeout 5 localectl status 2>/dev/null)
     # A setting without a value is "(unset)", in older versions of systemd "n/a".
@@ -24,21 +25,27 @@ if [ -z "${XKB_DEFAULT_LAYOUT:-}" ] && command -v localectl >/dev/null 2>&1; the
             _kb_options=${_kb_o#-}
             break
         done < "$_kb_map"
+        # These have no Latin letters, and a Latin password could not be typed on the
+        # lock screen. US comes first here, and both Shift keys together switch.
+        case "${_kb_layout%%,*}/$_kb_variant" in
+            ara/*|bg/*|by/*|ge/*|gr/*|il/*|kh/*|kz/*|mk/*|rs/|ru/*|tj/*|ua/*)
+                _kb_layout=us,${_kb_layout%%,*}
+                _kb_variant=
+                _kb_options=grp:shifts_toggle ;;
+        esac
     fi
-    # Ctrl+Alt+Backspace ends an X server. Here it would only take the key from apps.
-    _kb_options=,$_kb_options,
-    _kb_options=${_kb_options//,terminate:ctrl_alt_bksp,/,}
-    _kb_options=${_kb_options#,}
-    _kb_options=${_kb_options%,}
-    case "$_kb_layout$_kb_variant$_kb_options" in
-        *[!A-Za-z0-9_,:.+-]*) ;;
-        *)
-            if [ -n "$_kb_layout" ]; then
-                export XKB_DEFAULT_LAYOUT="$_kb_layout"
-                [ -n "${XKB_DEFAULT_VARIANT:-}" ] || [ -z "$_kb_variant" ] || export XKB_DEFAULT_VARIANT="$_kb_variant"
-                [ -n "${XKB_DEFAULT_OPTIONS:-}" ] || [ -z "$_kb_options" ] || export XKB_DEFAULT_OPTIONS="$_kb_options"
-            fi ;;
-    esac
+    case "$_kb_layout$_kb_variant$_kb_options" in *[!A-Za-z0-9_,:.\(\)+-]*) _kb_layout= ;; esac
+    if [ -n "$_kb_layout" ]; then
+        export XKB_DEFAULT_LAYOUT="$_kb_layout"
+        [ -n "${XKB_DEFAULT_VARIANT:-}" ] || [ -z "$_kb_variant" ] || export XKB_DEFAULT_VARIANT="$_kb_variant"
+        for _kb_o in ${_kb_options//,/ }; do
+            # Ctrl+Alt+Backspace ends an X server. Here it would only take the key from apps.
+            case ",terminate:ctrl_alt_bksp,${XKB_DEFAULT_OPTIONS:-}," in
+                *",$_kb_o,"*) ;;
+                *) export XKB_DEFAULT_OPTIONS="${XKB_DEFAULT_OPTIONS:+$XKB_DEFAULT_OPTIONS,}$_kb_o" ;;
+            esac
+        done
+    fi
     unset -f _kb_get
 fi
 unset _kb_status _kb_layout _kb_variant _kb_options _kb_console _kb_map _kb_name _kb_l _kb_v _kb_o

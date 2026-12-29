@@ -160,10 +160,21 @@ fi
 if [ -r "$_lib/cursor-env.sh" ]; then
     . "$_lib/cursor-env.sh"
 fi
-# shellcheck source=lib/keyboard-env.sh
-if [ -r "$_lib/keyboard-env.sh" ]; then
-    . "$_lib/keyboard-env.sh"
+# Options from environment.d are only in the user manager.
+if [ -z "${XKB_DEFAULT_OPTIONS:-}" ]; then
+    _kb_own=$(systemctl --user show-environment 2>/dev/null | sed -n 's/^XKB_DEFAULT_OPTIONS=//p')
+    [ -z "$_kb_own" ] || export XKB_DEFAULT_OPTIONS="$_kb_own"
+    unset _kb_own
 fi
+# An older install in the home folder does not have this file, a package next to it may.
+for _kb_file in "$_lib/keyboard-env.sh" /usr/lib/workspace/keyboard-env.sh; do
+    # shellcheck source=lib/keyboard-env.sh
+    if [ -r "$_kb_file" ]; then
+        . "$_kb_file"
+        break
+    fi
+done
+unset _kb_file
 [ -n "${XKB_DEFAULT_LAYOUT:-}" ] && vars="$vars XKB_DEFAULT_LAYOUT"
 [ -n "${XKB_DEFAULT_VARIANT:-}" ] && vars="$vars XKB_DEFAULT_VARIANT"
 [ -n "${XKB_DEFAULT_OPTIONS:-}" ] && vars="$vars XKB_DEFAULT_OPTIONS"

@@ -44,6 +44,7 @@ case "$*" in
     "--user show-environment")
         [ -n "${MANAGER_DATA_DIRS:-}" ] && echo "XDG_DATA_DIRS=$MANAGER_DATA_DIRS"
         [ -n "${MANAGER_QT_THEME:-}" ] && echo "QT_QPA_PLATFORMTHEME=$MANAGER_QT_THEME"
+        [ -n "${MANAGER_XKB_OPTIONS:-}" ] && echo "XKB_DEFAULT_OPTIONS=$MANAGER_XKB_OPTIONS"
         exit 0 ;;
     "--user import-environment"*XDG_DATA_DIRS*) echo "data-dirs ${XDG_DATA_DIRS:-unset}" >> "$CALLS"; exit 0 ;;
     "--user is-active --quiet workspace-x11.socket") [ "${X11_ACTIVE:-$X11_UP}" = 1 ] && exit 0; exit 3 ;;
@@ -145,7 +146,12 @@ cat > "$T/kbd-model-map" <<'MAP'
 # consolelayout	xlayout	xmodel	xvariant	xoptions	bcp47
 de		de	pc105	-		terminate:ctrl_alt_bksp	de-DE
 de-nodead	de	pc105	nodeadkeys	terminate:ctrl_alt_bksp	-
+cz-us-qwertz	cz,us	pc105	-		terminate:ctrl_alt_bksp,grp:shifts_toggle,grp_led:scroll	-
 ru		ru,us	pc105	-		terminate:ctrl_alt_bksp,grp:shifts_toggle,grp_led:scroll	ru
+ge		ge,us	pc105	-		terminate:ctrl_alt_bksp	ka
+tj_alt-UTF8	tj	pc105	-		terminate:ctrl_alt_bksp	tg
+sr-cy		rs	pc105	-		terminate:ctrl_alt_bksp	sr
+sr-latin	rs	pc105	latin		terminate:ctrl_alt_bksp	sr-Latn
 MAP
 keys() { # $1 = localectl's output, $2 = what has to reach the compositor, then assignments
     local out="$1" want="$2"; shift 2
@@ -159,7 +165,17 @@ keys "$(console us 'fr')
   X11 Options: compose:menu,terminate:ctrl_alt_bksp" 'LAYOUT=fr VARIANT=oss OPTIONS=compose:menu'
 keys "$(console de '(unset)')" 'LAYOUT=de'
 keys "$(console de-nodead 'n/a')" 'LAYOUT=de VARIANT=nodeadkeys'
-keys "$(console ru '(unset)')" 'LAYOUT=ru,us OPTIONS=grp:shifts_toggle,grp_led:scroll'
+keys "$(console cz-us-qwertz '(unset)')" 'LAYOUT=cz,us OPTIONS=grp:shifts_toggle,grp_led:scroll'
+keys "$(console sr-latin '(unset)')" 'LAYOUT=rs VARIANT=latin'
+# Without Latin letters nobody could type a Latin password on the lock screen.
+for layout in ru:ru ge:ge tj_alt-UTF8:tj sr-cy:rs; do
+    keys "$(console "${layout%:*}" '(unset)')" "LAYOUT=us,${layout#*:} OPTIONS=grp:shifts_toggle"
+done
+# Options from the environment stay, and the keys that switch are still there.
+keys "$(console ru '(unset)')" 'LAYOUT=us,ru OPTIONS=caps:escape,grp:shifts_toggle' XKB_DEFAULT_OPTIONS=caps:escape
+keys "$(console de '(unset)')" 'LAYOUT=de OPTIONS=caps:escape' XKB_DEFAULT_OPTIONS=caps:escape
+keys "$(console ru '(unset)')" 'LAYOUT=us,ru OPTIONS=grp:shifts_toggle,caps:escape' MANAGER_XKB_OPTIONS=grp:shifts_toggle,caps:escape
+keys "$(console us 'us(intl)')" 'LAYOUT=us(intl)'
 # Nothing known, a layout that is not in the table, or odd characters: no layout at all.
 keys "$(console '(unset)' '(unset)')" ''
 keys "$(console klingon '(unset)')" ''
