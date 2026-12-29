@@ -4,31 +4,51 @@ The package adds an entry to the login screen, and Workspace Settings, Workspace
 Hardware check to the app menu. It starts nothing by itself. After installing, log out and
 choose Workspace. The [README](README.md#install) says which settings it shares with GNOME.
 
-Download the file for your system from the
-[releases page](https://github.com/workspace-desktop/workspace/releases). `SHA256SUMS`
-there has the checksums, and `sha256sum -c --ignore-missing SHA256SUMS` compares them.
-There is no package repository yet, so a new version is a new download.
+Run the commands for your system once. They add the package repository of Workspace, so
+new versions come with the updates of your system. The
+[install page](https://workspacedesktop.org/install) has the same commands with a button to
+copy them, and [install.sh](https://workspacedesktop.org/install.sh) finds your system, shows
+its commands and asks before it runs them.
 
-| system | command in the download folder |
-| --- | --- |
-| Arch, CachyOS | `sudo pacman -U ./workspace-desktop-*-x86_64.pkg.tar.zst` |
-| Fedora 44 | `sudo dnf install ./workspace-desktop-*.fc44.x86_64.rpm` |
-| openSUSE Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./workspace-desktop-*.tw.x86_64.rpm` |
-| openSUSE Leap 16.1 | three files, see below |
-| Ubuntu 26.04 | `sudo apt install ./workspace-desktop_*_amd64.deb ./xwayland-satellite_*_amd64.deb` |
-
-Each package is tried in a virtual machine before a release. Arch is also in daily use.
-
-Leap has no `gtk4-layer-shell`, so its two packages are on the releases page too. Download
-all three files and install them together:
+Fedora 44:
 
 ```sh
-sudo zypper install --allow-unsigned-rpm ./workspace-desktop-*.lp161.x86_64.rpm \
-    ./libgtk4-layer-shell0-*.rpm ./typelib-1_0-Gtk4LayerShell-*.rpm
+sudo dnf config-manager addrepo --from-repofile=https://workspacedesktop.org/packages/workspace-fedora.repo
+sudo dnf install workspace-desktop
 ```
 
-Ubuntu has no `xwayland-satellite`, which X11 apps need, so its package is on the releases
-page too.
+openSUSE Tumbleweed, or Leap 16.1 with `workspace-leap.repo` in the first line:
+
+```sh
+sudo zypper addrepo https://workspacedesktop.org/packages/workspace-tumbleweed.repo
+sudo zypper install workspace-desktop
+```
+
+Ubuntu 26.04:
+
+```sh
+sudo wget -O /etc/apt/sources.list.d/workspace-desktop.sources https://workspacedesktop.org/packages/workspace-ubuntu.sources
+sudo apt update
+sudo apt install workspace-desktop
+```
+
+Arch and CachyOS:
+
+```sh
+curl -fsS https://workspacedesktop.org/packages/workspace.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 640851E3AA19FBF54DA4DFDF39A4B71B221B4E0B
+printf "\n[workspace-desktop]\nServer = https://workspacedesktop.org/packages/arch\n" | sudo tee -a /etc/pacman.conf
+sudo pacman -Syu workspace-desktop
+```
+
+dnf and zypper show the key that signs the packages and ask if you trust it. It is
+`6408 51E3 AA19 FBF5 4DA4 DFDF 39A4 B71B 221B 4E0B`. The
+[openSUSE Build Service](https://build.opensuse.org) compiles the packages from the source
+code and signs them. Each is tried in a virtual machine before a release. Arch is also in
+daily use.
+
+Ubuntu has no `xwayland-satellite`, which X11 apps need, and Leap has no `gtk4-layer-shell`,
+so their repositories have these too.
 
 Debian 13 has Rust 1.85 and Workspace needs 1.89, so there is no package. With a newer
 Rust from [rustup.rs](https://rustup.rs) you can build it yourself.
@@ -105,15 +125,21 @@ out and choose your old desktop. To remove Workspace, remove its package:
 
 | system | command |
 | --- | --- |
-| Arch, CachyOS | `sudo pacman -Rs workspace-desktop-bin` |
+| Arch, CachyOS | `sudo pacman -Rs workspace-desktop` |
 | Fedora | `sudo dnf remove workspace-desktop` |
 | openSUSE | `sudo zypper remove workspace-desktop` |
 | Ubuntu | `sudo apt remove workspace-desktop` |
 | NixOS | take the module out of your configuration, then `sudo nixos-rebuild switch` |
 
-A package you built from source on Arch is called `workspace-desktop-git`. On Ubuntu,
-`sudo apt remove xwayland-satellite` removes the bridge for X11 apps too. On Leap, the two
-extra packages are `libgtk4-layer-shell0` and `typelib-1_0-Gtk4LayerShell-1_0`.
+On Arch, a package you made with `packaging/arch/git` is called `workspace-desktop-git`, and
+one from the archive of a release `workspace-desktop-bin`. On Ubuntu, `sudo apt remove
+xwayland-satellite` removes the bridge for X11 apps too. On Leap, the two extra packages are
+`libgtk4-layer-shell0` and `typelib-1_0-Gtk4LayerShell-1_0`.
+
+To take out the repository, delete `/etc/yum.repos.d/workspace-fedora.repo` on Fedora,
+`/etc/apt/sources.list.d/workspace-desktop.sources` on Ubuntu, or the lines of
+`[workspace-desktop]` in `/etc/pacman.conf` on Arch. On openSUSE, run
+`sudo zypper removerepo workspace-desktop`.
 
 Your settings stay in `~/.config/workspace`, logs and snapshots in
 `~/.local/state/workspace`, extensions and other downloads in `~/.local/share/workspace`,

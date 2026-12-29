@@ -9,7 +9,8 @@
 | Ubuntu, Debian | `debian/build-deb.sh` | Ubuntu 26.04 |
 | NixOS | `../flake.nix` and `nix/` | NixOS 26.11 in a virtual machine |
 
-None of them is in a distribution or a public repository yet.
+The openSUSE Build Service makes a repository of the packages for all but NixOS, see
+[below](#for-a-build-service). No distribution has Workspace itself yet.
 
 All recipes call `stage.sh`, which puts the same files in the same places:
 
@@ -146,6 +147,8 @@ packaging/obs/prepare.sh 0.1.0-alpha.1 dist/obs
 `dist/obs` gets three folders, one for each package of the project there. The service
 takes the RPM recipe for Fedora and openSUSE, the `.dsc` for Ubuntu and the `PKGBUILD`
 for Arch. Build `xwayland-satellite` only for Ubuntu and `gtk4-layer-shell` only for Leap.
+Arch has two packages with cargo, so the project there needs `Prefer: rust` for Arch in its
+configuration.
 `arch/source-package.sh` and `debian/source-package.sh` make the parts for one system.
 
 ## Not supported
