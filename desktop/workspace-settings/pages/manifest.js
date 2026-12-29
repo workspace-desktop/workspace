@@ -2427,6 +2427,15 @@ export const PAGE_META = [
           "storage",
           "space"
         ]
+      },
+      {
+        "title": "Hardware check",
+        "keywords": [
+          "test",
+          "report",
+          "compatibility",
+          "problem"
+        ]
       }
     ]
   },

@@ -3751,6 +3751,16 @@
      "label": "Disk (/)"
     },
     {
+     "id": "hardware-check",
+     "title": "Hardware check",
+     "keywords": [
+      "test",
+      "report",
+      "compatibility",
+      "problem"
+     ]
+    },
+    {
      "id": "welcome-tour",
      "title": "Welcome tour",
      "keywords": []
