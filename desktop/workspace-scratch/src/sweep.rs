@@ -9,7 +9,7 @@ use crate::{
     settings::{self, Level, Settings},
     spaces::Store,
     watch::{Moment, Watch},
-    worktree::{self, Worktree},
+    worktree::{self, Problems, Worktree},
     Result,
 };
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat};
@@ -131,7 +131,7 @@ impl Report {
             text.push_str(&format!(" {}", self.record));
         }
         if let Some((name, reason)) = self.items.iter().find(|(_, reason)| !reason.is_empty()) {
-            text.push_str(&format!(" {name} · {reason}"));
+            text.push_str(&format!(" {name} · {}", reason.replace('\n', " ")));
         }
         text
     }
@@ -390,7 +390,7 @@ impl From<&Stat> for LinkState {
 }
 
 /// What kind of reason keeps an item. A later one in this list counts more.
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Why {
     /// It goes by itself after a time.
     Wait,
@@ -402,9 +402,15 @@ enum Why {
     Firm,
 }
 
+/// How many reasons for one item a preview lists.
+const REASONS: usize = 20;
+
 #[derive(Default)]
 struct Item {
-    reason: Option<(Why, String)>,
+    why: Option<Why>,
+    reasons: Vec<String>,
+    /// How many there are after those.
+    more: usize,
     /// The check could not read all of it.
     partial: bool,
     /// Another checkout may need this repository, or we could not rule out a Git operation.
@@ -434,25 +440,47 @@ impl Item {
     }
 
     fn keep(&mut self, why: Why, reason: &str) {
-        if self.reason.as_ref().is_none_or(|(old, _)| *old < why) {
-            self.reason = Some((why, reason.into()));
+        let asks = [Some(Why::Access), Some(Why::Git)];
+        if asks.contains(&self.why) && asks.contains(&Some(why)) {
+            // The user decides about these and has to know all of them.
+            self.why = self.why.max(Some(why));
+            if self.reasons.iter().any(|old| old == reason) {
+            } else if self.reasons.len() < REASONS {
+                self.reasons.push(reason.into());
+            } else {
+                self.more += 1;
+            }
+        } else if self.why < Some(why) {
+            (self.why, self.reasons, self.more) = (Some(why), vec![reason.into()], 0);
         }
+    }
+
+    /// One reason on each line. Names have no line breaks here, see `display`.
+    fn reason(&self) -> String {
+        let mut text = self.reasons.join("\n");
+        if self.more > 0 {
+            text.push_str(&format!(
+                "\nMore problems that are not listed here: {}.",
+                self.more
+            ));
+        }
+        text
     }
 
     /// Bind the answer to the warning and everything the preview could read.
     fn offer(&self, path: &Path, st: &Stat, checked_at: i64) -> Option<Offer> {
-        let (why, reason) = self.reason.as_ref()?;
+        let why = self.why?;
         if self.protected_git || self.fresh_file || !matches!(why, Why::Access | Why::Git) {
             return None;
         }
         let mut hash = self.state.clone();
-        (path, reason, self.partial, checked_at).hash(&mut hash);
+        (path, self.reason(), self.partial, checked_at).hash(&mut hash);
         Some(Offer {
             path: path.to_str()?.into(),
             seen: format!("p:{checked_at}:{}:{:016x}", state_of(st), hash.finish()),
             bytes: self.bytes,
             partial: self.partial,
-            git: *why == Why::Git,
+            git: why == Why::Git,
         })
     }
 
@@ -801,7 +829,7 @@ impl Run<'_> {
         if admin && !dir {
             self.check_git(root, fd, self.forced || git == Git::Cache, item)?;
         }
-        if self.loose && item.reason.is_none() && kind(&st) == FileType::RegularFile {
+        if self.loose && item.why.is_none() && kind(&st) == FileType::RegularFile {
             if let Err(e) = unopened(fd) {
                 self.keep(item, Why::Firm, &e.to_string());
             }
@@ -1118,18 +1146,22 @@ impl Run<'_> {
                 }
                 self.report.waiting = self.report.waiting.saturating_add(item.bytes);
                 let mut git = None;
-                if item.reason.is_none() && !item.repos.is_empty() {
-                    match self.repositories(&path, &fd, item.repos.clone(), loose) {
+                let all = !self.delete || target.is_some();
+                // What nobody can read must not hide what else the user would lose.
+                let asks =
+                    item.why.is_none() || all && matches!(item.why, Some(Why::Access | Why::Git));
+                if asks && !item.repos.is_empty() {
+                    let mut problems = Problems::new(all);
+                    match self.repositories(&path, &fd, item.repos.clone(), &mut problems) {
                         Ok(repos) => git = Some(repos),
-                        Err(e) => {
-                            let blocked = matches!(
-                                e.kind(),
-                                ErrorKind::TimedOut
-                                    | ErrorKind::ResourceBusy
-                                    | ErrorKind::InvalidData
-                            );
-                            item.keep(if blocked { Why::Firm } else { Why::Git }, &e.to_string());
-                        }
+                        Err(e) => problems.list.push(e),
+                    }
+                    for e in problems.list {
+                        let blocked = matches!(
+                            e.kind(),
+                            ErrorKind::TimedOut | ErrorKind::ResourceBusy | ErrorKind::InvalidData
+                        );
+                        item.keep(if blocked { Why::Firm } else { Why::Git }, &e.to_string());
                     }
                 }
                 let offer = if marked && self.cfg.level != Level::Never {
@@ -1139,18 +1171,20 @@ impl Run<'_> {
                 };
                 if let Some(target) = target {
                     if offer.as_ref().is_some_and(|o| o.seen == target.seen) {
-                        let result = self.remove_confirmed(parent, &path, &fd, &st, &item);
-                        item.reason = result.err().map(|e| (Why::Firm, e.to_string()));
+                        match self.remove_confirmed(parent, &path, &fd, &st, &item) {
+                            Ok(()) => (item.why, item.reasons, item.more) = (None, vec![], 0),
+                            Err(e) => item.keep(Why::Firm, &e.to_string()),
+                        }
                     } else {
                         item.keep(Why::Firm, AGAIN);
                     }
-                } else if self.delete && item.reason.is_none() {
+                } else if self.delete && item.why.is_none() {
                     let seen = loose.then(|| item.state());
                     if let Err(e) = self.remove(parent, &path, &fd, &st, git, seen) {
                         item.keep(Why::Firm, &e.to_string());
                     }
                 }
-                let reason = item.reason.map(|(_, reason)| reason).unwrap_or_default();
+                let reason = item.reason();
                 kept = !reason.is_empty();
                 self.report.skipped += u64::from(item.partial && kept);
                 self.record(&path, reason.clone(), offer.filter(|_| !self.delete));
@@ -1260,9 +1294,7 @@ impl Run<'_> {
                     ..Item::default()
                 };
                 self.inspect(fd, &mut full)?;
-                if let Some((_, reason)) = full.reason {
-                    return Err(Error::other(reason));
-                }
+                check(full.why.is_none(), &full.reason())?;
                 check(
                     full.visible
                         .as_ref()
@@ -1321,9 +1353,7 @@ impl Run<'_> {
             ..Item::default()
         };
         self.inspect(fd, &mut item)?;
-        if let Some((_, reason)) = item.reason.take() {
-            return Err(Error::other(reason));
-        }
+        check(item.why.is_none(), &item.reason())?;
         check(seen.is_none_or(|state| state == item.state()), CHANGED)?;
         if self.loose {
             self.unread(&item)?;
@@ -1349,19 +1379,27 @@ impl Run<'_> {
         path: &Path,
         fd: &File,
         list: Vec<PathBuf>,
-        loose: bool,
+        problems: &mut Problems,
     ) -> Result<Repos> {
         let at = Instant::now();
-        let marker = if loose { "" } else { &self.cfg.marker };
+        let marker = if self.loose { "" } else { &self.cfg.marker };
         let last = self.start + Duration::from_secs(limit());
         // Git can hang. The other items need the rest of the time.
         let end = at + last.saturating_duration_since(at) / 2;
+        problems.end = end;
         let mut worktrees = vec![];
-        for rest in &list {
+        let item = self.cfg.folder.join(path);
+        for (i, rest) in list.iter().enumerate() {
             self.current()?;
-            let checked = worktree::inspect(fd, &self.cfg.folder.join(path), rest, marker, end);
+            if i > 0 && Instant::now() >= end {
+                let left = list.len() - i;
+                let text = format!("Not enough time to check more repositories: {left}.");
+                return Err(Error::other(text));
+            }
+            let checked = worktree::inspect(fd, &item, rest, marker, problems);
             worktrees.extend(checked.map_err(|e| self.current().err().unwrap_or(e))?);
         }
+        self.current()?;
         for worktree in &mut worktrees {
             worktree.end = last;
         }
@@ -1402,7 +1440,8 @@ impl Run<'_> {
                 break;
             }
             if let Some(repos) = git {
-                git = Some(self.repositories(path, fd, repos.list, self.loose)?);
+                let mut problems = Problems::new(false);
+                git = Some(self.repositories(path, fd, repos.list, &mut problems)?);
             }
         }
         let worktrees = git

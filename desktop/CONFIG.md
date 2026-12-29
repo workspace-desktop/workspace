@@ -277,8 +277,10 @@ Cleanup keeps sockets, devices, named pipes and folders other users can
 write to. The preview never changes permissions.
 
 In **Next cleanup**, **Delete anyway** lets you remove one marked item with
-a Git warning or an unreadable folder. You see the path, size and
-reason before you confirm. Files and commits saved only there will be lost.
+a Git warning or an unreadable folder. You see the path, the size and every
+problem of every repository in it before you confirm, up to 20. After those
+the list says how many there are. Files and commits saved only there will be
+lost. The branch of a worktree stays in its repository.
 For a Git warning you can ask your default coding assistant to check what
 to save. Review the draft with the path and warning, then choose **Copy
 and open** to paste the question into your assistant.

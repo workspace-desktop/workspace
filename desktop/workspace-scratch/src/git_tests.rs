@@ -173,7 +173,7 @@ impl Fixture {
         let item = PathBuf::from(format!("delete-me--{name}"));
         let fd = child(&parent, &item, OFlags::PATH).unwrap();
         let before = rustix::fs::fstat(&fd).unwrap();
-        let repos = run.repositories(&item, &fd, vec![PathBuf::new()], false);
+        let repos = run.repositories(&item, &fd, vec![PathBuf::new()], &mut Problems::new(false));
         then();
         assert_eq!(run.used(&item, &[]), None);
         run.remove(&parent, &item, &fd, &before, Some(repos.unwrap()), None)
@@ -185,7 +185,12 @@ impl Fixture {
         let preview = scan_at(&self.cfg, false, now() + 7200).unwrap();
         assert!(marked.iter().all(|path| path.exists()));
         let report = self.clean();
-        assert_eq!(report.items, preview.items);
+        // Cleanup stops at the first problem, and a preview lists all of them.
+        assert_eq!(report.items.len(), preview.items.len());
+        for ((item, first), (same, all)) in report.items.iter().zip(&preview.items) {
+            assert!(item == same && all.starts_with(first), "{first}: {all}");
+            assert_eq!(first.is_empty(), all.is_empty(), "{first}: {all}");
+        }
         for ((name, wanted), path) in cases.iter().zip(marked) {
             let marked = format!("delete-me--{name}");
             let found = report.items.iter().find(|(item, _)| *item == marked);
@@ -611,10 +616,7 @@ fn nested_worktrees() {
             ("plain", ""),
             ("outer", ""),
             ("needed", "Another checkout needs this clone."),
-            (
-                "commit",
-                "lib-e has commits that no other branch or remote has.",
-            ),
+            ("commit", "lib-e has commits that no branch or remote has."),
             ("change", "lib-f has uncommitted changes."),
             ("again-1", "Could not verify lib-g."),
             ("moved", "Could not verify there/lib-h."),
@@ -959,6 +961,73 @@ fn worktrees_of_borrowing_repositories() {
     });
 }
 
+/// The user decides about the whole item, so the preview names everything in it.
+#[test]
+fn every_problem() {
+    in_home("sweep::tests::repos::every_problem", || {
+        let f = Fixture::new();
+        // The first clone has only a stray file. The second has the only copy of a commit.
+        put(&f.clone("work/first", &[]).join("mine"), "mine");
+        let second = f.clone("work/second", &[]);
+        commit(&second, "mine");
+        put(&second.join("tracked"), "stash");
+        git(&second, &["stash", "-q"]);
+        for name in ["a", "b", "c", ".env"] {
+            put(&second.join(name), "mine");
+        }
+        let tree = f.worktree("work/tree");
+        git(&tree, &["switch", "-qc", "side"]);
+        commit(&tree, "mine");
+        put(&tree.join("tracked"), "more");
+        commit(&f.worktree("work/zz"), "loose");
+        let closed = f.folder.join("work/aa");
+        put(&closed.join("file"), "mine");
+        let mode = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        f.mark("work");
+        let closed = f.folder.join("delete-me--work/aa");
+        let (reason, offer) = f.kept("delete-me--work");
+        let mut found: Vec<_> = reason.lines().collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                super::super::UNREADABLE,
+                "first has an untracked file, mine.",
+                "second has a file that can hold settings or keys, .env.",
+                "second has a stash.",
+                "second has commits that no remote has.",
+                "second has untracked files: a, b, c.",
+                "tree has uncommitted changes.",
+                "tree is on the branch side, and no other branch or remote has all of its commits. The branch stays in its repository.",
+                "zz has commits that no branch or remote has.",
+            ]
+            .map(String::from)
+        );
+        let offer = offer.unwrap();
+        assert!(offer.git && offer.partial);
+
+        // One more commit after the preview needs a new decision.
+        commit(&f.folder.join("delete-me--work/first"), "late");
+        assert_eq!(f.confirm(&offer).ready, 0);
+        fs::set_permissions(closed, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // A list that is too long says how much is missing.
+        for i in 0..25 {
+            let bare = f.folder.join(format!("many/{i}"));
+            fs::create_dir_all(bare.join("objects")).unwrap();
+            fs::create_dir(bare.join("refs")).unwrap();
+            put(&bare.join("HEAD"), "ref: refs/heads/main\n");
+        }
+        f.mark("many");
+        let (reason, offer) = f.kept("delete-me--many");
+        assert_eq!(reason.lines().count(), 21, "{reason}");
+        let last = reason.lines().last().unwrap();
+        assert_eq!(last, "More problems that are not listed here: 5.");
+        assert_eq!(f.confirm(&offer.unwrap()).ready, 1);
+    });
+}
+
 /// Nothing can check these, so they stay until the user decides.
 #[test]
 fn repositories_nobody_can_check() {
@@ -1118,7 +1187,9 @@ fn late_changes() {
         let item = Path::new("delete-me--quick");
         let fd = child(&parent, item, OFlags::PATH).unwrap();
         let before = rustix::fs::fstat(&fd).unwrap();
-        let check = |run: &Run| run.repositories(item, &fd, vec![PathBuf::new()], false);
+        let check = |run: &Run| {
+            run.repositories(item, &fd, vec![PathBuf::new()], &mut Problems::new(false))
+        };
         let git_data = check(&run).unwrap();
         let first = check(&run).unwrap().worktrees.remove(0);
         git(&marked, &["add", "-f", "ignored/mine"]);

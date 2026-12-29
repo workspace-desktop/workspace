@@ -391,7 +391,7 @@ if (ARGV[0] !== '--child') {
     check(dialog.text.includes(shownPath) && !dialog.text.includes('�'), 'show the exact name with escaped control characters');
     check(dialog.main === 0 && dialog.danger === 1 && dialog.buttons[0] === 'Cancel'
         && dialog.text.includes(warning) && dialog.text.includes(GLib.format_size(offer.bytes))
-        && dialog.text.includes('cannot undo') && dialog.text.includes('only copy'), 'destructive confirmation defaults to Cancel');
+        && dialog.text.includes('cannot undo') && dialog.text.includes('only in this folder will be gone'), 'destructive confirmation defaults to Cancel');
     dialog.answer(0);
     await wait(10);
     check(!named('force').length, 'the user cancelled');
@@ -406,6 +406,21 @@ if (ARGV[0] !== '--child') {
     const sent = named('force');
     check(sent.length === 1 && sent[0][1].space.id === base.id && sent[0][1].path === offer.path && sent[0][1].seen === offer.seen
         && !named('clean').length && calls.at(-1)[0] === 'preview', 'one exact path, then refresh');
+    const problems = ['first has an untracked file, a.', 'second has a stash.', 'second has commits that no remote has.',
+        'tree has uncommitted changes.', 'More problems that are not listed here: 7.'];
+    report.items[1][1] = problems.join('\n');
+    await press(button('Refresh'), 'several problems');
+    has(problems.slice(0, 3).join('\n'), 'There are more problems.');
+    check(!text().includes(problems[3]), 'the page shows only the first ones');
+    fits('several problems');
+    await press(button('Ask Codex…'), 'ask about several problems');
+    check(problems.every(p => dialog.text.includes(p)), 'the assistant gets all of them');
+    dialog.answer(0);
+    await wait(10);
+    await press(button('Delete anyway…'), 'review several problems');
+    check(dialog.text.includes(problems.join('\n')), 'the dialog has one line for each problem');
+    dialog.answer(0);
+    await wait(10);
     report.force[1] = { ...offer, seen: 'partial', partial: true, git: false };
     report.items[1][1] = 'Workspace cannot read a folder in this item.';
     await press(button('Refresh'), 'partial size');

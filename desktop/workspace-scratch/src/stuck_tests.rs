@@ -58,7 +58,7 @@ impl Fixture {
         self.confirm(&offer)
     }
 
-    fn confirm(&self, offer: &Offer) -> Report {
+    pub fn confirm(&self, offer: &Offer) -> Report {
         let (original, root, drive) = super::super::ready(&self.cfg).unwrap();
         let target = self.wish(&offer.path, &offer.seen);
         force_in(&target, original, root, drive, &moment(now() + 7200)).unwrap()
@@ -410,7 +410,7 @@ fn save_during_recursive_deletion() {
             let dir = directory(&top).unwrap();
             let mut item = Item::default();
             run.inspect(&dir, &mut item).unwrap();
-            assert!(item.reason.is_none());
+            assert!(item.why.is_none());
             // The other name still works after claiming the whole folder.
             let claimed = Path::new("claimed");
             fs::rename(&top, f.folder.join(claimed)).unwrap();
