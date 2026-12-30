@@ -254,8 +254,8 @@ fn a_window_out_of_sight_is_copied_when_nothing_moves() {
     assert_eq!(*copied.borrow(), [surface]);
     assert!(desk.state().unseen_pictures.is_empty());
     // Not while fingers hold the overview part way.
-    desk.state().overview.anim.hold([0.5, 0.5, 0.0]);
     desk.draw_as(big, BIG);
+    desk.state().overview.anim.hold([0.5, 0.5, 0.0]);
     wait(&mut desk, 300);
     assert_eq!(copied.borrow().len(), 1);
     desk.state().overview.anim = crate::overview::StageAnim::settled(0);
