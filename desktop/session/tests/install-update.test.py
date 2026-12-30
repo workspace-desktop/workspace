@@ -73,6 +73,7 @@ if name == 'cargo':
                 else ['workspace-scratch'] if crate == 'workspace-scratch'
                 else ['workspace-storage'] if crate == 'workspace-storage'
                 else ['workspace-usage'] if crate == 'workspace-usage'
+                else ['workspace-picker'] if crate == 'workspace-picker'
                 else [crate, 'workspace-xsettings', 'workspace-agent', 'workspace-lock'])
     for binary in binaries:
         p = target / binary; p.write_text('#!/bin/sh\n# freshly built ' + binary + '\n'); p.chmod(0o755)
@@ -147,6 +148,8 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertFalse((self.home / '.config/systemd/user/workspace-scratch.timer').exists())
         self.assertIn('workspace-storage cargo build --release --locked', self.calls())
         self.assertTrue(os.access(self.home / '.local/lib/workspace/workspace-storage', os.X_OK))
+        self.assertIn('workspace-picker cargo build --release --locked', self.calls())
+        self.assertTrue(os.access(self.home / '.local/lib/workspace/workspace-picker', os.X_OK))
         locker = self.home / '.local/lib/workspace/workspace-lock'
         self.assertEqual(locker.stat().st_mode & 0o777, 0o755)
         self.assertIn('freshly built workspace-lock', locker.read_text())
@@ -822,6 +825,7 @@ class PackagingTests(unittest.TestCase):
                                   ('workspace-core', 'workspace-agent'),
                                   ('workspace-scratch', 'workspace-scratch'),
                                   ('workspace-storage', 'workspace-storage'), ('workspace-storage', 'workspace-tmp'), ('workspace-usage', 'workspace-usage'),
+                                  ('workspace-picker', 'workspace-picker'),
                                   ('workspace-voice', 'workspace-voice'),
                                   ('workspace-resolver', 'workspace-resolver'),
                                   ('workspace-resolver', 'workspace-resolver-ctl')]:
@@ -852,6 +856,7 @@ class PackagingTests(unittest.TestCase):
                     self.assertIn('workspace-test-fixture/desktop/workspace-scratch/target/release/workspace-scratch', members)
                     self.assertIn('workspace-test-fixture/desktop/workspace-storage/target/release/workspace-storage', members)
                     self.assertIn('workspace-test-fixture/desktop/workspace-usage/target/release/workspace-usage', members)
+                    self.assertIn('workspace-test-fixture/desktop/workspace-picker/target/release/workspace-picker', members)
                     self.assertIn('workspace-test-fixture/desktop/workspace-core/target/release/workspace-xsettings', members)
                     self.assertIn('workspace-test-fixture/desktop/workspace-core/target/release/workspace-lock', members)
                     self.assertIn('workspace-test-fixture/desktop/workspace-voice/target/release/workspace-voice', members)

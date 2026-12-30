@@ -24,7 +24,7 @@ mkdir -p .cargo
 cargo vendor --locked --versioned-dirs --manifest-path desktop/workspace-core/Cargo.toml \
     --sync desktop/workspace-voice/Cargo.toml --sync desktop/workspace-scratch/Cargo.toml \
     --sync desktop/workspace-storage/Cargo.toml --sync desktop/workspace-usage/Cargo.toml \
-    --sync desktop/workspace-resolver/Cargo.toml vendor > .cargo/config.toml 2> vendor.log || { cat vendor.log >&2; exit 1; }
+    --sync desktop/workspace-picker/Cargo.toml --sync desktop/workspace-resolver/Cargo.toml vendor > .cargo/config.toml 2> vendor.log || { cat vendor.log >&2; exit 1; }
 mv vendor.log "$WORK/"
 # The same commit gives the same archive.
 tar -C "$WORK" --sort=name --mtime="@$TIME" --owner=0 --group=0 --numeric-owner -cf - "$NAME" \

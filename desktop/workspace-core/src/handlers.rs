@@ -57,6 +57,8 @@ use smithay::{
 use crate::grabs::{resize_grab, DragTileGrab, MoveSurfaceGrab, ResizeSurfaceGrab};
 use crate::state::{ClientState, WorkspaceCore};
 
+mod foreign;
+
 //
 // Compositor + buffers + shm
 //
@@ -2538,8 +2540,10 @@ impl WorkspaceCore {
                 .is_some_and(|l| l.is_user_decided(s.id))
         });
         if !decided {
-            let force = crate::layout::app_id_of(&window)
-                .is_some_and(|id| self.always_float_apps.contains(&id));
+            // The file picker is a dialog also for an app that does not name its window.
+            let force = crate::layout::app_id_of(&window).is_some_and(|id| {
+                id == "org.workspacedesktop.Picker" || self.always_float_apps.contains(&id)
+            });
             crate::layout::set_force_float(&window, force);
         }
         let out = output;

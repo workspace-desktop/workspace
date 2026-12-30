@@ -687,6 +687,8 @@ pub struct WorkspaceCore {
     pub gesture: crate::gesture_input::GestureState,
     pub xdg_shell_state: XdgShellState,
     pub xdg_activation_state: smithay::wayland::xdg_activation::XdgActivationState,
+    /// Lets the window of a portal name the window of the app that called it as its parent.
+    pub xdg_foreign_state: smithay::wayland::xdg_foreign::XdgForeignState,
     /// Rio mode's menu, sweep and pending swept rectangle (see [`crate::rio`]).
     pub rio: crate::rio::RioState,
     pub(crate) force_close: crate::forceclose::ForceClose,
@@ -906,6 +908,7 @@ impl WorkspaceCore {
         crate::live::purpose::Fields::install::<Self>(&dh);
         let xdg_activation_state =
             smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(&dh);
+        let xdg_foreign_state = smithay::wayland::xdg_foreign::XdgForeignState::new::<Self>(&dh);
         // Hidden from Flatpak and Snap clients (see `ClientState::layer_shell_allowed`).
         let layer_shell_state =
             WlrLayerShellState::new_with_filter::<Self, _>(&dh, layer_shell_visible);
@@ -1242,6 +1245,7 @@ impl WorkspaceCore {
             gesture: Default::default(),
             xdg_shell_state,
             xdg_activation_state,
+            xdg_foreign_state,
             rio: crate::rio::RioState::default(),
             force_close: Default::default(),
             bare_desktop: Default::default(),
@@ -4912,8 +4916,9 @@ impl WorkspaceCore {
     /// Spawn the RESIDENT consent portal / polkit-agent host (workspace-portal) once at startup.
     /// The Core spawns it so it inherits the private control fd (`Channel::Portal`): it
     /// brokers a portal Screenshot request into a `CONFIRM` (consent) + a `FULL` (capture)
-    /// over that fd. No untrusted app can send those verbs. Headless — no Wayland surface —
-    /// so it needs no `CORE_WAYLAND_DISPLAY`. Held in `portal_child` (killed on Drop).
+    /// over that fd. No untrusted app can send those verbs. It has no window itself, but it
+    /// starts the file picker, which needs `CORE_WAYLAND_DISPLAY`. Held in `portal_child`
+    /// (killed on Drop).
     pub fn spawn_portal(&mut self) {
         let script = component_script("WORKSPACE_PORTAL", "workspace-portal/run-portal.sh");
         use std::os::unix::fs::PermissionsExt;
@@ -4928,6 +4933,7 @@ impl WorkspaceCore {
             }
         }
         let mut command = std::process::Command::new(&script);
+        command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         // The polkit agent relays passwords through this process.
         deny_core_dumps(&mut command);
         apply_gjs_glibc_tunables(&mut command);
