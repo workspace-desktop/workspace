@@ -18,18 +18,21 @@
 //! The search order follows GTK 4: the session's icon theme and the themes it
 //! inherits, then Adwaita and the themes it inherits, then hicolor, then the
 //! unthemed directories: icons placed straight in an icon base directory, then
-//! the pixmaps directories. The session's theme is `gtk-icon-theme-name` from
-//! GTK's settings.ini (the user's, then the system's in `$XDG_CONFIG_DIRS`),
-//! else Adwaita, which is also GTK's default. A theme picked
-//! only through gsettings is not read: that needs dconf or the settings portal.
+//! the pixmaps directories. The session's theme is the one from GNOME's settings,
+//! which GTK on Wayland and the bar use too. The Core does not read those itself:
+//! workspace-portal does, and says so over its private channel
+//! ([`set_session_theme`]). Without a name from there it is `gtk-icon-theme-name`
+//! from GTK's settings.ini (the user's, then the system's in `$XDG_CONFIG_DIRS`),
+//! else Adwaita, which is also GTK's default.
 //!
 //! The parsed themes (their index.theme files and which of their directories
-//! exist) are kept for [`REFRESH`] and then read again, so a theme change or a new
-//! Flatpak's icon directory shows up without a restart. A lookup itself only
-//! `stat`s candidate files.
+//! exist) are kept for [`REFRESH`] and then read again, so a new Flatpak's icon
+//! directory shows up without a restart. Another theme drops them at once. A
+//! lookup itself only `stat`s candidate files.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -300,19 +303,91 @@ fn icon_name(name: &str) -> Option<&str> {
     (!base.is_empty()).then_some(base)
 }
 
+/// `name` if it can be the name of an icon theme: one folder below an icon base
+/// directory, never a path.
+pub(crate) fn theme_name(name: &str) -> Option<&str> {
+    (icon_name(name) == Some(name) && !name.chars().any(char::is_control)).then_some(name)
+}
+
+/// The icon theme in use.
+struct Current {
+    /// The one from GNOME's settings. `None`: settings.ini decides.
+    session: Option<String>,
+    /// See [`theme_round`].
+    round: u64,
+    parsed: Option<(Instant, Arc<Resolver>)>,
+}
+
+impl Current {
+    /// Use `session` from now on. False if the icons drawn so far stay right.
+    fn change(&mut self, session: Option<String>) -> bool {
+        if self.session == session {
+            return false;
+        }
+        self.session = session;
+        // settings.ini often has the same name, and then nothing changes.
+        if let (Some((_, r)), Some(name)) = (&self.parsed, &self.session) {
+            if r.start == *name {
+                return false;
+            }
+        }
+        self.parsed = None;
+        self.round += 1;
+        true
+    }
+
+    /// Keep themes that were read in `round`. The theme can change while the old one
+    /// is read.
+    fn keep(&mut self, round: u64, parsed: Arc<Resolver>) {
+        if self.round == round {
+            self.parsed = Some((Instant::now(), parsed));
+        }
+    }
+}
+
+fn current() -> std::sync::MutexGuard<'static, Current> {
+    static CURRENT: Mutex<Current> = Mutex::new(Current {
+        session: None,
+        round: 0,
+        parsed: None,
+    });
+    CURRENT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`Current::round`] for the compositor's thread, which asks for each icon it draws.
+static ROUND: AtomicU64 = AtomicU64::new(0);
+
+/// Take the icon theme from GNOME's settings, or `None` for none. True if icons
+/// drawn before are out of date now.
+pub(crate) fn set_session_theme(name: Option<String>) -> bool {
+    let name = name.filter(|n| theme_name(n).is_some());
+    let mut current = current();
+    let changed = current.change(name);
+    ROUND.store(current.round, Ordering::Release);
+    changed
+}
+
+/// Goes up with each other icon theme.
+pub(crate) fn theme_round() -> u64 {
+    ROUND.load(Ordering::Acquire)
+}
+
 /// The parsed themes, read again once they are [`REFRESH`] old. Building happens
 /// outside the lock, so a thread that finds a fresh set never waits for another
 /// thread's build.
 fn resolver() -> Arc<Resolver> {
-    static CURRENT: Mutex<Option<(Instant, Arc<Resolver>)>> = Mutex::new(None);
-    if let Some((at, r)) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        if at.elapsed() < REFRESH {
-            return r.clone();
+    let (session, round) = {
+        let current = current();
+        if let Some((at, r)) = &current.parsed {
+            if at.elapsed() < REFRESH {
+                return r.clone();
+            }
         }
-    }
-    let r = Arc::new(Resolver::from_env());
+        (current.session.clone(), current.round)
+    };
+    let r = Arc::new(Resolver::from_env(session.as_deref()));
     tracing::debug!(themes = ?r.theme_names(), lookups = r.lookups, "icon themes read");
-    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), r.clone()));
+    current().keep(round, r.clone());
     r
 }
 
@@ -395,6 +470,8 @@ struct TrustedDir {
 
 /// The icon search chain for one environment.
 pub(crate) struct Resolver {
+    /// The theme the chain starts at, also when it is not installed.
+    start: String,
     themes: Vec<Theme>,
     /// Unthemed icons, as `<dir>/<name>.<ext>`.
     pixmaps: Vec<PathBuf>,
@@ -407,8 +484,8 @@ pub(crate) struct Resolver {
 }
 
 impl Resolver {
-    /// The chain for this process's environment.
-    fn from_env() -> Self {
+    /// The chain for this process's environment, starting at `session` if there is one.
+    fn from_env(session: Option<&str>) -> Self {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute());
@@ -439,12 +516,17 @@ impl Resolver {
                     .collect()
             })
             .unwrap_or_else(|| vec![PathBuf::from("/etc/xdg")]);
-        let theme = settings_files(config_home.as_deref(), &config_dirs)
-            .iter()
-            .find_map(|f| {
-                let text = read_capped(f, MAX_SETTINGS_BYTES)?;
-                theme_from_settings_ini(&String::from_utf8_lossy(&text))
-            })
+        let from_files = || {
+            settings_files(config_home.as_deref(), &config_dirs)
+                .iter()
+                .find_map(|f| {
+                    let text = read_capped(f, MAX_SETTINGS_BYTES)?;
+                    theme_from_settings_ini(&String::from_utf8_lossy(&text))
+                })
+        };
+        let theme = session
+            .map(str::to_string)
+            .or_else(from_files)
             .unwrap_or_else(|| DEFAULT_THEME.to_string());
         Self::new(&theme, &bases, &pixmaps)
     }
@@ -567,6 +649,7 @@ impl Resolver {
             });
         }
         Self {
+            start: theme.to_string(),
             themes: walk.themes,
             pixmaps,
             pinned_roots,
@@ -1218,8 +1301,7 @@ fn theme_from_settings_ini(text: &str) -> Option<String> {
             continue;
         };
         if k.trim() == "gtk-icon-theme-name" {
-            let v = v.trim().trim_matches('"');
-            return (icon_name(v) == Some(v)).then(|| v.to_string());
+            return theme_name(v.trim().trim_matches('"')).map(str::to_string);
         }
     }
     None
@@ -2145,6 +2227,101 @@ mod tests {
     }
 
     #[test]
+    fn a_theme_name_is_never_a_path() {
+        for good in ["Mint-Y-Sand", "Tela circle", "Papirus"] {
+            assert_eq!(theme_name(good), Some(good));
+        }
+        let long = "x".repeat(MAX_NAME_LEN + 1);
+        for bad in [
+            "",
+            "/tmp/evil",
+            "../evil",
+            "..",
+            ".hidden",
+            "a\nb",
+            "a\0b",
+            &long,
+        ] {
+            assert_eq!(theme_name(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_theme_of_the_session_comes_before_settings_ini() {
+        // In a process of its own: the environment and the theme belong to all threads.
+        const CHILD: &str = "WORKSPACE_ICON_THEME_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let s = Scratch::new("icon-session-theme");
+            for (theme, px) in [("FromFile", 32), ("FromSession", 48)] {
+                let dir = s.path("data/icons").join(theme);
+                std::fs::create_dir_all(dir.join("apps")).unwrap();
+                std::fs::write(
+                    dir.join("index.theme"),
+                    "[Icon Theme]\nName=T\nDirectories=apps\n[apps]\nSize=48\nType=Scalable\n",
+                )
+                .unwrap();
+                std::fs::write(dir.join("apps/thing.png"), png(px)).unwrap();
+            }
+            std::fs::create_dir_all(s.path("config/gtk-4.0")).unwrap();
+            std::fs::write(
+                s.path("config/gtk-4.0/settings.ini"),
+                "[Settings]\ngtk-icon-theme-name=FromFile\n",
+            )
+            .unwrap();
+            let name = concat!(
+                module_path!(),
+                "::the_theme_of_the_session_comes_before_settings_ini"
+            );
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.split_once("::").unwrap().1])
+                .env(CHILD, "1")
+                .env("HOME", s.path("home"))
+                .env("XDG_DATA_HOME", s.path("data"))
+                .env("XDG_DATA_DIRS", s.path("none"))
+                .env("XDG_CONFIG_HOME", s.path("config"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let from = || {
+            let path = find_icon_path("thing", 48).unwrap();
+            let theme = path.ancestors().nth(2).unwrap().file_name().unwrap();
+            theme.to_str().unwrap().to_string()
+        };
+        let set = |name: &str| set_session_theme(Some(name.to_string()));
+        assert_eq!(from(), "FromFile");
+        assert!(!set("FromFile"), "the same theme draws no icon twice");
+        assert_eq!(theme_round(), 0);
+        // Another one counts at once, not after REFRESH.
+        assert!(set("FromSession"));
+        assert_eq!((from().as_str(), theme_round()), ("FromSession", 1));
+        assert!(!set("FromSession"));
+        // One that is not installed leaves Adwaita and hicolor, as in GTK.
+        assert!(set("Gone"));
+        assert_eq!(find_icon_path("thing", 48), None);
+        // A path or nothing at all: the file decides again.
+        assert!(set("../FromSession"));
+        assert_eq!((from().as_str(), theme_round()), ("FromFile", 3));
+        assert!(!set_session_theme(None));
+    }
+
+    #[test]
+    fn themes_read_during_a_change_are_not_kept() {
+        let mut current = Current {
+            session: None,
+            round: 0,
+            parsed: None,
+        };
+        let old = Arc::new(Resolver::new("Old", &[], &[]));
+        assert!(current.change(Some("New".into())));
+        current.keep(0, old.clone());
+        assert!(current.parsed.is_none());
+        current.keep(1, old);
+        assert!(current.parsed.is_some());
+    }
+
+    #[test]
     fn svg_files_cannot_pull_in_other_files() {
         let s = Scratch::new("href");
         let target = s.write("red.png", &png(16));
@@ -3006,7 +3183,7 @@ mod tests {
     #[ignore = "needs the host's icon themes"]
     fn host_desktop_icons_resolve() {
         let t = Instant::now();
-        let r = Resolver::from_env();
+        let r = Resolver::from_env(None);
         eprintln!("chain {:?} built in {:?}", r.theme_names(), t.elapsed());
         let t = Instant::now();
         assert_eq!(r.find("definitely-not-a-real-app-id-xyz-12345", 48), None);

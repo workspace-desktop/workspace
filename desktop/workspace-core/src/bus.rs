@@ -75,6 +75,8 @@ pub enum DbusCmd {
     ),
     Lock,
     IdleOwners(u64, crate::idle::PortalHolds),
+    /// workspace-portal read the icon theme from GNOME's settings. `None`: no theme.
+    IconTheme(Option<String>),
     LockerGone(smithay::reexports::wayland_server::backend::ClientId),
     /// A client asked to activate workspace `id` (`Workspaces1.Activate`).
     Activate(u32),

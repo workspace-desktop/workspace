@@ -19,6 +19,7 @@
 //! ## Wire format (UTF-8, newline-framed)
 //! ```text
 //!   IDLE [SLEEP] [<pid>[:<sandbox id>] ...]  -> no reply (portal only)
+//!   ICON_THEME [<base64 name>]\n  -> no reply (portal only; no name: GNOME has none)
 //!   FULL [+pointer|+pointer-also] [<output>] <name>\n   -> OK <path>\n | ERR <reason>\n
 //!   AREA [+pointer] <x> <y> <w> <h> <name>\n
 //!   WINDOW [+pointer] <id> <name>\n
@@ -520,6 +521,24 @@ pub(crate) fn serve_with_memory(
                     }
                     // IDLE has no reply. A prompt may already be waiting for one.
                     if cmd_tx.send(DbusCmd::IdleOwners(connection, holds)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                // The name comes from GNOME's settings, which every app of the user can
+                // write. Base64 keeps a line break in it from starting a line of its own.
+                if channel == Channel::Portal
+                    && line.split_whitespace().next() == Some("ICON_THEME")
+                {
+                    let mut names = line.split_whitespace().skip(1);
+                    let name = names
+                        .next()
+                        .and_then(|b64| b64_decode(b64).ok())
+                        .filter(|n| {
+                            names.next().is_none() && crate::icons::theme_name(n).is_some()
+                        });
+                    if cmd_tx.send(DbusCmd::IconTheme(name)).is_err() {
                         break;
                     }
                     continue;
@@ -1030,6 +1049,63 @@ mod tests {
             panic!()
         };
         assert!(owner.upgrade().unwrap().same_channel(&reply));
+    }
+
+    #[test]
+    fn only_the_portal_names_the_icon_theme_and_gets_no_answer() {
+        use base64::Engine;
+        let enc = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        // Locked, and with a screenshot behind the lines: its refusal is the first answer.
+        let ask = |channel_kind: Channel, lines: &[String]| {
+            let (tx, rx) = channel::<DbusCmd>();
+            let (core, mut client) = UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            serve(
+                core,
+                tx,
+                channel_kind,
+                None,
+                std::sync::Arc::new(true.into()),
+            )
+            .unwrap();
+            for line in lines {
+                writeln!(client, "{line}").unwrap();
+            }
+            writeln!(client, "FULL shot").unwrap();
+            let mut answer = String::new();
+            BufReader::new(client).read_line(&mut answer).unwrap();
+            let mut themes = Vec::new();
+            while let Ok(cmd) = rx.try_recv() {
+                if let DbusCmd::IconTheme(name) = cmd {
+                    themes.push(name);
+                }
+            }
+            (themes, answer)
+        };
+        let lines = [
+            format!("ICON_THEME {}", enc("Mint-Y-Sand")),
+            format!("ICON_THEME {}", enc("Tela circle")),
+            "ICON_THEME".into(),
+            format!("ICON_THEME {}", enc("../../tmp/evil")),
+            format!("ICON_THEME {}", enc("two\nFULL lines")),
+            format!("ICON_THEME {}", enc(&"x".repeat(256))),
+            format!("ICON_THEME {} more", enc("Papirus")),
+            "ICON_THEME Papirus!".into(),
+        ];
+        let (themes, answer) = ask(Channel::Portal, &lines);
+        assert_eq!(
+            themes[..2],
+            [Some("Mint-Y-Sand".into()), Some("Tela circle".into())]
+        );
+        assert_eq!(themes[2..], vec![None; 6]);
+        assert_eq!(answer, "ERR session locked\n");
+        for other in [Channel::Screenshot, Channel::Recording, Channel::Modal] {
+            let (themes, answer) = ask(other, &lines[..1]);
+            assert_eq!(themes, vec![]);
+            assert_eq!(answer, "ERR 'ICON_THEME' not permitted on this channel\n");
+        }
     }
 
     #[test]

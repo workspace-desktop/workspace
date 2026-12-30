@@ -45,7 +45,7 @@ import {
     sizeDockButton,
     validIndicators,
 } from '../../indicators.js';
-import { appIcon, desktopAppInfo, onAppsChanged } from '../../appinfo.js';
+import { appIcon, desktopAppInfo, onAppsChanged, windowAppInfo, windowKey } from '../../appinfo.js';
 import { focusedIn, fullScreenEntry, idKey, makeRefresher, planKeyed, taskbarClick, taskbarEntries } from '../../winlist.js';
 import { touchedNames } from '../../filewatch.js';
 import { attachMagnify, dockIconSize, installMagnifyCss, magnifyFit, refreshMagnify, setMagnifyEdge } from '../../magnify.js';
@@ -175,14 +175,13 @@ export function enable(ctx) {
     const CoreProxy = Gio.DBusProxy.makeProxyWrapper(CORE_IFACE);
     const core = CoreProxy(Gio.DBus.session, 'org.workspacedesktop.Core', '/org/workspacedesktop/Core');
 
-    // idKey (winlist.js) mirrors the pinned-dock's fuzzy app-id match.
     const pinsDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace', 'bar', PINS_UUID]);
     const pinsPath = GLib.build_filenamev([pinsDir, 'pins.json']);
-    let pinnedIds = new Set();
+    let pinnedIds = new Set(); // as pinned; windowKey matches them to windows, as in the dock
     // Through pins.js, which reads only a regular file of bounded size: a FIFO
     // put in place of pins.json would otherwise block the bar.
     const readPinned = () => {
-        pinnedIds = new Set(readPins(pinsPath).filter((p) => p.kind === 'app').map((p) => idKey(p.app)));
+        pinnedIds = new Set(readPins(pinsPath).filter((p) => p.kind === 'app').map((p) => p.app));
     };
     const dockActive = () => !!(ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID));
     // Beside the pinned apps, which show one icon each, the other apps do too.
@@ -330,7 +329,7 @@ export function enable(ctx) {
             rec.btn.set_tooltip_text(wrapTip(tooltip));
         }
         if (rec.label) {
-            const app = () => desktopAppInfo(w.app_id)?.get_display_name() || w.app_id;
+            const app = () => windowAppInfo(w.app_id)?.get_display_name() || w.app_id;
             const name = w.wins.length > 1 ? `${app()} (${w.wins.length})` : tooltip.replace(/\s+/g, ' ');
             if (rec.name !== name) {
                 rec.name = name;
@@ -376,7 +375,8 @@ export function enable(ctx) {
         rendered = taskbarEntries(wins, {
             group: grouped(),
             reverse: settings.reverse,
-            pinned: dockActive() && !named() ? pinnedIds : null,
+            pinned: dockActive() && !named() ? new Set([...pinnedIds].map(windowKey)) : null,
+            key: windowKey,
         });
         const keys = rendered.map((e) => e.key);
         const plan = planKeyed(shownKeys, keys);
@@ -626,7 +626,7 @@ export function enable(ctx) {
             const entries = [];
             if (w.app_id && ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID)) {
                 // Human name over raw reverse-DNS app_id where a .desktop provides one.
-                const info = desktopAppInfo(w.app_id);
+                const info = windowAppInfo(w.app_id);
                 const name = (info && info.get_display_name()) || w.app_id;
                 entries.push({
                     // The id is what survives a re-render while this menu is open. The
