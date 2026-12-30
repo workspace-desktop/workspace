@@ -117,6 +117,9 @@ class AgentTest(unittest.TestCase):
 
     def start_request(self, program='/usr/bin/example'):
         self.start_portal()
+        self.request(program)
+
+    def request(self, program='/usr/bin/example'):
         details = {'command_line': 'private arguments'}
         if program:
             details['program'] = program
@@ -157,6 +160,29 @@ class AgentTest(unittest.TestCase):
         self.assertIsNotNone(self.portal_ready_at)
         self.assertIsNotNone(self.agent_registered_at)
         self.assertGreater(self.agent_registered_at - self.portal_ready_at, 0.25)
+
+    def test_polkit_restarts(self):
+        def name(method, *args):
+            self.conn.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', method,
+                                GLib.Variant('(su)' if args else '(s)', (AUTHORITY, *args)), None, 0, 3000, None)
+
+        self.start_request()
+        self.agent_registered_at = None
+        name('ReleaseName')
+        # Nobody waits for this password any more.
+        self.assertEqual(self.reader.readline(), b'CANCEL_AUTH\n')
+        self.control.sendall(b'OK cancel\n')
+        with self.assertRaisesRegex(GLib.Error, 'PolicyKit1.Error.Cancelled'):
+            self.finish_request()
+        name('RequestName', 0)
+        until = time.monotonic() + 4
+        while self.agent_registered_at is None and time.monotonic() < until:
+            GLib.MainContext.default().iteration(False)
+            time.sleep(0.01)
+        self.assertIsNotNone(self.agent_registered_at, 'the new polkit has no agent')
+        self.request()
+        self.control.sendall(b'OK SECRET:' + base64.b64encode('test-only-秘密'.encode()) + b'\n')
+        self.assertEqual(self.finish_request(), ())
 
     def test_response_error(self):
         self.start_request()
