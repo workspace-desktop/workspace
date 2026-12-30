@@ -82,7 +82,7 @@ function readPack(dir) {
     if (!isObject(doc) || doc.version !== 1) return null;
     // A name in this folder, never a path out of it.
     const picture = (name) => {
-        if (typeof name !== 'string' || !/^[^./][^/\0]*$/.test(name)) return null;
+        if (typeof name !== 'string' || !/^[^./\0][^/\0]*$/.test(name)) return null;
         const path = GLib.build_filenamev([dir, name]);
         return GLib.file_test(path, GLib.FileTest.IS_REGULAR) ? path : null;
     };
