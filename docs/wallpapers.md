@@ -52,6 +52,8 @@ A package is a folder with pictures and a list. Workspace looks for these folder
   start do not count.
 - Use JPEG or PNG. Debian and openSUSE Leap do not open WebP by themselves, and the lock
   screen cannot read AVIF.
+- The desktop shows a package that was just installed after the next login. The lock screen
+  and Settings read it right away.
 - Keep the file names when you change the package. The path of a picture that somebody
   picked is in their `config.json`.
 
