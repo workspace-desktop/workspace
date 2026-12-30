@@ -40,7 +40,7 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn new(path: PathBuf, meta: Option<&std::fs::Metadata>) -> Self {
+    pub fn new(path: PathBuf, meta: Option<&std::fs::Metadata>) -> Self {
         let raw = path
             .file_name()
             .unwrap_or(path.as_os_str())
