@@ -858,7 +858,8 @@ async function runChild() {
                     win(22, appId, 'script', { pid: Number(script.get_identifier()) }), win(23, appId, 'unknown'),
                     win(25, appId, 'x11', { pid: run('x11', 'xwayland-satellite').pid }),
                     win(26, appId, 'same file name', { pid: twin.pid }),
-                    win(27, appId, 'nixos', { pid: run('nixos', `.${appId}-wrapped`).pid })];
+                    win(27, appId, 'nixos', { pid: run('nixos', `.${appId}-wrapped`).pid }),
+                    win(28, appId, 'x11 on nixos', { pid: run('nixos', '.xwayland-satellite-wrapped').pid })];
                 GLib.file_set_contents(GLib.build_filenamev([dirs[0], 'pins.json']), '[]');
                 await setWindows(windows);
                 await emit(1);
@@ -897,7 +898,7 @@ async function runChild() {
                 quit().activate();
                 await wait(200);
                 const closed = (await call('TakeCalls', null, '(s)')).deepUnpack()[0];
-                assert(closed === 'close 21, close 22, close 23, close 25, close 26, close 27', `Quit closes: ${closed}`);
+                assert(closed === 'close 21, close 22, close 23, close 25, close 26, close 27, close 28', `Quit closes: ${closed}`);
                 window.child = null;
                 window.destroy();
 

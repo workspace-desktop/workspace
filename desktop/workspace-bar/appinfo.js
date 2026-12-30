@@ -277,13 +277,15 @@ function isProgramOf(path, info, alone = false) {
 }
 
 // The path of the program of a window, or null when it is not known. Every X11 window
-// has the pid of xwayland-satellite.
+// has the pid of xwayland-satellite. NixOS puts a start script in place of many programs,
+// this one too, and `NAME` runs `.NAME-wrapped` in its folder.
 const windowPrograms = makeLru(LIMIT);
 function windowProgram(w) {
     if (!w?.pid) return null;
     return windowPrograms.get(`${w.id} ${w.pid}`, () => {
         try {
-            const exe = GLib.file_read_link(`/proc/${w.pid}/exe`).replace(/ \(deleted\)$/, '');
+            const exe = GLib.file_read_link(`/proc/${w.pid}/exe`).replace(/ \(deleted\)$/, '')
+                .replace(/\/\.([^/]+)-wrapped$/, '/$1');
             return exe.endsWith('/xwayland-satellite') ? null : exe;
         } catch (e) {
             return null; // gone, or of another user
@@ -293,11 +295,10 @@ function windowProgram(w) {
 
 // Whether a window named like the program of the app `info` is known to be of another
 // program. A script has a name of its own, but the program is the one that runs it.
-// NixOS puts a start script in place of many programs, and `NAME` runs `.NAME-wrapped`.
 function isOfAnother(w, info) {
     const path = windowProgram(w);
     if (!path) return false;
-    const name = GLib.path_get_basename(path).toLowerCase().replace(/^\.(.+)-wrapped$/, '$1');
+    const name = GLib.path_get_basename(path).toLowerCase();
     return name !== idKey(w.app_id) && !startsOthers(name) && !isProgramOf(path, info);
 }
 
