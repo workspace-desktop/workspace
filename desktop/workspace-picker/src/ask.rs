@@ -87,6 +87,8 @@ pub struct Ask {
     pub app_name: String,
     /// Its window, as in the portal.
     pub parent: String,
+    /// Whether it waits for the answer.
+    pub modal: bool,
     pub title: String,
     pub accept: String,
     pub filters: Vec<Filter>,
@@ -146,6 +148,7 @@ impl Ask {
             app: plain(text(&call["app"]), 200),
             app_name: plain(text(&call["app_name"]), LABEL),
             parent: text(&call["parent"]).to_owned(),
+            modal: yes("modal"),
             title: plain(text(&call["title"]), TITLE),
             accept: button(text(&call["accept"])),
             filter: number(&call["filter"]).min(filters.len().saturating_sub(1)),
@@ -325,7 +328,7 @@ mod tests {
 
     #[test]
     fn a_call_is_read_and_answered() {
-        let line = r#"{"what":"open","several":true,"title":"Pick\nme","accept":"_Use","filter":9,
+        let line = r#"{"what":"open","several":true,"modal":true,"title":"Pick\nme","accept":"_Use","filter":9,
             "filters":[{"label":"Pictures","rules":[[0,"*.png"],[1,"image/*"],[7,"?"],3]}, 5],
             "choices":[{"label":"Encoding","options":["A","B"],"chosen":1},{"label":"Read only","chosen":7}],
             "folder":"file:///a%FFb","files":["%FFb","ok%20name"],"chosen":["file:///x","y"]}"#;
@@ -334,6 +337,7 @@ mod tests {
             (ask.what, ask.title.as_str(), ask.accept.as_str()),
             (What::Files, "Pick me", "Use")
         );
+        assert!(ask.modal && !Ask::read(r#"{"what":"view"}"#).unwrap().modal);
         assert_eq!(ask.filters[0].rules.len(), 2);
         assert_eq!(
             (ask.filter, ask.choices[0].chosen, ask.choices[1].chosen),

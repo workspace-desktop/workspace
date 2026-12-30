@@ -665,7 +665,7 @@ pub(super) fn start(
     if !new {
         if let Some(id) = window_of(core, app) {
             core.focus_window_by_id(id);
-            if Snapshot::capture(core).focus != Some(id) {
+            if !core.answers_for(id) {
                 return Err("Could not focus that window.");
             }
             return Ok(format!("{name} is in front."));
@@ -725,7 +725,7 @@ fn focus(core: &mut WorkspaceCore, name: &str) -> Result<String, &'static str> {
         return Err("Several windows match. Say the window title.");
     }
     core.focus_window_by_id(target.id);
-    if Snapshot::capture(core).focus != Some(target.id) {
+    if !core.answers_for(target.id) {
         return Err("Could not focus that window.");
     }
     Ok("The window is in front.".into())

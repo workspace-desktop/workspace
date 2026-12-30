@@ -118,7 +118,7 @@ impl Identity {
         self.pid <= 1
             || matches!(
                 name,
-                "workspace-core" | "workspace-lock" | "xwayland-satellite"
+                "workspace-core" | "workspace-lock" | crate::authz::BRIDGE_NAME
             )
             || self.desktop()
             || !self.exe.starts_with('/')
@@ -380,7 +380,7 @@ fn scan(kind: Kind, card: Option<&Card>, windows: &HashMap<u32, String>) -> Vec<
     let mut windows = windows.clone();
     let x11 = if windows.keys().any(|id| {
         all.get(id)
-            .is_none_or(|(p, _)| p.program() == "xwayland-satellite")
+            .is_none_or(|(p, _)| p.program() == crate::authz::BRIDGE_NAME)
     }) {
         super::x11::owners().filter(|owners| !owners.is_empty())
     } else {
@@ -576,7 +576,7 @@ impl Target {
         }
         let bridged = |pid: u32| {
             all.get(&pid)
-                .is_some_and(|(p, _)| p.program() == "xwayland-satellite")
+                .is_some_and(|(p, _)| p.program() == crate::authz::BRIDGE_NAME)
         };
         let mut owners: HashSet<u32> = open.iter().map(|v| v.pid).collect();
         let x11 = if open.iter().any(|v| bridged(v.pid)) {
@@ -975,7 +975,8 @@ impl Session {
                 // A new bridge window can appear between refresh and click.
                 let current = self.shared.windows_snapshot();
                 if current.iter().any(|v| {
-                    Identity::read(v.pid).is_none_or(|(p, _)| p.program() == "xwayland-satellite")
+                    Identity::read(v.pid)
+                        .is_none_or(|(p, _)| p.program() == crate::authz::BRIDGE_NAME)
                 }) {
                     let owners = super::x11::owners().filter(|owners| !owners.is_empty())?;
                     if pinned.iter().any(|(p, _)| owners.contains(&p.pid)) {

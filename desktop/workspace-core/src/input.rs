@@ -1326,6 +1326,8 @@ impl WorkspaceCore {
                     && self.pending_tab_release
                 {
                     self.pending_tab_release = false;
+                    // Tiles moved under the pointer, and a dialog can wait for this.
+                    self.refresh_pointer_after_button();
                     return;
                 }
 
@@ -1758,16 +1760,7 @@ impl WorkspaceCore {
                         if let Some((window, _)) =
                             self.window_under(loc).map(|(w, l)| (w.clone(), l))
                         {
-                            self.space.raise_element(&window, true);
-                            keyboard.set_focus(
-                                self,
-                                Some(window.toplevel().unwrap().wl_surface().clone()),
-                                serial,
-                            );
-                            for w in self.space.elements() {
-                                w.set_activated(w == &window);
-                                w.toplevel().unwrap().send_pending_configure();
-                            }
+                            self.press_chooses(&window, serial, false);
                             let start_data = PointerGrabStartData {
                                 focus: None,
                                 button,
@@ -1825,16 +1818,14 @@ impl WorkspaceCore {
                             })
                             .cloned();
                         if let Some(window) = win_handle {
-                            self.space.raise_element(&window, true);
-                            keyboard.set_focus(
-                                self,
-                                Some(window.toplevel().unwrap().wl_surface().clone()),
-                                serial,
-                            );
-                            for w in self.space.elements() {
-                                w.set_activated(w == &window);
-                                w.toplevel().unwrap().send_pending_configure();
-                            }
+                            self.press_chooses(&window, serial, true);
+                        }
+                        // If the dialog of that window is in the same stack and has the keyboard
+                        // already, no focus change puts it in front of the stack again.
+                        let front = self.focused_window_id();
+                        if let Some((front, _)) = front.and_then(|id| self.window_by_id(id as u32))
+                        {
+                            self.layout_note_focus(&front);
                         }
                         self.queue_redraw();
                         self.refresh_pointer_focus();
@@ -1883,18 +1874,7 @@ impl WorkspaceCore {
                     } else if let Some((window, _loc)) =
                         self.window_under(loc).map(|(w, l)| (w.clone(), l))
                     {
-                        self.space.raise_element(&window, true);
-                        keyboard.set_focus(
-                            self,
-                            Some(window.toplevel().unwrap().wl_surface().clone()),
-                            serial,
-                        );
-                        // Mark the clicked window active and the rest inactive
-                        // (set_focus does not touch xdg_toplevel.activated).
-                        for w in self.space.elements() {
-                            w.set_activated(w == &window);
-                            w.toplevel().unwrap().send_pending_configure();
-                        }
+                        self.press_chooses(&window, serial, true);
                     } else if self.surface_under(loc).is_none() {
                         // Clicked truly empty space (not a layer surface like the
                         // bar): deactivate windows and drop keyboard focus.

@@ -20,8 +20,12 @@ use wayland_client::backend::{Backend, ObjectId};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{wl_registry::WlRegistry, wl_surface::WlSurface};
 use wayland_client::{delegate_noop, Connection, Dispatch, Proxy, QueueHandle};
+use wayland_protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
+use wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
 use wayland_protocols::xdg::foreign::zv2::client::zxdg_imported_v2::ZxdgImportedV2;
 use wayland_protocols::xdg::foreign::zv2::client::zxdg_importer_v2::ZxdgImporterV2;
+use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
+use winit::platform::wayland::WindowExtWayland;
 
 /// More than any call that `workspace-portal` lets through.
 const CALL: u64 = 8 << 20;
@@ -71,7 +75,7 @@ fn main() -> std::process::ExitCode {
         options,
         Box::new(move |cc| {
             let (known, ask) = files.join().map_err(|_| "no files")?;
-            tie(cc, &ask.parent);
+            tie(cc, &ask);
             look.apply(&cc.egui_ctx);
             cc.egui_ctx
                 .options_mut(|options| options.zoom_with_keyboard = false);
@@ -134,17 +138,23 @@ impl Dispatch<WlRegistry, GlobalListContents> for Nothing {
 }
 delegate_noop!(Nothing: ignore ZxdgImporterV2);
 delegate_noop!(Nothing: ignore ZxdgImportedV2);
+delegate_noop!(Nothing: ignore XdgWmDialogV1);
+delegate_noop!(Nothing: ignore XdgDialogV1);
 
 /// Tie the window to that of the app, so that it opens over it and stays in front. winit has no
 /// way to do this. How to reach the window behind winit is from Filespace
 /// (https://github.com/SilasVogt/Cockpit, Apache-2.0).
 ///
-/// `parent` is what the app gave the portal. Without a parent, or one that this desktop does not
-/// know, the window stands for itself.
-fn tie(cc: &eframe::CreationContext<'_>, parent: &str) -> Option<()> {
-    let handle = parent
+/// `ask.parent` is what the app gave the portal. Without a parent, or one that this desktop does
+/// not know, the desktop looks for the window itself. `ask.modal` tells it that the app waits.
+fn tie(cc: &eframe::CreationContext<'_>, ask: &ask::Ask) -> Option<()> {
+    let handle = ask
+        .parent
         .strip_prefix("wayland:")
-        .filter(|handle| !handle.is_empty() && handle.len() <= 200)?;
+        .filter(|handle| !handle.is_empty() && handle.len() <= 200);
+    if handle.is_none() && !ask.modal {
+        return None;
+    }
     let RawDisplayHandle::Wayland(display) = cc.display_handle().ok()?.as_raw() else {
         return None;
     };
@@ -160,8 +170,19 @@ fn tie(cc: &eframe::CreationContext<'_>, parent: &str) -> Option<()> {
         .ok()?;
     let surface = WlSurface::from_id(&connection, id).ok()?;
     let (globals, queue) = registry_queue_init::<Nothing>(&connection).ok()?;
-    let importer: ZxdgImporterV2 = globals.bind(&queue.handle(), 1..=1, ()).ok()?;
-    let app = importer.import_toplevel(handle.to_owned(), &queue.handle(), ());
-    app.set_parent_of(&surface);
+    let queue = queue.handle();
+    let importer = globals.bind::<ZxdgImporterV2, _, _>(&queue, 1..=1, ());
+    if let Some((importer, handle)) = importer.ok().zip(handle) {
+        let app = importer.import_toplevel(handle.to_owned(), &queue, ());
+        app.set_parent_of(&surface);
+    }
+    let dialogs = globals.bind::<XdgWmDialogV1, _, _>(&queue, 1..=1, ());
+    let toplevel = cc.winit_window().and_then(|window| window.xdg_toplevel());
+    if let Some((dialogs, toplevel)) = dialogs.ok().zip(toplevel).filter(|_| ask.modal) {
+        // SAFETY: the toplevel of the same window, on the same display.
+        let id = unsafe { ObjectId::from_ptr(XdgToplevel::interface(), toplevel.as_ptr().cast()) };
+        let toplevel = XdgToplevel::from_id(&connection, id.ok()?).ok()?;
+        dialogs.get_xdg_dialog(&toplevel, &queue, ()).set_modal();
+    }
     connection.flush().ok()
 }

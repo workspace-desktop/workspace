@@ -318,6 +318,16 @@ fn same_mount_ns(pid: u32) -> bool {
 /// The file name every stock screencast portal runs under. The kernel's exe link names
 /// the real file, so this is what a running portal shows.
 const PORTAL_NAME: &str = "xdg-desktop-portal-wlr";
+/// The same for the bridge that speaks for the X11 apps.
+pub const BRIDGE_NAME: &str = "xwayland-satellite";
+
+/// Does `pid` call itself what the bridge for X11 apps is called? Any program can. For more,
+/// see [`peer_is_x11_bridge`].
+pub fn named_like_x11_bridge(pid: u32) -> bool {
+    // The kernel keeps 15 bytes of a name.
+    let name = &BRIDGE_NAME.as_bytes()[..15];
+    std::fs::read(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim_ascii_end() == name)
+}
 
 /// Executables permitted to bind `zwlr_screencopy_v1`, and the ext-image-copy-capture
 /// and output source managers (`imagecopy.rs`), which the same check gates.
@@ -341,17 +351,27 @@ const PORTAL_NAME: &str = "xdg-desktop-portal-wlr";
 /// (or replaces its inode) after the compositor started must not lock it out. It is
 /// resolved only for a peer that already passed the namespace and name checks.
 fn screencast_portals() -> Vec<(PathBuf, (u64, u64))> {
-    let mut v = Vec::new();
     // The xdg-desktop-portal convention: /usr/lib/xdg-desktop-portal-<backend>.
-    for p in [
+    trusted_programs(&[
         "/usr/lib/xdg-desktop-portal-wlr",
         "/usr/libexec/xdg-desktop-portal-wlr",
-    ] {
+    ])
+}
+
+/// Where the packages put xwayland-satellite. One that somebody installed elsewhere works,
+/// but the Core does not look for the X11 window that a file dialog belongs to.
+fn x11_bridges() -> Vec<(PathBuf, (u64, u64))> {
+    trusted_programs(&["/usr/bin/xwayland-satellite"])
+}
+
+fn trusted_programs(paths: &[&str]) -> Vec<(PathBuf, (u64, u64))> {
+    let mut v = Vec::new();
+    for p in paths {
         let Ok(real) = std::fs::canonicalize(p) else {
             continue;
         };
         if let Ok(meta) = std::fs::metadata(&real) {
-            if portal_file_trusted(meta.is_file(), meta.uid(), meta.mode()) {
+            if program_file_trusted(meta.is_file(), meta.uid(), meta.mode()) {
                 v.push((real, (meta.dev(), meta.ino())));
             }
         }
@@ -359,11 +379,11 @@ fn screencast_portals() -> Vec<(PathBuf, (u64, u64))> {
     v
 }
 
-/// May the file at a stock portal path be trusted as the portal? Only a regular file
+/// May the file at a stock path be trusted as that program? Only a regular file
 /// owned by root that neither its group nor other users can write: a group- or
 /// world-writable binary can be replaced in place by a user process, which keeps the
 /// root owner and the inode.
-fn portal_file_trusted(is_file: bool, uid: u32, mode: u32) -> bool {
+fn program_file_trusted(is_file: bool, uid: u32, mode: u32) -> bool {
     is_file && uid == 0 && mode & 0o022 == 0
 }
 
@@ -408,13 +428,14 @@ struct PeerExe {
 }
 
 /// The decision itself, free of `/proc` so tests can drive it. `own_mount_ns` is the
-/// compositor's namespace link, `portals` lists the stock portals with their
-/// `(st_dev, st_ino)`, and `exe_ids` reads the peer's. The closures run only for a peer
+/// compositor's namespace link, `name` the file name of the program, `programs` lists its
+/// stock files with their `(st_dev, st_ino)`, and `exe_ids` reads the peer's. The closures run only for a peer
 /// whose name already matched.
-fn portal_identity_matches(
+fn program_identity_matches(
+    name: &str,
     peer: &PeerExe,
     own_mount_ns: &Path,
-    portals: impl FnOnce() -> Vec<(PathBuf, (u64, u64))>,
+    programs: impl FnOnce() -> Vec<(PathBuf, (u64, u64))>,
     exe_ids: impl FnOnce() -> Option<(u64, u64)>,
 ) -> bool {
     // A process in another mount namespace (Flatpak, bwrap, a container) sees its own
@@ -426,27 +447,31 @@ fn portal_identity_matches(
     }
     // A cheap name test first, a string compare only, so an ordinary client never
     // makes the compositor stat anything.
-    if peer.exe_link.file_name() != Some(OsStr::new(PORTAL_NAME)) {
+    if peer.exe_link.file_name() != Some(OsStr::new(name)) {
         return false;
     }
     // Same path, and the inode check catches the binary having been replaced since
-    // the portal started (its link then reads "... (deleted)" and fails the path
+    // the program started (its link then reads "... (deleted)" and fails the path
     // test, but a rename-over keeps the name).
-    let portals = portals();
-    let Some((_, ids)) = portals.iter().find(|(p, _)| *p == peer.exe_link) else {
+    let programs = programs();
+    let Some((_, ids)) = programs.iter().find(|(p, _)| *p == peer.exe_link) else {
         return false;
     };
     exe_ids().is_some_and(|exe| exe == *ids)
 }
 
-/// Is `pid` the screencast portal? Fails CLOSED: a raced exit, an unreadable /proc, a
-/// foreign mount namespace or no portal installed all deny.
+/// Is `pid` the program `name` from one of its stock `files`? Fails CLOSED: a raced exit, an
+/// unreadable /proc, a foreign mount namespace or no such program installed all deny.
 ///
 /// Identity comes from the kernel-owned `/proc/<pid>` links, never from a name or an
 /// argv element a client chooses. The `readlink`s on /proc make no filesystem callouts,
 /// so a client is rejected or matched by name before anything stats a file it
 /// controls.
-fn pid_is_screencast_portal(pid: u32) -> bool {
+fn pid_is_program(
+    pid: u32,
+    name: &str,
+    files: impl FnOnce() -> Vec<(PathBuf, (u64, u64))>,
+) -> bool {
     let (Ok(own_ns), Ok(mount_ns), Ok(exe_link)) = (
         std::fs::read_link("/proc/self/ns/mnt"),
         std::fs::read_link(format!("/proc/{pid}/ns/mnt")),
@@ -459,9 +484,7 @@ fn pid_is_screencast_portal(pid: u32) -> bool {
         return false;
     }
     let exe = PathBuf::from(format!("/proc/{pid}/exe"));
-    portal_identity_matches(&peer, &own_ns, screencast_portals, || {
-        file_ids_no_sync(&exe)
-    })
+    program_identity_matches(name, &peer, &own_ns, files, || file_ids_no_sync(&exe))
 }
 
 /// The pid on the other end of a connected AF_UNIX socket, or `None`.
@@ -566,6 +589,20 @@ pub(crate) fn pidfd_alive<F: std::os::fd::AsFd>(pidfd: &F) -> bool {
 ///   Older kernels fall back to the bare pid, where the window is the gap between
 ///   connect and accept.
 pub fn peer_is_screencast_portal(fd: std::os::fd::BorrowedFd<'_>) -> bool {
+    peer_is_program(fd, PORTAL_NAME, screencast_portals)
+}
+
+/// Does the client on this freshly accepted socket speak for the X11 apps? As careful as
+/// [`peer_is_screencast_portal`], because file dialogs of X11 apps go to its windows.
+pub fn peer_is_x11_bridge(fd: std::os::fd::BorrowedFd<'_>) -> bool {
+    peer_is_program(fd, BRIDGE_NAME, x11_bridges)
+}
+
+fn peer_is_program(
+    fd: std::os::fd::BorrowedFd<'_>,
+    name: &str,
+    files: impl FnOnce() -> Vec<(PathBuf, (u64, u64))>,
+) -> bool {
     let Some(pid) = peer_pid(fd) else {
         return false;
     };
@@ -573,7 +610,7 @@ pub fn peer_is_screencast_portal(fd: std::os::fd::BorrowedFd<'_>) -> bool {
         Ok(p) => p,
         Err(()) => return false,
     };
-    if !pid_is_screencast_portal(pid) {
+    if !pid_is_program(pid, name, files) {
         return false;
     }
     pidfd.as_ref().is_none_or(pidfd_alive)
@@ -949,12 +986,19 @@ mod tests {
 
         // The real portal: same namespace, same path, same inode.
         let real = peer("mnt:[4026531841]", "/usr/lib/xdg-desktop-portal-wlr");
-        assert!(portal_identity_matches(&real, &ns, stock, || Some((8, 42))));
+        assert!(program_identity_matches(
+            PORTAL_NAME,
+            &real,
+            &ns,
+            stock,
+            || Some((8, 42))
+        ));
 
         // SPOOF: a sandbox puts its own binary at the same path inside its own
         // namespace. Denied before any file is examined.
         let sandboxed = peer("mnt:[4026532900]", "/usr/lib/xdg-desktop-portal-wlr");
-        assert!(!portal_identity_matches(
+        assert!(!program_identity_matches(
+            PORTAL_NAME,
             &sandboxed,
             &ns,
             || panic!("a foreign namespace must not reach a stat"),
@@ -968,7 +1012,8 @@ mod tests {
             "/opt/dev/bin/xdg-desktop-portal-wlr-dev",
             "/usr/lib/xdg-desktop-portal-gtk",
         ] {
-            assert!(!portal_identity_matches(
+            assert!(!program_identity_matches(
+                PORTAL_NAME,
                 &peer("mnt:[4026531841]", exe),
                 &ns,
                 || panic!("a name mismatch must not reach a stat"),
@@ -978,19 +1023,45 @@ mod tests {
 
         // The stock name at a non-stock path: denied by path.
         let elsewhere = peer("mnt:[4026531841]", "/home/u/bin/xdg-desktop-portal-wlr");
-        assert!(!portal_identity_matches(&elsewhere, &ns, stock, || Some((
-            8, 42
-        ))));
+        assert!(!program_identity_matches(
+            PORTAL_NAME,
+            &elsewhere,
+            &ns,
+            stock,
+            || Some((8, 42))
+        ));
         // Same path, different inode (the file there was swapped): denied.
-        assert!(!portal_identity_matches(&real, &ns, stock, || Some((
-            8, 43
-        ))));
+        assert!(!program_identity_matches(
+            PORTAL_NAME,
+            &real,
+            &ns,
+            stock,
+            || Some((8, 43))
+        ));
         // An unreadable exe denies.
-        assert!(!portal_identity_matches(&real, &ns, stock, || None));
+        assert!(!program_identity_matches(
+            PORTAL_NAME,
+            &real,
+            &ns,
+            stock,
+            || None
+        ));
+        // The bridge has a name of its own.
+        let bridge = peer("mnt:[4026531841]", "/usr/bin/xwayland-satellite");
+        let files = || vec![(PathBuf::from("/usr/bin/xwayland-satellite"), (8, 7))];
+        for (name, is_it) in [(BRIDGE_NAME, true), (PORTAL_NAME, false)] {
+            let ids = || Some((8, 7));
+            let found = program_identity_matches(name, &bridge, &ns, files, ids);
+            assert_eq!(found, is_it, "{name}");
+        }
         // No portal installed (or not root-owned, so not listed) denies.
-        assert!(!portal_identity_matches(&real, &ns, Vec::new, || Some((
-            8, 42
-        ))));
+        assert!(!program_identity_matches(
+            PORTAL_NAME,
+            &real,
+            &ns,
+            Vec::new,
+            || Some((8, 42))
+        ));
     }
 
     #[test]
@@ -1048,14 +1119,14 @@ mod tests {
 
     #[test]
     fn portal_binary_must_be_root_owned_and_not_group_or_world_writable() {
-        assert!(portal_file_trusted(true, 0, 0o100755));
-        assert!(portal_file_trusted(true, 0, 0o100555));
-        assert!(!portal_file_trusted(true, 0, 0o100775), "group-writable");
-        assert!(!portal_file_trusted(true, 0, 0o100757), "world-writable");
-        assert!(!portal_file_trusted(true, 0, 0o100777));
-        assert!(!portal_file_trusted(true, 1000, 0o100755), "user-owned");
+        assert!(program_file_trusted(true, 0, 0o100755));
+        assert!(program_file_trusted(true, 0, 0o100555));
+        assert!(!program_file_trusted(true, 0, 0o100775), "group-writable");
+        assert!(!program_file_trusted(true, 0, 0o100757), "world-writable");
+        assert!(!program_file_trusted(true, 0, 0o100777));
+        assert!(!program_file_trusted(true, 1000, 0o100755), "user-owned");
         assert!(
-            !portal_file_trusted(false, 0, 0o040755),
+            !program_file_trusted(false, 0, 0o040755),
             "not a regular file"
         );
     }

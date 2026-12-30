@@ -966,6 +966,17 @@ impl Layout for Smeary {
         true
     }
 
+    fn take_tile(&mut self, win: WinId) -> bool {
+        let lane = Lane {
+            wins: vec![win],
+            size: DEFAULT_LANE,
+        };
+        let at = (self.active + 1).min(self.lanes.len());
+        self.lanes.insert(at, lane);
+        self.auto_handled.insert(win);
+        true
+    }
+
     fn keep_float(&mut self, win: WinId) -> bool {
         self.floating.insert(win);
         self.auto_handled.insert(win);

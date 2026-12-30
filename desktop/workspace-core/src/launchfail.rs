@@ -106,8 +106,7 @@ pub fn started(pid: u32) {
 /// The client `pid` drew its first window, so the launch it belongs to worked. One
 /// client speaks for every X11 app, so its window counts for every launch.
 pub fn window_opened(pid: u32) {
-    let x11 =
-        std::fs::read(format!("/proc/{pid}/comm")).is_ok_and(|c| c.starts_with(b"xwayland-satell"));
+    let x11 = crate::authz::named_like_x11_bridge(pid);
     {
         let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
         recent.retain(|(p, _)| *p != pid);

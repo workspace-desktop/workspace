@@ -1827,7 +1827,8 @@ impl WorkspaceCore {
             });
             t.send_pending_configure();
         }
-        self.space.map_element(window.clone(), area.loc, true);
+        self.space
+            .map_element(window.clone(), area.loc, self.leads(window));
         self.update_preferred_scale_of(window);
         self.hold_on_screen(window, area.size);
         self.arrange_all();
@@ -1908,7 +1909,8 @@ impl WorkspaceCore {
             });
             t.send_pending_configure();
         }
-        self.space.map_element(window.clone(), placed.loc, raise);
+        let activate = raise && self.leads(window);
+        self.space.map_element(window.clone(), placed.loc, activate);
         self.update_preferred_scale_of(window);
         self.hold_on_screen(window, placed.size);
         self.queue_redraw();
@@ -1955,7 +1957,8 @@ impl WorkspaceCore {
             });
             t.send_pending_configure();
         }
-        self.space.map_element(window.clone(), loc, true);
+        self.space
+            .map_element(window.clone(), loc, self.leads(window));
         if self
             .snap
             .assist
@@ -2511,6 +2514,7 @@ impl WorkspaceCore {
     /// frame, which draws without it.
     pub fn snap_anim_active(&mut self) -> bool {
         let now = self.snap.sampled.take().unwrap_or_else(Instant::now);
+        let flash = self.flash_running();
         if let Some(a) = self.snap.preview {
             let (more, done) = a.after_frame(now);
             if done {
@@ -2520,11 +2524,12 @@ impl WorkspaceCore {
                 return true;
             }
         }
-        self.snap.assist.as_ref().is_some_and(|a| {
-            !self.reduced_animations
-                && now.saturating_duration_since(a.since).as_secs_f64() * 1000.0
-                    < ASSIST_FADE_MS as f64 * crate::scene::time_scale()
-        })
+        flash
+            || self.snap.assist.as_ref().is_some_and(|a| {
+                !self.reduced_animations
+                    && now.saturating_duration_since(a.since).as_secs_f64() * 1000.0
+                        < ASSIST_FADE_MS as f64 * crate::scene::time_scale()
+            })
     }
 }
 
@@ -2883,6 +2888,7 @@ pub fn snap_elements(
     oscale: f64,
 ) -> Vec<SnapElement> {
     let mut out = crate::forceclose::elements(state, renderer, output, oscale);
+    out.extend(crate::dialogs::elements(state, renderer, output, oscale));
     let output_geo = state.space.output_geometry(output).unwrap_or_default();
     if state.snap.assist.is_some() && !state.assist_live() {
         state.snap_assist_dismiss();

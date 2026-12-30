@@ -80,6 +80,22 @@ function writeControl(line) {
     controlOut.write_all(utf8Encoder.encode(`${line}\n`), null);
 }
 
+let dialogs = 0;
+/** Tell the Core whose window a portal opens. Returns what takes it back. */
+function tellOfDialog({ window, modal, asker, title }) {
+    const id = ++dialogs;
+    // As many characters as the Core compares.
+    const named = title === undefined ? '' : ` title:${b64([...title.slice(0, 400)].slice(0, 200).join(''))}`;
+    writeControl(`DIALOG ${id} ${window} ${Number(modal)} ${asker}${named}`);
+    return () => {
+        try {
+            writeControl(`DIALOG_GONE ${id}`);
+        } catch (e) {
+            logError(e, 'workspace-portal: Core does not know that a dialog is over');
+        }
+    };
+}
+
 function controlRequest(line, beforeSend = null) {
     const run = async () => {
         // A queued authentication may have been cancelled while an earlier portal
@@ -1017,7 +1033,12 @@ Gio.bus_own_name(
                 refreshServed(null);
             } catch (e) { /* nothing to serve: apps fall back to their defaults */ }
             settingsObj.export(connection, OBJECT_PATH);
-            exportFileChooser(connection, { trusted: isTrustedFrontend, look: pickerLook, useGtk: screenReaderOn });
+            exportFileChooser(connection, {
+                trusted: isTrustedFrontend,
+                look: pickerLook,
+                useGtk: screenReaderOn,
+                opens: tellOfDialog,
+            });
             log(`workspace-portal: exported Screenshot, Settings, Inhibit and FileChooser on ${BUS_NAME} at ${OBJECT_PATH}`);
         } catch (e) {
             logError(e, 'workspace-portal: failed to export portal interfaces');

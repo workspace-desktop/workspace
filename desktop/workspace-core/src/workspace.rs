@@ -460,7 +460,8 @@ impl WorkspaceCore {
                 let drawn = crate::switcher::window_has_buffer;
                 stack.find(|w| came.contains(w) && drawn(w)).cloned()
             })
-            .or_else(|| self.space.elements().last().cloned());
+            .or_else(|| self.space.elements().last().cloned())
+            .map(|top| self.answering(&top));
         let serial = SERIAL_COUNTER.next_serial();
         for w in self.space.elements() {
             w.set_activated(Some(w) == top.as_ref());
@@ -795,6 +796,99 @@ impl WorkspaceCore {
             (None, layout::Placement::Floating) => layout.keep_float(st.id),
             _ => false,
         }
+    }
+
+    /// `window` has come into the stash of the hidden workspace `idx`, at `loc`. The layout of
+    /// its screen takes it in and leaves the others as they are: tab groups, the sizes of tiles
+    /// and how far a strip has scrolled. `decided`: whether its mark says if it floats (see
+    /// [`layout::mark_is_decision`]). Else that is decided as for a new window.
+    fn join_hidden(
+        &mut self,
+        idx: usize,
+        window: &Window,
+        loc: Point<i32, Logical>,
+        decided: bool,
+    ) {
+        // If the user dragged it to another screen while they switched, a layout here still has it.
+        for layout in self.workspaces[idx].layouts.values_mut() {
+            layout.forget(window);
+        }
+        if self.take_in_hidden(idx, window, loc, decided).is_none() {
+            let imported = layout::window_state(window).map(|s| s.id);
+            let kind = self.workspaces[idx].kind;
+            self.set_workspace_layout_importing(idx, kind, imported.filter(|_| !decided));
+        }
+    }
+
+    /// [`Self::join_hidden`], or None when the workspace has to build its layouts again.
+    fn take_in_hidden(
+        &mut self,
+        idx: usize,
+        window: &Window,
+        loc: Point<i32, Logical>,
+        decided: bool,
+    ) -> Option<()> {
+        // One without a picture is centred later, which a new layout sees to.
+        let size = window.geometry().size;
+        let st = layout::window_state(window).filter(|_| size.w > 0 && size.h > 0)?;
+        let on = self.stash_screen(window, loc);
+        let ws = &self.workspaces[idx];
+        let kind = self.kind_for_output(idx, ws.kind, &on);
+        // With `layout.workspacesOnlyOnPrimary` a hidden workspace has no layout for side screens.
+        let has = ws.layout(&on).is_some();
+        if has && ws.kinds.get(&on) != Some(&kind) {
+            return None;
+        }
+        let parked = self.fullscreen_origins.contains_key(&st.id);
+        let floats = match kind {
+            LayoutKind::Mixed(_) | LayoutKind::Smeary(_) if decided => {
+                matches!(st.placement, layout::Placement::Floating)
+            }
+            LayoutKind::Mixed(_) | LayoutKind::Smeary(_) => {
+                layout::undecided_floats(parked, Some(window))
+            }
+            _ => kind.floats_everything(),
+        };
+        // No other window has this one, which would put both in one lane of a strip.
+        let nodes = ws.stashed.iter().filter_map(|(w, _)| {
+            let layout::Placement::Tiled(node) = layout::window_state(w)?.placement else {
+                return None;
+            };
+            Some(node)
+        });
+        let node = nodes.max().map_or(0, |node| node.wrapping_add(1));
+        let mark = match floats {
+            true => layout::Placement::Floating,
+            false => layout::Placement::Tiled(node),
+        };
+        let taken = if !has || !kind.tracks_windows() {
+            // One that goes by where the windows are has nothing that this would lose but the
+            // place of one that fills the screen. An old one would move those that come back.
+            let items = ws.stashed.iter().filter_map(|(w, loc)| {
+                let st = layout::window_state(w).filter(|_| self.stash_screen(w, *loc) == on)?;
+                let geo = Rectangle::new(*loc, w.geometry().size);
+                let mark = if w == window { mark } else { st.placement };
+                Some((st.id, geo, mark))
+            });
+            let items = items.collect();
+            let waiting = ws.layout(&on).map_or(Vec::new(), |l| l.incoming());
+            let area = self.work_area_for(&on);
+            let mut layout = layout::build(kind, LayoutSnapshot { items }, area);
+            waiting.into_iter().for_each(|id| layout.note_incoming(id));
+            self.workspaces[idx].install_layout(&on, kind, layout);
+            true
+        } else {
+            let layout = self.workspaces[idx].layouts.get_mut(&on)?;
+            match floats {
+                true => layout.keep_float(st.id),
+                false => layout.take_tile(st.id),
+            }
+        };
+        // One that waits in its fullscreen home keeps the mark it goes back with.
+        if taken && !parked {
+            layout::set_placement(window, mark);
+        }
+        taken.then_some(())
     }
 
     /// `window` of a hidden workspace is back on screen `name`: the layout of that screen
@@ -1905,24 +1999,14 @@ impl WorkspaceCore {
             if let Some(t) = window.toplevel() {
                 t.send_pending_configure();
             }
-            // Rebuild the target's layout from its stash so it TRACKS the newcomer on
-            // its next activation (the same snapshot+build path SetLayout uses for
-            // inactive workspaces). Costs that workspace's transient layout state
-            // (split ratios) — correctness over split memory, for now.
-            // `kind` is kept in lockstep with the layouts, so there is no longer a
-            // name round-trip that could fail to parse.
-            let kind = self.workspaces[target].kind;
-            let imported = layout::window_state(window)
-                .map(|s| s.id)
-                .filter(|_| !decided);
-            self.set_workspace_layout_importing(target, kind, imported);
+            self.join_hidden(target, window, loc, decided);
             self.note_incoming(target, window);
         }
 
         // Re-anchor keyboard focus if the moved window had it: the new top window on
         // the ACTIVE workspace (or nothing), mirroring a workspace switch.
         if had_focus {
-            let top = self.space.elements().last().cloned();
+            let top = self.space.elements().last().map(|w| self.answering(w));
             let serial = SERIAL_COUNTER.next_serial();
             for w in self.space.elements() {
                 w.set_activated(Some(w) == top.as_ref());
@@ -2015,6 +2099,7 @@ impl WorkspaceCore {
             self.needs_pointer_refresh = false;
             self.refresh_pointer_focus();
         }
+        self.dialog_after_press();
     }
 
     /// Re-evaluate what surface the pointer is over at its current location and
@@ -2705,8 +2790,7 @@ impl WorkspaceCore {
     }
 
     /// Attach `window` to workspace `target` at `loc` — into the live Space
-    /// when `target` is active, else into its stash (+ layout rebuild so the
-    /// layout tracks it on activation).
+    /// when `target` is active, else into its stash and the layout there.
     fn adopt_window_into(
         &mut self,
         target: usize,
@@ -2725,17 +2809,10 @@ impl WorkspaceCore {
             self.layout_epoch = self.layout_epoch.wrapping_add(1);
         } else {
             // `decided`: whether a layout where it came from decided its placement
-            // (see `set_workspace_layout_importing`).
-            let imported = layout::window_state(&window)
-                .map(|s| s.id)
-                .filter(|_| !decided);
-            let id = layout::window_state(&window).map(|s| s.id);
-            self.workspaces[target].stashed.push((window, loc));
-            let kind = self.workspaces[target].kind;
-            self.set_workspace_layout_importing(target, kind, imported);
-            if let Some(id) = id {
-                self.note_incoming_id(target, id);
-            }
+            // (see `join_hidden`).
+            self.workspaces[target].stashed.push((window.clone(), loc));
+            self.join_hidden(target, &window, loc, decided);
+            self.note_incoming(target, &window);
         }
     }
 
@@ -3211,11 +3288,7 @@ impl WorkspaceCore {
         self.workspaces[target].stashed.push((window.clone(), loc));
         let known = decided || spot.is_some();
         if !known || !self.put_back_hidden(target, window, loc, spot.as_ref()) {
-            let kind = self.workspaces[target].kind;
-            let imported = layout::window_state(window)
-                .map(|s| s.id)
-                .filter(|_| !decided);
-            self.set_workspace_layout_importing(target, kind, imported);
+            self.join_hidden(target, window, loc, decided);
         }
         if !has_restore || joins {
             self.note_incoming(target, window);

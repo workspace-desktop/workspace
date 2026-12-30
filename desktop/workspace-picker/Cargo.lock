@@ -3064,6 +3064,7 @@ dependencies = [
  "serde_json",
  "wayland-client",
  "wayland-protocols",
+ "winit",
 ]
 
 [[package]]
