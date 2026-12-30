@@ -915,6 +915,9 @@ monitor, behind all windows. Rendered by `workspace-wallpaper`.
 - `default` and each `outputs.<connector>` entry is **either** a string (one image) **or**
   `{ "light": …, "dark": … }`.
 - Per monitor, the image resolves: the `outputs.<connector>` override → `default`.
+- `from_package` comes from Settings. When you give one screen a picture and never chose one
+  for all, the others keep the pictures of the package. Settings saves those as `default` and
+  as `from_package`, and removes both when you clear the picture of that screen again.
 - With no image and no `source` set, the desktop draws from `wallpaper` and `wallpaper-dark`
   in your Pictures folder. If they are empty, it shows the picture that an installed
   [wallpaper package](../docs/wallpapers.md) has for light or dark mode, unless the theme

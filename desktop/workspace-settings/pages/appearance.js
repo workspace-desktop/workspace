@@ -72,18 +72,18 @@ export function shownWallpapers(wpConfig, { screen = null, workspace = null } = 
 
 /**
  * The wallpaper config without the picture of one screen. If the other screens only kept
- * the picture of a package meanwhile, nobody has picked one any more.
+ * the picture of a package meanwhile (`from_package`), nobody has picked one any more.
  */
-export function withoutScreen(wpConfig, screen, packs = []) {
+export function withoutScreen(wpConfig, screen) {
     const w = obj(wpConfig);
     const outputs = { ...obj(w.outputs) };
     delete outputs[screen];
     // patchWp merges, so a key that goes has to be there without a value.
     if (Object.keys(outputs).length) return { ...w, outputs };
-    const pack = unpickedPictures(null, packs, false, []);
     const all = themedPair(w.default);
-    const kept = pack && all.light === pack.light && all.dark === pack.dark;
-    return { ...w, outputs: undefined, ...(kept ? { source: undefined, default: undefined } : {}) };
+    const pack = themedPair(w.from_package);
+    const kept = w.source === 'image' && pack.light && all.light === pack.light && all.dark === pack.dark;
+    return { ...w, outputs: undefined, ...(kept ? { source: undefined, default: undefined, from_package: undefined } : {}) };
 }
 
 /**
@@ -1570,7 +1570,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
     pickImage.connect('clicked', () => {
         openWallpaperFileDialog((path, thumb) => {
             ensureTileForPath(path, thumb);
-            patchWp({ source: 'image', default: path });
+            patchWp({ source: 'image', default: path, from_package: undefined });
         });
     });
     const pickFolder = new Gtk.Button({ label: 'Choose folder…' });
@@ -1579,7 +1579,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         dialog.select_folder(ctx.getWindow(), null, (d, res) => {
             try {
                 const path = d.select_folder_finish(res)?.get_path();
-                if (path && pageActive) patchWp({ source: 'folder', folder: folderWithPath(wp().folder, path) });
+                if (path && pageActive) patchWp({ source: 'folder', folder: folderWithPath(wp().folder, path), from_package: undefined });
             } catch (e) { /* dismissed */ }
         });
     });
@@ -1642,7 +1642,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         const root = { ...wp() };
         const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? { ...v } : {});
         if (workspace === null && screen === null) {
-            Object.assign(root, patch);
+            Object.assign(root, patch, { from_package: undefined });
         } else if (workspace === null) {
             const outputs = obj(root.outputs);
             outputs[screen] = patch.default;
@@ -1708,8 +1708,10 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         // A wallpaper that is fixed to one mode would never show the other's picture.
         const fixed = mode && ['light', 'dark'].includes(wp().theme);
         const patch = { source: 'image', default: next, ...(fixed ? { theme: 'auto' } : {}) };
-        // The other screens keep the picture of the package.
-        if (packed && scope.screen !== null) patchWp({ ...patch, default: packed, outputs: { [scope.screen]: next } });
+        // The other screens keep the picture of the package. `from_package` says that nobody picked it.
+        if (packed && scope.screen !== null) {
+            patchWp({ ...patch, default: packed, from_package: packed, outputs: { [scope.screen]: next } });
+        }
         else patchScope(patch, scope);
         refreshOverrides();
     };
@@ -2077,7 +2079,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         return one ? GLib.path_get_basename(one) : null;
     };
     const clearScope = (wsIdx, connector) => {
-        const root = wsIdx === null ? withoutScreen(wp(), connector, packs) : { ...wp() };
+        const root = wsIdx === null ? withoutScreen(wp(), connector) : { ...wp() };
         const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? { ...v } : {});
         if (wsIdx !== null) {
             const all = obj(root.workspaces);

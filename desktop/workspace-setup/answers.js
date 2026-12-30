@@ -60,6 +60,7 @@ export function composeAnswers(baseline, preset, choice, touched) {
         wp.source = 'image';
         // The user picked this image here, so a later profile must not replace it.
         delete wp.from_profile;
+        delete wp.from_package;
     }
     if (touched.accent && choice.accent) cfg.shell = mergeShell(cfg.shell, { accent: choice.accent });
     if (touched.onlyPrimary) sub('layout').workspacesOnlyOnPrimary = choice.onlyPrimary;

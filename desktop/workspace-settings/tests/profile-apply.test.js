@@ -142,6 +142,11 @@ check('profile-owned picture: a profile with its own replaces it, stamped',
     out6.wallpaper.default === '/usr/share/pic2.png' && out6.wallpaper.from_profile === 'Garden');
 const out7 = arrangementToApply(current, withPic, 'Garden');
 check('user-owned picture beats a profile picture', out7.wallpaper.default === '/home/me/pic.png' && out7.wallpaper.from_profile === undefined);
+// `from_package` says that Settings put `default` there, so it goes where the pictures go.
+const packed = { ...clone(preset), wallpaper: { default: '/p.jpg', from_package: '/p.jpg' } };
+check('the marker of a package leaves with its pictures',
+    arrangementToApply(current, packed, 'Mine').wallpaper.from_package === undefined
+    && arrangementToApply(packed, withPic, 'Garden').wallpaper.from_package === '/p.jpg');
 
 // Nothing current: the profile stands alone.
 const out8 = arrangementToApply({}, preset, 'Asthma');

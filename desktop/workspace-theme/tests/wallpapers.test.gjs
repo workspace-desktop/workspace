@@ -53,12 +53,13 @@ check('names', same([...packLabels(packs).values()], ['Leaves by Somebody', 'b.j
 // What the desktop, Settings and the setup ask, with the folders of this user.
 write(`${top}/data/workspace/wallpapers/one/wallpapers.json`, { version: 1, light: 'a.jpg' });
 write(`${top}/data/workspace/wallpapers/one/a.jpg`, 'x');
-check('nobody picked one', unpickedPictures(null)?.light?.startsWith(top));
+const own = wallpaperPacks([`${top}/data/workspace/wallpapers`]);
+check('nobody picked one', unpickedPictures(null, own)?.light?.startsWith(top));
 write(`${top}/config/workspace/theme.css`, '.wp-none { background: red; }');
-check('the theme of the user', unpickedPictures({}) === null);
+check('the theme of the user', unpickedPictures({}, own) === null);
 write(`${top}/config/workspace/theme.css`, '');
 write(`${top}/Pictures/wallpaper-dark/mine.png`, 'x');
-check("the user's own folder comes first", unpickedPictures({}) === null);
+check("the user's own folder comes first", unpickedPictures({}, own) === null);
 
 GLib.spawn_sync(null, ['/bin/rm', '-rf', '--', top], null, 0, null);
 print(failed ? `wallpapers: ${failed} failed` : 'wallpapers: all checks passed');
