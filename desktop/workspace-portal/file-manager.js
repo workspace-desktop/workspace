@@ -22,6 +22,10 @@ const CALLS_MS = 10000;
 const LEVELS = 40;
 // A program that has not started by then is not coming.
 const PATIENCE_MS = 10000;
+// A program that the bus has just started has its name before it takes calls. Nemo needs half a
+// second for that.
+const STARTING_TRIES = 10;
+const STARTING_MS = 200;
 
 // How a program shows files in their folder. `bus` offers the same object under the program's own
 // name. `flag` goes before the files on its command line. Every other program gets the folder.
@@ -102,6 +106,9 @@ async function onlyFolders(uris) {
 /** How `id`, a desktop file, shows files: `{ bus }`, `{ flag }` or null. */
 const selectorFor = (id) => SELECT[(id ?? '').replace(/\.desktop$/, '').toLowerCase()] ?? null;
 
+/** Whether a program is on the bus, but not what was called. */
+const notThere = (e) => [Gio.DBusError.UNKNOWN_METHOD, Gio.DBusError.UNKNOWN_OBJECT].some((code) => e.matches(Gio.DBusError, code));
+
 // What the person chose for folders. GIO does not tell it from a guess of its own.
 function chosen() {
     try {
@@ -150,16 +157,24 @@ export function exportFileManager(bus, { launch, run, view, defaultApp = null, n
         } else if (selector?.bus) {
             const files = inside ? uris : await onlyFolders(uris);
             if (files.length === 0) return;
-            bus.call(selector.bus, PATH, NAME, method, new GLib.Variant('(ass)', [files, token]), null,
+            const ask = (tries) => bus.call(selector.bus, PATH, NAME, method, new GLib.Variant('(ass)', [files, token]), null,
                 Gio.DBusCallFlags.NONE, PATIENCE_MS, null, (_bus, res) => {
                     try {
                         bus.call_finish(res);
                     } catch (e) {
+                        if (tries > 1 && notThere(e)) {
+                            GLib.timeout_add(GLib.PRIORITY_DEFAULT, STARTING_MS, () => {
+                                ask(tries - 1);
+                                return GLib.SOURCE_REMOVE;
+                            });
+                            return;
+                        }
                         // At least the folder.
                         logError(e, `workspace-portal: ${selector.bus} did not show the files`);
                         folders().catch(wrong);
                     }
                 });
+            ask(STARTING_TRIES);
         } else {
             await folders();
         }
