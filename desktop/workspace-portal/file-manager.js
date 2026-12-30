@@ -31,6 +31,7 @@ const STARTING_MS = 200;
 
 // How a program shows files in their folder. `bus` offers the same object under the program's own
 // name. `flag` goes before the files on its command line. Every other program gets the folder.
+// Caja has `--select`, but only passes the files on to `NAME`, which is us.
 const SELECT = {
     'org.gnome.nautilus': { bus: 'org.gnome.Nautilus' },
     nemo: { bus: 'org.Nemo' },
@@ -38,8 +39,8 @@ const SELECT = {
     'thunar-file-manager': { bus: 'org.xfce.Thunar' },
     filespace: { flag: '--select' },
     'org.kde.dolphin': { flag: '--select' },
-    caja: { flag: '--select' },
-    'caja-folder-handler': { flag: '--select' },
+    caja: {},
+    'caja-folder-handler': {},
 };
 
 /**
@@ -106,7 +107,7 @@ async function onlyFolders(uris) {
     return [...new Set(found.filter((uri) => uri !== null))];
 }
 
-/** How `id`, a desktop file, shows files: `{ bus }`, `{ flag }` or null. */
+/** How `id`, a desktop file, shows files: `{ bus }`, `{ flag }`, `{}` for only the folder, or null if it is not known. */
 const selectorFor = (id) => SELECT[(id ?? '').replace(/\.desktop$/, '').toLowerCase()] ?? null;
 
 /**

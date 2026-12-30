@@ -76,8 +76,9 @@ let minute = 0;
 const tell = (...words) => print(JSON.stringify(words));
 const app = (id, kinds) => ({ get_id: () => id, get_categories: () => kinds });
 const [music, files, nemo] = [app('music.desktop', 'Audio;'), app('files.desktop', 'System;FileManager;'), app('nemo.desktop', null)];
+const caja = app('caja-folder-handler.desktop', null);
 const picks = [[music, [music, files], []], [music, [music], []], [music, [music, files], ['music.desktop']],
-    [files, [nemo, files], []], [music, [music, nemo], []], [null, [], []]];
+    [files, [nemo, files], []], [music, [music, nemo], []], [music, [music, caja], []], [null, [], []]];
 exportFileManager(bus, {
     launch: (app, uris, token) => tell('launch', app.get_id(), uris, token),
     run: (argv, app, token) => tell('run', app.get_id(), argv, token),
@@ -125,7 +126,7 @@ class FileChooserTest(unittest.TestCase):
                      WORKSPACE_PICKER_BIN=str(picker), WAYLAND_DISPLAY='none', DISPLAY='',
                      XDG_DATA_HOME=str(self.folder / 'data'), GSETTINGS_BACKEND='memory'))
         self.addCleanup(self.stop)
-        self.assertEqual(self.told(), ['files.desktop', None, 'music.desktop', 'files.desktop', 'nemo.desktop', None],
+        self.assertEqual(self.told(), ['files.desktop', None, 'music.desktop', 'files.desktop', 'nemo.desktop', 'caja-folder-handler.desktop', None],
                          'the program for folders')
         self.assertEqual(self.told(), 'ready')
         self.calls = 0
@@ -481,8 +482,9 @@ class FileChooserTest(unittest.TestCase):
         top = self.tree()
         files = [f'{top}/a/b%20c.txt', f'{top}/a/d', f'{top}/e/f/']
         folders = [f'{top}/a/', f'{top}/e/']
-        self.show('pcmanfm.desktop', files)
-        self.assertEqual(self.told(), ['launch', 'pcmanfm.desktop', folders, 'token'])
+        for manager in ('pcmanfm.desktop', 'caja-folder-handler.desktop'):
+            self.show(manager, files)
+            self.assertEqual(self.told(), ['launch', manager, folders, 'token'])
         for manager in ('filespace.desktop', 'org.kde.dolphin.desktop'):
             for command, argv in (('files %U', ['files']), ('"/home/a b/.local/bin/files" %U', ['/home/a b/.local/bin/files']),
                                   ('env A=1 files --new %u', ['env', 'A=1', 'files', '--new'])):
