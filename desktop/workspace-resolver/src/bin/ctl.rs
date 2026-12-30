@@ -33,6 +33,11 @@ const CONFIG_NAME: &str = "resolver.json";
 const CONFIG_FILE: &str = "/etc/workspace/resolver.json";
 const UNIT: &str = "workspace-resolver.service";
 
+/// The name of a file in [`CONFIG_DIR`] that says whether the resolver starts with the
+/// system, for one where `systemctl enable` has nowhere to write. The unit has to check
+/// for it. `packaging/nix` sets this at build time. Everywhere else it is None.
+const SWITCH: Option<&str> = option_env!("WORKSPACE_RESOLVER_SWITCH");
+
 /// Where the installer puts this binary, and the only place it does privileged
 /// work from. pkexec elevates whatever path it is handed, and a copy in a
 /// user's build tree is a copy that user — or anything running as them — can
@@ -64,8 +69,14 @@ fn main() -> ExitCode {
     match verb {
         "status" => status(),
         "set-config" => set_config(),
-        "enable" => unit_action(&["enable", "--now"]),
-        "disable" => unit_action(&["disable", "--now"]),
+        "enable" => match SWITCH {
+            Some(name) => switch_on(Path::new(CONFIG_DIR), name, 0, || unit_action(&["start"])),
+            None => unit_action(&["enable", "--now"]),
+        },
+        "disable" => match SWITCH {
+            Some(name) => switch_off(Path::new(CONFIG_DIR), name, || unit_action(&["stop"])),
+            None => unit_action(&["disable", "--now"]),
+        },
         "" => {
             eprintln!("usage: workspace-resolver-ctl status|set-config|enable|disable");
             ExitCode::FAILURE
@@ -113,8 +124,9 @@ fn installed_copy() -> Result<(), String> {
     Ok(())
 }
 
+/// The full path, because pkexec sets a $PATH that not every system has systemctl in.
 fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new("systemctl").args(args).output()
+    Command::new("/usr/bin/systemctl").args(args).output()
 }
 
 /// What the settings page needs to draw the toggle, as JSON on stdout.
@@ -122,9 +134,12 @@ fn status() -> ExitCode {
     let unit_exists = systemctl(&["cat", UNIT])
         .map(|o| o.status.success())
         .unwrap_or(false);
-    let enabled = systemctl(&["is-enabled", UNIT])
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled")
-        .unwrap_or(false);
+    let enabled = match SWITCH {
+        Some(name) => Path::new(CONFIG_DIR).join(name).exists(),
+        None => systemctl(&["is-enabled", UNIT])
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled")
+            .unwrap_or(false),
+    };
     let active = systemctl(&["is-active", UNIT])
         .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
         .unwrap_or(false);
@@ -318,6 +333,38 @@ fn write_config(dir: &Path, name: &str, contents: &[u8], owner: u32) -> Result<(
     Ok(())
 }
 
+/// Starts the resolver now and with the system. When `start` fails, a switch that was
+/// off stays off.
+fn switch_on(dir: &Path, name: &str, owner: u32, start: impl FnOnce() -> ExitCode) -> ExitCode {
+    let file = dir.join(name);
+    let was_on = file.exists();
+    if let Err(e) = write_config(dir, name, b"", owner) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    let started = start();
+    if started != ExitCode::SUCCESS && !was_on {
+        if let Err(e) = std::fs::remove_file(&file) {
+            eprintln!("could not remove {}: {e}", file.display());
+        }
+    }
+    started
+}
+
+/// Stops the resolver now and at the next start of the system. When `stop` fails, the
+/// switch goes off all the same, and the caller hears of the error.
+fn switch_off(dir: &Path, name: &str, stop: impl FnOnce() -> ExitCode) -> ExitCode {
+    let stopped = stop();
+    let file = dir.join(name);
+    match std::fs::remove_file(&file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!("could not remove {}: {e}", file.display());
+            ExitCode::FAILURE
+        }
+        _ => stopped,
+    }
+}
+
 fn unit_action(args: &[&str]) -> ExitCode {
     let mut argv = args.to_vec();
     argv.push(UNIT);
@@ -452,6 +499,30 @@ mod tests {
         let dir = scratch.0.join("workspace");
         std::fs::write(&dir, "not a directory").unwrap();
         assert!(write_config(&dir, "resolver.json", b"{}", me()).is_err());
+    }
+
+    #[test]
+    fn a_failed_start_leaves_the_switch_as_it_was() {
+        let scratch = Scratch::new();
+        let file = scratch.0.join("resolver.on");
+        let on = |result| switch_on(&scratch.0, "resolver.on", me(), || result);
+        assert_eq!(on(ExitCode::FAILURE), ExitCode::FAILURE);
+        assert!(!file.exists());
+        assert_eq!(on(ExitCode::SUCCESS), ExitCode::SUCCESS);
+        assert!(file.exists());
+        assert_eq!(on(ExitCode::FAILURE), ExitCode::FAILURE);
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn a_failed_stop_still_switches_off_and_is_reported() {
+        let scratch = Scratch::new();
+        let file = scratch.0.join("resolver.on");
+        std::fs::write(&file, "").unwrap();
+        let off = |result| switch_off(&scratch.0, "resolver.on", || result);
+        assert_eq!(off(ExitCode::FAILURE), ExitCode::FAILURE);
+        assert!(!file.exists());
+        assert_eq!(off(ExitCode::SUCCESS), ExitCode::SUCCESS);
     }
 
     #[test]

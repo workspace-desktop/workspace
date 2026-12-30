@@ -14,14 +14,16 @@
 //!
 //! A mapped buffer lives only as long as the GL context that made it, and a GPU
 //! reset takes that away at any time. So a thread may look at pixels only through
-//! [`Pixels::read`], which holds the reader's [`Lease`] meanwhile. The context's
-//! end closes the lease first ([`Leases`]) and so waits for a copy that is under
-//! way, which takes milliseconds. A context that Smithay destroys itself gets a
-//! second one that shares its buffers and keeps them ([`Reader::keep`]).
+//! [`Pixels::read`], which holds the reader's [`Lease`] meanwhile. A context from
+//! [`crate::gpureset`] is destroyed after its user data, and that ends the lease
+//! ([`Leases`]): it waits for a copy that is under way, which takes milliseconds, and
+//! drops the fences while their display is still there. A context that Smithay
+//! destroys itself is gone before that. So the reader has a second one that shares its
+//! buffers, its user data and its display, and keeps all three ([`Reader::keep`]).
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use smithay::backend::egl::{fence::EGLFence, EGLContext};
@@ -34,13 +36,33 @@ use smithay::utils::{Buffer as BufferCoord, Rectangle};
 /// for so long that the picture no longer matters.
 const PATIENCE: Duration = Duration::from_millis(500);
 
-/// Whether the mapped buffers of a [`Reader`] still exist.
-struct Lease(Mutex<bool>);
+/// What a [`Reader`] has that must go before its context and display do.
+struct Lease {
+    /// Whether the mapped buffers still exist.
+    open: Mutex<bool>,
+    /// The fence of each buffer the card copies into. None are left once the lease has
+    /// ended. A fence does not keep a display from [`crate::gpureset`] alive, and
+    /// dropping it later would hand the driver a display that is gone. Only the
+    /// compositor thread uses these, so it never waits here for a copy.
+    fences: Mutex<Vec<Option<EGLFence>>>,
+}
 
 impl Lease {
+    fn new(buffers: usize) -> Self {
+        Self {
+            open: Mutex::new(true),
+            fences: Mutex::new(vec![None; buffers]),
+        }
+    }
+
     /// No thread looks at the pixels after this. Waits for one that does now.
     fn end(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        self.fences().clear();
+    }
+
+    fn fences(&self) -> MutexGuard<'_, Vec<Option<EGLFence>>> {
+        self.fences.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -118,7 +140,11 @@ unsafe impl Send for Pixels {}
 impl Pixels {
     /// Look at the pixels. None when their context is gone.
     pub fn read<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-        let open = self.lease.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = self
+            .lease
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if !*open {
             return None;
         }
@@ -150,12 +176,8 @@ enum State {
     /// buffer mapped until they are back.
     #[default]
     Idle,
-    /// The card copies this many bytes into it.
-    Reading {
-        fence: EGLFence,
-        since: Instant,
-        len: usize,
-    },
+    /// The card copies this many bytes into it. The lease has the fence.
+    Reading { since: Instant, len: usize },
 }
 
 /// The reads of one user, at most a fixed number at a time. `T` comes back with
@@ -196,7 +218,7 @@ impl<T> Reader<T> {
         };
         // Fences too, or nothing would say when a read is done.
         EGLFence::create(context.display()).map_err(|e| format!("no fences: {e}"))?;
-        let lease = Arc::new(Lease(Mutex::new(true)));
+        let lease = Arc::new(Lease::new(buffers));
         let data = context.user_data();
         data.insert_if_missing_threadsafe(Leases::default);
         match data.get::<Leases>() {
@@ -223,6 +245,11 @@ impl<T> Reader<T> {
     /// Whether this reader's buffers are those of `renderer`.
     pub fn fits(&self, renderer: &GlesRenderer) -> bool {
         self.context == renderer.context_id()
+    }
+
+    /// Whether the context is gone, and every picture with it.
+    pub fn gone(&self) -> bool {
+        self.lease.fences().is_empty()
     }
 
     /// Whether another read can start.
@@ -266,23 +293,33 @@ impl<T> Reader<T> {
         // SAFETY: the buffer is free, so no thread has its pixels, `rect` fits (`len`),
         // and `new` made sure of GLES 3.
         let copied = renderer
-            .with_context(|gl| unsafe { copy(gl, buffer, size, texture.tex_id(), rect) })
+            .with_context(|gl| unsafe {
+                let copied = copy(gl, buffer, size, texture.tex_id(), rect);
+                if copied.is_err() {
+                    // Perhaps it has no memory. The next read makes a new one.
+                    gl.DeleteBuffers(1, &buffer.name);
+                    *buffer = Buffer::default();
+                }
+                copied
+            })
             .map_err(|e| format!("read: {e}"))
             .and_then(|r| r.map_err(str::to_string));
         // The flush after the fence: without it the card might not even begin.
-        let fence = copied.and_then(|()| {
+        let fenced = copied.and_then(|()| {
             let fence = EGLFence::create(renderer.egl_context().display())
                 .map_err(|e| format!("fence: {e}"))?;
             // SAFETY: a plain GL call, `with_context` makes the context current.
             renderer
                 .with_context(|gl| unsafe { gl.Flush() })
                 .map_err(|e| format!("flush: {e}"))?;
-            Ok(fence)
+            let mut fences = self.lease.fences();
+            *fences.get_mut(slot).ok_or("the context is gone")? = Some(fence);
+            Ok(())
         });
-        match fence {
-            Ok(fence) => {
+        match fenced {
+            Ok(()) => {
                 let since = Instant::now();
-                self.buffers[slot].state = State::Reading { fence, since, len };
+                self.buffers[slot].state = State::Reading { since, len };
                 self.reading.push_back((slot, what));
                 Ok(())
             }
@@ -297,13 +334,20 @@ impl<T> Reader<T> {
     /// too long: its picture is lost.
     pub fn next(&mut self, renderer: &mut GlesRenderer) -> Option<Result<(T, Pixels), T>> {
         let slot = self.reading.front()?.0;
-        let State::Reading { fence, since, len } = &self.buffers[slot].state else {
+        let State::Reading { since, len } = self.buffers[slot].state else {
             return self.reading.pop_front().map(|(_, what)| Err(what));
         };
-        let (done, len) = (fence.is_signaled(), *len);
-        if !done && since.elapsed() < PATIENCE {
-            return None;
-        }
+        let done = match self.lease.fences().get_mut(slot) {
+            Some(fence) => {
+                let done = fence.as_ref().is_some_and(EGLFence::is_signaled);
+                if !done && since.elapsed() < PATIENCE {
+                    return None;
+                }
+                *fence = None;
+                done
+            }
+            None => false,
+        };
         let (_, what) = self.reading.pop_front()?;
         let buffer = &mut self.buffers[slot];
         buffer.state = State::Idle;
@@ -352,7 +396,10 @@ unsafe fn copy(
 ) -> Result<(), &'static str> {
     let mut framebuffer_before = 0;
     gl.GetIntegerv(ffi::FRAMEBUFFER_BINDING, &mut framebuffer_before);
-    gl.GetError(); // an error from before is not this one's
+    // An error from before is not this one's. A lost context can have one each time.
+    if !(0..8).any(|_| gl.GetError() == ffi::NO_ERROR) {
+        return Err("the card has nothing but errors");
+    }
     let new = buffer.name == 0;
     if new {
         gl.GenBuffers(1, &mut buffer.name);
@@ -369,6 +416,11 @@ unsafe fn copy(
     }
     if std::mem::take(&mut buffer.mapped) {
         gl.UnmapBuffer(ffi::PIXEL_PACK_BUFFER);
+    }
+    // Without a buffer ReadPixels would take the null below for an address in memory.
+    if buffer.name == 0 || gl.GetError() != ffi::NO_ERROR {
+        gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, 0);
+        return Err("the card has no buffer for the picture");
     }
     let mut framebuffer = 0;
     gl.GenFramebuffers(1, &mut framebuffer);
@@ -538,11 +590,56 @@ mod tests {
         assert!(sum.is_some_and(|s| s > 0));
         assert!(pixels.read(|_| ()).is_none(), "the reader is gone");
 
-        // A context that is destroyed after its user data ends the lease itself.
-        let lease = Arc::new(Lease(Mutex::new(true)));
+        // A context that is destroyed after its user data ends the lease itself, with
+        // the fence of a read that is still under way.
+        let fence = EGLFence::create(r.egl_context().display()).unwrap();
+        let lease = Arc::new(Lease::new(1));
+        lease.fences()[0] = Some(fence);
         let leases = Leases::default();
         leases.add(&lease);
         drop(leases);
-        assert!(!*lease.0.lock().unwrap());
+        assert!(!*lease.open.lock().unwrap());
+        assert!(lease.fences().is_empty());
+    }
+
+    #[test]
+    fn a_read_ends_when_its_context_does() {
+        let Some(mut r) = crate::switcher::tests::headless_renderer() else {
+            return;
+        };
+        let size = Size::from((64, 32));
+        let texture = picture(&mut r, size);
+        let all = Rectangle::from_size(size);
+        let mut reader = Reader::new(&mut r, 2, 64 * 32 * 4).unwrap();
+        reader.start(&mut r, &texture, all, 1).unwrap();
+        assert!(!reader.gone());
+        reader.lease.end();
+        assert!(reader.gone());
+        assert!(matches!(reader.next(&mut r), Some(Err(1))));
+        assert!(reader.start(&mut r, &texture, all, 2).is_err());
+        assert!(reader.idle() && !reader.reading());
+    }
+
+    #[test]
+    fn a_card_without_memory_is_an_error() {
+        let Some(mut r) = crate::switcher::tests::headless_renderer() else {
+            return;
+        };
+        let size = Size::from((64, 32));
+        let texture = picture(&mut r, size);
+        let all = Rectangle::from_size(size);
+        let mut reader = Reader::new(&mut r, 1, 1 << 50).unwrap();
+        for _ in 0..2 {
+            assert!(reader.start(&mut r, &texture, all, ()).is_err());
+            assert!(reader.idle());
+            assert_eq!(reader.buffers[0].name, 0);
+        }
+        // Nothing is left bound, and the next read works.
+        let mut plain = vec![0; 64 * 32 * 4];
+        read_texture_into(&mut r, &texture, size, all, false, &mut plain).unwrap();
+        let mut reader = Reader::new(&mut r, 1, plain.len()).unwrap();
+        reader.start(&mut r, &texture, all, ()).unwrap();
+        let ((), pixels) = wait(&mut reader, &mut r);
+        assert_eq!(pixels.read(|p| p == plain), Some(true));
     }
 }

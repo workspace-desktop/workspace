@@ -500,6 +500,9 @@ fn escape(s: &str, most: usize) -> String {
 /// A desktop notification from the Core. `urgent` also shows in Do Not Disturb and
 /// stays until somebody closes it. Blocking: call it off the compositor thread.
 pub(crate) fn notify(summary: &str, body: &str, urgent: bool) -> zbus::Result<()> {
+    if cfg!(test) {
+        return Ok(()); // a test must not show anything on the desktop it runs on
+    }
     let urgency = if urgent { 2u8 } else { 1u8 };
     let hints = HashMap::from([("urgency", zbus::Variant::from(urgency))]);
     zbus::block_on(async {

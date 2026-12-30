@@ -159,7 +159,7 @@ case "$got" in
     *) fail "desktop audio's video part: $got" ;;
 esac
 case "$got" in
-    *"pulsesrc client-name=workspace-recorder provide-clock=false name=audio-desktop device=@DEFAULT_MONITOR@ ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! fdkaacenc bitrate=160000 ! aacparse ! queue name=audio-out max-size-buffers=0 max-size-bytes=33554432 max-size-time=0 ! mux. mp4mux name=mux ! filesink location=\""*".mp4.part\""*) ;;
+    *"pulsesrc client-name=workspace-recorder provide-clock=false name=audio-desktop device=@DEFAULT_MONITOR@ ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! appsink name=sound-out sync=false async=false wait-on-eos=false appsrc name=sound-in format=time caps=audio/x-raw,format=S16LE,rate=48000,channels=2,channel-mask=(bitmask)0x3,layout=interleaved ! fdkaacenc bitrate=160000 ! aacparse ! queue name=audio-out max-size-buffers=0 max-size-bytes=33554432 max-size-time=0 ! mux. mp4mux name=mux ! filesink location=\""*".mp4.part\""*) ;;
     *) fail "desktop audio's sound part: $got" ;;
 esac
 case "$got" in *audio-mic* | *audiomixer*) fail "desktop audio opened the microphone: $got" ;; esac
@@ -169,14 +169,14 @@ grep -q "Saved to" "$TMP/notify" || fail "no saved notice: $(cat "$TMP/notify")"
 # Desktop audio and microphone: both sources into audiomixer, one track.
 got="$(run WORKSPACE_RECORDER_ENCODER=x264enc -- --audio desktop+mic --start-ns 5)"
 case "$got" in
-    *"name=audio-desktop device=@DEFAULT_MONITOR@ ! "*"! queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000 ! mix. pulsesrc client-name=workspace-recorder provide-clock=false name=audio-mic ! "*"! queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000 ! mix. audiomixer name=mix start-time-selection=first"*"! audio/x-raw,format=S16LE,rate=48000,channels=2 ! fdkaacenc"*"name=audio-out"*) ;;
+    *"name=audio-desktop device=@DEFAULT_MONITOR@ ! "*"! queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000 ! mix. pulsesrc client-name=workspace-recorder provide-clock=false name=audio-mic ! "*"! queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000 ! mix. audiomixer name=mix start-time-selection=first"*"! audio/x-raw,format=S16LE,rate=48000,channels=2 ! appsink name=sound-out sync=false async=false wait-on-eos=false appsrc name=sound-in format=time caps=audio/x-raw,format=S16LE,rate=48000,channels=2,channel-mask=(bitmask)0x3,layout=interleaved ! fdkaacenc"*"name=audio-out"*) ;;
     *) fail "desktop audio and microphone: $got" ;;
 esac
 
 # avenc_aac gets F32LE directly without a second audioconvert.
 got="$(run MISSING="fdkaacenc" WORKSPACE_RECORDER_ENCODER=x264enc -- --audio desktop --start-ns 5)"
 case "$got" in
-    *"! audio/x-raw,format=F32LE,rate=48000,channels=2 ! avenc_aac bitrate=160000 ! aacparse !"*) ;;
+    *"appsrc name=sound-in format=time caps=audio/x-raw,format=F32LE,rate=48000,channels=2,channel-mask=(bitmask)0x3,layout=interleaved ! avenc_aac bitrate=160000 ! aacparse !"*) ;;
     *) fail "avenc_aac did not get F32LE directly: $got" ;;
 esac
 
@@ -231,7 +231,7 @@ cat >"$TMP/cache-bin/gst-inspect-1.0" <<'FAKE'
 #!/bin/sh
 echo x >>"$INSPECT_COUNT"
 if [ "${1:-}" = "--sort=none" ]; then
-    for elem in gdpdepay videoconvert x264enc mp4mux h264parse pulsesrc audiomixer audioconvert audioresample fdkaacenc aacparse opusenc; do
+    for elem in gdpdepay videoconvert x264enc mp4mux h264parse pulsesrc audiomixer audioconvert audioresample appsink appsrc fdkaacenc aacparse opusenc; do
         case " ${MISSING:-} " in *" $elem "*) continue ;; esac
         printf 'plug:  %s: desc\n' "$elem"
     done

@@ -25,12 +25,14 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Duration;
 use wayland_client::protocol::{
-    wl_buffer::WlBuffer,
+    wl_buffer::{self, WlBuffer},
     wl_callback::{self, WlCallback},
     wl_compositor::WlCompositor,
     wl_region::WlRegion,
     wl_registry, wl_shm,
     wl_shm_pool::WlShmPool,
+    wl_subcompositor::WlSubcompositor,
+    wl_subsurface::WlSubsurface,
     wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
@@ -48,6 +50,7 @@ mod belongs;
 mod dialogs;
 mod group;
 mod keyboard;
+mod pictures;
 mod places;
 mod restore;
 mod screens;
@@ -59,6 +62,7 @@ const LEFT: u32 = 0x110;
 #[derive(Default)]
 struct App {
     compositor: Option<WlCompositor>,
+    parts: Option<WlSubcompositor>,
     shell: Option<XdgWmBase>,
     layers: Option<ZwlrLayerShellV1>,
     shm: Option<wl_shm::WlShm>,
@@ -70,6 +74,8 @@ struct App {
     menu: Option<Rectangle<i32, Logical>>,
     /// How many frame callbacks came back.
     frames: usize,
+    /// How many times a buffer came back.
+    buffers: usize,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
@@ -87,6 +93,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
         {
             match interface.as_str() {
                 "wl_compositor" => app.compositor = Some(reg.bind(name, 4, q, ())),
+                "wl_subcompositor" => app.parts = Some(reg.bind(name, 1, q, ())),
                 "xdg_wm_base" => app.shell = Some(reg.bind(name, 2, q, ())),
                 "zwlr_layer_shell_v1" => app.layers = Some(reg.bind(name, 4, q, ())),
                 "wl_shm" => app.shm = Some(reg.bind(name, 1, q, ())),
@@ -180,14 +187,30 @@ impl Dispatch<WlCallback, ()> for App {
     }
 }
 
+impl Dispatch<WlBuffer, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &WlBuffer,
+        event: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            app.buffers += 1;
+        }
+    }
+}
+
 wayland_client::delegate_noop!(App: ignore ZwlrLayerShellV1);
 wayland_client::delegate_noop!(App: ignore XdgPositioner);
 wayland_client::delegate_noop!(App: ignore WlCompositor);
+wayland_client::delegate_noop!(App: ignore WlSubcompositor);
+wayland_client::delegate_noop!(App: ignore WlSubsurface);
 wayland_client::delegate_noop!(App: ignore WlSurface);
 wayland_client::delegate_noop!(App: ignore WlRegion);
 wayland_client::delegate_noop!(App: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(App: ignore WlShmPool);
-wayland_client::delegate_noop!(App: ignore WlBuffer);
 wayland_client::delegate_noop!(App: ignore XdgWmBase);
 
 type Window = smithay::desktop::Window;

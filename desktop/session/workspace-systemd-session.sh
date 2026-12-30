@@ -259,6 +259,19 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     systemctl --user unset-environment DISPLAY 2>/dev/null || true
 fi
 
+# Whether this user has another graphical session, one that is not about to end.
+other_desktop() {
+    local id about
+    for id in $(loginctl show-user "$(id -u)" -p Sessions --value 2>/dev/null); do
+        [ "$id" != "${XDG_SESSION_ID:-}" ] || continue
+        about="$(loginctl show-session "$id" -p Type -p Class -p State 2>/dev/null)"
+        case "$about" in *Class=user*) ;; *) continue ;; esac
+        case "$about" in *State=closing*) continue ;; esac
+        case "$about" in *Type=wayland* | *Type=x11* | *Type=mir*) return 0 ;; esac
+    done
+    return 1
+}
+
 # Teardown must be armed BEFORE anything starts: the failed-start exit below is
 # exactly the path that used to strand the socket (it bound wayland-0, the
 # target's failed job never propagated a stop, and under linger it survived
@@ -289,6 +302,12 @@ cleanup_units() {
         fi
     fi
     systemctl --user stop workspace-session.target 2>/dev/null || true
+    # On NixOS its unit needs graphical-session.target, which then outlives the session, and
+    # the next one gets a portal that answers before our backend is there: no font setting.
+    # Another desktop of the same user shares the portal and keeps it.
+    if [ -e "${WORKSPACE_NIXOS_FILE:-/etc/NIXOS}" ] && ! other_desktop; then
+        systemctl --user stop xdg-desktop-portal.service 2>/dev/null || true
+    fi
     # Explicitly, not only via PartOf: a FAILED target start never propagates
     # stop to units that already started.
     systemctl --user stop workspace-wayland.socket workspace-compositor.service 2>/dev/null || true
@@ -567,18 +586,18 @@ while true; do
     if [ "$result" = success ] || [ "$status" = 42 ]; then
         break   # clean exit → end the session
     fi
-    # Crash: drop the breadcrumb the notifications daemon shows on the next start
-    # ("Workspace recovered from a crash"). Written HERE, not from the unit's
-    # ExecStopPost, because systemctl-kill / SIGKILL bypasses ExecStopPost.
     _sd="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
-    (umask 077 && mkdir -p "$_sd") 2>/dev/null && {
-        printf 'result=%s
-status=%s
-when=%s
-'             "$result" "$status" "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"             > "$_sd/last-crash" 2>/dev/null || true
-    }
     # Without an answer the user manager is gone, as in a shutdown, and that is no crash.
-    [ -z "$result" ] || _log_session crash "result=$result" "status=$status"
+    if [ -n "$result" ]; then
+        # The notifications daemon shows this note on the next start ("Workspace recovered
+        # from a crash"). Written here, not from the unit's ExecStopPost, because
+        # systemctl kill and SIGKILL bypass that.
+        (umask 077 && mkdir -p "$_sd") 2>/dev/null \
+            && printf 'result=%s\nstatus=%s\nwhen=%s\n' "$result" "$status" \
+                "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" \
+                2>/dev/null > "$_sd/last-crash" || true
+        _log_session crash "result=$result" "status=$status"
+    fi
     crashes=$((crashes + 1))
 
     # THE WAY OUT. Three crashes in a row is not bad luck, and by far the likeliest

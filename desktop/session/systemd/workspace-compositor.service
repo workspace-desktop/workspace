@@ -51,6 +51,9 @@ ExecStart=%h/.local/lib/workspace/workspace-core --tty
 # (end the session) — systemd's Restart= can't make that distinction here.
 SuccessExitStatus=42
 OOMScoreAdjust=-600
+# Never into swap. A program that compiles in the background can fill the memory, and
+# reading this back page by page stops the picture for up to 70 ms.
+MemorySwapMax=0
 # The icon helpers (workspace-core --workspace-icon-decode) run in this unit's cgroup.
 # With the default OOMPolicy=stop, a kernel OOM kill of one helper would stop
 # the compositor and end the session. A kill of workspace-core itself still ends the

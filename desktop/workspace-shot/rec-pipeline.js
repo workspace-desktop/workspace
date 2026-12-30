@@ -1,5 +1,5 @@
 // Runs the recorder's GStreamer pipeline when the recording has sound. run-recorder.sh
-// starts it in place of gst-launch-1.0, which cannot do the two things sound needs:
+// starts it in place of gst-launch-1.0, which cannot do the three things sound needs:
 //
 // - One time line. The Core stamps each frame with the time since the recording
 //   started (workspace-core/src/recording.rs). The sound sources stamp their buffers with
@@ -11,11 +11,17 @@
 // - An end. The frames end when the Core closes the pipe, but a sound source runs
 //   until told to stop, and the muxer finishes the file only when every stream has
 //   ended. Once the video has ended, the sound sources get end of stream too.
+// - No sound from after the stop. Pictures may wait seconds for the encoder then, and
+//   the video ends only after them. So the Core writes the time of the stop into a pipe
+//   of its own (WORKSPACE_STOP_FD), also when the screen locks. The sound passes through
+//   this process on its way to the encoder (passSound), one round after it was recorded,
+//   and what is newer than the stop is thrown away.
 //
 //   gjs -m rec-pipeline.js <start-ns> <pipeline description>
 //
-// The description names its sound sources audio-desktop and audio-mic, the queue in
-// front of the muxer audio-out and the video's depayloader video-in.
+// The description names its sound sources audio-desktop and audio-mic, the appsink and the
+// appsrc between which the sound passes through here sound-out and sound-in, the queue
+// in front of the muxer audio-out and the video's depayloader video-in.
 //
 // Exit codes: 0 saved; 2 the sound could not start and nothing was read from stdin,
 // so run-recorder.sh records without sound instead; 1 anything else. A sound source
@@ -23,6 +29,7 @@
 // reason is printed as "sound-lost: <reason>" on stdout and the exit code stays 0.
 
 import GLib from 'gi://GLib';
+import GioUnix from 'gi://GioUnix';
 import System from 'system';
 import gi from 'gi';
 
@@ -55,7 +62,8 @@ try {
 }
 const sources = SOUND_SOURCES.map((n) => pipeline.get_by_name(n)).filter(Boolean);
 const videoPad = pipeline.get_by_name('video-in')?.get_static_pad('src') ?? null;
-if (!sources.length || !pipeline.get_by_name('audio-out') || !videoPad) {
+const [soundOut, soundIn] = ['sound-out', 'sound-in'].map((n) => pipeline.get_by_name(n));
+if (!sources.length || !soundOut || !soundIn || !pipeline.get_by_name('audio-out') || !videoPad) {
     fail(1, 'the pipeline lacks its named elements');
 }
 
@@ -68,6 +76,20 @@ pipeline.use_clock(clock);
 // GStreamer times are 64-bit: BigInt keeps them exact (GJS takes it for guint64).
 pipeline.set_start_time(BigInt.asUintN(64, -1n)); // GST_CLOCK_TIME_NONE
 pipeline.set_base_time(startNs);
+
+const stopFd = parseInt(GLib.getenv('WORKSPACE_STOP_FD') ?? '', 10);
+const stopPipe = stopFd >= 3 ? GioUnix.InputStream.new(stopFd, true) : null;
+let stop = null;
+
+/** When the recording stopped, in nanoseconds since its start, or null while it runs. */
+function stopTime() {
+    if (stop === null && stopPipe?.is_readable()) {
+        const text = new TextDecoder().decode(stopPipe.read_bytes(32, null).toArray());
+        // Without a time the Core went away: that is the end too, now.
+        stop = /^[0-9]+\n$/.test(text) ? Number(text) : GLib.get_monotonic_time() * 1000 - Number(startNs);
+    }
+    return stop;
+}
 
 const loop = new GLib.MainLoop(null, false);
 let exitCode = 0;
@@ -92,7 +114,45 @@ function soundSourceOf(obj) {
 function endSound() {
     if (soundEnded) return;
     soundEnded = true;
-    for (const s of sources) s.get_static_pad('src').get_peer()?.send_event(Gst.Event.new_eos());
+    for (const s of sources) {
+        s.get_static_pad('src').get_peer()?.send_event(Gst.Event.new_eos());
+        // Close the device as well, or the microphone counts as in use until the last
+        // picture is written.
+        s.set_locked_state(true);
+        s.set_state(Gst.State.NULL);
+    }
+}
+
+/** The sound of the last round, which nobody has asked the Core about yet. */
+let held = [];
+let soundPassed = false;
+
+/**
+ * Hand the sound on to the encoder. All of `held` was recorded before this look at the
+ * stop pipe, so while there is no stop it may pass. After one, the buffer it falls into
+ * is cut there and the newer ones are dropped.
+ */
+function passSound() {
+    const end = stopTime();
+    if (end !== null) endSound();
+    for (const buffer of held) {
+        const [from, long] = [buffer.pts, buffer.duration];
+        if (end === null || from + long <= end) {
+            soundIn.emit('push-buffer', buffer);
+        } else if (from < end) {
+            // A sample is 4 or 8 bytes in the formats run-recorder.sh asks for.
+            const size = Math.floor((buffer.get_size() * (end - from)) / long / 8) * 8;
+            if (size > 0) soundIn.emit('push-buffer', buffer.copy_region(Gst.BufferCopyFlags.ALL, 0, size));
+        }
+    }
+    held = [];
+    // The last round had it all.
+    if (soundOut.eos) {
+        soundIn.emit('end-of-stream');
+        soundPassed = true;
+        return;
+    }
+    for (let sample; (sample = soundOut.emit('try-pull-sample', 0)); ) held.push(sample.get_buffer());
 }
 
 const bus = pipeline.get_bus();
@@ -119,6 +179,9 @@ bus.connect('message::error', (_bus, msg) => {
     loop.quit();
 });
 
+// Stopped before the sound could begin: leave the devices alone.
+if (stopTime() !== null) fail(2, 'the recording had ended');
+
 // The sound devices open on the way to READY, before the file source reads anything:
 // if that fails, run-recorder.sh can still record the same stream without sound.
 if (pipeline.set_state(Gst.State.READY) === Gst.StateChangeReturn.FAILURE) {
@@ -132,13 +195,16 @@ if (pipeline.set_state(Gst.State.PLAYING) === Gst.StateChangeReturn.FAILURE) {
     fail(1, 'the pipeline would not start');
 }
 
-// The video's end of stream stays on the depayloader's output pad (it is a sticky
-// event). Ten looks a second, only while recording; the sound then runs at most a
-// tenth of a second past the last frame.
-let eosWatch = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-    if (!videoPad.get_sticky_event(Gst.EventType.EOS, 0)) return GLib.SOURCE_CONTINUE;
-    eosWatch = 0;
-    endSound();
+// Twenty rounds a second, only while recording. The video's end of stream stays on the
+// depayloader's output pad (it is a sticky event).
+let rounds = 0;
+let round = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+    if (videoPad.get_sticky_event(Gst.EventType.EOS, 0)) endSound();
+    passSound();
+    // The buffers are bigger than their wrappers look to the garbage collector.
+    if (++rounds % 200 === 0) System.gc();
+    if (!soundPassed) return GLib.SOURCE_CONTINUE;
+    round = 0;
     return GLib.SOURCE_REMOVE;
 });
 
@@ -146,7 +212,7 @@ let eosWatch = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
 System.gc();
 
 loop.run();
-if (eosWatch) GLib.source_remove(eosWatch);
+if (round) GLib.source_remove(round);
 bus.remove_signal_watch();
 pipeline.set_state(Gst.State.NULL);
 if (exitCode === 0 && soundLost) print(`sound-lost: ${soundLost}`);

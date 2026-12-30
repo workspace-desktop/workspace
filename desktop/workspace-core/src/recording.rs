@@ -14,7 +14,7 @@
 //!   (`--start-ns`), so the recorder can put the sound on the frames' time line.
 //! - A timer on the compositor thread keeps the beat: the screen's refresh rate, at
 //!   most 60 per second. The next beat counts from the last one and not from when its
-//!   tick was done, and beats that are over are left out ([`next_beat`]). Each tick
+//!   tick was done, and beats that are over are left out ([`newest_beat`]). Each tick
 //!   draws the recorded area into a kept offscreen target through the same capture
 //!   path screencopy uses. The damage tracker reports what changed: when nothing did,
 //!   there is no read-back and no frame, so a still screen costs one damage check per
@@ -22,7 +22,8 @@
 //! - The compositor thread never waits for the graphics card. A tick asks it to copy
 //!   the changed rectangle into a buffer ([`crate::readback`]), and a later tick
 //!   passes the buffer on once the copy is done. A frame has the time of the beat it
-//!   was drawn at. Only without OpenGL ES 3 does the tick read the whole area itself.
+//!   was drawn at. Only without OpenGL ES 3, or while the card refuses such copies, does
+//!   the tick read the whole area itself.
 //! - A writer thread has the one whole frame there is in memory. It converts each
 //!   change into it, straight from the graphics card's buffer ([`crate::nv12`]), and
 //!   sends the frame down the pipe in GStreamer's data protocol (GDP), which carries a
@@ -39,6 +40,13 @@
 //!   [`WorkspaceCore::spawn_rec_indicator`]) and hands it the recording, so workspace-shot can
 //!   exit while it runs. The recording ends when its owner's control connection
 //!   does, and the screenshot key stops it ([`WorkspaceCore::spawn_shot_ui`]).
+//! - A change that gets lost leaves the frame wrong. The changes after it are left out
+//!   until a whole picture has come, so the video shows an older picture and never a
+//!   mix of two.
+//! - Stopping, which locking the screen does too, first tells the recorder when the
+//!   recording ended, over a pipe of its own (`WORKSPACE_STOP_FD`). Pictures may still wait
+//!   for the encoder then, and until they are written the recorder would go on with the
+//!   sound.
 //! - Stopping passes on the reads still under way ([`WorkspaceCore::wound_down`]). Then
 //!   the writer sends the last frame again with the stop time, so a still screen at
 //!   the end is not cut off, and closes the pipe. The recorder sees end of stream,
@@ -58,6 +66,7 @@ use std::time::{Duration, Instant};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::RegistrationToken;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::backend::renderer::{ContextId, Renderer};
 use smithay::output::Output;
 use smithay::utils::{Buffer as BufferCoord, Logical, Rectangle, Size};
 
@@ -267,13 +276,13 @@ pub fn frame_interval(refresh_mhz: i32) -> Duration {
     Duration::from_nanos(1_000_000_000_000 / mhz)
 }
 
-/// The frame after the one that was due at `due`. It stays on the beat however long a
-/// tick took. Beats that are over by `now` are left out and never made up for.
-fn next_beat(due: Instant, interval: Duration, now: Instant) -> Instant {
+/// The last beat that is not after `now`, counted from the one at `due`. Beats that a
+/// long tick took are left out and never made up for.
+fn newest_beat(due: Instant, interval: Duration, now: Instant) -> Instant {
     let late = now.saturating_duration_since(due).as_nanos() / interval.as_nanos().max(1);
-    let beats = u32::try_from(late).unwrap_or(u32::MAX - 1) + 1;
+    let beats = u32::try_from(late).unwrap_or(u32::MAX);
     due.checked_add(interval.saturating_mul(beats))
-        .unwrap_or(now + interval)
+        .unwrap_or(now)
 }
 
 /// The frame size the encoder gets: H.264 with 4:2:0 chroma needs even sides, so an
@@ -372,8 +381,18 @@ struct Change {
 enum Source {
     /// Still in the graphics card's buffer.
     Read(Pixels),
-    /// Read into memory. The memory goes back over the channel.
-    Memory(Vec<u8>, Sender<Vec<u8>>),
+    /// Read into memory.
+    Memory(Lent),
+}
+
+/// Memory that goes back over the channel when nobody needs it any more, also when its
+/// picture was never used.
+struct Lent(Vec<u8>, Sender<Vec<u8>>);
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let _ = self.1.send(std::mem::take(&mut self.0));
+    }
 }
 
 impl Change {
@@ -383,17 +402,21 @@ impl Change {
             Source::Read(pixels) => pixels
                 .read(|from| frame.put(from, self.rect))
                 .unwrap_or(false),
-            Source::Memory(from, back) => {
-                let ok = frame.put(&from, self.rect);
-                let _ = back.send(from);
-                ok
-            }
+            Source::Memory(from) => frame.put(&from.0, self.rect),
         }
     }
 }
 
 /// How often a recording that ended looks for its last pictures.
 const WIND_DOWN: Duration = Duration::from_millis(4);
+
+/// How often it then looks whether the writer is done with the graphics card's buffers.
+const LET_GO: Duration = Duration::from_millis(100);
+
+/// When the graphics card refuses to copy into a buffer, it is asked again after a second,
+/// but only so many times. A card that never can would cost a slow frame each time.
+const REFUSALS: u32 = 5;
+const ASK_AGAIN: Duration = Duration::from_secs(1);
 
 /// How long the video goes without a frame while nothing changes on the screen.
 const STILL: Duration = Duration::from_secs(5);
@@ -422,15 +445,18 @@ struct Shared {
 /// While no frame comes, the last one goes out again every `pace.still`.
 ///
 /// This thread has the only whole frame in memory. The changes are converted into it
-/// here, so the compositor thread touches no pixels. A second thread writes, so the
-/// graphics card's buffers are free again while the recorder starts or is behind. The
-/// two share the frame. It is copied only when a change comes while an older state of
-/// it still waits.
+/// here, so the compositor thread touches no pixels. After one that is lost, only a whole
+/// picture makes it right again, and the changes before that are left out.
+///
+/// A second thread writes, so the graphics card's buffers are free again while the
+/// recorder starts or is behind. The two share the frame. It is copied only when a change
+/// comes while an older state of it still waits.
 fn write_stream(out: impl Write + Send, msgs: Receiver<Msg>, shared: Arc<Shared>, pace: Pace) {
     let Ok(Msg::Start { w, h, fps }) = msgs.recv() else {
         return; // it ended before the first picture
     };
     let mut picture = Arc::new(nv12::Frame::new(w, h));
+    let entire = Rectangle::from_size((w as i32, h as i32).into());
     let room = (CUSHION / picture.bytes().len().max(1)).clamp(1, MAX_FPS as usize);
     let (queue, frames) = std::sync::mpsc::sync_channel::<(u64, Arc<nv12::Frame>)>(room);
     let fail = |e: std::io::Error| {
@@ -457,6 +483,8 @@ fn write_stream(out: impl Write + Send, msgs: Receiver<Msg>, shared: Arc<Shared>
             queue.send((pts, picture.clone())).is_ok()
         };
         let mut begun = false;
+        // False while a change is missing in the picture.
+        let mut right = false;
         loop {
             let going = match msgs.recv_timeout(pace.still) {
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -464,8 +492,10 @@ fn write_stream(out: impl Write + Send, msgs: Receiver<Msg>, shared: Arc<Shared>
                     !begun || send(pace.started.elapsed().as_nanos() as u64, &picture)
                 }
                 Ok(Msg::Start { .. }) => true, // only the first message is one
+                Ok(Msg::Frame { change, .. }) if !right && change.rect != entire => true,
                 Ok(Msg::Frame { pts, change }) => {
-                    if change.apply(Arc::make_mut(&mut picture)) {
+                    right = change.apply(Arc::make_mut(&mut picture));
+                    if right {
                         begun = true;
                         send(pts, &picture)
                     } else {
@@ -537,12 +567,18 @@ pub struct Recording {
     /// The frame size, from the first capture. Every later frame must match.
     size: Option<(usize, usize)>,
     tx: Option<SyncSender<Msg>>,
+    /// The recorder reads from this when the recording ended.
+    end: Option<std::io::PipeWriter>,
     /// What changed on the screen and is not on its way to the video yet.
     dirty: Option<Rectangle<i32, BufferCoord>>,
+    /// The writer lacks something that changed. Until it gets a whole picture, no other
+    /// change goes to it.
+    stale: bool,
     /// The reads from the graphics card, from the first capture on.
     reader: Option<Reader<Read>>,
-    /// Why frames are read the slow way, straight into `memory`.
-    slow: Option<String>,
+    /// The last time the card refused such a read. Without a `reader`, frames are read the
+    /// slow way, straight into `memory`.
+    refused: Option<Refused>,
     memory: Memory,
     shared: Arc<Shared>,
     timer: Option<RegistrationToken>,
@@ -560,6 +596,13 @@ pub struct Recording {
 struct Read {
     pts: u64,
     rect: Rectangle<i32, BufferCoord>,
+}
+
+/// When and where the graphics card last refused to copy into a buffer.
+struct Refused {
+    context: ContextId<GlesTexture>,
+    at: Instant,
+    times: u32,
 }
 
 /// The buffers for frames read straight into memory, at most [`POOL`].
@@ -634,7 +677,7 @@ impl CaptureSink for FrameSink<'_> {
             Some(_) => {}
             None => {
                 self.rec.size = Some(size);
-                self.rec.dirty = Some(all);
+                self.rec.start_over();
             }
         }
         self.rec.dirty = union(self.rec.dirty, damage, all);
@@ -652,13 +695,13 @@ impl CaptureSink for FrameSink<'_> {
         // Another graphics card draws this screen now, or a new context does.
         if rec.reader.as_ref().is_some_and(|r| !r.fits(renderer)) {
             rec.reader = None;
-            rec.dirty = rec.whole();
+            rec.start_over();
         }
-        if rec.reader.is_none() && rec.slow.is_none() {
+        if rec.reader.is_none() && rec.may_ask(renderer) {
             let size = rec.size.map_or(0, |(w, h)| w * h * 4);
             match Reader::new(renderer, POOL, size) {
                 Ok(reader) => rec.reader = Some(reader),
-                Err(e) => rec.read_slowly(e),
+                Err(e) => rec.read_slowly(renderer, e),
             }
         }
         let needs = |dirty| nv12::Frame::needs(dirty, rec.size?.0, rec.size?.1);
@@ -685,7 +728,7 @@ impl CaptureSink for FrameSink<'_> {
                 false
             }
             Err(e) => {
-                rec.read_slowly(e);
+                rec.read_slowly(renderer, e);
                 true
             }
         }
@@ -710,7 +753,7 @@ impl CaptureSink for FrameSink<'_> {
         rec.dirty = None;
         let change = Change {
             rect: Rectangle::from_size(even),
-            source: Source::Memory(data, rec.memory.done.clone()),
+            source: Source::Memory(Lent(data, rec.memory.done.clone())),
         };
         self.end = rec.send(self.pts, change);
     }
@@ -823,9 +866,13 @@ impl WorkspaceCore {
         if unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, PIPE) } < 0 {
             tracing::debug!("recording: the pipe stays small");
         }
+        // A second pipe for the end: the first one is still full of pictures then.
+        let (ended, end) = std::io::pipe().map_err(|e| format!("no pipe: {e}"))?;
         let started = Instant::now();
         let start_ns = monotonic_ns();
         let mut command = std::process::Command::new(&script);
+        command.env("WORKSPACE_STOP_FD", "3");
+        crate::state::inherit_control_fd(&mut command, ended.as_raw_fd());
         command
             .arg("--audio")
             .arg(audio.arg())
@@ -840,6 +887,7 @@ impl WorkspaceCore {
         let recorder = command
             .spawn()
             .map_err(|e| format!("could not start the recorder: {e}"))?;
+        drop(ended);
 
         // Room for all pictures that can be on their way, and the start.
         let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(POOL + 1);
@@ -884,9 +932,11 @@ impl WorkspaceCore {
             fps,
             size: None,
             tx: Some(tx),
+            end: Some(end),
             dirty: None,
+            stale: true,
             reader: None,
-            slow: None,
+            refused: None,
             memory: Memory::new(),
             shared,
             timer: Some(timer),
@@ -933,11 +983,15 @@ impl WorkspaceCore {
         }
         let handed_over = tick_started.elapsed();
         if rec.shared.lost.swap(false, Ordering::SeqCst) {
-            rec.dirty = rec.whole();
+            rec.start_over();
         }
+        // This tick may have come late or taken long already.
+        rec.due = newest_beat(rec.due, rec.interval, Instant::now());
         // While every buffer is on its way there is nothing to draw for. The next
         // capture still knows what changed since the last one.
-        if end.is_none() && rec.room() {
+        let room = rec.room();
+        rec.dropped += u64::from(!room);
+        if end.is_none() && room {
             if let Some(hook) = self.capture_hook.clone() {
                 let mut target = rec.target.take();
                 let scene = CaptureScene {
@@ -986,7 +1040,7 @@ impl WorkspaceCore {
             self.finish_recording(rec);
             return TimeoutAction::Drop;
         }
-        rec.due = next_beat(rec.due, rec.interval, Instant::now());
+        rec.due = newest_beat(rec.due, rec.interval, Instant::now()) + rec.interval;
         let next = rec.due;
         self.recording = Some(rec);
         TimeoutAction::ToInstant(next)
@@ -998,20 +1052,34 @@ impl WorkspaceCore {
         if !rec.reader.as_ref().is_some_and(Reader::reading) {
             return None;
         }
-        let output = rec.output.clone();
-        let mut end = None;
-        self.with_renderer_of(&output, |renderer| end = rec.hand_over(renderer));
+        let (mut end, mut found) = (None, false);
+        self.each_renderer(|renderer| {
+            if rec.reader.as_ref().is_some_and(|r| r.fits(renderer)) {
+                found = true;
+                end = rec.hand_over(renderer);
+            }
+        });
+        if !found {
+            // The pictures went with their context.
+            rec.reader = None;
+            rec.start_over();
+        }
         end
     }
 
-    /// Run `f` with the renderer that draws the screen `output`, if there is one.
-    fn with_renderer_of(&mut self, output: &str, f: impl FnOnce(&mut GlesRenderer)) {
-        if let Some(backend) = self.winit_backend.clone() {
+    /// Run `f` with every renderer that works, whatever screens there are.
+    fn each_renderer(&mut self, mut f: impl FnMut(&mut GlesRenderer)) {
+        if let Some(backend) = &self.winit_backend {
             if let Ok(mut backend) = backend.try_borrow_mut() {
                 f(backend.renderer());
             }
-        } else {
-            crate::udev::capture_with(self, None, Some(output), |_, renderer, _, _| f(renderer));
+        }
+        for backend in self.udev.iter_mut().flat_map(|u| u.backends.values_mut()) {
+            // After a reset the old renderer is there until the rebuild.
+            let lost = backend.loss.as_ref().is_some_and(|loss| loss.rebuild_due);
+            if let Some(renderer) = backend.renderer.as_mut().filter(|_| !lost) {
+                f(renderer);
+            }
         }
     }
 
@@ -1030,10 +1098,17 @@ impl WorkspaceCore {
     /// End the stream and let the recorder finish the file. The recorder is not
     /// killed: it needs the end of the stream to write a playable file.
     fn finish_recording(&mut self, mut rec: Recording) {
+        let pts = rec.started.elapsed().as_nanos() as u64;
+        // First of all, because until the recorder knows, sound goes into the video.
+        if let Some(mut end) = rec.end.take() {
+            // The pipe is empty and has room, so this never waits.
+            if let Err(e) = writeln!(end, "{pts}") {
+                tracing::debug!(error = %e, "recording: the recorder was gone before the stop");
+            }
+        }
         if rec.size.is_some() {
             // The writer repeats the last frame at this time once it has written
             // what is queued. Nothing here waits for a slow encoder.
-            let pts = rec.started.elapsed().as_nanos() as u64;
             rec.shared.stop.store(pts, Ordering::SeqCst);
         }
         tracing::info!(
@@ -1059,7 +1134,7 @@ impl WorkspaceCore {
             if data.state.wound_down(&mut rec, ended) {
                 TimeoutAction::Drop
             } else {
-                TimeoutAction::ToDuration(WIND_DOWN)
+                TimeoutAction::ToDuration(if rec.tx.is_some() { WIND_DOWN } else { LET_GO })
             }
         });
     }
@@ -1068,17 +1143,16 @@ impl WorkspaceCore {
     /// the stream, then wait for the buffers. True when nothing is left to do.
     fn wound_down(&mut self, rec: &mut Recording, ended: Instant) -> bool {
         if rec.tx.is_some() {
-            // A lost graphics card never finishes its reads. The reader gives them up
-            // when there is a renderer, and this does when there is none.
             let gone = self.hand_over(rec).is_some() || ended.elapsed() > Duration::from_secs(1);
             if gone || !rec.reader.as_ref().is_some_and(Reader::reading) {
                 rec.tx = None; // the writer finishes and closes the pipe
             }
         }
-        let copied = rec.reader.as_mut().is_none_or(Reader::idle);
+        let copied = (rec.reader.as_mut()).is_none_or(|reader| reader.idle() || reader.gone());
         let over = rec.tx.is_none() && (copied || ended.elapsed() > Duration::from_secs(30));
-        if over && rec.reader.take().is_some() {
-            self.with_renderer_of(&rec.output, crate::readback::sweep);
+        if over {
+            rec.reader = None;
+            self.each_renderer(crate::readback::sweep);
         }
         over
     }
@@ -1115,24 +1189,42 @@ impl Recording {
         Some(Rectangle::from_size((w as i32, h as i32).into()))
     }
 
+    /// The writer has not got everything: the next picture has to be a whole one.
+    fn start_over(&mut self) {
+        self.stale = true;
+        self.dirty = self.whole();
+    }
+
     /// Whether there is a buffer for the next picture. Without one the encoder is
     /// behind. What changed stays in `dirty` or in the capture target, and is read
     /// once there is room, also when nothing changes on the screen any more.
     fn room(&mut self) -> bool {
-        let room = match &mut self.reader {
+        match &mut self.reader {
             Some(reader) => reader.room(),
             None => self.memory.room(),
-        };
-        self.dropped += u64::from(!room);
-        room
+        }
+    }
+
+    /// Whether to ask the graphics card for buffers (again). An error may pass, and
+    /// another context may do what this one refused.
+    fn may_ask(&self, renderer: &GlesRenderer) -> bool {
+        self.refused.as_ref().is_none_or(|r| {
+            r.context != renderer.context_id()
+                || (r.times < REFUSALS && r.at.elapsed() >= ASK_AGAIN)
+        })
     }
 
     /// Read into memory from now on, which waits for the graphics card.
-    fn read_slowly(&mut self, why: String) {
-        tracing::warn!(why, "recording: pictures are read the slow way");
-        self.slow = Some(why);
+    fn read_slowly(&mut self, renderer: &mut GlesRenderer, why: String) {
+        let context = renderer.context_id();
+        let before = self.refused.take().filter(|r| r.context == context);
+        let times = before.map_or(0, |r| r.times) + 1;
+        tracing::warn!(why, times, "recording: pictures are read the slow way");
+        let at = Instant::now();
+        self.refused = Some(Refused { context, at, times });
         self.reader = None;
-        self.dirty = self.whole();
+        crate::readback::sweep(renderer);
+        self.start_over();
     }
 
     /// Send on what the graphics card has copied. Returns why the recording must end,
@@ -1140,12 +1232,6 @@ impl Recording {
     fn hand_over(&mut self, renderer: &mut GlesRenderer) -> Option<&'static str> {
         loop {
             let reader = self.reader.as_mut()?;
-            if !reader.fits(renderer) {
-                // The pictures went with their context.
-                self.reader = None;
-                self.dirty = self.whole();
-                return None;
-            }
             match reader.next(renderer)? {
                 Ok((Read { pts, rect }, pixels)) => {
                     let source = Source::Read(pixels);
@@ -1153,18 +1239,22 @@ impl Recording {
                         return Some(why);
                     }
                 }
-                Err(_) => self.dirty = self.whole(),
+                Err(_) => self.start_over(),
             }
         }
     }
 
     /// Hand a change to the writer. Returns why the recording must end, if it must.
     fn send(&mut self, pts: u64, change: Change) -> Option<&'static str> {
+        let whole = Some(change.rect) == self.whole();
+        if self.stale && !whole {
+            return None; // it belongs on a picture that the writer never got
+        }
         let (Some(tx), Some((w, h))) = (self.tx.as_ref(), self.size) else {
             return Some("the writer is gone");
         };
-        // The channel has room for every buffer there is and the start, so neither
-        // finds it full.
+        // The channel has room for every buffer there is and the start. It can only be
+        // full right after a change between the fast and the slow way.
         if self.frames == 0 {
             let fps = self.fps;
             if tx.try_send(Msg::Start { w, h, fps }).is_err() {
@@ -1174,10 +1264,11 @@ impl Recording {
         match tx.try_send(Msg::Frame { pts, change }) {
             Ok(()) => {
                 self.frames += 1;
+                self.stale = false;
                 None
             }
             Err(TrySendError::Full(_)) => {
-                self.dirty = self.whole();
+                self.start_over();
                 None
             }
             Err(TrySendError::Disconnected(_)) => Some("the writer is gone"),
@@ -1307,17 +1398,17 @@ mod tests {
     fn the_beat_stays_and_late_beats_are_left_out() {
         let start = Instant::now();
         let ms = Duration::from_millis;
-        let next = |due, now| next_beat(start + ms(due), ms(10), start + ms(now)) - start;
+        let newest = |due, now| newest_beat(start + ms(due), ms(10), start + ms(now)) - start;
         // However long a tick took, up to a whole beat.
-        assert_eq!(next(20, 20), ms(30));
-        assert_eq!(next(20, 29), ms(30));
+        assert_eq!(newest(20, 20), ms(20));
+        assert_eq!(newest(20, 29), ms(20));
         // Called early.
-        assert_eq!(next(20, 0), ms(30));
-        // Late: the next beat to come, never one that is over.
-        assert_eq!(next(20, 30), ms(40));
-        assert_eq!(next(20, 87), ms(90));
+        assert_eq!(newest(20, 0), ms(20));
+        // Late: the picture gets the beat it is taken at, never one that is over.
+        assert_eq!(newest(20, 30), ms(30));
+        assert_eq!(newest(20, 87), ms(80));
         // A computer that slept for a day.
-        assert_eq!(next(0, 86_400_004), ms(86_400_010));
+        assert_eq!(newest(0, 86_400_004), ms(86_400_000));
     }
 
     #[test]
@@ -1399,7 +1490,7 @@ mod tests {
 
     /// A whole new picture of 2 by 2 pixels.
     fn full(pts: u64, n: u8) -> Msg {
-        let source = Source::Memory(vec![n; 16], std::sync::mpsc::channel().0);
+        let source = Source::Memory(Lent(vec![n; 16], std::sync::mpsc::channel().0));
         let rect = Rectangle::from_size((2, 2).into());
         let change = Change { rect, source };
         Msg::Frame { pts, change }
@@ -1459,7 +1550,7 @@ mod tests {
         let (back, returned) = std::sync::mpsc::channel();
         let change = Change {
             rect: Rectangle::from_size((2, 2).into()),
-            source: Source::Memory(vec![200; 16], back),
+            source: Source::Memory(Lent(vec![200; 16], back)),
         };
         let pts = 50_000_000;
         tx.send(Msg::Frame { pts, change }).unwrap();
@@ -1519,7 +1610,7 @@ mod tests {
         for n in 1..=5 {
             let change = Change {
                 rect: Rectangle::from_size((2, 2).into()),
-                source: Source::Memory(vec![n * 40; 16], back.clone()),
+                source: Source::Memory(Lent(vec![n * 40; 16], back.clone())),
             };
             let pts = u64::from(n) * 1_000_000;
             tx.send(Msg::Frame { pts, change }).unwrap();
@@ -1549,7 +1640,7 @@ mod tests {
         tx.send(START).unwrap();
         let change = Change {
             rect: Rectangle::from_size((2, 2).into()),
-            source: Source::Memory(Vec::new(), std::sync::mpsc::channel().0),
+            source: Source::Memory(Lent(Vec::new(), std::sync::mpsc::channel().0)),
         };
         tx.send(Msg::Frame { pts: 0, change }).unwrap();
         drop(tx);
@@ -1557,6 +1648,55 @@ mod tests {
         write_stream(&mut out, rx, shared.clone(), pace(60));
         assert!(shared.lost.load(Ordering::SeqCst));
         assert_eq!(packets(&out).len(), 3, "no wrong picture goes out");
+    }
+
+    #[test]
+    fn nothing_is_painted_on_a_picture_that_lacks_a_change() {
+        let change = |y, h, bytes: Vec<u8>| Change {
+            rect: Rectangle::new((0, y).into(), (2, h).into()),
+            source: Source::Memory(Lent(bytes, std::sync::mpsc::channel().0)),
+        };
+        let part = |n: u8| change(2, 2, vec![n; 16]);
+        let whole = |n: u8| change(0, 4, vec![n; 32]);
+        let lost = || change(0, 2, Vec::new());
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let shared = Arc::new(Shared::default());
+        shared.stop.store(STOP, Ordering::SeqCst);
+        let (w, h, fps) = (2, 4, 60);
+        tx.send(Msg::Start { w, h, fps }).unwrap();
+        let changes = [
+            part(9), // the first picture has to be whole
+            whole(1),
+            part(2),
+            lost(),
+            part(3),
+            whole(4),
+            part(5),
+        ];
+        for (n, change) in changes.into_iter().enumerate() {
+            let pts = n as u64 * 1_000_000;
+            tx.send(Msg::Frame { pts, change }).unwrap();
+        }
+        drop(tx);
+        let mut out = Vec::new();
+        write_stream(&mut out, rx, shared.clone(), pace(60));
+        assert!(shared.lost.load(Ordering::SeqCst));
+        let mut frame = nv12::Frame::new(2, 4);
+        let mut after = |changes: Vec<Change>| {
+            assert!(changes.into_iter().all(|c| c.apply(&mut frame)));
+            frame.bytes().to_vec()
+        };
+        let wanted = [
+            (1, after(vec![whole(1)])),
+            (2, after(vec![part(2)])),
+            (5, after(vec![whole(4)])),
+            (6, after(vec![part(5)])),
+        ];
+        let got = packets(&out).split_off(3);
+        assert_eq!(got.len(), wanted.len() + 1, "and the last one at the stop");
+        for ((_, pts, picture), (n, wanted)) in got.iter().zip(&wanted) {
+            assert_eq!((*pts, picture), (n * 1_000_000, wanted));
+        }
     }
 
     fn recording(tx: SyncSender<Msg>) -> Recording {
@@ -1574,9 +1714,11 @@ mod tests {
             fps: 60,
             size: None,
             tx: Some(tx),
+            end: None,
             dirty: None,
+            stale: true,
             reader: None,
-            slow: None,
+            refused: None,
             memory: Memory::new(),
             shared: Arc::default(),
             timer: None,
@@ -1653,6 +1795,65 @@ mod tests {
             assert_eq!(next(n.into()), grey(n));
         }
         assert_eq!(rec.frames, u64::from(pool) + 1);
+    }
+
+    #[test]
+    fn after_a_lost_picture_only_a_whole_one_goes() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(3);
+        let mut rec = recording(tx);
+        rec.size = Some((2, 4));
+        let send = |rec: &mut Recording, y, h| {
+            let data = rec.memory.take().expect("a buffer that never came back");
+            let change = Change {
+                rect: Rectangle::new((0, y).into(), (2, h).into()),
+                source: Source::Memory(Lent(data, rec.memory.done.clone())),
+            };
+            assert_eq!(rec.send(0, change), None);
+            rec.frames
+        };
+        assert_eq!(send(&mut rec, 2, 2), 0, "the first picture has to be whole");
+        assert_eq!(send(&mut rec, 0, 4), 1);
+        assert_eq!(send(&mut rec, 2, 2), 2);
+        // The channel is full. What belongs on the lost change stays out too.
+        rec.dirty = None;
+        assert_eq!(send(&mut rec, 2, 2), 2);
+        assert_eq!(rec.dirty, rec.whole(), "all of it is read again");
+        rx.try_iter().for_each(drop);
+        for _ in 0..2 * POOL {
+            assert_eq!(send(&mut rec, 2, 2), 2);
+        }
+        assert_eq!(send(&mut rec, 0, 4), 3);
+        assert_eq!(send(&mut rec, 2, 2), 4);
+        rx.try_iter().for_each(drop);
+        rec.memory.room();
+        assert_eq!(
+            rec.memory.spare.len(),
+            rec.memory.made,
+            "all memory is back"
+        );
+    }
+
+    #[test]
+    fn the_card_is_asked_again_but_not_for_ever() {
+        let Some(mut r) = crate::switcher::tests::headless_renderer() else {
+            return;
+        };
+        let mut rec = recording(std::sync::mpsc::sync_channel(1).0);
+        rec.size = Some((2, 2));
+        assert!(rec.may_ask(&r));
+        for times in 1..=REFUSALS {
+            rec.read_slowly(&mut r, "a test".into());
+            assert!(rec.stale && rec.dirty == rec.whole());
+            assert!(!rec.may_ask(&r), "not at once");
+            let refused = rec.refused.as_mut().unwrap();
+            assert_eq!(refused.times, times);
+            refused.at -= ASK_AGAIN;
+            assert_eq!(rec.may_ask(&r), times < REFUSALS);
+        }
+        let Some(other) = crate::switcher::tests::headless_renderer() else {
+            return;
+        };
+        assert!(rec.may_ask(&other), "another context may do it");
     }
 
     #[test]
