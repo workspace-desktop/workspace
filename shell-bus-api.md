@@ -144,8 +144,8 @@ Each window dictionary contains `id`, `title`, `app_id`, `workspace`, `output`,
 `fullscreen`, `compositor-fullscreen`, `floating`, `tiled`, `snapped` and `dialog` as they
 apply; a window in compositor full screen lists both `fullscreen` and
 `compositor-fullscreen`, `snapped` is there until the window moves or resizes away from its
-half or quarter, and `dialog` marks a window that belongs to a window of another program,
-like the file picker.
+half or quarter, and `dialog` marks a window whose parent is a visible window of another
+Wayland client, like the file picker over the app that asked for a file.
 `geometry` contains logical x/y/width/height;
 `pid` is 0 when unknown. Records are metadata, not pixel buffers.
 
