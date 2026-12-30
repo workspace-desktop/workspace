@@ -29,8 +29,8 @@ import { BUTTON_SETS, LAYOUT_KEY, changeLayout, layoutChoice, layoutSettings } f
 import { pathTip } from '../../workspace-theme/tooltip.js';
 import { trialApply } from '../lib/trial.js';
 import { writeSettings } from '../../workspace-theme/config-path.js';
-import { packLabels, unpickedPictures, wallpaperPacks } from '../../workspace-theme/wallpapers.js';
-import { modePick, modeTag, themedPair, withPick } from '../lib/mode-pick.js';
+import { packLabels, showsPlain, unpickedPictures, wallpaperPacks } from '../../workspace-theme/wallpapers.js';
+import { modePick, modeTag, plainDesktop, themedPair, withPick } from '../lib/mode-pick.js';
 
 /**
  * The `wallpaper.folder` value after "Choose Folder" picks `path` for both themes.
@@ -300,7 +300,7 @@ function enumerateDirAsync(dir, cancellable) {
     });
 }
 
-export async function listWallpapersAsync(dirs, cancellable = null, { max = MAX_WALLPAPERS } = {}) {
+export async function listWallpapersAsync(dirs, cancellable = null, { max = MAX_WALLPAPERS, skip = null } = {}) {
     const MAX = Math.max(0, max);
     const out = [];
     const seen = new Set();
@@ -320,10 +320,9 @@ export async function listWallpapersAsync(dirs, cancellable = null, { max = MAX_
             } else if (entry.type === Gio.FileType.REGULAR
                 && IMG_EXTS.some((ext) => entry.name.toLowerCase().endsWith(ext))) {
                 const full = GLib.build_filenamev([dir, entry.name]);
-                if (!seen.has(full)) {
-                    seen.add(full);
-                    out.push(full);
-                }
+                if (seen.has(full)) continue;
+                seen.add(full);
+                if (!await skip?.(full, cancellable)) out.push(full);
             }
         }
         for (const sub of subdirs) {
@@ -345,9 +344,40 @@ const SYSTEM_WP_DIRS = ['/usr/share/backgrounds'];
 const USER_WP_DIRS = ['Wallpapers', 'Wallpaper', 'wallpapers', 'wallpaper', 'wallpaper-dark']
     .map((d) => GLib.build_filenamev([GLib.get_home_dir(), 'Pictures', d]));
 
+// The smallest width or height a picture of the system needs to be a wallpaper.
+const SMALLEST = 640;
+
+/**
+ * Whether a picture is only a small pattern, such as GNOME's 256 pixels wide "vnc-l.png".
+ * A PNG file has its size in the first 24 bytes. Other formats need a decoder, which takes
+ * a tenth of a second for each file on some systems, so they count as pictures.
+ */
+function isPattern(path, cancellable) {
+    if (!path.toLowerCase().endsWith('.png')) return false;
+    return new Promise((resolve) => Gio.File.new_for_path(path).read_async(GLib.PRIORITY_DEFAULT, cancellable, (file, opened) => {
+        try {
+            const stream = file.read_finish(opened);
+            stream.read_bytes_async(24, GLib.PRIORITY_DEFAULT, cancellable, (_src, res) => {
+                try {
+                    const head = stream.read_bytes_finish(res).toArray();
+                    const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
+                    // The four letters "\x89PNG", then width and height.
+                    resolve(view.getUint32(0) === 0x89504e47 && Math.max(view.getUint32(16), view.getUint32(20)) < SMALLEST);
+                } catch (e) {
+                    resolve(false); // the tile finds out whether it can be read
+                }
+                stream.close_async(GLib.PRIORITY_LOW, null, null);
+            });
+        } catch (e) {
+            resolve(false);
+        }
+    }));
+}
+
 /**
  * Scan the user's wallpaper folders and the system ones, within one limit of `max`
- * images, and return system images first, then the user's.
+ * images, and return system images first, then the user's. Small patterns of the system
+ * are left out.
  *
  * The user's folders are scanned first. A distro that ships more than `max`
  * backgrounds would otherwise fill the limit before ~/Pictures/Wallpapers is read,
@@ -356,14 +386,13 @@ const USER_WP_DIRS = ['Wallpapers', 'Wallpaper', 'wallpapers', 'wallpaper', 'wal
 export async function scanWallpaperDirsAsync(userDirs, systemDirs, cancellable = null, max = MAX_WALLPAPERS) {
     const user = await listWallpapersAsync(userDirs, cancellable, { max });
     const userSet = new Set(user);
-    const system = (await listWallpapersAsync(systemDirs, cancellable, { max: max - user.length }))
-        .filter((p) => !userSet.has(p));
-    return [...system, ...user];
+    const system = await listWallpapersAsync(systemDirs, cancellable, { max: max - user.length, skip: isPattern });
+    return [...system.filter((p) => !userSet.has(p)), ...user];
 }
 
 /** The pictures to choose from. Those of the wallpaper packages come first and take at most half of `max`. */
 export async function offeredWallpapers(packs, cancellable = null, max = MAX_WALLPAPERS) {
-    const packed = [...new Set(packs.flatMap((p) => p.pictures.map((w) => w.path)))].slice(0, Math.floor(max / 2));
+    const packed = [...new Set(packs.flatMap((p) => p.pictures.map((w) => w.path)))].slice(0, Math.ceil(max / 2));
     const found = await scanWallpaperDirsAsync(USER_WP_DIRS, SYSTEM_WP_DIRS, cancellable, max - packed.length);
     return [...new Set([...packed, ...found])];
 }
@@ -1510,6 +1539,10 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         };
     });
 
+    const previewPlain = plainDesktop();
+    previewPlain.set_visible(false);
+    previewBox.append(previewPlain);
+
     const previewTargetSize = () => {
         const scale = currentScale();
         const allocW = previewFrame.get_width();
@@ -1526,6 +1559,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         if (img) {
             const split = now.light !== now.dark;
             previewFrame.set_visible(true);
+            previewPlain.set_visible(false);
             const note = (bad = null) => previewNote.set_label((split ? ['light', 'dark'] : [null]).map((mode) =>
                 `${mode === null ? 'Light and dark mode' : mode === 'light' ? 'Light mode' : 'Dark mode'}: ${labels.get(now[mode ?? 'light']) ?? now[mode ?? 'light']}`
                 + (bad === (mode ?? 'light') ? ' (file missing or unreadable)' : '')).join('\n'));
@@ -1545,8 +1579,13 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             }
             return;
         }
-        for (const p of previews) p.empty();
-        previewFrame.set_visible(false);
+        const plain = showsPlain(c, packs);
+        for (const p of previews) {
+            p.empty();
+            p.half.set_visible(false);
+        }
+        previewPlain.set_visible(plain);
+        previewFrame.set_visible(plain);
         if (c.source === 'folder') {
             const f = typeof c.folder === 'string' ? c.folder : (c.folder?.light || c.folder?.dark || '-');
             // Rotation lives inside the folder object (workspace-wallpaper's contract).
@@ -1559,7 +1598,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         // only an unset config falls back to the folder rotation.
         const outputs = c.outputs && typeof c.outputs === 'object' ? c.outputs : {};
         previewNote.set_label(Object.keys(outputs).length > 0 ? 'Per-monitor images configured.'
-            : c.source === 'image' ? 'No wallpaper image chosen.'
+            : plain ? 'No picture. The desktop shows your accent color, or what your theme paints.'
             : 'Rotating through your wallpaper folders (default).');
     };
 
@@ -1745,6 +1784,20 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
     const extraOrder = [];
     let scannedPaths = null; // Set once the scan finishes
 
+    // The first tile is the desktop without a picture. The config can say that only for
+    // every screen and workspace at once.
+    const plainLayout = new TileAspectLayout(ASPECT, TILE_MIN_W, TILE_NAT_W);
+    tileLayouts.push(plainLayout);
+    const plainSurface = plainDesktop();
+    plainSurface.add_css_class('wp-tile-surface');
+    plainSurface.set_overflow(Gtk.Overflow.HIDDEN);
+    const plainHolder = new Gtk.Box({ overflow: Gtk.Overflow.HIDDEN });
+    plainHolder.set_layout_manager(plainLayout);
+    plainHolder.append(plainSurface);
+    const plainChild = new Gtk.FlowBoxChild({ child: plainHolder, tooltip_text: 'No picture, only a color' });
+    plainChild.add_css_class('wp-tile');
+    wallFlow.append(plainChild);
+
     // "Add picture" tile stays permanently at the end of the grid.
     const addLayout = new TileAspectLayout(ASPECT, TILE_MIN_W, TILE_NAT_W);
     tileLayouts.push(addLayout);
@@ -1908,7 +1961,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         flowChild._wpPath = path;
 
         // Insert right before the trailing "Add picture" tile.
-        wallFlow.insert(flowChild, tiles.length);
+        wallFlow.insert(flowChild, tiles.length + 1);
 
         const tile = {
             path,
@@ -1971,6 +2024,12 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             // A config change can free an out-of-scan tile the config no longer uses.
             pruneExtraTiles();
         }
+        plainChild.set_visible(screenConn === null && wsIdx === null);
+        const plain = showsPlain(w, packs);
+        if (plain) plainChild.add_css_class('current');
+        else plainChild.remove_css_class('current');
+        plainChild.update_property([Gtk.AccessibleProperty.LABEL], [plain ? 'No picture, current wallpaper' : 'No picture']);
+        plainChild.update_state([Gtk.AccessibleState.SELECTED], [plain ? 1 : 0]);
         for (const tile of tiles) {
             const used = { light: tile.path === now.light, dark: tile.path === now.dark };
             const isCurrent = used.light || used.dark;
@@ -2000,7 +2059,8 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             });
             return;
         }
-        if (child._wpPath) choose(child._wpPath);
+        if (child === plainChild) patchWp({ source: 'image', default: undefined, from_package: undefined });
+        else if (child._wpPath) choose(child._wpPath);
     });
 
     let scanTick = 0;

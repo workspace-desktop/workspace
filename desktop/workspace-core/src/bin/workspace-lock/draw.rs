@@ -31,6 +31,24 @@ pub fn background_buffer_size(w: u32, h: u32) -> (u32, u32) {
     (bw, bh)
 }
 
+/// The desktop without a picture, `PLAIN_CSS` in workspace-theme/wallpapers.js, as
+/// see-through over the dark ground as a picture is.
+fn plain_desktop(accent: Color) -> Vec<GradientStop> {
+    let shade = |by: f32| {
+        Color::from_rgba(
+            accent.red() * by,
+            accent.green() * by,
+            accent.blue() * by,
+            0.64,
+        )
+        .unwrap_or(Color::TRANSPARENT)
+    };
+    vec![
+        GradientStop::new(0., shade(1.)),
+        GradientStop::new(1., shade(0.4)),
+    ]
+}
+
 pub struct Ui {
     text: TextRenderer,
     wallpaper: serde_json::Value,
@@ -232,6 +250,7 @@ impl Ui {
         };
         let mut paint = Paint::default();
         map.fill(Color::from_rgba8(16, 20, 33, 255));
+        let accent = self.accent;
         if let Some(rgba) = self.blurred_wallpaper(name) {
             if let Some(pix) = PixmapRef::from_bytes(rgba, rgba.width(), rgba.height()) {
                 let scale = (w as f32 / pix.width() as f32).max(h as f32 / pix.height() as f32);
@@ -250,12 +269,8 @@ impl Ui {
             }
         } else if let Some(shader) = LinearGradient::new(
             Point::from_xy(0., 0.),
-            Point::from_xy(w as f32, h as f32),
-            vec![
-                GradientStop::new(0., Color::from_rgba8(36, 61, 89, 255)),
-                GradientStop::new(0.55, Color::from_rgba8(29, 31, 51, 255)),
-                GradientStop::new(1., Color::from_rgba8(71, 44, 74, 255)),
-            ],
+            Point::from_xy(0., h as f32),
+            plain_desktop(accent),
             SpreadMode::Pad,
             Transform::identity(),
         ) {

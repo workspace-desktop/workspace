@@ -39,10 +39,10 @@ import { holdClicks } from '../workspace-theme/clicks.js';
 import { changeLook, switchStyle } from '../workspace-theme/style-switch.js';
 import { resolveConfigPath, settingsTarget, userConfigPath, writeNext } from '../workspace-theme/config-path.js';
 import { installUserTheme } from '../workspace-theme/theme.js';
-import { packLabels, themePaintsDesktop, unpickedPictures, wallpaperPacks } from '../workspace-theme/wallpapers.js';
+import { packLabels, showsPlain, themePaintsDesktop, unpickedPictures, wallpaperPacks } from '../workspace-theme/wallpapers.js';
 import { labOn } from '../workspace-settings/lib/labs.js';
 import { segmentedControl } from '../workspace-settings/lib/widgets.js';
-import { modePick, themedPair, withPick } from '../workspace-settings/lib/mode-pick.js';
+import { modePick, plainDesktop, themedPair, withPick } from '../workspace-settings/lib/mode-pick.js';
 import { agentConfig } from '../workspace-assistant/config.js';
 import { composeAnswers, layoutPicture, runnersOn } from './answers.js';
 import { workspaceModes } from '../workspace-theme/profile-layout.js';
@@ -75,7 +75,7 @@ const choice = {
     preset: null,      // a preset file's basename, or null to keep the default layout
     theme: null,       // light | dark, or null to leave the style alone
     accent: null,      // '#rrggbb', or null for the shell default
-    wallpaper: null,   // { light, dark } as absolute paths, or null to leave it alone
+    wallpaper: null,   // { light, dark } as absolute paths, both null for no picture, or null to leave it alone
     onlyPrimary: false,
     magicCursor: false,
     agentWorkspaces: false,
@@ -964,16 +964,17 @@ function pageLook() {
                                    valign: Gtk.Align.START });
     holdClicks(Gtk, flow);
     const packs = wallpaperPacks();
+    // The file can still hold the theme of a layout that was only tried out.
+    const painted = () => themePaintsDesktop(
+        chosenPreset()?.data.theme_css ?? new TextDecoder().decode(themeBefore ?? new Uint8Array()));
     const shown = () => {
         const wp = compose()?.wallpaper;
-        // The file can still hold the theme of a layout that was only tried out.
-        const css = chosenPreset()?.data.theme_css ?? new TextDecoder().decode(themeBefore ?? new Uint8Array());
-        return unpickedPictures(wp, packs, themePaintsDesktop(css)) ?? (wp?.source === 'folder' ? null : wp?.default);
+        return unpickedPictures(wp, packs, painted()) ?? (wp?.source === 'folder' ? null : wp?.default);
     };
     const wallpapers = wallpaperTiles(flow, packs, {
-        current: () => themedPair(shown()),
+        current: () => ({ ...themedPair(shown()), plain: showsPlain(compose()?.wallpaper, packs, painted()) }),
         choose: (path, mode) => {
-            answer('wallpaper', withPick(shown(), path, mode));
+            answer('wallpaper', path ? withPick(shown(), path, mode) : { light: null, dark: null });
             wallpapers.show();
         },
     });
@@ -1002,29 +1003,40 @@ function pageLook() {
     }); wallpapers.show(); };
     return { widget: b, refresh, fillWallpapers: async (cancel) => {
         await wallpapers.fill(cancel);
-        if (!flow.get_child_at_index(0)) hint.set_label('Pictures from Pictures/Wallpapers show up here.');
+        if (!flow.get_child_at_index(1)) hint.set_label('Pictures from Pictures/Wallpapers show up here.');
     } };
 }
 
 const WALLPAPER_TILES = 12;
 
-/** The pictures Settings offers too, each with a sun and a moon. */
+/** The tiles Settings offers too: the desktop without a picture, then pictures, each with a sun and a moon. */
 function wallpaperTiles(flow, packs, { current, choose }) {
     const W = 152;
     const tiles = new Map();   // path: { child, pic, modes }
+    let plain = null;          // the tile without a picture
     const labels = packLabels(packs);
     let cancel = null;
 
     const show = () => {
         const now = current();
+        const mark = (child, on) => (on ? child.add_css_class('current') : child.remove_css_class('current'));
+        if (plain) mark(plain, now.plain);
         for (const [path, { child, modes }] of tiles) {
             const used = { light: path === now.light, dark: path === now.dark };
             modes.show(used);
-            if (used.light || used.dark) child.add_css_class('current');
-            else child.remove_css_class('current');
+            mark(child, used.light || used.dark);
         }
     };
     const height = () => Math.round(W / Math.min(2.4, Math.max(1, aspectUnder(flow) ?? 16 / 9)));
+    // Not before the page shows: until then nobody knows the shape of the screen.
+    const placePlain = () => {
+        const desktop = plainDesktop();
+        desktop.set({ width_request: W, height_request: height(), overflow: Gtk.Overflow.HIDDEN });
+        desktop.add_css_class('setup-picture');
+        plain = new Gtk.FlowBoxChild({ child: desktop, tooltip_text: 'No picture, only a color' });
+        plain.update_property([Gtk.AccessibleProperty.LABEL], ['No picture']);
+        flow.insert(plain, 0);
+    };
     const place = (path, at = -1) => {
         const H = height();
         // A picture asks for its own size. Inside this box it gets the tile's.
@@ -1056,7 +1068,7 @@ function wallpaperTiles(flow, packs, { current, choose }) {
             return false;
         }
     };
-    flow.connect('child-activated', (_f, child) => choose(child._path, null));
+    flow.connect('child-activated', (_f, child) => choose(child._path ?? null, null));
 
     return {
         show,
@@ -1064,13 +1076,15 @@ function wallpaperTiles(flow, packs, { current, choose }) {
         choose: (path) => choose(path, null),
         add: async (path) => {
             if (tiles.has(path)) return true;
-            place(path, 0);
+            place(path, plain ? 1 : 0);
             return draw(path);
         },
         fill: async (stop) => {
             cancel = stop;
+            if (!plain) placePlain();
+            show();
             const { offeredWallpapers } = await import('../workspace-settings/pages/appearance.js');
-            const found = await offeredWallpapers(packs, cancel, WALLPAPER_TILES);
+            const found = await offeredWallpapers(packs, cancel, WALLPAPER_TILES - 1);
             if (cancel.is_cancelled()) return;
             // The ones in use come first, wherever they are.
             const now = current();
