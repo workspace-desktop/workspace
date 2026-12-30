@@ -28,6 +28,8 @@ BuildRequires:  pkgconfig(wayland-server) pkgconfig(xkbcommon)
 Requires:       bash coreutils curl findutils gawk grep sed systemd util-linux
 Requires:       gjs xdg-desktop-portal xdg-desktop-portal-gtk xdg-utils xkeyboard-config
 Recommends:     NetworkManager bluez bubblewrap openssl pipewire wireplumber
+# The icons of our apps, for example of Settings.
+Recommends:     adwaita-icon-theme adwaita-icon-theme-legacy
 # Fedora and openSUSE have eglinfo in packages of different names.
 Recommends:     /usr/bin/eglinfo
 # The volume in the bar.

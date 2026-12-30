@@ -11,6 +11,7 @@
   rustPlatform,
   symlinkJoin,
   writeText,
+  adwaita-icon-theme-legacy,
   aws-lc,
   bash,
   dconf,
@@ -324,6 +325,13 @@ stdenvNoCC.mkDerivation {
     mkdir -p "$(dirname "$out")"
     mv "$TMPDIR/stage$out" "$out"
     mv "$TMPDIR/stage/etc" "$out/etc"
+
+    # Adwaita in nixpkgs does not look into the older theme that has these icons.
+    for icon in preferences-desktop preferences-system utilities-system-monitor; do
+      file=${adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy/48x48/legacy/$icon.png
+      [ -f "$file" ]
+      grep -lx "Icon=$icon" "$out"/share/applications/*.desktop | xargs sed -i "s|^Icon=.*|Icon=$file|"
+    done
 
     # These two only work for root from the path they were built with.
     ln -sf ${programs.workspace-resolver}/bin/workspace-resolver-ctl "$out/lib/workspace/"
