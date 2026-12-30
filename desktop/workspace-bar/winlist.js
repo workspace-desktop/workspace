@@ -267,6 +267,13 @@ export function makeLru(limit) {
     };
 }
 
+// Whether the taskbar shows a window with these Windows1 states. A dialog over another
+// app's window, like the file picker, belongs to that app and gets no button of its own.
+// A minimised one keeps its button, which is the way back to it.
+export function inTaskbar(states) {
+    return !states.includes('dialog') || states.includes('minimized');
+}
+
 // The "Full screen" entry of a window menu, from the window's Windows1 states.
 // Entering asks for the compositor's own full screen (the app keeps its title bar,
 // as on macOS); leaving sends "fullscreen" off, which the Core takes as the end of

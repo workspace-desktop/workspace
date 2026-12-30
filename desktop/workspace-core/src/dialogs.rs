@@ -431,6 +431,7 @@ impl WorkspaceCore {
         } else {
             self.belongs_to(&window, None, modal);
         }
+        self.note_windows_change(crate::windows::WindowsChange::Metadata);
         self.dialog_joins_parent(&window);
     }
 

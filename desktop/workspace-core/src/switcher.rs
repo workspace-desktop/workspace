@@ -712,10 +712,15 @@ fn build_bordered_panel_rgba(
 /// candidates or block cross-workspace fallback, while covered stack tabs keep
 /// their committed buffer and stay eligible.
 pub(crate) fn window_has_buffer(window: &smithay::desktop::Window) -> bool {
-    let Some(toplevel) = window.toplevel() else {
-        return false;
-    };
-    smithay::backend::renderer::utils::with_renderer_surface_state(toplevel.wl_surface(), |s| {
+    window
+        .toplevel()
+        .is_some_and(|toplevel| surface_has_buffer(toplevel.wl_surface()))
+}
+
+pub(crate) fn surface_has_buffer(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+) -> bool {
+    smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
         s.buffer().is_some()
     })
     .unwrap_or(false)

@@ -1222,6 +1222,76 @@ fn a_portal_window_keeps_the_parent_it_names() {
     toplevel.destroy();
 }
 
+/// What the bus says: the windows that are a dialog of another program. Nothing here asks for
+/// it to be made again, so a change that nobody publishes shows.
+fn listed(desk: &mut Desk, peer: &mut Peer) -> Vec<u32> {
+    // A second change within 100 ms waits for the end of them.
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_millis(150) {
+        desk.pump(peer);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut all = desk.data.state.shared.windows_snapshot();
+    all.retain(|w| w.states.iter().any(|s| s == "dialog"));
+    all.into_iter().map(|w| w.id).collect()
+}
+
+/// The taskbar leaves out a dialog of another program. The list of windows says which one that
+/// is while its window can be seen. The dialog itself draws nothing after its first picture.
+#[test]
+fn the_list_of_windows_names_a_dialog_of_another_program() {
+    let mut desk = Desk::new();
+    let mut chat = desk.connect(of("chat.scope"));
+    let (surface, talking) = desk.window(&mut chat);
+    let main = chat.app.toplevel.clone().unwrap();
+    let own = dialog(&mut desk, &mut chat, &main, true);
+    let mut portal = desk.app();
+    let shown = desk.quiet_window(&mut portal, |_, _| {});
+    let picker = newest(&desk);
+    assert_eq!(listed(&mut desk, &mut portal), [0; 0]);
+
+    let q = chat.queue.handle();
+    let exporter = chat.app.exporter.clone().unwrap();
+    let name = |desk: &mut Desk, chat: &mut Peer, portal: &mut Peer| {
+        let exported = exporter.export_toplevel(&surface, &q, ());
+        desk.pump(chat);
+        let handle = chat.app.token.take().unwrap();
+        let q = portal.queue.handle();
+        let importer = portal.app.importer.clone().unwrap();
+        importer
+            .import_toplevel(handle, &q, ())
+            .set_parent_of(&shown);
+        assert_eq!(listed(desk, portal), [picker]);
+        exported
+    };
+    // The program names its window late, and takes that back.
+    let exported = name(&mut desk, &mut chat, &mut portal);
+    assert_eq!(parent(&desk, own.id), Some(talking), "its own dialog");
+    exported.destroy();
+    assert_eq!(listed(&mut desk, &mut chat), [0; 0]);
+
+    // The window goes out of sight and stays the parent.
+    name(&mut desk, &mut chat, &mut portal);
+    surface.attach(None, 0, 0);
+    surface.commit();
+    assert_eq!(listed(&mut desk, &mut chat), [0; 0]);
+    assert_eq!(parent(&desk, picker), Some(talking));
+}
+
+/// It closes, or its program ends.
+#[test]
+fn a_dialog_is_listed_like_any_window_once_its_own_is_gone() {
+    let mut desk = Desk::new();
+    let mut chat = desk.connect(of("chat.scope"));
+    desk.window(&mut chat);
+    desk.data.state.dialog_called(call("chat.scope", true));
+    let mut portal = desk.app();
+    let picker = titled(&mut desk, &mut portal, "Open");
+    assert_eq!(listed(&mut desk, &mut portal), [picker]);
+    drop(chat);
+    assert_eq!(listed(&mut desk, &mut portal), [0; 0]);
+}
+
 /// One process opens the windows of several calls. Which one is whose shows in the title, and
 /// where it does not, the window belongs to nobody.
 #[test]
@@ -1375,6 +1445,7 @@ fn an_x11_program_gets_its_dialog_in_either_order() {
             assert_eq!(parent(&desk, window), Some(chat), "{case}");
             assert_eq!(desk.data.state.dialog_calls(), 0, "{case}");
             if mode == "mixed" {
+                assert_eq!(listed(&mut desk, &mut portal), [window], "{case}");
                 let window = self::window(&desk, window);
                 assert!(desk.data.state.window_floats(&window), "{case}");
             }

@@ -751,6 +751,8 @@ impl XdgShellHandler for WorkspaceCore {
     }
 
     fn parent_changed(&mut self, surface: ToplevelSurface) {
+        // The list of windows says whose dialog it is, and the client may never commit again.
+        self.note_windows_change(crate::windows::WindowsChange::Metadata);
         // A client names a dialog's parent after creating the toplevel, so
         // `new_toplevel` placed the window before the parent was known. Until its
         // first buffer nobody has seen it: move it to its parent's screen then.

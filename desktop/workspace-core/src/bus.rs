@@ -514,7 +514,8 @@ pub struct WinRecord {
     /// workspace, which is not on any screen to be on.
     pub output: String,
     /// "maximized" / "fullscreen" / "compositor-fullscreen" / "floating" / "tiled" /
-    /// "snapped", as they apply.
+    /// "snapped" / "dialog", as they apply. A "dialog" belongs to a window of another
+    /// program.
     pub states: Vec<String>,
 }
 
