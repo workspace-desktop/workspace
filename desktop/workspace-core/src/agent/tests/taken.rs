@@ -458,6 +458,8 @@ fn follows() {
     }
 
     // The window keeps the keyboard while the user works in Watch.
+    // Its keyboard focus must arrive before the run gives the user control.
+    desk.settle(&mut client);
     desk.data.state.agent_open(&id, "DP-3").unwrap();
     desk.data.state.agent_take();
     desk.key(38);
