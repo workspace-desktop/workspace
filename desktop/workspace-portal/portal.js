@@ -956,21 +956,30 @@ function setupPolkitAgent() {
         logError(e, 'workspace-portal: RegisterAuthenticationAgent failed');
         return;
     }
-    // Connect to the system bus and register asynchronously so a slow polkitd start
-    // never blocks loop.run() or the session-bus Settings and Screenshot portals.
-    Gio.bus_get(Gio.BusType.SYSTEM, null, (_src, busRes) => {
-        let bus;
+    const authority = 'org.freedesktop.PolicyKit1';
+    let running = null;
+    const leave = () => {
+        running = null;
+        for (const cookie of inFlight.keys()) agentImpl.CancelAuthentication(cookie);
+        agentObj?.unexport();
+        agentObj = null;
+    };
+    // Register asynchronously so a slow polkitd start never blocks loop.run() or the
+    // session-bus Settings and Screenshot portals. polkitd forgets its agents when it
+    // restarts, which updates do in the middle of a session, so every new one gets ours.
+    Gio.bus_watch_name(Gio.BusType.SYSTEM, authority, Gio.BusNameWatcherFlags.AUTO_START, (bus, _name, owner) => {
+        running = owner;
         try {
-            bus = Gio.bus_get_finish(busRes);
             agentObj = Gio.DBusExportedObject.wrapJSObject(AgentIface, agentImpl);
             agentObj.export(bus, AGENT_PATH);
         } catch (e) {
+            leave();
             logError(e, 'workspace-portal: RegisterAuthenticationAgent failed');
             return;
         }
         const subject = ['unix-session', { 'session-id': new GLib.Variant('s', sid) }];
         bus.call(
-            'org.freedesktop.PolicyKit1',
+            owner,
             '/org/freedesktop/PolicyKit1/Authority',
             'org.freedesktop.PolicyKit1.Authority',
             'RegisterAuthenticationAgent',
@@ -984,13 +993,12 @@ function setupPolkitAgent() {
                     conn.call_finish(res);
                     log(`workspace-portal: registered polkit authentication agent for session ${sid}`);
                 } catch (e) {
-                    agentObj?.unexport();
-                    agentObj = null;
+                    if (running === owner) leave();
                     logError(e, 'workspace-portal: RegisterAuthenticationAgent failed');
                 }
             },
         );
-    });
+    }, leave);
 }
 
 const loop = new GLib.MainLoop(null, false);

@@ -268,7 +268,7 @@ impl WorkspaceCore {
         self.set_overview(false, false);
         self.clear_drag_preview();
         self.polish.release_all_pictures();
-        self.text_renderer.clear_cache();
+        self.free_overview_chrome();
         crate::blur::release_locked_caches(self);
         self.constraint_queue_refresh();
         self.refresh_pointer_focus();

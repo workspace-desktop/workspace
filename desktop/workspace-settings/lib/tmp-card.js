@@ -2,7 +2,7 @@
 import GLib from 'gi://GLib';
 import { group, row, comboRow, buttonRow, addRow, clearCard, runCmd, ROOT, READ_TIMEOUT_MS, PRIVILEGED_TIMEOUT_MS } from './widgets.js';
 import { confirmDialog } from './dialog.js';
-import { AGES, ageIndex, choices, moveText, placeDetail, placeText, selected, shares } from './tmp-folder.js';
+import { AGES, ageIndex, choices, moveText, NIXOS_TEXT, placeDetail, placeText, selected, shares } from './tmp-folder.js';
 
 // Root only runs the installed copy, which no other user can change. `status`
 // needs no rights, so a checkout can use its own.
@@ -21,7 +21,7 @@ async function run(args) {
 }
 
 /** A group for the page. `load()` fills it. It stays hidden without the program. */
-export function tmpCard(ctx, io = run) {
+export function tmpCard(ctx, io = run, nixos = GLib.file_test('/etc/NIXOS', GLib.FileTest.EXISTS)) {
     const card = group('The /tmp folder', [], 'Apps and services put files there that they need only for a short time.');
     card.visible = false;
     let closed = false, asking = false, busy = false, turn = 0;
@@ -57,6 +57,11 @@ export function tmpCard(ctx, io = run) {
 
     function draw(status) {
         clearCard(card._card);
+        card.visible = true;
+        if (nixos) {
+            addRow(card._card, row('Where it is', `${placeDetail(status, size)} ${NIXOS_TEXT}`));
+            return;
+        }
         const list = choices(status);
         const at = selected(status, list);
         addRow(card._card, comboRow('Where it is', placeDetail(status, size), list.map((c) => c.label), at, (i) => {
@@ -79,7 +84,6 @@ export function tmpCard(ctx, io = run) {
                 if (!busy) change(...(status.by === 'workspace' ? [['place', 'default']] : []), ...(status.ownRule ? [['clean', 'default']] : []));
             }));
         }
-        card.visible = true;
     }
 
     async function load() {

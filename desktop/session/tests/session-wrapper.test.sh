@@ -145,6 +145,30 @@ imports | grep -qw XCURSOR_THEME && fail "XCURSOR_THEME published without gsetti
 grep -q 'start workspace-session.target' "$T/calls" || fail "a missing gsettings blocked the login"
 mv "$T/gsettings.off" "$T/bin/gsettings"
 
+# --- the portal at logout -------------------------------------------------------
+# It ends with the session on NixOS alone, and not while the user has another desktop.
+cat > "$T/bin/loginctl" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+    show-user*) echo "27 ${OTHER:+28}" ;;
+    "show-session 27 "*) printf 'Type=wayland\nClass=user\nState=active\n' ;;
+    "show-session 28 "*) printf '%s\n' $OTHER ;;
+esac
+FAKE
+chmod +x "$T/bin/loginctl"
+portal() { # $1 = whether it has to stop, then assignments
+    local want="$1" got=no; shift
+    cursor_run XDG_SESSION_ID=27 "$@"
+    grep -q 'user stop xdg-desktop-portal.service' "$T/calls" && got=yes
+    [ "$got" = "$want" ] || fail "portal stopped: $got, want $want ($*)"
+}
+portal no WORKSPACE_NIXOS_FILE="$T/missing"
+portal yes WORKSPACE_NIXOS_FILE="$T/bin/bash"
+portal no WORKSPACE_NIXOS_FILE="$T/bin/bash" OTHER="Type=x11 Class=user State=online"
+portal yes WORKSPACE_NIXOS_FILE="$T/bin/bash" OTHER="Type=x11 Class=user State=closing"
+portal yes WORKSPACE_NIXOS_FILE="$T/bin/bash" OTHER="Type=tty Class=user State=active"
+portal yes WORKSPACE_NIXOS_FILE="$T/bin/bash" OTHER="Type=unspecified Class=manager State=active"
+
 # --- keyboard layout ------------------------------------------------------------
 # The layout comes from localectl. When only the console has one, systemd's table says
 # which one belongs to it. $1 is what localectl prints, the rest are assignments.
@@ -280,7 +304,10 @@ CRASHES=5 run_wrapper 1
 RELAUNCH_FAIL=99 CRASHES=1 run_wrapper 1
 [ "$(lines crash ' .*') $(lines end ' rc=0') $(lines end ' rc=0 gave_up=1')" = "8 2 2" ] || fail "the log does not tell that it gave up: $(grep === "$state/session.log")"
 # In a shutdown the user manager can go first. That is no crash, and nothing gave up.
+[ -f "$state/last-crash" ] || fail "a crash leaves no note for the next login"
+mv "$state/last-crash" "$T/crash-note"
 NO_ANSWER=1 RELAUNCH_FAIL=99 run_wrapper 1
+[ ! -e "$state/last-crash" ] || fail "a shutdown leaves the note of a crash"
 [ "$(lines crash ' .*') $(lines end ' rc=0') $(lines end ' rc=0 gave_up=1')" = "8 3 2" ] || fail "a shutdown counts as a crash: $(grep === "$state/session.log")"
 run_wrapper 1 1
 [ "$(lines start '') $(lines end ' rc=1')" = "6 1" ] || fail "a failed start is not in the log: $(grep === "$state/session.log")"

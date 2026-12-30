@@ -42,8 +42,8 @@ function appsDirsStamp() {
     return dirs.map((dir) => {
         try {
             const info = Gio.File.new_for_path(dir).query_info(
-                'time::modified,time::modified-usec', Gio.FileQueryInfoFlags.NONE, null);
-            return `${info.get_attribute_uint64('time::modified')}.${info.get_attribute_uint32('time::modified-usec')}`;
+                'unix::inode,time::modified,time::modified-usec', Gio.FileQueryInfoFlags.NONE, null);
+            return `${info.get_attribute_uint64('unix::inode')}.${info.get_attribute_uint64('time::modified')}.${info.get_attribute_uint32('time::modified-usec')}`;
         } catch {
             return '-';
         }

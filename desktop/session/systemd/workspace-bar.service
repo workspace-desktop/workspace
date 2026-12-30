@@ -13,10 +13,12 @@ StartLimitBurst=6
 [Service]
 Type=exec
 # Liveness watchdog (Stage 2): the bar pings WATCHDOG=1 every 2s; if an extension
-# hangs the main loop the ping stops and systemd SIGABRTs + restarts it after 6s.
+# hangs the main loop the ping stops and systemd SIGABRTs + restarts it.
 # The crash breadcrumb then attributes the hang, and 3 strikes quarantine the
 # culprit — so the bar recovers within StartLimitBurst instead of failing for good.
-WatchdogSec=6
+# This is the time for the start, which takes long on a slow or busy computer. Once
+# the bar runs it asks for the shorter time in faults.js.
+WatchdogSec=30
 NotifyAccess=main
 StateDirectory=workspace
 # 0700, the same in every unit: systemd resets the directory to this mode on each
@@ -34,6 +36,8 @@ Environment=WORKSPACE_APP_SLICE=1
 ExecStart=%h/.local/lib/workspace/run-gjs.sh %h/.local/lib/workspace/workspace-bar/bar.js
 Restart=on-failure
 RestartSec=500ms
+# Never into swap, so that a menu opens at once also after a long time.
+MemorySwapMax=0
 
 [Install]
 WantedBy=workspace-session.target

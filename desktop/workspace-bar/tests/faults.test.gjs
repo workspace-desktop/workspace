@@ -5,7 +5,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-import { crumbClear, crumbMark, crumbReadStale, FaultLedger } from '../faults.js';
+import { crumbClear, crumbMark, crumbReadStale, FaultLedger, startWatchdog } from '../faults.js';
 
 function assert(condition, message) {
     if (!condition) throw new Error(message);
@@ -124,6 +124,30 @@ try {
     for (let i = 0; i < 12; i++) next.softStrike('slow@x', 'callback held the bar 900ms');
     next = new FaultLedger();
     assert(next.isQuarantined('crash@x') && next.isQuarantined('slow@x'), 'a new bar lifted a real quarantine');
+
+    // The start has more time than a bar that runs, so the bar asks for less only later.
+    const { DATAGRAM } = Gio.SocketType;
+    const systemd = new Gio.Socket({ family: Gio.SocketFamily.UNIX, type: DATAGRAM, protocol: Gio.SocketProtocol.DEFAULT });
+    systemd.init(null);
+    const path = GLib.build_filenamev([dir, 'notify']);
+    systemd.bind(Gio.UnixSocketAddress.new(path), true);
+    GLib.setenv('NOTIFY_SOCKET', path, true);
+    const told = () => {
+        const all = [];
+        while (systemd.condition_check(GLib.IOCondition.IN) & GLib.IOCondition.IN)
+            all.push(new TextDecoder().decode(systemd.receive_bytes(100, 0, null).get_data()));
+        return all.join(' ');
+    };
+    startWatchdog();
+    assert(told() === 'WATCHDOG=1', 'systemd hears of the start');
+    const loop = GLib.MainLoop.new(null, false);
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 4500, () => { loop.quit(); return GLib.SOURCE_REMOVE; });
+    loop.run();
+    const first = told();
+    assert(first.startsWith('WATCHDOG_USEC=15000000 WATCHDOG=1'), `told: ${first}`);
+    assert(first.split('USEC').length === 2, 'it asks once');
+    systemd.close();
+    GLib.unlink(path);
 } finally {
     for (const name of ['faults.json', '']) {
         const file = Gio.File.new_for_path(GLib.build_filenamev([crumbDir, 'bar', name]));

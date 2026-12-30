@@ -41,7 +41,7 @@ fi
 # window GTK asks the session bus for the accessibility bus address, synchronously,
 # and waits up to 25 seconds for the answer. Ask first, with a short timeout; when
 # nothing answers, run this component without accessibility instead of stalling it.
-# Two seconds: the bar's systemd watchdog (WatchdogSec=6) counts from exec.
+# Two seconds: the bar's systemd watchdog (WatchdogSec) counts from exec.
 # A GTK_A11Y the caller set wins, and AT_SPI_BUS_ADDRESS means GTK will not ask.
 # The note goes to stderr, which the units append to the session log.
 a11y_off() {

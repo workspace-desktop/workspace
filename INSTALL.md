@@ -53,9 +53,50 @@ so their repositories have these too.
 Debian 13 has Rust 1.85 and Workspace needs 1.92, so there is no package. With a newer
 Rust from [rustup.rs](https://rustup.rs) you can build it yourself.
 
-NixOS keeps programs outside `/usr`. Workspace starts some of its programs by their fixed
-path, so that no other program of the same name can take their place, and does not run
-there yet. The BSDs have no systemd and no logind, which start and watch the session.
+The BSDs have no systemd and no logind, which start and watch the session.
+
+## NixOS
+
+You need NixOS 26.11 or newer and a configuration with a `flake.nix`. Add Workspace to it,
+with the name of your computer for `mycomputer`:
+
+```nix
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+  inputs.workspace.url = "github:workspace-desktop/workspace";
+
+  outputs = { nixpkgs, workspace, ... }: {
+    nixosConfigurations.mycomputer = nixpkgs.lib.nixosSystem {
+      modules = [
+        ./configuration.nix
+        workspace.nixosModules.default
+        { programs.workspace-desktop.enable = true; }
+      ];
+    };
+  };
+}
+```
+
+Then run `sudo nixos-rebuild switch`. It looks for the flake in `/etc/nixos`. For another
+folder, add `--flake /path/to/folder#mycomputer`. Restart the computer once, because GDM
+shows a new desktop only after that, and choose Workspace on the login screen.
+
+The module adds no login screen, so keep the one you have. It switches on what the table
+under "Extras" lists, except `ddcutil` and NetworkManager. The network pages in Settings
+need `networking.networkmanager.enable = true;`, which most configurations already have.
+There is no binary cache yet, so your computer builds Workspace itself.
+
+To update, run `nix flake update` in the folder of your configuration and
+`sudo nixos-rebuild switch` again. The update is complete after your next login. Until then
+the session you are in stays on the old version. After you change to a new release of NixOS,
+restart the computer right away, because the lock screen of the old session may not know your
+password any more.
+
+Before you take the module out again, turn off the DNS server of Workspace in Settings.
+Otherwise your network keeps asking a server that is gone.
+
+In Settings, the Storage page shows where `/tmp` is but cannot move it, because your
+configuration sets that.
 
 ## Build it yourself
 
@@ -98,6 +139,7 @@ out and choose your old desktop. To remove Workspace, remove its package:
 | Fedora | `sudo dnf remove workspace-desktop` |
 | openSUSE | `sudo zypper remove workspace-desktop` |
 | Ubuntu | `sudo apt remove workspace-desktop` |
+| NixOS | take the module out of your configuration, then `sudo nixos-rebuild switch` |
 
 On Arch, a package you made with `packaging/arch/git` is called `workspace-desktop-git`, and
 one from the archive of a release `workspace-desktop-bin`. On Ubuntu, `sudo apt remove
