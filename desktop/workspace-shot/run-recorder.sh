@@ -450,6 +450,7 @@ fi
 if [ "$rc" -eq 0 ] && [ -s "$part" ] && mv -f "$part" "$out"; then
     shown="${out/#$HOME/\~}"
     notify "Screen recording saved" "Saved to $shown.$sound_note" media-record-symbolic
+    timeout 5 gjs -m "$(dirname "$0")/remember.js" "$out" </dev/null >&2 || true
     exit 0
 fi
 rm -f "$part"

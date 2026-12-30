@@ -8,6 +8,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import System from 'system';
+import { recentSince, rememberFiles } from '../workspace-theme/recent.js';
 
 const PATH = '/org/freedesktop/portal/desktop';
 const NAME = 'org.freedesktop.impl.portal.FileChooser';
@@ -167,7 +168,7 @@ function runPicker(ask, started) {
     const none = { line: null, shown: false, code: null };
     const program = pickerProgram();
     if (!program) return Promise.resolve(none);
-    const text = new TextEncoder().encode(`${JSON.stringify(ask)}\n`);
+    const text = new TextEncoder().encode(`${JSON.stringify({ ...ask, recent_since: recentSince() })}\n`);
     if (text.length > LINE) return Promise.reject(new Error('the call is too long'));
     const launcher = new Gio.SubprocessLauncher({ flags: Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE });
     launcher.setenv('WAYLAND_DISPLAY', GLib.getenv('CORE_WAYLAND_DISPLAY') ?? GLib.getenv('WAYLAND_DISPLAY') ?? '', true);
@@ -337,6 +338,8 @@ export function exportFileChooser(bus, { trusted, look, useGtk = () => false, op
             } else if (line !== null) {
                 const results = readAnswer(line, read);
                 answer(results ? CHOSEN : CANCELLED, results ?? {});
+                // The next window shows them under Recent, also a file that the app is still saving.
+                if (results && !read.ask.folders) rememberFiles(results.uris.deep_unpack(), app || 'workspace-portal');
             } else if (code === BAD_CALL) {
                 answer(OTHER);
             } else if (!shown) {

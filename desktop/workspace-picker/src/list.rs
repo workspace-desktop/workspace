@@ -217,6 +217,7 @@ pub enum News {
 /// Loads one list at a time. A newer one ends those before.
 #[derive(Clone, Default)]
 pub struct Loader {
+    recent_since: String,
     newest: Arc<AtomicU64>,
 }
 
@@ -225,6 +226,14 @@ const FIRST: Duration = Duration::from_millis(60);
 const NEXT: Duration = Duration::from_millis(250);
 
 impl Loader {
+    /// What `recent_since` means stands at `Ask::recent_since`.
+    pub fn new(recent_since: String) -> Self {
+        Self {
+            recent_since,
+            ..Self::default()
+        }
+    }
+
     /// Returns the number of this load.
     pub fn load(
         &self,
@@ -235,6 +244,7 @@ impl Loader {
     ) -> u64 {
         let load = self.newest.fetch_add(1, Relaxed) + 1;
         let newest = self.newest.clone();
+        let since = self.recent_since.clone();
         std::thread::spawn(move || {
             let to = To {
                 load,
@@ -245,7 +255,7 @@ impl Loader {
             let wrong = match source {
                 Source::Folder(path) => to.folder(&path).err().map(|e| reason(&e)),
                 Source::Starred => to.several(stars, false),
-                Source::Recent => to.several(folders::recent(), false),
+                Source::Recent => to.several(folders::recent(&since), false),
             };
             tell(News::End { load, wrong });
         });

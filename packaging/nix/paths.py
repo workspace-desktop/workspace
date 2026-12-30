@@ -27,7 +27,7 @@ KINDS = {".rs", ".js", ".py", ".sh", ".service", ".socket", ".path", ".timer", "
 # After `:-` stands the usual value of a shell variable.
 BEFORE = r"(?:(?<=:-)|(?<![A-Za-z0-9_.~}*)\]\\-]))"
 # gjs without its folder comes out of $PATH.
-BARE = re.compile(r"""(?:exec |JIT=1 )gjs(?= -m)|(?:=|command -v )gjs(?![\w./-])|(?<=["'])gjs(?=["'] *[,)])""")
+BARE = re.compile(r"""(?:exec |JIT=1 |timeout \d+ )gjs(?= -m)|(?:=|command -v )gjs(?![\w./-])|(?<=["'])gjs(?=["'] *[,)])""")
 # pkexec starts these with a $PATH that has nothing on NixOS.
 AS_ROOT = re.compile(r"/src/bin/(ctl|workspace-tmp)\.rs$")
 BARE_AS_ROOT = re.compile(r'''Command::new\("([^"/]+)"''')

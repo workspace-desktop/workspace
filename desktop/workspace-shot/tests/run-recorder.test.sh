@@ -49,6 +49,7 @@ chmod +x "$TMP/bin/gst-inspect-1.0" "$TMP/bin/gst-launch-1.0"
 # printing $GJS_OUT.
 cat >"$TMP/bin/gjs" <<'FAKE'
 #!/bin/sh
+case "$2" in */remember.js) echo "$3" >"$LOG.recent"; exit 0 ;; esac
 echo "GJS_DISABLE_JIT=${GJS_DISABLE_JIT-unset} ${0##*/} $*" >"$LOG"
 cat >/dev/null
 # $4 is the description; its location is quoted, with \\ and \" escaped.
@@ -75,6 +76,7 @@ run() { # [env assignments...] [-- recorder arguments...]: the fake gst tool's l
     while [ $# -gt 0 ] && [ "$1" != "--" ]; do envs+=("$1"); shift; done
     [ $# -gt 0 ] && shift
     : >"$TMP/log"
+    : >"$TMP/log.recent"
     : >"$TMP/notify"
     env -i PATH="$TMP/bin" HOME="$TMP/home" TMPDIR="$TMP/tmp" LOG="$TMP/log" NOTIFY="$TMP/notify" "${envs[@]}" \
         "$BASH_BIN" "$SCRIPT" "$@" </dev/null 2>"$TMP/stderr" || fail "the recorder failed: $(cat "$TMP/stderr")"
@@ -165,6 +167,7 @@ esac
 case "$got" in *audio-mic* | *audiomixer*) fail "desktop audio opened the microphone: $got" ;; esac
 ls "$TMP/home/Videos/Screencasts/"*.mp4 >/dev/null 2>&1 || fail "no video with sound was written"
 grep -q "Saved to" "$TMP/notify" || fail "no saved notice: $(cat "$TMP/notify")"
+[ -s "$(cat "$TMP/log.recent")" ] || fail "the recording is not among the recent files: $(cat "$TMP/log.recent")"
 
 # Desktop audio and microphone: both sources into audiomixer, one track.
 got="$(run WORKSPACE_RECORDER_ENCODER=x264enc -- --audio desktop+mic --start-ns 5)"

@@ -5,6 +5,7 @@ Run with python desktop/workspace-portal/tests/file-chooser.test.py. Requires Py
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -121,7 +122,8 @@ class FileChooserTest(unittest.TestCase):
         self.proc = subprocess.Popen(
             ['gjs', '-m', script], stdout=subprocess.PIPE, stderr=self.log, text=True,
             env=dict(os.environ, DBUS_SESSION_BUS_ADDRESS=self.address, PLAN=str(self.folder),
-                     WORKSPACE_PICKER_BIN=str(picker), WAYLAND_DISPLAY='none', DISPLAY=''))
+                     WORKSPACE_PICKER_BIN=str(picker), WAYLAND_DISPLAY='none', DISPLAY='',
+                     XDG_DATA_HOME=str(self.folder / 'data'), GSETTINGS_BACKEND='memory'))
         self.addCleanup(self.stop)
         self.assertEqual(self.told(), ['files.desktop', None, 'music.desktop', 'files.desktop', 'nemo.desktop', None],
                          'the program for folders')
@@ -282,6 +284,25 @@ class FileChooserTest(unittest.TestCase):
         self.assertEqual(len(self.pids()), started)
         self.choose('SaveFiles', {'files': GLib.Variant('aay', [b'\xe9' * 255 + b'\0'])})
         self.assertEqual(self.ask()['files'], ['%E9' * 255])
+
+    def test_chosen_files_are_recent(self):
+        file = self.folder / 'data/recently-used.xbel'
+
+        def recent():
+            return re.findall('<bookmark href="([^"]*)"', file.read_text()) if file.exists() else []
+        self.plan('{}')
+        self.choose('OpenFile')
+        self.assertEqual(self.ask()['recent_since'], '')
+        self.plan({'uris': ['file:///a/folder']})
+        self.choose('OpenFile', {'directory': GLib.Variant('b', True)})
+        # The app may still be writing this one.
+        self.plan({'uris': ['file:///a/new%20film.mp4']})
+        self.choose('SaveFile')
+        self.until(lambda: recent() == ['file:///a/new%20film.mp4'], 'the saved file is not in the list')
+        self.assertIn('name="org.example.App"', file.read_text())
+        self.plan({'uris': ['file:///a/1.txt', 'file:///a/2.txt']})
+        self.choose('OpenFile', app='')
+        self.until(lambda: len(recent()) == 3, f'not three files: {recent()}')
 
     def test_cancel_and_crash(self):
         for plan in ('{}', 'shown{}', 'shown-crash'):

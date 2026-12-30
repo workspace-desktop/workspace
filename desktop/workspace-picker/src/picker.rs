@@ -206,6 +206,7 @@ impl Picker {
             None if matches!(ask.what, What::File | What::Files) => Source::Recent,
             None => Source::Folder(folders::home()),
         };
+        let loader = Loader::new(ask.recent_since.clone());
         let mut picker = Self {
             takes,
             thumbs: Thumbs::new(ctx),
@@ -220,7 +221,7 @@ impl Picker {
             unsure: source == Source::Recent,
             source: source.clone(),
             before: Vec::new(),
-            loader: Loader::default(),
+            loader,
             load: 0,
             loading: false,
             since: Instant::now(),
