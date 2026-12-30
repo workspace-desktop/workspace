@@ -150,6 +150,9 @@ pub(crate) fn copy(renderer: &mut GlesRenderer, surface: &WlSurface) {
     if let Err(e) = import_surface_tree(renderer, surface) {
         tracing::debug!(?e, "the picture of a window out of sight was not copied");
     }
+    // A picture of a new size takes the place of the old one, which only goes here or with
+    // the next frame. A window out of sight brings no frame.
+    let _ = renderer.cleanup_texture_cache();
 }
 
 impl WorkspaceCore {
@@ -285,16 +288,16 @@ impl WorkspaceCore {
             let buffer = state.buffer()?;
             with_buffer_contents(buffer, |_, _, _| ()).ok()
         });
-        if in_shared_memory.flatten().is_none() || self.locked() {
+        if in_shared_memory.flatten().is_none() || self.nobody_looks() {
             return;
         }
         if self.unseen_pictures.is_empty() {
             let next = |_, _: &mut (), data: &mut crate::CalloopData| {
-                data.state.copy_next_out_of_sight();
+                let copied = data.state.copy_next_out_of_sight();
                 if data.state.unseen_pictures.is_empty() {
                     TimeoutAction::Drop
                 } else {
-                    TimeoutAction::ToDuration(NEXT_UNSEEN)
+                    TimeoutAction::ToDuration(if copied { NEXT_UNSEEN } else { QUIET })
                 }
             };
             let timer = Timer::from_duration(QUIET);
@@ -305,23 +308,30 @@ impl WorkspaceCore {
         self.unseen_pictures.push((window.clone(), now));
     }
 
-    /// Copies one window that has painted out of sight and is quiet since.
-    fn copy_next_out_of_sight(&mut self) {
-        // Nobody sees a window behind the lock. Unlocking draws it anyway.
-        let locked = self.locked();
+    /// True while the screen is locked or dark, or another session has it. What windows
+    /// paint until then is copied by the frame that shows it.
+    fn nobody_looks(&self) -> bool {
+        let away = self.udev.as_ref().is_some_and(|u| !u.session.is_active());
+        self.locked() || self.idle.blanked() || away
+    }
+
+    /// Copies one window that has painted out of sight and is quiet since. Returns whether
+    /// there was one.
+    fn copy_next_out_of_sight(&mut self) -> bool {
+        let keep = !self.nobody_looks();
         self.unseen_pictures
-            .retain(|(surface, _)| surface.is_alive() && !locked);
+            .retain(|(surface, _)| keep && surface.is_alive());
         if self.workspaces_move() {
-            return;
+            return false;
         }
         let quiet = |w: &(_, Instant)| w.1.elapsed() >= QUIET;
         let Some(at) = self.unseen_pictures.iter().position(quiet) else {
-            return;
+            return false;
         };
         let (surface, _) = self.unseen_pictures.remove(at);
         // One that is in sight by now is copied already.
         let Some((window, loc)) = self.stashed_entry(&surface) else {
-            return;
+            return true;
         };
         if let Some(copy) = self.nested_copy.clone() {
             copy(&surface);
@@ -331,6 +341,7 @@ impl WorkspaceCore {
                 copy(renderer, &surface);
             });
         }
+        true
     }
 
     /// True while the overview opens or closes, or a switch between workspaces runs.

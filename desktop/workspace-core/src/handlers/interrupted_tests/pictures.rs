@@ -253,9 +253,19 @@ fn a_window_out_of_sight_is_copied_when_nothing_moves() {
     let surface = window.toplevel().unwrap().wl_surface().clone();
     assert_eq!(*copied.borrow(), [surface]);
     assert!(desk.state().unseen_pictures.is_empty());
-    // Not while the workspaces move, and not once it is in sight.
+    // Not while fingers hold the overview part way.
+    desk.state().overview.anim.hold([0.5, 0.5, 0.0]);
     desk.draw_as(big, BIG);
-    desk.state().activate_workspace(0);
     wait(&mut desk, 300);
     assert_eq!(copied.borrow().len(), 1);
+    desk.state().overview.anim = crate::overview::StageAnim::settled(0);
+    wait(&mut desk, 300);
+    assert_eq!(copied.borrow().len(), 2);
+    // Not once it is in sight.
+    desk.draw_as(big, BIG);
+    desk.state().activate_workspace(0);
+    desk.state().ws_slide = None;
+    wait(&mut desk, 300);
+    assert_eq!(copied.borrow().len(), 2);
+    assert!(desk.state().unseen_pictures.is_empty());
 }
