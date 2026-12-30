@@ -7,10 +7,17 @@
 //! window keeps its last picture until then, and most apps paint no further ones. Whatever is
 //! copied goes over in strips: one big piece makes the driver look for new memory, which has
 //! taken 70 ms.
+//!
+//! Smithay copies a picture when it is first drawn. For windows out of sight that is the first
+//! frame of the overview, all of them at once. So they are copied before, one at a time, while
+//! nothing moves.
 use std::time::{Duration, Instant};
 
 use smithay::backend::renderer::buffer_dimensions;
-use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::utils::{
+    import_surface_tree, with_renderer_surface_state, RendererSurfaceStateUserData,
+};
 use smithay::desktop::utils::bbox_from_surface_tree;
 use smithay::desktop::Window;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -41,6 +48,10 @@ const LONGEST: Duration = Duration::from_millis(600);
 const NEXT: Duration = Duration::from_millis(16);
 /// With many windows, the last ones do not wait for their turn any longer than this.
 const LAST: Duration = Duration::from_secs(1);
+/// A window out of sight is copied once it has not painted for this long.
+const QUIET: Duration = Duration::from_millis(200);
+/// The time between two such windows, for whatever else there is to do.
+const NEXT_UNSEEN: Duration = Duration::from_millis(50);
 
 /// A window whose new picture waits. What it commits after that comes after it: smithay keeps
 /// the order.
@@ -131,6 +142,14 @@ pub(crate) fn cut_into_strips(surface: &WlSurface) {
             }
         }
     });
+}
+
+/// Copies what is new in the pictures of `surface` and those in it to the graphics card. The
+/// first frame that draws them does it otherwise.
+pub(crate) fn copy(renderer: &mut GlesRenderer, surface: &WlSurface) {
+    if let Err(e) = import_surface_tree(renderer, surface) {
+        tracing::debug!(?e, "the picture of a window out of sight was not copied");
+    }
 }
 
 impl WorkspaceCore {
@@ -253,6 +272,65 @@ impl WorkspaceCore {
             }
         }
         !self.waiting_pictures.is_empty()
+    }
+
+    /// Runs when a window out of sight has painted: `painted` is its surface or one in it.
+    pub(crate) fn copy_out_of_sight(&mut self, window: &WlSurface, painted: &WlSurface) {
+        let now = Instant::now();
+        if let Some(window) = self.unseen_pictures.iter_mut().find(|w| w.0 == *window) {
+            window.1 = now;
+            return;
+        }
+        let in_shared_memory = with_renderer_surface_state(painted, |state| {
+            let buffer = state.buffer()?;
+            with_buffer_contents(buffer, |_, _, _| ()).ok()
+        });
+        if in_shared_memory.flatten().is_none() || self.locked() {
+            return;
+        }
+        if self.unseen_pictures.is_empty() {
+            let next = |_, _: &mut (), data: &mut crate::CalloopData| {
+                data.state.copy_next_out_of_sight();
+                if data.state.unseen_pictures.is_empty() {
+                    TimeoutAction::Drop
+                } else {
+                    TimeoutAction::ToDuration(NEXT_UNSEEN)
+                }
+            };
+            let timer = Timer::from_duration(QUIET);
+            if self.loop_handle.insert_source(timer, next).is_err() {
+                return;
+            }
+        }
+        self.unseen_pictures.push((window.clone(), now));
+    }
+
+    /// Copies one window that has painted out of sight and is quiet since.
+    fn copy_next_out_of_sight(&mut self) {
+        // Nobody sees a window behind the lock. Unlocking draws it anyway.
+        let locked = self.locked();
+        self.unseen_pictures
+            .retain(|(surface, _)| surface.is_alive() && !locked);
+        if self.workspaces_move() {
+            return;
+        }
+        let quiet = |w: &(_, Instant)| w.1.elapsed() >= QUIET;
+        let Some(at) = self.unseen_pictures.iter().position(quiet) else {
+            return;
+        };
+        let (surface, _) = self.unseen_pictures.remove(at);
+        // One that is in sight by now is copied already.
+        let Some((window, loc)) = self.stashed_entry(&surface) else {
+            return;
+        };
+        if let Some(copy) = self.nested_copy.clone() {
+            copy(&surface);
+        } else if self.udev.is_some() {
+            let screen = self.stash_screen(&window, loc);
+            crate::udev::capture_with(self, None, Some(&screen), |_, renderer, _, _| {
+                copy(renderer, &surface);
+            });
+        }
     }
 
     /// True while the overview opens or closes, or a switch between workspaces runs.

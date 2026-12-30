@@ -366,6 +366,10 @@ pub struct WorkspaceCore {
     pub ws_slide: Option<crate::ws_slide::WsSlide>,
     /// Windows with a big new picture that waits until nothing moves any more: see `pictures`.
     pub(crate) waiting_pictures: Vec<crate::pictures::Waiting>,
+    /// Windows out of sight that have painted, and when they last did.
+    pub(crate) unseen_pictures: Vec<(WlSurface, std::time::Instant)>,
+    /// Copies the pictures of a window to the graphics card of the nested window. `None` on a TTY.
+    pub(crate) nested_copy: Option<Rc<dyn Fn(&WlSurface)>>,
     /// wl_surfaces whose zwlr_layer_surface role object the client has destroyed.
     /// smithay 0.7.0 resets their cached layer state to size 0×0 / no anchors but
     /// leaves its validating pre-commit hook installed, so the client's perfectly
@@ -1156,6 +1160,8 @@ impl WorkspaceCore {
             focus_after_freeze: None,
             ws_slide: None,
             waiting_pictures: Default::default(),
+            unseen_pictures: Default::default(),
+            nested_copy: None,
             dead_layer_surfaces: std::collections::HashSet::new(),
             nested_output_flip: false,
             reconcile_exempt: std::collections::HashMap::new(),

@@ -1,4 +1,7 @@
 //! Big pictures in shared memory: see `crate::pictures`.
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use smithay::backend::renderer::utils::with_renderer_surface_state;
 
 use super::*;
@@ -224,4 +227,35 @@ fn a_window_with_such_a_part_does_not_wait() {
         assert_eq!(desk.app.buffers, before + pictures);
         assert!(desk.state().waiting_pictures.is_empty());
     }
+}
+
+/// Otherwise the first frame of the overview copies the pictures of all hidden windows.
+#[test]
+fn a_window_out_of_sight_is_copied_when_nothing_moves() {
+    let mut desk = Desk::new("floating");
+    let (_other, _) = desk.open();
+    let (big, window) = desk.open();
+    desk.draw_as(big, BIG);
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let to = copied.clone();
+    desk.state().nested_copy = Some(Rc::new(move |surface| {
+        to.borrow_mut().push(surface.clone());
+    }));
+    // In sight, the next frame copies it.
+    wait(&mut desk, 300);
+    assert!(copied.borrow().is_empty());
+    desk.state().activate_workspace(1);
+    desk.state().ws_slide = None;
+    desk.draw_as(big, BIG);
+    desk.draw_as(big, BIG);
+    assert!(copied.borrow().is_empty());
+    wait(&mut desk, 300);
+    let surface = window.toplevel().unwrap().wl_surface().clone();
+    assert_eq!(*copied.borrow(), [surface]);
+    assert!(desk.state().unseen_pictures.is_empty());
+    // Not while the workspaces move, and not once it is in sight.
+    desk.draw_as(big, BIG);
+    desk.state().activate_workspace(0);
+    wait(&mut desk, 300);
+    assert_eq!(copied.borrow().len(), 1);
 }
