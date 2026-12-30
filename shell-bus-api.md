@@ -141,9 +141,11 @@ stage motion, so the client needs no animation progress.
 
 Each window dictionary contains `id`, `title`, `app_id`, `workspace`, `output`,
 `focused`, `states`, `geometry`, and `pid`. `states` lists `minimized`, `maximized`,
-`fullscreen`, `compositor-fullscreen`, `floating`, `tiled` and `snapped` as they apply; a
-window in compositor full screen lists both `fullscreen` and `compositor-fullscreen`,
-and `snapped` is there until the window moves or resizes away from its half or quarter.
+`fullscreen`, `compositor-fullscreen`, `floating`, `tiled`, `snapped` and `dialog` as they
+apply; a window in compositor full screen lists both `fullscreen` and
+`compositor-fullscreen`, `snapped` is there until the window moves or resizes away from its
+half or quarter, and `dialog` marks a window that belongs to a window of another program,
+like the file picker.
 `geometry` contains logical x/y/width/height;
 `pid` is 0 when unknown. Records are metadata, not pixel buffers.
 

@@ -475,8 +475,10 @@ async function runChild() {
             GLib.mkdir_with_parents(GLib.build_filenamev([state, 'workspace', 'bar', 'pinned-dock@workspace']), 0o700);
             GLib.file_set_contents(GLib.build_filenamev([state, 'workspace', 'bar', 'pinned-dock@workspace', 'pins.json']),
                 JSON.stringify([{ kind: 'app', app: 'gimp' }]));
+            // The file picker over one of them gets none.
             windows = [win(1, 'foot', 'a'), win(2, 'foot', 'A name that is much too long for one button', { focused: true }),
-                win(3, 'gimp', 'c', { states: ['minimized'] })];
+                win(3, 'gimp', 'c', { states: ['minimized'] }),
+                win(4, 'org.workspacedesktop.Picker', 'Open', { states: ['floating', 'dialog'] })];
             await setWindows(windows);
             const names = await open();
             const before = list(names);

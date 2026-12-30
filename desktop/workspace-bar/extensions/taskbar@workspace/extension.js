@@ -46,7 +46,7 @@ import {
     validIndicators,
 } from '../../indicators.js';
 import { appIcon, desktopAppInfo, onAppsChanged, pinAppInfo, pinAppKey, windowAppInfo, windowKeys } from '../../appinfo.js';
-import { focusedIn, fullScreenEntry, idKey, makeRefresher, planKeyed, taskbarClick, taskbarEntries } from '../../winlist.js';
+import { focusedIn, fullScreenEntry, idKey, inTaskbar, makeRefresher, planKeyed, taskbarClick, taskbarEntries } from '../../winlist.js';
 import { touchedNames } from '../../filewatch.js';
 import { attachMagnify, dockIconSize, installMagnifyCss, magnifyFit, refreshMagnify, setMagnifyEdge } from '../../magnify.js';
 import { MAX_DROP, addPins, pinForPath, readPins } from '../../pins.js';
@@ -442,9 +442,12 @@ export function enable(ctx) {
                     try {
                         const [value] = conn.call_finish(res).deepUnpack();
                         const list = value.deepUnpack();
-                        next = list.map((entry) => {
+                        next = list.flatMap((entry) => {
                             const get = (k) => (entry[k] !== undefined ? entry[k].deepUnpack() : undefined);
-                            return {
+                            // Absent on an older Core.
+                            const states = get('states') || [];
+                            if (!inTaskbar(states)) return [];
+                            return [{
                                 id: get('id'),
                                 title: get('title') || '',
                                 app_id: get('app_id') || '',
@@ -452,12 +455,11 @@ export function enable(ctx) {
                                 focused: get('focused') === true,
                                 // 0 on an older Core; execForPid handles that.
                                 pid: get('pid') || 0,
-                                // Absent on an older Core. `minimized` = hidden by the
-                                // user; Activate brings it back.
-                                minimized: (get('states') || []).includes('minimized'),
+                                // `minimized` = hidden by the user; Activate brings it back.
+                                minimized: states.includes('minimized'),
                                 // For the icon menu's Full screen entry.
-                                fullscreen: (get('states') || []).includes('fullscreen'),
-                            };
+                                fullscreen: states.includes('fullscreen'),
+                            }];
                         });
                     } catch (e) {
                         // Windows1 absent (older Core / bus down): empty taskbar, no noise.

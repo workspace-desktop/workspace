@@ -1222,6 +1222,48 @@ fn a_portal_window_keeps_the_parent_it_names() {
     toplevel.destroy();
 }
 
+/// The taskbar leaves out a dialog of another program. The list of windows says which one that
+/// is, also when it got its window late, and no longer once that window is gone.
+#[test]
+fn the_list_of_windows_names_a_dialog_of_another_program() {
+    let mut desk = Desk::new();
+    let mut chat = desk.connect(of("chat.scope"));
+    let (_, talking) = desk.window(&mut chat);
+    let main = chat.app.toplevel.clone().unwrap();
+    let own = dialog(&mut desk, &mut chat, &main, true);
+    desk.data.state.dialog_called(call("chat.scope", true));
+    let mut portal = desk.app();
+    let picker = titled(&mut desk, &mut portal, "Open");
+    let (_, stranger) = desk.window(&mut portal);
+    let listed = |desk: &mut Desk| {
+        desk.data.state.refresh_windows_snapshot();
+        let mut all = desk.data.state.shared.windows_snapshot();
+        all.retain(|w| w.states.iter().any(|s| s == "dialog"));
+        all.into_iter().map(|w| w.id).collect::<Vec<_>>()
+    };
+    assert_eq!(parent(&desk, own.id), Some(talking));
+    assert_eq!(parent(&desk, picker), Some(own.id));
+    assert_eq!(listed(&mut desk), [picker]);
+
+    let window = window(&desk, stranger);
+    let surface = window.toplevel().unwrap().wl_surface().clone();
+    let above = self::window(&desk, talking)
+        .toplevel()
+        .unwrap()
+        .wl_surface()
+        .clone();
+    let change = |desk: &Desk| desk.data.state.toplevel_snapshot_change(&surface);
+    change(&desk);
+    assert_eq!(change(&desk), None);
+    crate::dialogs::force_parent(&window, Some(above));
+    assert_eq!(change(&desk), Some(crate::windows::WindowsChange::Metadata));
+    assert_eq!(listed(&mut desk), [picker, stranger]);
+
+    drop(chat);
+    desk.pump(&mut portal);
+    assert_eq!(listed(&mut desk), [0; 0]);
+}
+
 /// One process opens the windows of several calls. Which one is whose shows in the title, and
 /// where it does not, the window belongs to nobody.
 #[test]

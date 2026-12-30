@@ -7,6 +7,7 @@ import {
     fullScreenEntry,
     idKey,
     indicatorKey,
+    inTaskbar,
     makeLru,
     makeRefresher,
     planKeyed,
@@ -199,6 +200,12 @@ assert.deepEqual(fullScreenEntry(['fullscreen', 'compositor-fullscreen', 'tiled'
     { label: 'Leave full screen', state: 'fullscreen', value: false });
 assert.deepEqual(fullScreenEntry(['fullscreen']),
     { label: 'Leave full screen', state: 'fullscreen', value: false });
+
+// The file picker belongs to the app under it. Minimised it needs a button to come back.
+assert.equal(inTaskbar([]), true);
+assert.equal(inTaskbar(['floating']), true);
+assert.equal(inTaskbar(['floating', 'dialog']), false);
+assert.equal(inTaskbar(['floating', 'dialog', 'minimized']), true);
 
 // A click on a taskbar button.
 {

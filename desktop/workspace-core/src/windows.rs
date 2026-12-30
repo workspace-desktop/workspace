@@ -20,6 +20,14 @@ use crate::bus::{BusSignal, WinRecord};
 use crate::layout;
 use crate::state::WorkspaceCore;
 
+/// A dialog that one program shows over a window of another one, like the file picker.
+fn is_foreign_dialog(toplevel: &smithay::wayland::shell::xdg::ToplevelSurface) -> bool {
+    let own = toplevel.wl_surface().id();
+    toplevel
+        .parent()
+        .is_some_and(|parent| parent.alive() && !parent.id().same_client_as(&own))
+}
+
 /// A window's Windows1 record: bus `id` (u32 per the spec — WinIds are minted from 1
 /// and monotonic, so the cast is collision-free for any realistic session), metadata,
 /// and where it lives.
@@ -103,6 +111,9 @@ fn record(
             if crate::snap::is_snapped(window, rect.loc) {
                 out.push("snapped".to_string());
             }
+            if is_foreign_dialog(toplevel) {
+                out.push("dialog".to_string());
+            }
             out
         },
     })
@@ -126,6 +137,7 @@ struct SnapshotKey {
     maximized: bool,
     tiled: bool,
     snapped: bool,
+    dialog: bool,
     geometry: (i32, i32, i32, i32),
     focused: bool,
     output: String,
@@ -159,6 +171,7 @@ fn classify(old: Option<&SnapshotKey>, new: &SnapshotKey) -> Option<WindowsChang
         || old.maximized != new.maximized
         || old.tiled != new.tiled
         || old.snapped != new.snapped
+        || old.dialog != new.dialog
         || old.output != new.output
     {
         Some(WindowsChange::Metadata)
@@ -382,6 +395,7 @@ impl WorkspaceCore {
             Home::Minimized(loc, out) => (*loc, out.to_string()),
         };
         let snapped = crate::snap::is_snapped(window, loc);
+        let dialog = is_foreign_dialog(toplevel);
         let size = window.geometry().size;
         let focused = self
             .seat
@@ -418,6 +432,7 @@ impl WorkspaceCore {
                     && old.maximized == maximized
                     && old.tiled == tiled
                     && old.snapped == snapped
+                    && old.dialog == dialog
                     && old.geometry == geometry
                     && old.focused == focused
                     && old.output == output
@@ -432,6 +447,7 @@ impl WorkspaceCore {
                 maximized,
                 tiled,
                 snapped,
+                dialog,
                 geometry,
                 focused,
                 output,
@@ -1549,6 +1565,7 @@ mod throttle_tests {
             maximized: false,
             tiled: true,
             snapped: false,
+            dialog: false,
             geometry: (0, 0, 800, 600),
             focused: false,
             output: "DP-1".into(),
@@ -1581,6 +1598,11 @@ mod throttle_tests {
             classify(Some(&old), &snapped),
             Some(WindowsChange::Metadata)
         );
+        let dialog = SnapshotKey {
+            dialog: true,
+            ..moved.clone()
+        };
+        assert_eq!(classify(Some(&old), &dialog), Some(WindowsChange::Metadata));
         let focused = SnapshotKey {
             focused: true,
             ..retitled
