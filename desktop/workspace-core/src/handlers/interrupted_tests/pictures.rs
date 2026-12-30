@@ -88,18 +88,80 @@ fn a_window_that_paints_on_waits_only_once() {
 
 #[test]
 fn a_window_that_closes_gets_its_waiting_pictures_back() {
+    // What the app does right before it closes, and how many pictures it has on the way then:
+    // the one on the screen, the two that waited, and maybe a last one.
+    for (last, pictures) in [("nothing", 3), ("unmaps", 3), ("another size", 4)] {
+        let mut desk = Desk::new("floating");
+        let (_other, _) = desk.open();
+        let (big, _window) = desk.open();
+        desk.draw_as(big, BIG);
+        desk.state().activate_workspace(1);
+        desk.draw_as(big, BIG);
+        desk.draw_as(big, BIG);
+        assert_eq!(desk.state().waiting_pictures.len(), 1);
+        let before = desk.app.buffers;
+        match last {
+            "unmaps" => {
+                desk.windows[big].0.attach(None, 0, 0);
+                desk.windows[big].0.commit();
+            }
+            "another size" => desk.draw_as(big, (1410, 800)),
+            _ => {}
+        }
+        desk.windows[big].0.destroy();
+        desk.pump();
+        wait(&mut desk, 40);
+        assert_eq!(desk.app.buffers, before + pictures, "{last}");
+        assert!(desk.state().waiting_pictures.is_empty());
+    }
+}
+
+/// Some apps draw into the picture that is on the screen and show it again.
+#[test]
+fn the_picture_on_the_screen_comes_back_once() {
     let mut desk = Desk::new("floating");
     let (_other, _) = desk.open();
     let (big, _window) = desk.open();
-    desk.draw_as(big, BIG);
+    let (q, format) = (desk.queue.handle(), wl_shm::Format::Xrgb8888);
+    let (w, h) = BIG;
+    let buffer = desk.pool.create_buffer(0, w, h, 4 * w, format, &q, ());
+    let show = |desk: &mut Desk| {
+        let surface = &desk.windows[big].0;
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, w, h);
+        surface.commit();
+        desk.pump();
+    };
+    show(&mut desk);
     desk.state().activate_workspace(1);
-    desk.draw_as(big, BIG);
-    desk.draw_as(big, BIG);
+    show(&mut desk);
+    assert_eq!(desk.state().waiting_pictures.len(), 1);
     let before = desk.app.buffers;
     desk.windows[big].0.destroy();
     desk.pump();
     wait(&mut desk, 40);
-    // The one on the screen and the two that waited, each once.
-    assert_eq!(desk.app.buffers, before + 3);
-    assert!(desk.state().waiting_pictures.is_empty());
+    assert_eq!(desk.app.buffers, before + 1);
+}
+
+/// It counts as large as before until its first picture in sight. If that one waits, the window
+/// has the wrong size while the workspaces move.
+#[test]
+fn a_window_that_got_another_size_out_of_sight_has_it_at_once() {
+    let mut desk = Desk::new("floating");
+    let (_other, _) = desk.open();
+    let (big, window) = desk.open();
+    desk.draw_as(big, BIG);
+    desk.state().activate_workspace(1);
+    desk.state().ws_slide = None;
+    let new = (1410, 800);
+    desk.draw_as(big, new);
+    assert_eq!(window.geometry().size, BIG.into());
+    desk.state().activate_workspace(0);
+    assert!(desk.state().ws_slide.is_some());
+    desk.draw_as(big, new);
+    assert_eq!(window.geometry().size, new.into());
+    // From now on they wait.
+    let before = shown(&window).0;
+    desk.draw_as(big, new);
+    assert_eq!(shown(&window).0, before);
 }

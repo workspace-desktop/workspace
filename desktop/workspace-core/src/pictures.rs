@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 
 use smithay::backend::renderer::buffer_dimensions;
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+use smithay::desktop::utils::bbox_from_surface_tree;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::{Buffer, Rectangle, Size};
 use smithay::wayland::compositor::{
-    add_blocker, with_states, Barrier, BufferAssignment, CompositorHandler, Damage,
+    add_blocker, get_parent, with_states, Barrier, BufferAssignment, CompositorHandler, Damage,
     SurfaceAttributes,
 };
 use smithay::wayland::shm::with_buffer_contents;
@@ -46,7 +47,7 @@ pub(crate) struct Waiting {
     surface: WlSurface,
     client: Client,
     barrier: Barrier,
-    /// The pictures behind the barrier. If the window closes, nobody else gives them back.
+    /// The pictures behind the closed barrier. If the window closes, nobody else gives them back.
     buffers: Vec<WlBuffer>,
     since: Instant,
 }
@@ -132,18 +133,20 @@ impl WorkspaceCore {
             let size = buffer_dimensions(&buffer)
                 .map(|size| size.to_logical(new.buffer_scale, new.buffer_transform.into()));
             let shown = states.data_map.get::<RendererSurfaceStateUserData>();
-            let shown = shown.and_then(|shown| {
-                let shown = shown.lock().unwrap_or_else(|e| e.into_inner());
-                shown.buffer_size()
-            });
-            let same_size = size.is_some() && size == shown;
-            (Some(buffer), same_size, big_new_picture(new).is_some())
+            let shown = shown.map(|shown| shown.lock().unwrap_or_else(|e| e.into_inner()));
+            let same_size = size.is_some() && size == shown.as_ref().and_then(|s| s.buffer_size());
+            // smithay gives back the one on the screen, also when the app shows it again.
+            let on_screen = shown.is_some_and(|s| s.buffer().is_some_and(|b| **b == buffer));
+            let buffer = Some(buffer).filter(|_| !on_screen);
+            (buffer, same_size, big_new_picture(new).is_some())
         });
         if let Some(waiting) = waits.and_then(|at| self.waiting_pictures.get_mut(at)) {
             let buffer = buffer.filter(|buffer| !waiting.buffers.contains(buffer));
             waiting.buffers.extend(buffer);
             if !same_size {
+                // smithay takes all of them with this commit, and gives them back later on.
                 waiting.barrier.signal();
+                waiting.buffers.clear();
             }
             return;
         }
@@ -151,6 +154,9 @@ impl WorkspaceCore {
         let Some(client) = surface.client().filter(|_| big && same_size) else {
             return;
         };
+        if !self.counts_as_shown(surface) {
+            return;
+        }
         if self.waiting_pictures.is_empty() {
             let timer = Timer::from_duration(NEXT);
             let next = |_, _: &mut (), data: &mut crate::CalloopData| {
@@ -173,6 +179,18 @@ impl WorkspaceCore {
             buffers: buffer.into_iter().collect(),
             since: Instant::now(),
         });
+    }
+
+    /// Whether the window of `surface` counts as large as it is. One that got another size out of
+    /// sight counts as large as before until its first picture in sight: see
+    /// `committed_out_of_sight`.
+    fn counts_as_shown(&self, surface: &WlSurface) -> bool {
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let window = self.window_for_surface(&root);
+        window.is_none_or(|w| w.bbox() == bbox_from_surface_tree(&root, (0, 0)))
     }
 
     /// Shows the picture that has waited longest, if it may. False once none waits any more.
