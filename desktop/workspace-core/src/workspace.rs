@@ -1999,7 +1999,7 @@ impl WorkspaceCore {
         // Re-anchor keyboard focus if the moved window had it: the new top window on
         // the ACTIVE workspace (or nothing), mirroring a workspace switch.
         if had_focus {
-            let top = self.space.elements().last().cloned();
+            let top = self.space.elements().last().map(|w| self.answering(w));
             let serial = SERIAL_COUNTER.next_serial();
             for w in self.space.elements() {
                 w.set_activated(Some(w) == top.as_ref());

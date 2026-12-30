@@ -2783,7 +2783,7 @@ impl WorkspaceCore {
         let mut drawn = stack.iter().rev().filter(drawn);
         let here = |w: &&Window| screen.as_ref() == Some(&self.shown_screen(w));
         let top = drawn.clone().find(here).or_else(|| drawn.next())?;
-        let window = self.typed_in(&stack, top)?;
+        let window = self.answering(&self.typed_in(&stack, top)?);
         Some(window.toplevel()?.wl_surface().clone())
     }
 
