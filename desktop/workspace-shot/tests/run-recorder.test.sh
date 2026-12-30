@@ -197,6 +197,15 @@ got="$(run GJS_RC=2 WORKSPACE_RECORDER_ENCODER=x264enc -- --audio desktop --star
 case "$got" in *"gdpdepay ! $Q ! "*"! mp4mux ! filesink"*) ;; *) fail "a sound that would not start did not fall back: $got" ;; esac
 grep -q "Recorded without sound: it could not start." "$TMP/notify" || fail "no fallback notice: $(cat "$TMP/notify")"
 
+# The same when gjs does not start at all, as with a script interpreter that is not there.
+mv "$TMP/bin/gjs" "$TMP/bin/gjs.off"
+printf '#!/nonexistent\n' >"$TMP/bin/gjs"
+chmod +x "$TMP/bin/gjs"
+got="$(run WORKSPACE_RECORDER_ENCODER=x264enc -- --audio desktop --start-ns 5)"
+case "$got" in *"gdpdepay ! $Q ! "*"! mp4mux ! filesink"*) ;; *) fail "without gjs nothing was recorded: $got" ;; esac
+grep -q "Recorded without sound: it could not start." "$TMP/notify" || fail "no notice without gjs: $(cat "$TMP/notify")"
+mv "$TMP/bin/gjs.off" "$TMP/bin/gjs"
+
 # The sound stopped part way: the file is kept and the notice says so.
 run GJS_OUT="sound-lost: device unplugged" WORKSPACE_RECORDER_ENCODER=x264enc -- --audio desktop --start-ns 5 >/dev/null
 grep -q "The sound stopped early: device unplugged." "$TMP/notify" || fail "no early stop notice: $(cat "$TMP/notify")"

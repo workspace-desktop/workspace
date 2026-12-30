@@ -308,6 +308,10 @@ const GDP_STREAM_START: u16 = 0x284e;
 const GDP_SEGMENT: u16 = 0x464e;
 const CLOCK_NONE: u64 = u64::MAX;
 
+/// The end of a stream without a single picture. No header has version 0, so the recorder
+/// fails and says so. At a plain end it would call a file that nothing plays a video.
+const NO_PICTURE: [u8; GDP_HEADER] = [0; GDP_HEADER];
+
 /// One packet header.
 pub fn gdp_header(ptype: u16, len: u32, pts: u64, duration: u64) -> [u8; GDP_HEADER] {
     let mut h = [0u8; GDP_HEADER];
@@ -418,6 +422,14 @@ const LET_GO: Duration = Duration::from_millis(100);
 const REFUSALS: u32 = 5;
 const ASK_AGAIN: Duration = Duration::from_secs(1);
 
+/// After this long without another refusal they no longer count. Reads work by then, or
+/// the card would not have been asked for them.
+const FORGET: Duration = Duration::from_secs(60);
+
+/// How long the first picture may take. A recording without one ends, or it would run on
+/// and record nothing.
+const FIRST: Duration = Duration::from_secs(5);
+
 /// How long the video goes without a frame while nothing changes on the screen.
 const STILL: Duration = Duration::from_secs(5);
 
@@ -451,9 +463,10 @@ struct Shared {
 /// A second thread writes, so the graphics card's buffers are free again while the
 /// recorder starts or is behind. The two share the frame. It is copied only when a change
 /// comes while an older state of it still waits.
-fn write_stream(out: impl Write + Send, msgs: Receiver<Msg>, shared: Arc<Shared>, pace: Pace) {
+fn write_stream(mut out: impl Write + Send, msgs: Receiver<Msg>, shared: Arc<Shared>, pace: Pace) {
     let Ok(Msg::Start { w, h, fps }) = msgs.recv() else {
-        return; // it ended before the first picture
+        let _ = out.write_all(&NO_PICTURE); // the recorder may be gone too
+        return;
     };
     let mut picture = Arc::new(nv12::Frame::new(w, h));
     let entire = Rectangle::from_size((w as i32, h as i32).into());
@@ -533,11 +546,16 @@ fn write_frames(
     frame_ns: u64,
 ) -> std::io::Result<()> {
     out.write_all(start)?;
+    let mut none = true;
     for (pts, frame) in frames {
+        none = false;
         let data = frame.bytes();
         out.write_all(&gdp_header(GDP_BUFFER, data.len() as u32, pts, frame_ns))?;
         out.write_all(data)?;
         out.flush()?;
+    }
+    if none {
+        out.write_all(&NO_PICTURE)?;
     }
     Ok(())
 }
@@ -567,7 +585,7 @@ pub struct Recording {
     /// The frame size, from the first capture. Every later frame must match.
     size: Option<(usize, usize)>,
     tx: Option<SyncSender<Msg>>,
-    /// The recorder reads from this when the recording ended.
+    /// The recorder reads from this when the recording ended, if it has sound.
     end: Option<std::io::PipeWriter>,
     /// What changed on the screen and is not on its way to the video yet.
     dirty: Option<Rectangle<i32, BufferCoord>>,
@@ -579,6 +597,8 @@ pub struct Recording {
     /// The last time the card refused such a read. Without a `reader`, frames are read the
     /// slow way, straight into `memory`.
     refused: Option<Refused>,
+    /// How many reads failed one after another.
+    failed: u32,
     memory: Memory,
     shared: Arc<Shared>,
     timer: Option<RegistrationToken>,
@@ -866,13 +886,17 @@ impl WorkspaceCore {
         if unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, PIPE) } < 0 {
             tracing::debug!("recording: the pipe stays small");
         }
-        // A second pipe for the end: the first one is still full of pictures then.
-        let (ended, end) = std::io::pipe().map_err(|e| format!("no pipe: {e}"))?;
+        // A second pipe for the end of the sound: the first one is still full of pictures
+        // then.
+        let end = (audio != RecordAudio::None).then(std::io::pipe).transpose();
+        let (ended, end) = end.map_err(|e| format!("no pipe: {e}"))?.unzip();
         let started = Instant::now();
         let start_ns = monotonic_ns();
         let mut command = std::process::Command::new(&script);
-        command.env("WORKSPACE_STOP_FD", "3");
-        crate::state::inherit_control_fd(&mut command, ended.as_raw_fd());
+        if let Some(ended) = &ended {
+            command.env("WORKSPACE_STOP_FD", "3");
+            crate::state::inherit_control_fd(&mut command, ended.as_raw_fd());
+        }
         command
             .arg("--audio")
             .arg(audio.arg())
@@ -932,11 +956,12 @@ impl WorkspaceCore {
             fps,
             size: None,
             tx: Some(tx),
-            end: Some(end),
+            end,
             dirty: None,
             stale: true,
             reader: None,
             refused: None,
+            failed: 0,
             memory: Memory::new(),
             shared,
             timer: Some(timer),
@@ -1023,6 +1048,9 @@ impl WorkspaceCore {
                 }
             }
         }
+        if end.is_none() && rec.frames == 0 && rec.started.elapsed() > FIRST {
+            end = Some("no picture came from the graphics card");
+        }
         // What the tick cost the compositor thread: logged at the stop.
         let took = tick_started.elapsed();
         rec.busy += took;
@@ -1101,8 +1129,9 @@ impl WorkspaceCore {
         let pts = rec.started.elapsed().as_nanos() as u64;
         // First of all, because until the recorder knows, sound goes into the video.
         if let Some(mut end) = rec.end.take() {
-            // The pipe is empty and has room, so this never waits.
-            if let Err(e) = writeln!(end, "{pts}") {
+            // In one piece, because the recorder reads once. The pipe is empty and has
+            // room, so this never waits.
+            if let Err(e) = end.write_all(format!("{pts}\n").as_bytes()) {
                 tracing::debug!(error = %e, "recording: the recorder was gone before the stop");
             }
         }
@@ -1222,6 +1251,7 @@ impl Recording {
         tracing::warn!(why, times, "recording: pictures are read the slow way");
         let at = Instant::now();
         self.refused = Some(Refused { context, at, times });
+        self.failed = 0;
         self.reader = None;
         crate::readback::sweep(renderer);
         self.start_over();
@@ -1234,12 +1264,22 @@ impl Recording {
             let reader = self.reader.as_mut()?;
             match reader.next(renderer)? {
                 Ok((Read { pts, rect }, pixels)) => {
+                    self.failed = 0;
+                    self.refused.take_if(|r| r.at.elapsed() >= FORGET);
                     let source = Source::Read(pixels);
                     if let Some(why) = self.send(pts, Change { rect, source }) {
                         return Some(why);
                     }
                 }
-                Err(_) => self.start_over(),
+                Err(_) => {
+                    self.failed += 1;
+                    // One hiccup can take every read that is under way.
+                    if self.failed as usize > POOL {
+                        self.read_slowly(renderer, "reads are never finished".into());
+                    } else {
+                        self.start_over();
+                    }
+                }
             }
         }
     }
@@ -1647,7 +1687,15 @@ mod tests {
         let mut out = Vec::new();
         write_stream(&mut out, rx, shared.clone(), pace(60));
         assert!(shared.lost.load(Ordering::SeqCst));
-        assert_eq!(packets(&out).len(), 3, "no wrong picture goes out");
+        let out = out.strip_suffix(&NO_PICTURE).expect("the recorder is told");
+        assert_eq!(packets(out).len(), 3, "no wrong picture goes out");
+
+        // Stopped before the first picture was even drawn.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        drop(tx);
+        let mut out = Vec::new();
+        write_stream(&mut out, rx, Arc::default(), pace(60));
+        assert_eq!(out, NO_PICTURE);
     }
 
     #[test]
@@ -1719,6 +1767,7 @@ mod tests {
             stale: true,
             reader: None,
             refused: None,
+            failed: 0,
             memory: Memory::new(),
             shared: Arc::default(),
             timer: None,
@@ -1854,6 +1903,63 @@ mod tests {
             return;
         };
         assert!(rec.may_ask(&other), "another context may do it");
+    }
+
+    #[test]
+    fn reads_that_always_fail_go_the_slow_way() {
+        use smithay::backend::renderer::Offscreen;
+        let Some(mut r) = crate::switcher::tests::headless_renderer() else {
+            return;
+        };
+        let size = Size::from((2, 2));
+        let texture: GlesTexture = r
+            .create_buffer(smithay::backend::allocator::Fourcc::Abgr8888, size)
+            .unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(POOL + 1);
+        let mut rec = recording(tx);
+        // One read: true when the slow way has to do it.
+        let mut read = |rec: &mut Recording, fails: bool| {
+            rec.size = Some((2, 2));
+            rec.dirty = rec.whole();
+            let mut sink = FrameSink {
+                rec,
+                pts: 1,
+                resized: false,
+                end: None,
+            };
+            if sink.blit_gpu(&mut r, &texture, size, Rectangle::from_size(size)) {
+                return true;
+            }
+            if fails {
+                rec.reader.as_mut().unwrap().spoil();
+            }
+            while rec.reader.as_ref().is_some_and(Reader::reading) {
+                assert_eq!(rec.hand_over(&mut r), None);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            false
+        };
+        for _ in 0..POOL {
+            assert!(!read(&mut rec, true));
+            assert!(rec.reader.is_some() && rec.dirty == rec.whole());
+        }
+        // One that works in between, and it starts from the beginning.
+        assert!(!read(&mut rec, false));
+        assert_eq!((rec.frames, rec.failed), (1, 0));
+        for _ in 0..=POOL {
+            assert!(!read(&mut rec, true));
+        }
+        assert!(rec.reader.is_none() && rec.dirty == rec.whole());
+        assert!(read(&mut rec, false), "it is not asked at once");
+
+        // It is asked again, and later the refusal is forgotten.
+        rec.refused.as_mut().unwrap().at -= ASK_AGAIN;
+        assert!(!read(&mut rec, false));
+        assert_eq!(rec.refused.as_ref().map(|r| r.times), Some(1));
+        rec.refused.as_mut().unwrap().at -= FORGET;
+        assert!(!read(&mut rec, false));
+        assert!(rec.refused.is_none());
+        assert_eq!(rec.frames, 3);
     }
 
     #[test]

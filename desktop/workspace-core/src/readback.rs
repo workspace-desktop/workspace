@@ -252,6 +252,14 @@ impl<T> Reader<T> {
         self.lease.fences().is_empty()
     }
 
+    /// Take the memory away from every read, so that none can be finished.
+    #[cfg(test)]
+    pub fn spoil(&mut self) {
+        for buffer in &mut self.buffers {
+            buffer.name = 0;
+        }
+    }
+
     /// Whether another read can start.
     pub fn room(&mut self) -> bool {
         self.free.extend(self.back.try_iter());

@@ -417,23 +417,24 @@ echo "run-recorder: $ENCODER into $out, sound: $AUDIO" >&2
 rc=1
 if [ "$AUDIO" != none ]; then
     # rec-pipeline.js: the sound on the Core's time line, ended with the video.
-    # Exit 2: the sound could not start and nothing was read yet, so the same
-    # stream is recorded without it below. Disable SpiderMonkey's JIT: this runner
-    # has no hot JS loops, so JIT code pages only add RSS.
+    # Exit 2: something failed and nothing was read yet, so the same stream is recorded
+    # without sound below. The same goes for 126 and 127, when gjs did not even start.
+    # Disable SpiderMonkey's JIT: this runner has no hot JS loops, so JIT code pages only
+    # add RSS.
     # Systems with ananicy, such as CachyOS, give every program named gjs a low priority
     # because GNOME's helpers run in it. Here it encodes a video, so it starts through a
     # link with another name.
-    gjs=gjs
+    gjs="$(command -v gjs 2>/dev/null)"
     if links="$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/workspace-recorder-XXXXXX")"; then
         trap 'rm -f "$links/workspace-rec"; rmdir "$links"' EXIT
-        ln -s "$(command -v gjs)" "$links/workspace-rec" && gjs="$links/workspace-rec"
+        ln -s "$gjs" "$links/workspace-rec" && gjs="$links/workspace-rec"
     fi
     lost="$(GJS_DISABLE_JIT=1 "$gjs" -m "$(dirname "$0")/rec-pipeline.js" "$START_NS" "$(pipeline_for "$part")")"
     rc=$?
     case "$lost" in
         sound-lost:*) sound_note=" The sound stopped early: ${lost#sound-lost: }." ;;
     esac
-    if [ "$rc" -eq 2 ]; then
+    if [ "$rc" -eq 2 ] || [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ]; then
         sound_note=" Recorded without sound: it could not start."
         AUDIO=none
     fi
