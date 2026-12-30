@@ -121,7 +121,7 @@ export function arrangementToApply(config, cfg, profileName, { shipped = false, 
         // wallpaper, and it is often the only key set — a folder slideshow has no
         // `default`. Leaving it out classified that choice as profile-owned and threw
         // it away, dropping the daemon back to its default directory.
-        const IMAGE_KEYS = ['default', 'outputs', 'workspaces', 'folder', 'source'];
+        const IMAGE_KEYS = ['default', 'from_package', 'outputs', 'workspaces', 'folder', 'source'];
         const hasImage = (w) =>
             !!w && IMAGE_KEYS.some((k) => k !== 'source' && w[k] !== undefined);
         if (currentWp) {

@@ -29,6 +29,7 @@ import { BUTTON_SETS, LAYOUT_KEY, changeLayout, layoutChoice, layoutSettings } f
 import { pathTip } from '../../workspace-theme/tooltip.js';
 import { trialApply } from '../lib/trial.js';
 import { writeSettings } from '../../workspace-theme/config-path.js';
+import { packLabels, unpickedPictures, wallpaperPacks } from '../../workspace-theme/wallpapers.js';
 import { modePick, modeTag, themedPair, withPick } from '../lib/mode-pick.js';
 
 /**
@@ -55,6 +56,34 @@ export function currentWallpapers(wpConfig, { screen = null, workspace = null } 
     if (workspace === null && w.source === 'folder') return { light: null, dark: null };
     const scope = workspace === null ? w : obj(obj(w.workspaces)[String(workspace)]);
     return themedPair(screen === null ? scope.default : obj(scope.outputs)[screen]);
+}
+
+/**
+ * The wallpaper that light and dark mode show in one scope. A scope without a picture of
+ * its own takes the next one the desktop asks: the workspace, the screen, every screen,
+ * and last `unpicked`, what unpickedPictures() says for this config.
+ */
+export function shownWallpapers(wpConfig, { screen = null, workspace = null } = {}, unpicked = null) {
+    const scopes = [{ screen }, {}];
+    if (workspace !== null) scopes.unshift({ screen, workspace }, { workspace });
+    return scopes.map((scope) => currentWallpapers(wpConfig, scope)).find((now) => now.light)
+        ?? unpicked ?? { light: null, dark: null };
+}
+
+/**
+ * The wallpaper config without the picture of one screen. If the other screens only kept
+ * the picture of a package meanwhile (`from_package`), nobody has picked one any more.
+ */
+export function withoutScreen(wpConfig, screen) {
+    const w = obj(wpConfig);
+    const outputs = { ...obj(w.outputs) };
+    delete outputs[screen];
+    // patchWp merges, so a key that goes has to be there without a value.
+    if (Object.keys(outputs).length) return { ...w, outputs };
+    const all = themedPair(w.default);
+    const pack = themedPair(w.from_package);
+    const kept = w.source === 'image' && pack.light && all.light === pack.light && all.dark === pack.dark;
+    return { ...w, outputs: undefined, ...(kept ? { source: undefined, default: undefined, from_package: undefined } : {}) };
 }
 
 /**
@@ -312,8 +341,8 @@ export async function listWallpapersAsync(dirs, cancellable = null, { max = MAX_
 
 // Folder-name variants people use (Wallpaper vs Wallpapers vs lowercase) all count;
 // an empty grid because of an 's' is a bug report. The first setup reads these too.
-export const SYSTEM_WP_DIRS = ['/usr/share/backgrounds'];
-export const USER_WP_DIRS = ['Wallpapers', 'Wallpaper', 'wallpapers', 'wallpaper', 'wallpaper-dark']
+const SYSTEM_WP_DIRS = ['/usr/share/backgrounds'];
+const USER_WP_DIRS = ['Wallpapers', 'Wallpaper', 'wallpapers', 'wallpaper', 'wallpaper-dark']
     .map((d) => GLib.build_filenamev([GLib.get_home_dir(), 'Pictures', d]));
 
 /**
@@ -330,6 +359,13 @@ export async function scanWallpaperDirsAsync(userDirs, systemDirs, cancellable =
     const system = (await listWallpapersAsync(systemDirs, cancellable, { max: max - user.length }))
         .filter((p) => !userSet.has(p));
     return [...system, ...user];
+}
+
+/** The pictures to choose from. Those of the wallpaper packages come first and take at most half of `max`. */
+export async function offeredWallpapers(packs, cancellable = null, max = MAX_WALLPAPERS) {
+    const packed = [...new Set(packs.flatMap((p) => p.pictures.map((w) => w.path)))].slice(0, Math.floor(max / 2));
+    const found = await scanWallpaperDirsAsync(USER_WP_DIRS, SYSTEM_WP_DIRS, cancellable, max - packed.length);
+    return [...new Set([...packed, ...found])];
 }
 
 /**
@@ -1097,6 +1133,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
     const oneLookNote = dim('');
     const accentNote = new Gtk.Label({ xalign: 0, wrap: true, visible: false });
     let syncAccent = () => {};
+    let syncWallpaper = () => {};
     let shownTheme = null;
     let themesTried = 0;
     const rebuildCards = (cur = currentThemeId()) => {
@@ -1131,12 +1168,14 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
                         if (!undoAccent()) ctx.oops(ACCENT_STAYS);
                         rebuildCards();
                         syncAccent();
+                        syncWallpaper();
                     },
                     files: ['theme.css'],
                 });
                 if (err) ctx.oops(err);
                 else rebuildCards();
                 syncAccent();
+                syncWallpaper();
             }));
         }
     };
@@ -1399,6 +1438,9 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         });
     };
 
+    const packs = wallpaperPacks();
+    const labels = packLabels(packs);
+
     // Screen aspect ratio and scale factor drive both the preview and grid tiles.
     // Updated on map and notify::scale-factor once the window has a screen.
     let ASPECT = screenAspect();
@@ -1479,13 +1521,13 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
 
     const syncPreview = (cfg = null) => {
         const c = cfg ?? wp();
-        const now = currentWallpapers(c);
+        const now = shownWallpapers(c, {}, unpickedPictures(c, packs));
         const img = now.light;
         if (img) {
             const split = now.light !== now.dark;
             previewFrame.set_visible(true);
             const note = (bad = null) => previewNote.set_label((split ? ['light', 'dark'] : [null]).map((mode) =>
-                `${mode === null ? 'Light and dark mode' : mode === 'light' ? 'Light mode' : 'Dark mode'}: ${now[mode ?? 'light']}`
+                `${mode === null ? 'Light and dark mode' : mode === 'light' ? 'Light mode' : 'Dark mode'}: ${labels.get(now[mode ?? 'light']) ?? now[mode ?? 'light']}`
                 + (bad === (mode ?? 'light') ? ' (file missing or unreadable)' : '')).join('\n'));
             note();
             for (const p of previews) {
@@ -1521,12 +1563,14 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             : 'Rotating through your wallpaper folders (default).');
     };
 
+    syncWallpaper = () => { syncPreview(); syncWallSelection(); };
+
     let ensureTileForPath = () => {};
     const pickImage = new Gtk.Button({ label: 'Choose image…' });
     pickImage.connect('clicked', () => {
         openWallpaperFileDialog((path, thumb) => {
             ensureTileForPath(path, thumb);
-            patchWp({ source: 'image', default: path });
+            patchWp({ source: 'image', default: path, from_package: undefined });
         });
     });
     const pickFolder = new Gtk.Button({ label: 'Choose folder…' });
@@ -1535,7 +1579,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         dialog.select_folder(ctx.getWindow(), null, (d, res) => {
             try {
                 const path = d.select_folder_finish(res)?.get_path();
-                if (path && pageActive) patchWp({ source: 'folder', folder: folderWithPath(wp().folder, path) });
+                if (path && pageActive) patchWp({ source: 'folder', folder: folderWithPath(wp().folder, path), from_package: undefined });
             } catch (e) { /* dismissed */ }
         });
     });
@@ -1598,7 +1642,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         const root = { ...wp() };
         const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? { ...v } : {});
         if (workspace === null && screen === null) {
-            Object.assign(root, patch);
+            Object.assign(root, patch, { from_package: undefined });
         } else if (workspace === null) {
             const outputs = obj(root.outputs);
             outputs[screen] = patch.default;
@@ -1627,19 +1671,11 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         return patchWp(root);
     };
 
-    /** What a scope currently holds, so light/dark edits build on it. */
-    const scopeImage = ({ screen, workspace }) => {
-        const w = wp();
-        const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
-        if (workspace === null) {
-            return screen === null ? w.default : obj(w.outputs)[screen];
-        }
-        const one = obj(obj(w.workspaces)[workspace]);
-        return screen === null ? one.default : obj(one.outputs)[screen];
-    };
-
     const applyWall = (path, mode = null, scope = scopeNow()) => {
-        const next = withPick(scopeImage(scope), path, mode);
+        const unpicked = unpickedPictures(wp(), packs);
+        const packed = scope.workspace === null ? unpicked : null;
+        // A pick for one mode keeps what the grid marks for the other.
+        const next = withPick(shownWallpapers(wp(), scope, unpicked), path, mode);
         // A per-monitor override does nothing while the folder slideshow is running:
         // resolveSource is global, so folder mode draws from the folder on every screen
         // and never consults `outputs`. Rather than silently do nothing, or silently
@@ -1661,7 +1697,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             const outs = w.outputs && typeof w.outputs === 'object' ? w.outputs : {};
             return !Object.keys(outs).some((k) => themed(outs[k]));
         };
-        const folderMode = resolvesToFolder();
+        const folderMode = !packed && resolvesToFolder();
         if (folderMode && scope.screen !== null && scope.workspace === null) {
             ctx.oops(
                 'Per-monitor wallpapers require image mode. Folder slideshow uses the '
@@ -1671,7 +1707,12 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         }
         // A wallpaper that is fixed to one mode would never show the other's picture.
         const fixed = mode && ['light', 'dark'].includes(wp().theme);
-        patchScope({ source: 'image', default: next, ...(fixed ? { theme: 'auto' } : {}) }, scope);
+        const patch = { source: 'image', default: next, ...(fixed ? { theme: 'auto' } : {}) };
+        // The other screens keep the picture of the package. `from_package` says that nobody picked it.
+        if (packed && scope.screen !== null) {
+            patchWp({ ...patch, default: packed, from_package: packed, outputs: { [scope.screen]: next } });
+        }
+        else patchScope(patch, scope);
         refreshOverrides();
     };
 
@@ -1848,7 +1889,8 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         pic.set_hexpand(true);
         pic.set_vexpand(true);
 
-        const pick = modePick(GLib.path_get_basename(path), (mode) => choose(path, mode));
+        const name = labels.get(path) ?? GLib.path_get_basename(path);
+        const pick = modePick(name, (mode) => choose(path, mode));
         const overlay = new Gtk.Overlay({ child: surface });
         overlay.add_overlay(pick.widget);
 
@@ -1859,10 +1901,10 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
 
         const flowChild = new Gtk.FlowBoxChild({
             child: holder,
-            tooltip_text: pathTip(path, GLib.get_home_dir()),
+            tooltip_text: labels.get(path) ?? pathTip(path, GLib.get_home_dir()),
         });
         flowChild.add_css_class('wp-tile');
-        flowChild.update_property([Gtk.AccessibleProperty.LABEL], [GLib.path_get_basename(path)]);
+        flowChild.update_property([Gtk.AccessibleProperty.LABEL], [name]);
         flowChild._wpPath = path;
 
         // Insert right before the trailing "Add picture" tile.
@@ -1870,7 +1912,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
 
         const tile = {
             path,
-            baseName: GLib.path_get_basename(path),
+            name,
             layout,
             pic,
             pick,
@@ -1916,7 +1958,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         const w = cfg ?? wp();
         const screenConn = pickScreen > 0 && screens[pickScreen - 1] ? screens[pickScreen - 1].name : null;
         const wsIdx = pickWorkspace > 0 ? pickWorkspace - 1 : null;
-        const now = currentWallpapers(w, { screen: screenConn, workspace: wsIdx });
+        const now = shownWallpapers(w, { screen: screenConn, workspace: wsIdx }, unpickedPictures(w, packs));
         // A current wallpaper outside the scanned folders has no tile, so the
         // grid would show nothing as current. Add one once the scan is done, so
         // the scanned order stays intact.
@@ -1935,8 +1977,8 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             tile.pick.show(used);
             if (isCurrent) tile.flowChild.add_css_class('current');
             else tile.flowChild.remove_css_class('current');
-            tile.flowChild.update_property([Gtk.AccessibleProperty.LABEL], [!isCurrent ? tile.baseName
-                : `${tile.baseName}, current ${used.light && used.dark ? '' : used.light ? 'light ' : 'dark '}wallpaper`]);
+            tile.flowChild.update_property([Gtk.AccessibleProperty.LABEL], [!isCurrent ? tile.name
+                : `${tile.name}, current ${used.light && used.dark ? '' : used.light ? 'light ' : 'dark '}wallpaper`]);
             // SELECTED holds an int (boolean or undefined); a JS boolean is dropped.
             tile.flowChild.update_state([Gtk.AccessibleState.SELECTED], [isCurrent ? 1 : 0]);
         }
@@ -2037,14 +2079,9 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         return one ? GLib.path_get_basename(one) : null;
     };
     const clearScope = (wsIdx, connector) => {
-        const root = { ...wp() };
+        const root = wsIdx === null ? withoutScreen(wp(), connector) : { ...wp() };
         const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? { ...v } : {});
-        if (wsIdx === null) {
-            const outputs = obj(root.outputs);
-            delete outputs[connector];
-            if (Object.keys(outputs).length) root.outputs = outputs;
-            else delete root.outputs;
-        } else {
+        if (wsIdx !== null) {
             const all = obj(root.workspaces);
             const one = obj(all[String(wsIdx)]);
             if (connector === null) {
@@ -2059,8 +2096,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             // nothing anyway, and a config full of empty objects is harder to read.
             if (Object.keys(one).length) all[String(wsIdx)] = one;
             else delete all[String(wsIdx)];
-            if (Object.keys(all).length) root.workspaces = all;
-            else delete root.workspaces;
+            root.workspaces = Object.keys(all).length ? all : undefined;
         }
         patchWp(root);
         refreshOverrides();
@@ -2286,7 +2322,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         const cancel = new Gio.Cancellable();
         loadCancel = cancel;
         if (!scannedPaths) {
-            scanWallpaperDirsAsync(USER_WP_DIRS, SYSTEM_WP_DIRS, cancel).then((paths) => {
+            offeredWallpapers(packs, cancel).then((paths) => {
                 if (!cancel.is_cancelled()) addTiles(paths);
             });
         }

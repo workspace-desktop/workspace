@@ -170,6 +170,7 @@ in
     "/usr/share/sounds" = "${system}/share/sounds";
     "/usr/share/themes" = "${system}/share/themes";
     "/usr/share/workspace/extensions" = "${system}/share/workspace/extensions";
+    "/usr/share/workspace/wallpapers" = "${system}/share/workspace/wallpapers";
   };
 
   # What one file says differently. Every text on the left has to be there.

@@ -5,9 +5,10 @@
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import { page, group, row, buttonRow, dim, openLink, readFile, ROOT } from '../lib/widgets.js';
+import { wallpaperPacks } from '../../workspace-theme/wallpapers.js';
 
 const NAMES = { 'OFL-1.1': 'OFL 1.1', 'CC-BY-4.0': 'CC BY 4.0', 'CC0-1.0': 'CC0' };
-export const licenseName = (id) => NAMES[id] ?? id;
+export const licenseName = (id) => (Object.hasOwn(NAMES, id) ? NAMES[id] : id);
 
 /** The licence texts: next to the programs, or at the top of a checkout. */
 export function licensesFile(root = ROOT) {
@@ -19,16 +20,20 @@ function build(ctx) {
     const { widget, box } = page('Credits', 'Workspace uses work by these people. Thank you.');
 
     const credit = (item) => {
-        const site = new Gtk.Button({ label: 'Website', valign: Gtk.Align.CENTER, tooltip_text: item.url });
-        site.update_property([Gtk.AccessibleProperty.LABEL], [`Website of ${item.name}`]);
-        site.connect('clicked', () => openLink(item.url, () => ctx.oops('Could not open the website.')));
         const end = new Gtk.Box({ spacing: 12 });
-        end.append(dim(licenseName(item.license)));
-        end.append(site);
+        if (item.license) end.append(dim(licenseName(item.license)));
+        if (item.url) {
+            const site = new Gtk.Button({ label: 'Website', valign: Gtk.Align.CENTER, tooltip_text: item.url });
+            site.update_property([Gtk.AccessibleProperty.LABEL], [`Website of ${item.name}`]);
+            site.connect('clicked', () => openLink(item.url, () => ctx.oops('Could not open the website.')));
+            end.append(site);
+        }
         return row(item.name, `${item.use}. By ${item.by}.`, end);
     };
     const { groups } = JSON.parse(readFile(GLib.build_filenamev([ROOT, 'workspace-settings', 'credits.json'])));
     for (const g of groups) box.append(group(g.title, g.items.map(credit), g.description));
+    const photos = wallpaperPacks().flatMap((p) => p.pictures).filter((w) => w.by);
+    if (photos.length) box.append(group('Wallpapers', photos.map((w) => credit({ ...w, name: w.title, use: 'A wallpaper' }))));
 
     box.append(group('Licences', [
         buttonRow('Licence texts', 'Also lists every Rust package in the programs. Workspace itself uses the GPL 3.0.', 'Open', () => {

@@ -2,6 +2,7 @@
 //! inherited socket. There is no session bus or public unlock command.
 mod auth;
 mod draw;
+mod packs;
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
