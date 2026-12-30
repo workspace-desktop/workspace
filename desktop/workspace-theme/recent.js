@@ -11,12 +11,24 @@ const OF_ONE_CALL = 100;
 // Another program can write the list between our reading and writing. Then we start again.
 const TRIES = 5;
 
-/** Whether the person lets the desktop keep this list (Settings, Privacy). */
-function isKept() {
+/**
+ * From when on files count as recent, as the person chose under Privacy in Settings. In seconds
+ * since 1970: 0 if they always do, Infinity if there is to be no list.
+ */
+function since() {
     const schema = Gio.SettingsSchemaSource.get_default()?.lookup('org.gnome.desktop.privacy', true);
-    if (!schema?.has_key('remember-recent-files') || !schema.has_key('recent-files-max-age')) return true;
+    if (!schema?.has_key('remember-recent-files') || !schema.has_key('recent-files-max-age')) return 0;
     const settings = new Gio.Settings({ settings_schema: schema });
-    return settings.get_boolean('remember-recent-files') && settings.get_int('recent-files-max-age') !== 0;
+    const days = settings.get_int('recent-files-max-age');
+    if (!settings.get_boolean('remember-recent-files') || days === 0) return Infinity;
+    return days < 0 ? 0 : Math.floor(Date.now() / 1000) - days * 86_400;
+}
+
+/** The same as a text that sorts with the times in the list: '' for always, and one after all others for never. */
+export function recentSince() {
+    const start = since();
+    if (start === 0) return '';
+    return start === Infinity ? '9999' : new Date(start * 1000).toISOString();
 }
 
 /** The content of `file` and its mark, which changes with the content. Nulls if there is no file. */
@@ -32,7 +44,24 @@ function read(file) {
     }));
 }
 
-/** Resolves to false if the file no longer has this mark. */
+/** Make an empty `file`, so that it has a mark. Another program may have been faster. */
+function create(file) {
+    return new Promise((resolve, reject) => file.create_async(
+        Gio.FileCreateFlags.PRIVATE, GLib.PRIORITY_DEFAULT, null, (_f, res) => {
+            try {
+                file.create_finish(res).close(null);
+                resolve();
+            } catch (e) {
+                if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS)) resolve();
+                else reject(e);
+            }
+        }));
+}
+
+/**
+ * Resolves to false if the file no longer has this mark. GIO looks at the mark just before it
+ * writes. A program that writes in the same few milliseconds can still take away one entry.
+ */
 function write(file, bytes, mark) {
     return new Promise((resolve, reject) => file.replace_contents_bytes_async(
         new GLib.Bytes(bytes), mark, false, Gio.FileCreateFlags.PRIVATE, null, (_f, res) => {
@@ -46,10 +75,13 @@ function write(file, bytes, mark) {
         }));
 }
 
-/** The list in `bytes` with `uris` as its newest entries. Throws if `bytes` is no such list. */
-function withFiles(bytes, uris, app) {
+/**
+ * The list in `bytes` with `uris` as its newest entries, and without those from before `start`.
+ * Throws if `bytes` is no such list.
+ */
+function withFiles(bytes, uris, app, start) {
     const list = new GLib.BookmarkFile();
-    if (bytes?.length) list.load_from_data(bytes);
+    if (bytes.length) list.load_from_data(bytes);
     for (const uri of uris) {
         if (!list.has_item(uri)) {
             // GTK leaves out entries without a type.
@@ -59,12 +91,11 @@ function withFiles(bytes, uris, app) {
         // This also sets the time of an entry that is there already.
         list.add_application(uri, app, 'gio open %u');
     }
-    const all = list.get_uris();
-    if (all.length > MOST) {
-        const age = new Map(all.map((uri) => [uri, list.get_modified_date_time(uri).to_unix()]));
-        all.sort((a, b) => age.get(a) - age.get(b));
-        for (const uri of all.slice(0, all.length - MOST)) list.remove_item(uri);
-    }
+    const all = list.get_uris().map((uri) => [uri, list.get_modified_date_time(uri).to_unix()]);
+    all.sort((a, b) => b[1] - a[1]);
+    all.forEach(([uri, time], n) => {
+        if (n >= MOST || time < start) list.remove_item(uri);
+    });
     return list.to_data();
 }
 
@@ -75,13 +106,15 @@ let last = Promise.resolve();
  */
 export function rememberFiles(uris, app) {
     last = last.then(async () => {
-        if (!uris.length || !isKept()) return;
+        const start = since();
+        if (!uris.length || start === Infinity) return;
         const folder = GLib.get_user_data_dir();
         GLib.mkdir_with_parents(folder, 0o700);
         const file = Gio.File.new_for_path(`${folder}/recently-used.xbel`);
         for (let n = 0; n < TRIES; n++) {
             const [bytes, mark] = await read(file);
-            if (await write(file, withFiles(bytes, uris.slice(0, OF_ONE_CALL), app), mark)) return;
+            if (mark === null) await create(file);
+            else if (await write(file, withFiles(bytes, uris.slice(0, OF_ONE_CALL), app, start), mark)) return;
         }
         throw new Error('other programs keep writing it');
     }).catch((e) => logError(e, 'the list of recently used files stays as it is'));

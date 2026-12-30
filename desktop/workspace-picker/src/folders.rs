@@ -269,13 +269,13 @@ pub fn octal(text: &str) -> PathBuf {
     OsString::from_vec(out).into()
 }
 
-/// The recently used files, the newest first.
-pub fn recent() -> Vec<PathBuf> {
+/// The files used since that time, the newest first. All of them if it is empty.
+pub fn recent(since: &str) -> Vec<PathBuf> {
     let list = std::fs::read(data().join("recently-used.xbel")).unwrap_or_default();
-    recent_in(&String::from_utf8_lossy(&list))
+    recent_in(&String::from_utf8_lossy(&list), since)
 }
 
-fn recent_in(xml: &str) -> Vec<PathBuf> {
+fn recent_in(xml: &str, since: &str) -> Vec<PathBuf> {
     let mut all = Vec::new();
     for tag in xml.split("<bookmark ").skip(1) {
         let tag = tag.split('>').next().unwrap_or("");
@@ -283,7 +283,9 @@ fn recent_in(xml: &str) -> Vec<PathBuf> {
             let (_, rest) = tag.split_once(&format!("{name}=\""))?;
             Some(rest.split_once('"')?.0)
         };
-        let Some(address) = value("href") else {
+        // Times are in the form 2026-12-29T10:00:00Z, which sorts as text.
+        let used = value("modified").unwrap_or("");
+        let Some(address) = value("href").filter(|_| used >= since) else {
             continue;
         };
         let address = address
@@ -293,8 +295,7 @@ fn recent_in(xml: &str) -> Vec<PathBuf> {
             .replace("&gt;", ">")
             .replace("&amp;", "&");
         if let Some(path) = path_of(&address) {
-            // The time is in the form 2026-12-29T10:00:00Z, which sorts as text.
-            all.push((value("modified").unwrap_or("").to_owned(), path));
+            all.push((used.to_owned(), path));
         }
     }
     all.sort_by(|a, b| b.0.cmp(&a.0));
@@ -508,7 +509,11 @@ nonsense";
         let xml = r#"<xbel><bookmark href="file:///old" added="x" modified="2026-01-01T00:00:00Z" visited="y">
             </bookmark><bookmark href="file:///a%20&amp;b" modified="2026-05-01T00:00:00Z">
             <bookmark href="https://x/" modified="2027-01-01T00:00:00Z"><bookmark broken"#;
-        assert_eq!(recent_in(xml), [Path::new("/a &b"), Path::new("/old")]);
+        assert_eq!(recent_in(xml, ""), [Path::new("/a &b"), Path::new("/old")]);
+        let since = |time| recent_in(xml, time);
+        assert_eq!(since("2026-04-30T10:00:00.000Z"), [Path::new("/a &b")]);
+        // What the portal says when the person wants no such list.
+        assert!(since("9999").is_empty());
     }
 
     #[test]

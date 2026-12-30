@@ -102,6 +102,8 @@ pub struct Ask {
     pub files: Vec<OsString>,
     /// The files to show first.
     pub chosen: Vec<PathBuf>,
+    /// Recent has only files from this time on, for example 2026-12-29T10:00:00Z. Empty for all.
+    pub recent_since: String,
     pub look: Value,
 }
 
@@ -161,6 +163,7 @@ impl Ask {
             chosen: list(&call["chosen"], FILES)
                 .filter_map(|uri| folders::path_of(text(uri)))
                 .collect(),
+            recent_since: plain(text(&call["recent_since"]), LABEL),
             look: call["look"].clone(),
         })
     }

@@ -429,6 +429,10 @@ in
       "GJS_DISABLE_JIT=1 ${startGjs} -m"
     ]
     [
+      "timeout 5 gjs -m"
+      "timeout 5 ${startGjs} -m"
+    ]
+    [
       "command -v gjs "
       "command -v ${startGjs} "
     ]

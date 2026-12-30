@@ -76,6 +76,7 @@ run() { # [env assignments...] [-- recorder arguments...]: the fake gst tool's l
     while [ $# -gt 0 ] && [ "$1" != "--" ]; do envs+=("$1"); shift; done
     [ $# -gt 0 ] && shift
     : >"$TMP/log"
+    : >"$TMP/log.recent"
     : >"$TMP/notify"
     env -i PATH="$TMP/bin" HOME="$TMP/home" TMPDIR="$TMP/tmp" LOG="$TMP/log" NOTIFY="$TMP/notify" "${envs[@]}" \
         "$BASH_BIN" "$SCRIPT" "$@" </dev/null 2>"$TMP/stderr" || fail "the recorder failed: $(cat "$TMP/stderr")"

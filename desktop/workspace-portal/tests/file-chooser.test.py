@@ -292,6 +292,7 @@ class FileChooserTest(unittest.TestCase):
             return re.findall('<bookmark href="([^"]*)"', file.read_text()) if file.exists() else []
         self.plan('{}')
         self.choose('OpenFile')
+        self.assertEqual(self.ask()['recent_since'], '')
         self.plan({'uris': ['file:///a/folder']})
         self.choose('OpenFile', {'directory': GLib.Variant('b', True)})
         # The app may still be writing this one.
