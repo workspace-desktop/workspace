@@ -163,20 +163,20 @@ impl IconKey {
     }
 }
 
-/// The display name from a window's `.desktop` entry.
+/// The display names from the `.desktop` entry of a window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppName {
-    text: String,
-    /// The entry was found by the program it starts, not by its id or
-    /// `StartupWMClass` ([`crate::appsearch::lookup_window_look`]).
-    guessed: bool,
+    /// The one to show ([`crate::appsearch::lookup_window_look`]).
+    shown: Option<String>,
+    /// The one to decide by ([`crate::appsearch::lookup_window_app`]).
+    known: Option<String>,
 }
 
 impl From<&str> for AppName {
     fn from(text: &str) -> Self {
         Self {
-            text: text.into(),
-            guessed: false,
+            shown: Some(text.into()),
+            known: Some(text.into()),
         }
     }
 }
@@ -257,16 +257,14 @@ impl IconCache {
         known
             .and_then(|(_, name)| name.as_ref())
             .or_else(|| self.entries.get(key).and_then(|(_, _, name)| name.as_ref()))
-            .map(|name| name.text.as_str())
+            .and_then(|name| name.shown.as_deref())
     }
 
     /// Return the `.desktop` display name cached for `app_id`, if resolved. Never a
     /// guessed one: Voice decides by it which app a window belongs to.
     pub fn app_name_for(&self, app_id: &str) -> Option<&str> {
         let (_, name) = self.app_names.get(app_id)?;
-        name.as_ref()
-            .filter(|name| !name.guessed)
-            .map(|name| name.text.as_str())
+        name.as_ref()?.known.as_deref()
     }
 
     /// Give up the icons of the old theme. Their keys no longer match.
@@ -514,11 +512,9 @@ fn rasterise(key: &IconKey, fallbacks: &mut FallbackRasters) -> IconReply {
             let mut app_name = None;
             let mut transient = false;
             if key.resolve_desktop && !key.name.is_empty() {
-                let (desktop, guessed) = crate::appsearch::lookup_window_look(&key.name);
-                app_name = desktop.as_ref().map(|d| AppName {
-                    text: d.name.clone(),
-                    guessed,
-                });
+                let (desktop, known) = crate::appsearch::lookup_window_look(&key.name);
+                let shown = desktop.as_ref().map(|d| d.name.clone());
+                app_name = (shown.is_some() || known.is_some()).then_some(AppName { shown, known });
                 if size == 0 {
                     return (None, app_name, false);
                 }
@@ -929,22 +925,23 @@ mod tests {
     fn a_guessed_name_is_only_for_show() {
         let mut cache = IconCache::new(4);
         let key = IconKey::for_app_id("xed", 1, 1.0);
-        for guessed in [true, false] {
+        // A guess has no name to decide by, and a class of two apps none to show.
+        let name = || Some("Text Editor".to_string());
+        for (shown, known) in [(name(), None), (None, name()), (name(), name())] {
             cache.answer(
                 IconReply {
                     key: key.clone(),
                     pixels: Some(vec![255; 4]),
                     app_name: Some(AppName {
-                        text: "Text Editor".into(),
-                        guessed,
+                        shown: shown.clone(),
+                        known: known.clone(),
                     }),
                     transient: false,
                 },
                 Instant::now(),
             );
-            assert_eq!(cache.app_name(&key), Some("Text Editor"));
-            let trusted = (!guessed).then_some("Text Editor");
-            assert_eq!(cache.app_name_for("xed"), trusted);
+            assert_eq!(cache.app_name(&key), shown.as_deref());
+            assert_eq!(cache.app_name_for("xed"), known.as_deref());
         }
     }
 

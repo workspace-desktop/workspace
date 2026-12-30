@@ -16,13 +16,14 @@ import GLib from 'gi://GLib';
 
 import { desktopAppIcon, onAccentChange } from '../workspace-theme/accent-icons.js';
 import { execArgv } from '../workspace-launcher/exec-line.js';
-import { idKey, makeAppIndex, makeLru } from './winlist.js';
+import { idKey, makeAppIndex, makeLru, startsOthers } from './winlist.js';
 
 // Enough for every app a session has open, small enough that made-up app ids from
 // a misbehaving client cannot grow the bar's memory.
 const LIMIT = 256;
 
 const cache = makeLru(LIMIT);
+const programPaths = makeLru(LIMIT); // program of an Exec line -> [path, real path]
 let watching = false;
 let monitor = null;
 
@@ -34,6 +35,7 @@ function watch() {
         // Process lifetime, like the cache it clears: never disconnected.
         monitor.connect('changed', () => {
             cache.clear();
+            programPaths.clear();
             indexOld = true;
         });
     } catch (e) {
@@ -254,29 +256,57 @@ function realPath(path) {
     return `/${done.join('/')}`;
 }
 
-// Whether running the program `exec` alone starts the app `info`. With an option in its
-// Exec line it does not: `chrome --app-id=...` is a web app, and chrome is not. `exec`
-// is a real path already (/proc/<pid>/exe) and is not looked up, because it can be on a
-// drive that does not answer.
-function startsApp(exec, info) {
-    if (!exec) return false;
+// Whether `path` is the program that the app `info` starts, or with `alone` all that its
+// Exec line has. `path` is a real path already (/proc/<pid>/exe) and is not looked up,
+// because it can be on a drive that does not answer. The other one is, on the main loop:
+// GIO does the same for every entry it loads, and this is once until the apps change.
+function isProgramOf(path, info, alone = false) {
+    if (!path) return false;
     try {
         const argv = execArgv(info.get_commandline() ?? '');
-        const program = argv.length === 1 ? GLib.find_program_in_path(argv[0]) : null;
-        return !!program && (program === exec || realPath(program) === exec);
+        if (alone && argv.length > 1) return false;
+        return argv[0] === path || programPaths.get(argv[0], () => {
+            const found = GLib.find_program_in_path(argv[0]);
+            return found ? [found, realPath(found)] : [];
+        }).includes(path);
     } catch (e) {
         return false; // no Exec line that could be started
     }
 }
 
+// The path of the program of a window, or null when it is not known. Every X11 window
+// has the pid of xwayland-satellite.
+const windowPrograms = makeLru(LIMIT);
+function windowProgram(w) {
+    if (!w?.pid) return null;
+    return windowPrograms.get(`${w.id} ${w.pid}`, () => {
+        try {
+            const exe = GLib.file_read_link(`/proc/${w.pid}/exe`).replace(/ \(deleted\)$/, '');
+            return exe.endsWith('/xwayland-satellite') ? null : exe;
+        } catch (e) {
+            return null; // gone, or of another user
+        }
+    });
+}
+
+// Whether a window named like the program of the app `info` is known to be of another
+// program. A script has a name of its own, but the program is the one that runs it.
+function isOfAnother(w, info) {
+    const path = windowProgram(w);
+    if (!path) return false;
+    const name = GLib.path_get_basename(path).toLowerCase();
+    return name !== idKey(w.app_id) && !startsOthers(name) && !isProgramOf(path, info);
+}
+
 // The app that a click on an app pin (pins.js) starts, or null when it is not known.
 // A pin without a .desktop file of its id starts the program it recorded, and any
-// program can take the app_id of another app's window.
+// program can take the app_id of another app's window. With an option in its Exec line
+// the app is not its program: `chrome --app-id=...` is a web app, and chrome is not.
 export function pinAppInfo(pin) {
     const exact = desktopAppInfo(pin.app);
     if (exact) return exact;
     const guess = windowAppInfo(pin.app);
-    return guess && startsApp(pin.exec, guess) ? guess : null;
+    return guess && isProgramOf(pin.exec, guess, true) ? guess : null;
 }
 
 // The key (idKey) of the app of a pin.
@@ -285,10 +315,15 @@ export function pinAppKey(pin) {
 }
 
 // The key of the app of a window, by its app_id, beside these pins. The same as a pin's
-// when they belong together: to the pin with this very app_id, else to its app's.
+// when they belong together: to the pin with this very app_id, else to its app's. A window
+// that only has the name of an app's program, and is of another one, stays on its own.
 export function windowKeys(pins) {
     const own = new Map(pins.filter((p) => p.kind === 'app').map((p) => [idKey(p.app), pinAppKey(p)]));
-    return (appId) => own.get(idKey(appId)) ?? idKey(windowAppInfo(appId)?.get_id() ?? appId);
+    return (appId, w) => {
+        const info = windowAppInfo(appId);
+        if (info && !desktopAppInfo(appId) && index.byProgram(appId) && isOfAnother(w, info)) return idKey(appId);
+        return own.get(idKey(appId)) ?? idKey(info?.get_id() ?? appId);
+    };
 }
 
 export function pinIcon(pin) {

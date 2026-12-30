@@ -99,8 +99,8 @@ const RUNNERS = new Set(`
 // org.x.editor.desktop. Not a reverse name such as "org.gnome.maps", which is meant
 // as an id ("gimp-3.0" only ends in a version), and none of RUNNERS, also with a
 // version ("python3.12").
-export const namesProgram = (id) => id !== '' && /^[^.]*(\.\d*)*$/.test(id)
-    && !RUNNERS.has(id) && !RUNNERS.has(id.replace(/[\d.-]+$/, ''));
+export const namesProgram = (id) => id !== '' && /^[^.]*(\.\d*)*$/.test(id) && !startsOthers(id);
+export const startsOthers = (name) => RUNNERS.has(name) || RUNNERS.has(name.replace(/[\d.-]+$/, ''));
 
 // What the installed apps are found by when there is no `<app_id>.desktop`. Each
 // entry is { id, wmClass, program, icon, visible }: the id without `.desktop`, the
@@ -136,31 +136,35 @@ export function makeAppIndex(entries) {
         const list = classes.get(name);
         return only(list?.visible.length ? list.visible : list?.hidden);
     };
+    const known = (appId) => {
+        const key = idKey(appId);
+        return ids.get(key) ?? classed(low(appId)) ?? classed(key) ?? null;
+    };
     return {
         // The id of the app a window with this app_id belongs to, or null. A guess,
         // because a program picks its app_id freely: for names, icons and grouping,
         // never to start something.
         findApp(appId) {
-            const key = idKey(appId);
-            const found = programs.get(key);
-            return ids.get(key) ?? classed(low(appId)) ?? classed(key)
-                ?? only(found?.all) ?? only(found?.named) ?? null;
+            const found = programs.get(idKey(appId));
+            return known(appId) ?? only(found?.all) ?? only(found?.named) ?? null;
         },
+        // Whether findApp has nothing but the name of a program to go by.
+        byProgram: (appId) => known(appId) === null,
     };
 }
 
 // The taskbar's buttons for a window list. Each entry is the first window of
 // its group plus `wins` (every window in the group) and a stable `key`.
 // `pinned` is a Set of idKeys whose windows the pinned dock already shows, or
-// null when the dock is not on the bar. `key` gives the app of an app_id, for the groups
-// and among the pinned ones.
+// null when the dock is not on the bar. `key` gives the app of an app_id and its window,
+// for the groups and among the pinned ones.
 export function taskbarEntries(wins, { group = false, reverse = false, pinned = null, key = idKey } = {}) {
-    const shown = pinned ? wins.filter((w) => !pinned.has(key(w.app_id))) : wins;
+    const shown = pinned ? wins.filter((w) => !pinned.has(key(w.app_id, w))) : wins;
     let entries;
     if (group) {
         const byApp = new Map();
         for (const w of shown) {
-            const k = key(w.app_id) || `win:${w.id}`;
+            const k = key(w.app_id, w) || `win:${w.id}`;
             if (!byApp.has(k)) byApp.set(k, { ...w, key: `app:${k}`, wins: [] });
             const e = byApp.get(k);
             e.wins.push(w);
@@ -196,7 +200,7 @@ export function taskbarClick(entry, { focused = focusedIn(entry), minimize = fal
 export function runningByApp(wins, key = idKey) {
     const map = new Map();
     for (const w of wins) {
-        const app = key(w.app_id);
+        const app = key(w.app_id, w);
         if (!app) continue;
         const cur = map.get(app) || { count: 0, focused: false, ids: [], titles: [], focusedId: 0 };
         cur.count += 1;

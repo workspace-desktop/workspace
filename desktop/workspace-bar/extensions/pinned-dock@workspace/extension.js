@@ -423,7 +423,7 @@ export function enable(ctx) {
                     wins = v.deepUnpack().map((wv) => {
                         const w = wv.deepUnpack?.() ?? wv;
                         const get = (k) => w[k]?.deepUnpack?.() ?? w[k];
-                        return { id: get('id'), app_id: get('app_id'), title: get('title'), focused: get('focused') === true };
+                        return { id: get('id'), app_id: get('app_id'), pid: get('pid'), title: get('title'), focused: get('focused') === true };
                     });
                     const map = runningOf(wins, windowKeys(pins));
                     // A window appeared for something we started: drop its spinner.

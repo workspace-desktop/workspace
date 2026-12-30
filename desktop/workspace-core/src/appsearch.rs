@@ -1188,6 +1188,14 @@ impl WindowAppIndex {
         hidden_suffix.cloned()
     }
 
+    /// See [`lookup_window_look`].
+    fn look(&self, app_id: &str) -> (Option<WindowAppInfo>, Option<String>) {
+        let shown = self
+            .find(app_id, true)
+            .or_else(|| self.lookup_program(app_id));
+        (shown, self.lookup(app_id).map(|info| info.name))
+    }
+
     /// The visible entry whose `Exec` starts the program `app_id`, for a window
     /// that [`Self::lookup`] does not know: GTK 3 apps on Wayland send the name of
     /// their program. Only if there is one such entry, or one of several that has the
@@ -1535,19 +1543,16 @@ pub fn lookup_window_app(app_id: &str) -> Option<WindowAppInfo> {
     window_app_index().lookup(app_id)
 }
 
-/// The name and icon to show for a window, and whether they are a guess from the
-/// program its app id names. An app picks its id freely, so nothing may be decided
-/// by a guess: [`lookup_window_app`] never makes one. It also takes the first of
-/// several apps with one `StartupWMClass`, which are shown as neither, as in the bar.
-pub(crate) fn lookup_window_look(app_id: &str) -> (Option<WindowAppInfo>, bool) {
+/// The name and icon to show for a window, and the name [`lookup_window_app`] has.
+/// They can be a guess from the program its app id names. An app picks its id freely,
+/// so nothing may be decided by a guess: the second name is never one. It is also the
+/// first of several apps with one `StartupWMClass`, which are shown as neither, as in
+/// the bar.
+pub(crate) fn lookup_window_look(app_id: &str) -> (Option<WindowAppInfo>, Option<String>) {
     if app_id.trim().is_empty() || app_id.len() > MAX_APP_ID_LEN {
-        return (None, false);
+        return (None, None);
     }
-    let index = window_app_index();
-    match index.find(app_id, true) {
-        Some(info) => (Some(info), false),
-        None => (index.lookup_program(app_id), true),
-    }
+    window_app_index().look(app_id)
 }
 
 /// [`lookup_window_app`] for the compositor's thread: it never touches the filesystem.
@@ -3413,7 +3418,7 @@ mod tests {
         ] {
             assert_eq!(find(id).as_deref(), Some(app), "{id}");
             // What decides about an app never sees a guess.
-            assert_eq!(index.lookup(id), None, "{id}");
+            assert_eq!(index.look(id).1, None, "{id}");
         }
         for id in [
             "cinnamon-settings",
@@ -3462,10 +3467,11 @@ mod tests {
                     dirs.reverse();
                 }
                 let index = WindowAppIndex::from_dirs(&dirs, &[]);
-                let found = index.find("Twin", true).map(|i| i.name);
-                assert_eq!(found.as_deref(), shown, "{n} {reverse}");
-                // What decides about an app has an answer as before.
-                assert!(index.lookup("Twin").is_some(), "{n} {reverse}");
+                let (found, known) = index.look("Twin");
+                assert_eq!(found.map(|i| i.name).as_deref(), shown, "{n} {reverse}");
+                // What decides about an app has the first one, as before.
+                let first = if reverse { "app-b" } else { "app-a" };
+                assert_eq!(known.as_deref(), shown.or(Some(first)), "{n} {reverse}");
             }
         }
         let _ = std::fs::remove_dir_all(&base);
