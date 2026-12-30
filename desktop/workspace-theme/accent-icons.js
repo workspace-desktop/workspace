@@ -7,7 +7,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
 import {
-    DEFAULT_ACCENT,
+    DEFAULT_ACCENT_NAME,
     currentAccentName,
     desktopAppIconWith,
     desktopWantsAccentIcons,
@@ -22,14 +22,14 @@ import { resolveConfigPath } from './config-path.js';
 function readAccentFromConfig() {
     try {
         const active = resolveConfigPath();
-        if (!active) return nearestGnomeAccent(DEFAULT_ACCENT) ?? 'blue';
+        if (!active) return DEFAULT_ACCENT_NAME;
         const [ok, bytes] = GLib.file_get_contents(active);
-        if (!ok) return nearestGnomeAccent(DEFAULT_ACCENT) ?? 'blue';
+        if (!ok) return DEFAULT_ACCENT_NAME;
         const cfg = JSON.parse(new TextDecoder().decode(bytes));
         const hex = cfg?.shell?.accent;
-        return nearestGnomeAccent(hex) ?? 'blue';
+        return nearestGnomeAccent(hex) ?? DEFAULT_ACCENT_NAME;
     } catch (e) {
-        return nearestGnomeAccent(DEFAULT_ACCENT) ?? 'blue';
+        return DEFAULT_ACCENT_NAME;
     }
 }
 

@@ -37,7 +37,7 @@ for (const name of [null, ...middle, ...themes]) {
 // A broken theme file or accent gives the stock colors, never a broken file.
 {
     const p = appPalette({ themeCss: '}}} nonsense {', dark: true, accent: 'url(x)' });
-    assert.equal(p.accent, '#3584e4');
+    assert.equal(p.accent, '#3a944a');
     assert.equal(p.bg, '#222226');
 }
 
@@ -46,7 +46,7 @@ assert.equal(appPalette({ themeCss: ':root { --workspace-accent: #112233; }\n:ro
 assert.deepEqual(
     appPalette({ themeCss: ':root { --workspace-panel-tint: #123456; --workspace-accent: var(--workspace-panel-tint); }', dark: true }),
     appPalette({ themeCss: ':root { --workspace-panel-tint: #123456; --workspace-accent: #123456; }', dark: true }));
-assert.equal(appPalette({ themeCss: ':root { --workspace-accent: var(--workspace-accent); }' }).accent, '#3584e4');
+assert.equal(appPalette({ themeCss: ':root { --workspace-accent: var(--workspace-accent); }' }).accent, '#3a944a');
 
 // libadwaita gets both schemes, and nothing that reaches a window without it.
 {

@@ -34,6 +34,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
+import { DEFAULT_ACCENT } from '../workspace-theme/accent.js';
 import { holdClicks } from '../workspace-theme/clicks.js';
 import { changeLook, switchStyle } from '../workspace-theme/style-switch.js';
 import { resolveConfigPath, settingsTarget, userConfigPath, writeNext } from '../workspace-theme/config-path.js';
@@ -988,7 +989,7 @@ function pageLook() {
 
     const refresh = () => { showStyle(); fill(() => {
         const cfg = compose() ?? {};
-        const accent = typeof cfg.shell?.accent === 'string' ? cfg.shell.accent.toLowerCase() : '#3584e4';
+        const accent = typeof cfg.shell?.accent === 'string' ? cfg.shell.accent.toLowerCase() : DEFAULT_ACCENT;
         none.active = true;
         for (const [btn, hex] of swatches) if (hex === accent) btn.active = true;
     }); wallpapers.show(); };

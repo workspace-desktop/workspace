@@ -249,7 +249,7 @@ with subtest("Settings changes the accent, and a new login keeps it"):
         if chosen:
             break
     machine.screenshot("11-accent")
-    assert chosen and chosen[0] != "#3584e4", chosen
+    assert chosen and chosen[0] != "#3a944a", chosen
     no_failures()
 
 with subtest("a new version waits for the next login"):

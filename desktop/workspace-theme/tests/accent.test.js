@@ -30,7 +30,7 @@ for (const bad of [undefined, null, '', '#fff', 'blue', '#12345g', 42]) {
     assert.match(css, /@define-color workspace_accent_fg #ffffff;/);
     assert.match(accentDefinitionsCss('#f6d32d'), /@define-color workspace_accent_fg #000000;/);
     for (const bad of ['red; } * { color: red', '#fff', null]) {
-        assert.match(accentDefinitionsCss(bad), /@define-color workspace_accent #3584e4;/, String(bad));
+        assert.match(accentDefinitionsCss(bad), /@define-color workspace_accent #3a944a;/, String(bad));
     }
 }
 
