@@ -134,6 +134,10 @@ async function run() {
     const start = recentSince();
     const format = '%Y-%m-%dT%H:%M:%SZ';
     same([daysAgo(31).format(format) < start, daysAgo(29).format(format) > start], [true, true], `since ${start}`);
+    for (const days of [-1, 2 ** 31 - 1]) {
+        settings.set_int('recent-files-max-age', days);
+        same(recentSince(), '', `kept for ${days} days`);
+    }
 }
 
 let failed = 0;

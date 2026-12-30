@@ -21,7 +21,8 @@ function since() {
     const settings = new Gio.Settings({ settings_schema: schema });
     const days = settings.get_int('recent-files-max-age');
     if (!settings.get_boolean('remember-recent-files') || days === 0) return Infinity;
-    return days < 0 ? 0 : Math.floor(Date.now() / 1000) - days * 86_400;
+    // A number of days that reaches back before 1970 means always too.
+    return days < 0 ? 0 : Math.max(0, Math.floor(Date.now() / 1000) - days * 86_400);
 }
 
 /** The same as a text that sorts with the times in the list: '' for always, and one after all others for never. */
