@@ -11,6 +11,7 @@
 //! Smithay copies a picture when it is first drawn. For windows out of sight that is the first
 //! frame of the overview, all of them at once. So they are copied before, one at a time, while
 //! nothing moves.
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use smithay::backend::renderer::buffer_dimensions;
@@ -143,6 +144,9 @@ pub(crate) fn cut_into_strips(surface: &WlSurface) {
         }
     });
 }
+
+/// [`copy`] with the renderer of a nested session.
+pub(crate) type Copies = Rc<dyn Fn(&WlSurface)>;
 
 /// Copies what is new in the pictures of `surface` and those in it to the graphics card. The
 /// first frame that draws them does it otherwise.

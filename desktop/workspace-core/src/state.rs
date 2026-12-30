@@ -369,7 +369,7 @@ pub struct WorkspaceCore {
     /// Windows out of sight that have painted, and when they last did.
     pub(crate) unseen_pictures: Vec<(WlSurface, std::time::Instant)>,
     /// Copies the pictures of a window to the graphics card of the nested window. `None` on a TTY.
-    pub(crate) nested_copy: Option<Rc<dyn Fn(&WlSurface)>>,
+    pub(crate) nested_copy: Option<crate::pictures::Copies>,
     /// wl_surfaces whose zwlr_layer_surface role object the client has destroyed.
     /// smithay 0.7.0 resets their cached layer state to size 0×0 / no anchors but
     /// leaves its validating pre-commit hook installed, so the client's perfectly
