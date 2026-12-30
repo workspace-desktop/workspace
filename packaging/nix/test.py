@@ -170,8 +170,12 @@ with subtest("an app that asks for a file gets our file picker"):
     machine.wait_until_succeeds("pgrep -x workspace-picke")
     pause(5)
     machine.screenshot("07-file-picker")
-    machine.send_chars("holiday")
+    # It starts in the recent files, and nothing is there yet.
+    machine.send_key("ctrl-l")
+    pause(1)
+    machine.send_chars("/home/alice/holiday.txt")
     pause(2)
+    machine.screenshot("07-file-path")
     machine.send_key("ret")
     machine.wait_until_succeeds("grep -qx file:///home/alice/holiday.txt /tmp/file.txt", timeout=60)
 
