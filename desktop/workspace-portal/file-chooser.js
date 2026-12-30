@@ -8,6 +8,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import System from 'system';
+import { rememberFiles } from '../workspace-theme/recent.js';
 
 const PATH = '/org/freedesktop/portal/desktop';
 const NAME = 'org.freedesktop.impl.portal.FileChooser';
@@ -337,6 +338,8 @@ export function exportFileChooser(bus, { trusted, look, useGtk = () => false, op
             } else if (line !== null) {
                 const results = readAnswer(line, read);
                 answer(results ? CHOSEN : CANCELLED, results ?? {});
+                // The next window shows them under Recent, also a file that the app is still saving.
+                if (results && !read.ask.folders) rememberFiles(results.uris.deep_unpack(), app || 'workspace-portal');
             } else if (code === BAD_CALL) {
                 answer(OTHER);
             } else if (!shown) {

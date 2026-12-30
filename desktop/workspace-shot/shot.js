@@ -39,6 +39,7 @@ import Gsk from 'gi://Gsk';
 import Pango from 'gi://Pango';
 import Cairo from 'cairo';
 import { installUserTheme } from '../workspace-theme/theme.js';
+import { rememberFiles } from '../workspace-theme/recent.js';
 import { captureNotice, readShotOptions, saveInto, saveTarget } from './save.js';
 import { ControlChannel, ControlQueue, awaitCapture, captureName, reapLater, reaping } from './control.js';
 import { INDICATOR_CSS, buildIndicator, recClock, watchRecording } from './indicator.js';
@@ -1111,6 +1112,7 @@ function deliver(privatePath, base) {
             fallback = target.fallback;
             saved = saveInto(target.dir, privatePath, base);
             print(`workspace-shot: saved ${saved}`);
+            rememberFiles([Gio.File.new_for_path(saved).get_uri()], 'workspace-shot');
         } catch (e) {
             logError(e, 'workspace-shot: could not save the capture');
             error = e.message;

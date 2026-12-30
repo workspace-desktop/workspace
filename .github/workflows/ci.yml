@@ -353,6 +353,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-theme/tests/config-path.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-theme/tests/accent-icons.test.gjs
           $AS_RUNNER env GSETTINGS_BACKEND=memory dbus-run-session -- gjs -m desktop/workspace-theme/tests/app-styles-io.test.gjs
+          $AS_RUNNER env GSETTINGS_BACKEND=memory dbus-run-session -- gjs -m desktop/workspace-theme/tests/recent.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-theme/tests/search-field.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-theme/tests/style-switch.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-launcher/tests/apps.test.js
