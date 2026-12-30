@@ -39,6 +39,7 @@ enum Do {
     NewFolder,
     Filter(usize),
     Clear,
+    SearchHome,
     Accept,
     Cancel,
 }
@@ -155,6 +156,7 @@ impl Picker {
             Do::NewFolder => self.ask_new_folder(ctx),
             Do::Filter(number) => self.set_filter(number),
             Do::Clear => self.search(""),
+            Do::SearchHome => self.search_home(ctx),
             Do::Accept => self.accept(ctx, Way::Button),
             Do::Cancel => self.result = Some(None),
         }
@@ -560,24 +562,41 @@ impl Picker {
                 }
                 slow.then(|| "Loading".to_owned())
             }
-            (None, 0) if !self.query.is_empty() => Some("Nothing here has this name.".into()),
+            (None, 0) if !self.query.is_empty() => Some(
+                match self.source {
+                    Source::Recent => "No recent file has this name.",
+                    Source::Starred => "Nothing with a star has this name.",
+                    Source::Folder(_) => "Nothing here has this name.",
+                }
+                .into(),
+            ),
             (None, 0) if self.all_left_out() => {
                 Some("Nothing here that fits. The rest is hidden.".into())
             }
-            (None, 0) if self.source == Source::Starred => {
-                Some("Click the star of a file or folder to keep it here.".into())
-            }
-            (None, 0) => Some("This folder is empty.".into()),
+            (None, 0) => Some(
+                match self.source {
+                    Source::Recent => "No recent files",
+                    Source::Starred => "Nothing is starred yet",
+                    Source::Folder(_) => "This folder is empty.",
+                }
+                .into(),
+            ),
             _ => None,
         };
+        // Recent and Starred are never all there is.
+        let nowhere = empty.is_some() && !self.loading && self.folder().is_none();
+        let searched = nowhere && !self.query.is_empty();
         if let Some(text) = empty {
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                text,
-                body(ui),
-                self.look.muted,
-            );
+            let write = |down: f32, text: &str, font: FontId| {
+                let at = rect.center() + vec2(0.0, down);
+                ui.painter()
+                    .text(at, Align2::CENTER_CENTER, text, font, self.look.muted);
+            };
+            write(0.0, &text, body(ui));
+            if self.source == Source::Starred && nowhere && !searched && !self.all_left_out() {
+                let how = "Click the star of a file or folder to keep it here.";
+                write(24.0, how, small(ui));
+            }
         }
         let mut body = rect;
         if !self.memory.icons {
@@ -618,6 +637,15 @@ impl Picker {
                 }
             });
         });
+        // After the list, which would take the click.
+        if searched {
+            let text = "Search in Home";
+            let right = rect.center() + vec2(button_width(ui, text) / 2.0, 20.0);
+            let home = self.button(ui, right, text, Id::new("search-home"), false, true);
+            if home.clicked() {
+                todo.push(Do::SearchHome);
+            }
+        }
     }
 
     fn columns(&self, ui: &mut Ui, rect: Rect, todo: &mut Vec<Do>) {
@@ -675,7 +703,9 @@ impl Picker {
         self.back_of_row(ui, back, self.chosen.contains(&file.path), true, &response);
         if response.clicked() {
             // egui also calls it a double click if another file was there for the first one.
-            let (now, keys) = ui.input(|input| (input.time, input.modifiers));
+            let now = ui.input(|input| input.time);
+            // Somebody may let go of Ctrl before the mouse button.
+            let keys = self.held_keys;
             let most = ui
                 .ctx()
                 .options(|options| options.input_options.max_double_click_delay);
@@ -1005,7 +1035,7 @@ impl Picker {
             if on { color } else { color.gamma_multiply(0.5) },
             220.0,
         );
-        let width = (text.size().x + 32.0).max(84.0);
+        let width = room_for(&text);
         let rect = Rect::from_min_size(pos2(right.x - width, right.y), vec2(width, BAR));
         let response = ui.interact(rect, id, if on { Sense::click() } else { Sense::HOVER });
         let fill = if main { look.accent } else { look.button };
@@ -1269,6 +1299,15 @@ fn small(ui: &Ui) -> FontId {
 
 fn line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
     wrapped(ui, text, font, color, width, 1, Align::Min)
+}
+
+/// The width of a button with this text.
+fn button_width(ui: &Ui, text: &str) -> f32 {
+    room_for(&line(ui, text, body(ui), Color32::PLACEHOLDER, 220.0))
+}
+
+fn room_for(text: &Galley) -> f32 {
+    (text.size().x + 32.0).max(84.0)
 }
 
 /// Plain text in at most this many rows, with "…" where it had to end.
