@@ -586,18 +586,18 @@ while true; do
     if [ "$result" = success ] || [ "$status" = 42 ]; then
         break   # clean exit → end the session
     fi
-    # Crash: drop the breadcrumb the notifications daemon shows on the next start
-    # ("Workspace recovered from a crash"). Written HERE, not from the unit's
-    # ExecStopPost, because systemctl-kill / SIGKILL bypasses ExecStopPost.
     _sd="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
-    (umask 077 && mkdir -p "$_sd") 2>/dev/null && {
-        printf 'result=%s
-status=%s
-when=%s
-'             "$result" "$status" "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"             > "$_sd/last-crash" 2>/dev/null || true
-    }
     # Without an answer the user manager is gone, as in a shutdown, and that is no crash.
-    [ -z "$result" ] || _log_session crash "result=$result" "status=$status"
+    if [ -n "$result" ]; then
+        # The notifications daemon shows this note on the next start ("Workspace recovered
+        # from a crash"). Written here, not from the unit's ExecStopPost, because
+        # systemctl kill and SIGKILL bypass that.
+        (umask 077 && mkdir -p "$_sd") 2>/dev/null \
+            && printf 'result=%s\nstatus=%s\nwhen=%s\n' "$result" "$status" \
+                "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" \
+                2>/dev/null > "$_sd/last-crash" || true
+        _log_session crash "result=$result" "status=$status"
+    fi
     crashes=$((crashes + 1))
 
     # THE WAY OUT. Three crashes in a row is not bad luck, and by far the likeliest

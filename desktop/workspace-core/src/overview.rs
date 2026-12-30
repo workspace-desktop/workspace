@@ -910,6 +910,11 @@ const WIN_CHROME_MIN_PREVIEW: i32 = WIN_ICON * 2;
 const MAX_WIN_LABEL_CHARS: usize = 160;
 /// Hard bound on cached per-window overview label rasters.
 const MAX_WIN_LABELS: usize = 64;
+/// The time that new name pills may take in one picture while the overview moves.
+const PILL_TIME: Duration = Duration::from_millis(2);
+/// Name pills and small shapes stay this long after the overview has closed, for the next
+/// time it opens.
+const CHROME_KEEP: Duration = Duration::from_secs(300);
 /// Most distinct window icons looked up in one overview frame, strictly below
 /// `IconCache`'s 128-entry cap so huge window counts cannot thrash the cache.
 const MAX_OVERVIEW_WINDOW_ICONS: usize = 64;
@@ -1550,6 +1555,8 @@ pub struct OverviewMode {
     /// Per-window rounded name pill rasters for open windows in the picker,
     /// keyed by window id so each window keeps a stable Smithay element id.
     win_labels: std::collections::HashMap<u64, CachedWinLabel>,
+    /// When it last closed for good.
+    closed: Option<std::time::Instant>,
     /// What each screen keeps for its row of AI workspaces.
     pub agent_row: crate::agent_row::AgentRow,
     /// Distinct window preview icon keys admitted into `IconCache` across all
@@ -1595,6 +1602,7 @@ impl Default for OverviewMode {
             search_panel: crate::search_panel::Panel::default(),
             app_label_cache: std::collections::HashMap::new(),
             win_labels: std::collections::HashMap::new(),
+            closed: None,
             agent_row: Default::default(),
             win_icon_admitted: std::collections::HashSet::new(),
             scene_chrome: std::cell::Cell::new(Chrome::default()),
@@ -1874,10 +1882,6 @@ impl WorkspaceCore {
             ),
             |_, _, data| {
                 if !data.state.overview_moving() {
-                    if !data.state.overview.showing {
-                        data.state.overview.win_labels.clear();
-                        data.state.overview.win_icon_admitted.clear();
-                    }
                     data.state.refresh_pointer_focus();
                     if !data.state.overview.showing {
                         data.state.trim_overview_chrome();
@@ -1930,11 +1934,19 @@ impl WorkspaceCore {
             // Type-to-search reads the app index; build it now, off this thread,
             // so it is ready by the first keystroke.
             self.prewarm_app_index();
-            // The app grid is the next likely step: have it running by then.
-            // From an idle, after this stage change is done: the check takes
-            // every output's layer map, which must not be held by a caller.
-            self.loop_handle
-                .insert_idle(|data| data.state.prewarm_grid());
+            // The app grid is the next likely step: have it running by then. Its start
+            // takes this process and the processor some time, so it waits for the zoom.
+            let zoom = Duration::from_millis(self.stage_motion_ms().max(0) as u64 + 50);
+            let later = smithay::reexports::calloop::timer::Timer::from_duration(zoom);
+            let armed = self.loop_handle.insert_source(later, |_, _, data| {
+                if data.state.overview.showing {
+                    data.state.prewarm_grid();
+                }
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            });
+            if let Err(e) = armed {
+                tracing::debug!(error = %e, "overview: no timer for the app grid's early start");
+            }
         }
         let show_changed = show != self.overview.showing;
         self.reveal.input_changed |= show_changed;
@@ -2000,8 +2012,6 @@ impl WorkspaceCore {
             .anim
             .retarget(stage as usize, now, animate, time, crate::scene::curve());
         if !show && !animate {
-            self.overview.win_labels.clear();
-            self.overview.win_icon_admitted.clear();
             self.overview.agent_row.clear();
         }
         if !self.overview_render_active() {
@@ -2381,14 +2391,36 @@ impl WorkspaceCore {
         self.set_overview_stage(u32::from(show), animate);
     }
 
-    /// Release overview raster caches and trim the glyph cache once the
-    /// overview has settled closed.
+    /// Releases the big pictures of the overview once it has closed, and the small ones when
+    /// it stays closed for [`CHROME_KEEP`].
     pub(crate) fn trim_overview_chrome(&mut self) {
-        self.overview.chrome.clear_idle_rasters();
         self.overview.agent_row.clear();
         self.overview.search_field.clear_rasters();
         self.overview.search_panel.card.clear();
         self.overview.search_panel.sel.clear();
+        let closed = std::time::Instant::now();
+        self.overview.closed = Some(closed);
+        if let Err(e) = self.loop_handle.insert_source(
+            smithay::reexports::calloop::timer::Timer::from_duration(CHROME_KEEP),
+            move |_, _, data| {
+                let state = &mut data.state;
+                // It has not opened again since.
+                if state.overview.closed == Some(closed) && !state.overview_render_active() {
+                    state.free_overview_chrome();
+                }
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            },
+        ) {
+            tracing::warn!(error = %e, "overview: no timer, freeing its pictures now");
+            self.free_overview_chrome();
+        }
+    }
+
+    /// The names of windows and the small shapes.
+    pub(crate) fn free_overview_chrome(&mut self) {
+        self.overview.chrome.clear_idle_rasters();
+        self.overview.win_labels.clear();
+        self.overview.win_icon_admitted.clear();
         self.text_renderer.clear_cache();
     }
 
@@ -6236,53 +6268,56 @@ fn card_windows(
     let bscale = crate::iconload::IconKey::buffer_scale(oscale) as i32;
     let clip = (lay.spread_for(lay.active) < 0.999).then_some(card);
 
-    // Drop cached label pills and admitted icon keys for windows that are no
-    // longer in the live space, and clear all of them once every output has
-    // stopped drawing labels during an overview exit. Checking combined picker
-    // and app grid weight keeps secondary screens from clearing and rebuilding
-    // labels while closing the app grid.
-    if should_clear_win_labels(state.overview.showing, state.overview_weights()) {
-        state.overview.win_labels.clear();
-        state.overview.win_icon_admitted.clear();
-    } else {
-        if !state.overview.win_labels.is_empty() {
-            let live: std::collections::HashSet<u64> = state
-                .space
-                .elements()
-                .filter_map(|w| crate::layout::window_state(w).map(|s| s.id))
-                .collect();
-            state.overview.win_labels.retain(|id, _| live.contains(id));
-        }
-        if !state.overview.win_icon_admitted.is_empty() {
-            let output_scales: Vec<f64> = state
-                .space
-                .outputs()
-                .map(|o| o.current_scale().fractional_scale())
-                .collect();
-            let accent_name = crate::accent::name();
-            let mut live_keys = std::collections::HashSet::new();
-            for w in state.space.elements() {
-                let (_, app_id) = window_metadata(w);
-                if output_scales.is_empty() {
+    // Drop the name pills and admitted icon keys of windows that are gone. A window on
+    // another workspace keeps its pill while there is room: the next switch shows it again.
+    if !state.overview.win_labels.is_empty() {
+        let roomy = state.overview.win_labels.len() <= MAX_WIN_LABELS / 2;
+        let hidden = state.workspaces.iter().filter(|_| roomy);
+        let hidden = hidden.flat_map(|w| w.stashed.iter().map(|(w, _)| w));
+        let live: std::collections::HashSet<u64> = state
+            .space
+            .elements()
+            .chain(hidden)
+            .filter_map(|w| crate::layout::window_state(w).map(|s| s.id))
+            .collect();
+        state.overview.win_labels.retain(|id, _| live.contains(id));
+    }
+    if !state.overview.win_icon_admitted.is_empty() {
+        let output_scales: Vec<f64> = state
+            .space
+            .outputs()
+            .map(|o| o.current_scale().fractional_scale())
+            .collect();
+        let accent_name = crate::accent::name();
+        let mut live_keys = std::collections::HashSet::new();
+        for w in state.space.elements() {
+            let (_, app_id) = window_metadata(w);
+            if output_scales.is_empty() {
+                live_keys.insert(
+                    crate::iconload::IconKey::for_app_id(&app_id, WIN_ICON as u16, oscale)
+                        .with_accent(accent_name),
+                );
+            } else {
+                for &sc in &output_scales {
                     live_keys.insert(
-                        crate::iconload::IconKey::for_app_id(&app_id, WIN_ICON as u16, oscale)
+                        crate::iconload::IconKey::for_app_id(&app_id, WIN_ICON as u16, sc)
                             .with_accent(accent_name),
                     );
-                } else {
-                    for &sc in &output_scales {
-                        live_keys.insert(
-                            crate::iconload::IconKey::for_app_id(&app_id, WIN_ICON as u16, sc)
-                                .with_accent(accent_name),
-                        );
-                    }
                 }
             }
-            state
-                .overview
-                .win_icon_admitted
-                .retain(|k| live_keys.contains(k));
         }
+        state
+            .overview
+            .win_icon_admitted
+            .retain(|k| live_keys.contains(k));
     }
+    // While the picture moves, new pills come a few at a time, so that no picture is late.
+    let mut pills_left = false;
+    let mut pill_time = if state.overview_anim_active() {
+        PILL_TIME
+    } else {
+        Duration::MAX
+    };
 
     // Front-to-back element order, so iterate the back-to-front spread reversed.
     // The spread is in STACKING order: drawing it in slot order put a window that
@@ -6481,15 +6516,24 @@ fn card_windows(
                         dark,
                         scale: bscale,
                     };
-                    let cached_ok = state
-                        .overview
-                        .win_labels
-                        .get(&win_id)
-                        .is_some_and(|c| c.key == lkey);
+                    let cached = state.overview.win_labels.get(&win_id);
+                    let cached_ok = cached.is_some_and(|c| c.key == lkey);
+                    // No name for a moment is better than that of another tab or in the
+                    // colors of another style. One that only got more room stays until then.
+                    let fits = |c: &CachedWinLabel| {
+                        let same = c.key.text == lkey.text && c.key.scale == lkey.scale;
+                        same && c.key.dark == dark && c.pill_w <= max_pill_w
+                    };
+                    if cached.is_some_and(|c| !fits(c)) {
+                        state.overview.win_labels.remove(&win_id);
+                    }
+                    pills_left |= !cached_ok && pill_time.is_zero();
                     if !cached_ok
+                        && !pill_time.is_zero()
                         && (state.overview.win_labels.len() < MAX_WIN_LABELS
                             || state.overview.win_labels.contains_key(&win_id))
                     {
+                        let began = std::time::Instant::now();
                         let text_rgb = if dark {
                             [242u8, 244, 247]
                         } else {
@@ -6529,6 +6573,7 @@ fn card_windows(
                         } else {
                             state.overview.win_labels.remove(&win_id);
                         }
+                        pill_time = pill_time.saturating_sub(began.elapsed());
                     }
                     if let Some(cached) = state.overview.win_labels.get(&win_id) {
                         if let Some(label_rect) =
@@ -6579,6 +6624,10 @@ fn card_windows(
             out.extend(ring.map(OverviewElement::Round));
         }
     }
+    if pills_left {
+        // The motion may be over before the next frame.
+        state.queue_redraw();
+    }
 }
 
 /// True when `key` is admitted to the shared overview window icon set. Caps
@@ -6590,13 +6639,6 @@ fn admit_overview_icon(
 ) -> bool {
     admitted.contains(key)
         || (admitted.len() < MAX_OVERVIEW_WINDOW_ICONS && admitted.insert(key.clone()))
-}
-
-/// True when the overview is exiting and no output can still draw window
-/// preview labels. Secondary screens fold `APP_GRID` weight into
-/// `WINDOW_PICKER`, so both weights must drop below 0.5 together.
-fn should_clear_win_labels(showing: bool, global_weights: Weights) -> bool {
-    !showing && (global_weights[WINDOW_PICKER] + global_weights[APP_GRID]) < 0.5
 }
 
 /// Premultiplied RGBA soft drop shadow behind a square window preview icon.
@@ -8644,19 +8686,6 @@ mod tests {
         ids.end_frame_keeping(false);
         let b3 = ids.id_for_win(WIN_TAG_ICON, 20, &shared_icon);
         assert_ne!(b1, b3, "pruned window gets a fresh id if it returns");
-    }
-
-    #[test]
-    fn win_labels_survive_early_app_grid_exit_for_secondary_outputs() {
-        // Leaving APP_GRID: global WINDOW_PICKER weight is 0, but secondary
-        // screens still show the picker via `without_grid` while APP_GRID >= 0.5.
-        assert!(!should_clear_win_labels(false, [0.2, 0.0, 0.8]));
-        assert!(!should_clear_win_labels(false, [0.5, 0.0, 0.5]));
-        // Once total overview weight drops below 0.5, no screen draws labels.
-        assert!(should_clear_win_labels(false, [0.51, 0.0, 0.49]));
-        assert!(should_clear_win_labels(false, [0.6, 0.4, 0.0]));
-        // While overview is still active, labels are never bulk-cleared.
-        assert!(!should_clear_win_labels(true, [0.8, 0.2, 0.0]));
     }
 
     #[test]
