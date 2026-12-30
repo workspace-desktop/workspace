@@ -316,6 +316,9 @@ impl CompositorHandler for WorkspaceCore {
 
         if let Some((window, minimized)) = out_of_sight {
             self.committed_out_of_sight(&window, opened_hidden.is_some(), minimized);
+            if let Some(toplevel) = window.toplevel().filter(|_| !minimized) {
+                self.copy_out_of_sight(toplevel.wl_surface(), surface);
+            }
         }
         if let Some(window) = opened_hidden {
             self.comes_first(&window);
