@@ -61,13 +61,29 @@ export function currentWallpapers(wpConfig, { screen = null, workspace = null } 
 /**
  * The wallpaper that light and dark mode show in one scope. A scope without a picture of
  * its own takes the next one the desktop asks: the workspace, the screen, every screen,
- * and last the packages in `packs`.
+ * and last `unpicked`, what unpickedPictures() says for this config.
  */
-export function shownWallpapers(wpConfig, { screen = null, workspace = null } = {}, packs = []) {
+export function shownWallpapers(wpConfig, { screen = null, workspace = null } = {}, unpicked = null) {
     const scopes = [{ screen }, {}];
     if (workspace !== null) scopes.unshift({ screen, workspace }, { workspace });
     return scopes.map((scope) => currentWallpapers(wpConfig, scope)).find((now) => now.light)
-        ?? unpickedPictures(wpConfig, packs) ?? { light: null, dark: null };
+        ?? unpicked ?? { light: null, dark: null };
+}
+
+/**
+ * The wallpaper config without the picture of one screen. If the other screens only kept
+ * the picture of a package meanwhile, nobody has picked one any more.
+ */
+export function withoutScreen(wpConfig, screen, packs = []) {
+    const w = obj(wpConfig);
+    const outputs = { ...obj(w.outputs) };
+    delete outputs[screen];
+    // patchWp merges, so a key that goes has to be there without a value.
+    if (Object.keys(outputs).length) return { ...w, outputs };
+    const pack = unpickedPictures(null, packs, false, []);
+    const all = themedPair(w.default);
+    const kept = pack && all.light === pack.light && all.dark === pack.dark;
+    return { ...w, outputs: undefined, ...(kept ? { source: undefined, default: undefined } : {}) };
 }
 
 /**
@@ -1505,7 +1521,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
 
     const syncPreview = (cfg = null) => {
         const c = cfg ?? wp();
-        const now = shownWallpapers(c, {}, packs);
+        const now = shownWallpapers(c, {}, unpickedPictures(c, packs));
         const img = now.light;
         if (img) {
             const split = now.light !== now.dark;
@@ -1656,9 +1672,10 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
     };
 
     const applyWall = (path, mode = null, scope = scopeNow()) => {
-        const packed = scope.workspace === null ? unpickedPictures(wp(), packs) : null;
+        const unpicked = unpickedPictures(wp(), packs);
+        const packed = scope.workspace === null ? unpicked : null;
         // A pick for one mode keeps what the grid marks for the other.
-        const next = withPick(shownWallpapers(wp(), scope, packs), path, mode);
+        const next = withPick(shownWallpapers(wp(), scope, unpicked), path, mode);
         // A per-monitor override does nothing while the folder slideshow is running:
         // resolveSource is global, so folder mode draws from the folder on every screen
         // and never consults `outputs`. Rather than silently do nothing, or silently
@@ -1939,7 +1956,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         const w = cfg ?? wp();
         const screenConn = pickScreen > 0 && screens[pickScreen - 1] ? screens[pickScreen - 1].name : null;
         const wsIdx = pickWorkspace > 0 ? pickWorkspace - 1 : null;
-        const now = shownWallpapers(w, { screen: screenConn, workspace: wsIdx }, packs);
+        const now = shownWallpapers(w, { screen: screenConn, workspace: wsIdx }, unpickedPictures(w, packs));
         // A current wallpaper outside the scanned folders has no tile, so the
         // grid would show nothing as current. Add one once the scan is done, so
         // the scanned order stays intact.
@@ -2060,14 +2077,9 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         return one ? GLib.path_get_basename(one) : null;
     };
     const clearScope = (wsIdx, connector) => {
-        const root = { ...wp() };
+        const root = wsIdx === null ? withoutScreen(wp(), connector, packs) : { ...wp() };
         const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? { ...v } : {});
-        if (wsIdx === null) {
-            const outputs = obj(root.outputs);
-            delete outputs[connector];
-            // patchWp merges, so a key that goes has to be there without a value.
-            root.outputs = Object.keys(outputs).length ? outputs : undefined;
-        } else {
+        if (wsIdx !== null) {
             const all = obj(root.workspaces);
             const one = obj(all[String(wsIdx)]);
             if (connector === null) {

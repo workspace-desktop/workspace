@@ -10,7 +10,7 @@ import Gio from 'gi://Gio';
 import GdkPixbuf from 'gi://GdkPixbuf';
 import {
     accentForeground, configuredWallpaperPaths, croppedTextureAsync, currentWallpapers, extraTilesToEvict, shownWallpapers,
-    folderWithPath, introCfg, listWallpapersAsync, scanWallpaperDirsAsync, withIntro,
+    folderWithPath, introCfg, listWallpapersAsync, scanWallpaperDirsAsync, withIntro, withoutScreen,
 } from '../pages/appearance.js';
 import { withPick } from '../lib/mode-pick.js';
 import {
@@ -301,14 +301,21 @@ function withDeadline(promise, ms) {
     check('a scope without a picture takes the next one', [
         shown('DP-1', 1), shown('DP-2', 1), shown(null, 1), shown('DP-1', 2), shown('DP-2', 2), shown(null, null),
     ].join() === '/ws.png,/w.png,/w.png,/s.png,/a.png,/a.png');
-    const packs = [{ light: '/p-l.jpg', dark: '/p-d.jpg', pictures: [] }];
+    const pack = { light: '/p-l.jpg', dark: '/p-d.jpg' };
     const bare = { workspaces: { 1: { default: '/w.png' } } };
-    check('the package comes last', is(shownWallpapers(bare, { workspace: 1 }, packs), '/w.png', '/w.png')
-        && is(shownWallpapers(bare, { screen: 'DP-1', workspace: 1 }, packs), '/w.png', '/w.png')
-        && is(shownWallpapers(bare, { workspace: 2 }, packs), '/p-l.jpg', '/p-d.jpg'));
-    check('a folder has no picture to mark', is(shownWallpapers({ source: 'folder' }, { workspace: 2 }, packs), null, null));
+    check('the package comes last', is(shownWallpapers(bare, { workspace: 1 }, pack), '/w.png', '/w.png')
+        && is(shownWallpapers(bare, { screen: 'DP-1', workspace: 1 }, pack), '/w.png', '/w.png')
+        && is(shownWallpapers(bare, { workspace: 2 }, pack), '/p-l.jpg', '/p-d.jpg'));
+    check('a folder has no picture to mark', is(shownWallpapers({ source: 'folder' }, { workspace: 2 }), null, null));
     check('the moon on a workspace keeps the light picture of the package',
-        is(withPick(shownWallpapers(bare, { workspace: 2 }, packs), '/n.png', 'dark'), '/p-l.jpg', '/n.png'));
+        is(withPick(shownWallpapers(bare, { workspace: 2 }, pack), '/n.png', 'dark'), '/p-l.jpg', '/n.png'));
+    // One screen gets a picture and loses it again. The others showed the package's meanwhile.
+    const packs = [{ ...pack, pictures: [] }];
+    const without = (all, outputs) => JSON.stringify(withoutScreen({ source: 'image', mode: 'cover', default: all, outputs }, 'DP-1', packs));
+    check('nobody has picked a picture any more', without(pack, { 'DP-1': '/n.png' }) === '{"mode":"cover"}');
+    check('a picture somebody picked stays', without('/a.png', { 'DP-1': '/n.png' }) === '{"source":"image","mode":"cover","default":"/a.png"}');
+    check('another screen keeps its picture', without(pack, { 'DP-1': '/n.png', 'DP-2': '/m.png' })
+        === JSON.stringify({ source: 'image', mode: 'cover', default: pack, outputs: { 'DP-2': '/m.png' } }));
     check('a picture is for both modes', is(withPick({ light: '/l.png', dark: '/d.png' }, '/n.png'), '/n.png', '/n.png'));
     check('the moon leaves the light image alone', is(withPick('/a.png', '/n.png', 'dark'), '/a.png', '/n.png'));
     check('the sun leaves the dark image alone', is(withPick({ dark: '/d.png' }, '/n.png', 'light'), '/n.png', '/d.png'));
