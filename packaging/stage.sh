@@ -110,7 +110,7 @@ app() { # NAME FOLDER SCRIPT [ICON]
     [ -z "${4:-}" ] || put 644 "$DESKTOP/$2/$4" "$PREFIX/share/icons/hicolor/scalable/apps/$1.svg"
 }
 app org.workspacedesktop.Settings workspace-settings run-settings.sh
-app org.workspacedesktop.Monitor tools/workspace-monitor run-monitor.sh
+app org.workspacedesktop.Monitor tools/workspace-monitor run-monitor.sh org.workspacedesktop.Monitor.svg
 app org.workspacedesktop.Check tools/workspace-check run-check.sh
 app org.workspacedesktop.Tour workspace-tour run-tour.sh org.workspacedesktop.Tour.svg
 app org.workspacedesktop.Setup workspace-setup run-setup.sh
