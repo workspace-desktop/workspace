@@ -6,7 +6,6 @@
 import Cairo from 'cairo';
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
-import GdkPixbuf from 'gi://GdkPixbuf';
 import { imagePixels } from '../lib/image.js';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -348,14 +347,29 @@ const USER_WP_DIRS = ['Wallpapers', 'Wallpaper', 'wallpapers', 'wallpaper', 'wal
 // The smallest width or height a picture of the system needs to be a wallpaper.
 const SMALLEST = 640;
 
-/** Whether a picture is only a small pattern, such as GNOME's 256 pixels wide "vnc-l.png". Stops reading once the size is known. */
+/**
+ * Whether a picture is only a small pattern, such as GNOME's 256 pixels wide "vnc-l.png".
+ * A PNG file has its size in the first 24 bytes. Other formats need a decoder, which takes
+ * a tenth of a second for each file on some systems, so they count as pictures.
+ */
 function isPattern(path, cancellable) {
-    return new Promise((resolve) => GdkPixbuf.Pixbuf.get_file_info_async(path, cancellable, (_src, res) => {
+    if (!path.toLowerCase().endsWith('.png')) return false;
+    return new Promise((resolve) => Gio.File.new_for_path(path).read_async(GLib.PRIORITY_DEFAULT, cancellable, (file, opened) => {
         try {
-            const [format, width, height] = GdkPixbuf.Pixbuf.get_file_info_finish(res);
-            resolve(Boolean(format) && Math.max(width, height) < SMALLEST);
+            const stream = file.read_finish(opened);
+            stream.read_bytes_async(24, GLib.PRIORITY_DEFAULT, cancellable, (_src, res) => {
+                try {
+                    const head = stream.read_bytes_finish(res).toArray();
+                    const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
+                    // The four letters "\x89PNG", then width and height.
+                    resolve(view.getUint32(0) === 0x89504e47 && Math.max(view.getUint32(16), view.getUint32(20)) < SMALLEST);
+                } catch (e) {
+                    resolve(false); // the tile finds out whether it can be read
+                }
+                stream.close_async(GLib.PRIORITY_LOW, null, null);
+            });
         } catch (e) {
-            resolve(false); // the tile finds out whether it can be read
+            resolve(false);
         }
     }));
 }
