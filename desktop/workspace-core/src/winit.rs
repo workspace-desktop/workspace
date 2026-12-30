@@ -198,6 +198,13 @@ pub fn init_winit(
         },
     ));
 
+    let copy_backend = Rc::clone(&backend);
+    data.state.nested_copy = Some(Rc::new(move |surface| {
+        if let Ok(mut backend) = copy_backend.try_borrow_mut() {
+            crate::pictures::copy(backend.renderer(), surface);
+        }
+    }));
+
     let live_backend = Rc::clone(&backend);
     data.state.live.nested = Some(Rc::new(move |state| {
         if let Ok(mut backend) = live_backend.try_borrow_mut() {

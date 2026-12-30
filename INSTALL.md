@@ -24,7 +24,7 @@ sudo zypper addrepo https://workspacedesktop.org/packages/workspace-tumbleweed.r
 sudo zypper install workspace-desktop
 ```
 
-Ubuntu 26.04:
+Ubuntu 26.04 and Linux Mint 27:
 
 ```sh
 sudo wget -O /etc/apt/sources.list.d/workspace-desktop.sources https://workspacedesktop.org/packages/workspace-ubuntu.sources
@@ -49,6 +49,9 @@ daily use.
 
 Ubuntu has no `xwayland-satellite`, which X11 apps need, and Leap has no `gtk4-layer-shell`,
 so their repositories have these too.
+
+Linux Mint 27 uses the package for Ubuntu 26.04. Mint 22 is based on Ubuntu 24.04 and the
+Debian Edition on Debian 13. Both are too old for it.
 
 Debian 13 has Rust 1.85 and Workspace needs 1.92, so there is no package. With a newer
 Rust from [rustup.rs](https://rustup.rs) you can build it yourself.
@@ -138,16 +141,16 @@ out and choose your old desktop. To remove Workspace, remove its package:
 | Arch, CachyOS | `sudo pacman -Rs workspace-desktop` |
 | Fedora | `sudo dnf remove workspace-desktop` |
 | openSUSE | `sudo zypper remove workspace-desktop` |
-| Ubuntu | `sudo apt remove workspace-desktop` |
+| Ubuntu, Linux Mint | `sudo apt remove workspace-desktop` |
 | NixOS | take the module out of your configuration, then `sudo nixos-rebuild switch` |
 
 On Arch, a package you made with `packaging/arch/git` is called `workspace-desktop-git`, and
-one from the archive of a release `workspace-desktop-bin`. On Ubuntu, `sudo apt remove
-xwayland-satellite` removes the bridge for X11 apps too. On Leap, the two extra packages are
-`libgtk4-layer-shell0` and `typelib-1_0-Gtk4LayerShell-1_0`.
+one from the archive of a release `workspace-desktop-bin`. On Ubuntu and Mint, `sudo apt
+remove xwayland-satellite` removes the bridge for X11 apps too. On Leap, the two extra
+packages are `libgtk4-layer-shell0` and `typelib-1_0-Gtk4LayerShell-1_0`.
 
 To take out the repository, delete `/etc/yum.repos.d/workspace-fedora.repo` on Fedora,
-`/etc/apt/sources.list.d/workspace-desktop.sources` on Ubuntu, or the lines of
+`/etc/apt/sources.list.d/workspace-desktop.sources` on Ubuntu and Mint, or the lines of
 `[workspace-desktop]` in `/etc/pacman.conf` on Arch. On openSUSE, run
 `sudo zypper removerepo workspace-desktop`. On Arch, also take the key out again with
 `sudo pacman-key --delete 640851E3AA19FBF54DA4DFDF39A4B71B221B4E0B`.
