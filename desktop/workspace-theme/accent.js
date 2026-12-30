@@ -15,7 +15,8 @@ export const GNOME_ACCENTS = Object.freeze({
 });
 
 /** The shell's accent when `shell.accent` is unset or invalid, as workspace-theme draws it. */
-export const DEFAULT_ACCENT = '#3584e4';
+export const DEFAULT_ACCENT_NAME = 'green';
+export const DEFAULT_ACCENT = GNOME_ACCENTS[DEFAULT_ACCENT_NAME];
 
 /** Desktop entry key opting an app into `<Icon>-<accent>` icon variants. */
 export const ACCENT_ICONS_KEY = 'X-Workspace-AccentIcons';
@@ -103,10 +104,10 @@ export function registerAccentReader(fn) {
     _configReader = typeof fn === 'function' ? fn : null;
 }
 
-/** The active GNOME accent name matching `shell.accent` (default `'blue'`). */
+/** The active GNOME accent name matching `shell.accent` (`DEFAULT_ACCENT_NAME` without one). */
 export function currentAccentName() {
     if (_accentName === null && _configReader) _accentName = _configReader();
-    return _accentName ?? nearestGnomeAccent(DEFAULT_ACCENT) ?? 'blue';
+    return _accentName ?? DEFAULT_ACCENT_NAME;
 }
 
 /**
@@ -114,7 +115,7 @@ export function currentAccentName() {
  * only when the resolved GNOME accent name changes after initial setup.
  */
 export function setAccentHex(hex) {
-    const next = nearestGnomeAccent(hex) ?? 'blue';
+    const next = nearestGnomeAccent(hex) ?? DEFAULT_ACCENT_NAME;
     if (_accentName === null) {
         _accentName = next;
         return;
@@ -213,7 +214,7 @@ export function shellForTheme(shell, own) {
 
 /** Define the accent, its foreground colors and text selection below the user theme. */
 export function accentDefinitionsCss(hex) {
-    const safe = typeof hex === 'string' && /^#[0-9a-fA-F]{6}$/.test(hex) ? hex : '#3584e4';
+    const safe = typeof hex === 'string' && /^#[0-9a-fA-F]{6}$/.test(hex) ? hex : DEFAULT_ACCENT;
     return (
         `@define-color workspace_accent ${safe};` +
         `@define-color workspace_accent_fg ${accentForeground(safe)};` +

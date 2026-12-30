@@ -25,6 +25,7 @@ try {
 }
 
 import { page, group, row, dim, segmentedControl, shellConfig, setRowVisible, addRow, clearCard } from '../lib/widgets.js';
+import { DEFAULT_ACCENT } from '../../workspace-theme/accent.js';
 import { screenNumber } from '../../workspace-theme/screen-numbers.js';
 import { askToKeep } from '../lib/trial.js';
 import { nightLightGroup } from './night-light.js';
@@ -34,7 +35,6 @@ const OUTPUTS_BUS = ['org.workspacedesktop.Core', '/org/workspacedesktop/Outputs
 const IDENTIFY_SECONDS = 5;
 // Gap between a badge and the corner of its screen, in logical px.
 const BADGE_MARGIN = 24;
-const DEFAULT_ACCENT = '#3584e4';
 
 const ORIENTATIONS = [
     ['normal', 'Landscape'],

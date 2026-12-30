@@ -1,7 +1,7 @@
 // The tour's colours, worked out from the person's accent and light or dark
 // style. Pure, so the tests read it under node.
 
-import { accentForeground } from '../workspace-theme/accent.js';
+import { DEFAULT_ACCENT, accentForeground } from '../workspace-theme/accent.js';
 
 const POP = '#ed5b00';
 
@@ -70,7 +70,7 @@ function popFor(accent) {
 
 /** Every colour the tour draws with. `accent` is '#rrggbb'. */
 export function palette(accent, dark) {
-    const acc = parseHex(accent) ? accent.trim().toLowerCase() : '#3584e4';
+    const acc = parseHex(accent) ? accent.trim().toLowerCase() : DEFAULT_ACCENT;
     const pop = popFor(acc);
     const base = dark ? {
         paper: mix(acc, '#0a0f1f', 0.2), ink: '#f2f4fb', soft: '#c3cadf', wall: '#e9eefb',

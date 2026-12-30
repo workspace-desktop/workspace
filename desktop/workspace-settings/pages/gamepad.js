@@ -15,6 +15,7 @@ import {
     setRowVisible,
     activeConfig, shellConfig,
 } from '../lib/widgets.js';
+import { DEFAULT_ACCENT } from '../../workspace-theme/accent.js';
 import { labOn } from '../lib/labs.js';
 import { questionWindow } from '../lib/dialog.js';
 import { recordKeys } from '../lib/recorder.js';
@@ -23,7 +24,6 @@ import {
     saveGamepad, statusText, watchGamepads,
 } from '../lib/gamepads.js';
 
-const DEFAULT_ACCENT = '#3584e4';
 
 function accentRgb() {
     const a = shellConfig()?.accent;

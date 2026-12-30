@@ -20,6 +20,7 @@ import Pango from 'gi://Pango';
 import PangoCairo from 'gi://PangoCairo';
 import system from 'system';
 
+import { DEFAULT_ACCENT } from '../workspace-theme/accent.js';
 import { installUserTheme } from '../workspace-theme/theme.js';
 import { bindings } from '../workspace-settings/lib/shortcuts.js';
 import { Card } from './card.js';
@@ -66,7 +67,7 @@ class Tour {
             } catch (e) { /* Pango before 1.56: headlines use the system serif */ }
         }
         this.ui = {
-            pal: palette('#3584e4', false), u: 16, width: 1280, height: 720, order: ROOMS,
+            pal: palette(DEFAULT_ACCENT, false), u: 16, width: 1280, height: 720, order: ROOMS,
             reduced: false, focusVisible: () => this.main?.focus_visible ?? false,
         };
         // The right size comes with the first surface. Until then, the first screen's.
@@ -117,7 +118,7 @@ class Tour {
         const room = Math.min(2.6, Math.max(0.84, Math.min(ui.width / 1500, ui.height / 860)));
         ui.u = 16 * text * room;
         // Every picture holds on to this one object.
-        Object.assign(ui.pal, palette(readConfig().shell?.accent ?? '#3584e4', this.world.value('scheme') === 'prefer-dark'));
+        Object.assign(ui.pal, palette(readConfig().shell?.accent ?? DEFAULT_ACCENT, this.world.value('scheme') === 'prefer-dark'));
         stat(`unit ${ui.u.toFixed(2)} px for ${ui.width} by ${ui.height}, ${settings.gtk_font_name} times ${larger}`);
         setSans(f.get_family());
         this.provider.load_from_string(css(ui.pal, ui.u, f.get_family(), 16 * room));
