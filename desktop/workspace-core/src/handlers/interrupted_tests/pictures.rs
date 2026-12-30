@@ -147,21 +147,26 @@ fn the_picture_on_the_screen_comes_back_once() {
 /// has the wrong size while the workspaces move.
 #[test]
 fn a_window_that_got_another_size_out_of_sight_has_it_at_once() {
-    let mut desk = Desk::new("floating");
-    let (_other, _) = desk.open();
-    let (big, window) = desk.open();
-    desk.draw_as(big, BIG);
-    desk.state().activate_workspace(1);
-    desk.state().ws_slide = None;
-    let new = (1410, 800);
-    desk.draw_as(big, new);
-    assert_eq!(window.geometry().size, BIG.into());
-    desk.state().activate_workspace(0);
-    assert!(desk.state().ws_slide.is_some());
-    desk.draw_as(big, new);
-    assert_eq!(window.geometry().size, new.into());
-    // From now on they wait.
-    let before = shown(&window).0;
-    desk.draw_as(big, new);
-    assert_eq!(shown(&window).0, before);
+    for paints_while_it_leaves in [false, true] {
+        let mut desk = Desk::new("floating");
+        let (_other, _) = desk.open();
+        let (big, window) = desk.open();
+        desk.draw_as(big, BIG);
+        desk.state().activate_workspace(1);
+        if !paints_while_it_leaves {
+            desk.state().ws_slide = None;
+        }
+        let new = (1410, 800);
+        desk.draw_as(big, new);
+        desk.draw_as(big, new);
+        assert_eq!(window.geometry().size, BIG.into());
+        desk.state().activate_workspace(0);
+        assert!(desk.state().ws_slide.is_some());
+        desk.draw_as(big, new);
+        assert_eq!(window.geometry().size, new.into());
+        // From now on they wait.
+        let before = shown(&window).0;
+        desk.draw_as(big, new);
+        assert_eq!(shown(&window).0, before);
+    }
 }

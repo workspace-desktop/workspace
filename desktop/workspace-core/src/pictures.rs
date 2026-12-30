@@ -189,7 +189,10 @@ impl WorkspaceCore {
         while let Some(parent) = get_parent(&root) {
             root = parent;
         }
-        let window = self.window_for_surface(&root);
+        // The one that just left the screen is not in the space any more.
+        let window = self
+            .window_for_surface(&root)
+            .or_else(|| Some(self.stashed_entry(&root)?.0));
         window.is_none_or(|w| w.bbox() == bbox_from_surface_tree(&root, (0, 0)))
     }
 
