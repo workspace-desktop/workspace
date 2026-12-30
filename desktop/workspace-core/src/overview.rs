@@ -6311,9 +6311,10 @@ fn card_windows(
             .win_icon_admitted
             .retain(|k| live_keys.contains(k));
     }
-    // While the picture moves, new pills come a few at a time, so that no picture is late.
+    // While the picture moves, also under fingers on the touchpad, new pills come a few at a
+    // time, so that no picture is late.
     let mut pills_left = false;
-    let mut pill_time = if state.overview_anim_active() {
+    let mut pill_time = if state.overview_moving() {
         PILL_TIME
     } else {
         Duration::MAX
