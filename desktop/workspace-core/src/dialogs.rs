@@ -32,9 +32,12 @@ use crate::bus::DbusCmd;
 use crate::easing::EASE_IN_OUT;
 use crate::layout::{window_state, WinId, RESTACK_CAP};
 use crate::snap::{bordered_round, Slot, SnapElement};
-use crate::state::WorkspaceCore;
+use crate::state::{ClientState, WorkspaceCore};
 use crate::switcher::window_has_buffer;
+use crate::windows::proc_start_time;
 
+/// How much of a title a portal tells.
+const TITLE: usize = 200;
 /// How long the window of a portal may take to open. A slow drive can hold it up.
 const CALL_WAITS: Duration = Duration::from_secs(30);
 /// Calls that wait for their window. The portal has at most 12 open.
@@ -58,25 +61,50 @@ const FLASH_WAITS: Duration = Duration::from_secs(2);
 const LINE: i32 = 4;
 const EDGE: i32 = 2;
 
+/// A process, told apart from a later one with the same number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Process {
+    pub pid: u32,
+    start: u64,
+}
+
+impl Process {
+    pub(crate) fn of(pid: u32) -> Option<Self> {
+        let start = proc_start_time(pid)?;
+        Some(Self { pid, start })
+    }
+
+    fn is(&self, pid: u32) -> bool {
+        self.pid == pid && Self::of(pid) == Some(*self)
+    }
+}
+
 /// A portal opens a window for a program.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
+    /// What the portal calls it, to take it back when it is over.
+    pub id: u64,
     /// The process whose window it will be.
-    pub dialog: u32,
+    pub dialog: Process,
+    /// What the window will be called, up to [`TITLE`] characters. Told for a process that has
+    /// windows of other calls too.
+    pub title: Option<String>,
     /// Whether the program waits for it.
     pub modal: bool,
     /// The process that asked. For a Flatpak app that can be its bus proxy.
-    pub asker: u32,
+    pub asker: Option<Process>,
     /// The Flatpak app that process belongs to.
     pub scope: Option<Arc<str>>,
 }
 
-/// A [`Call`] whose window has not opened yet.
+/// A [`Call`] whose window has not opened yet, or waits for `classes`.
 struct Waiting {
     call: Call,
     /// What the X11 windows of the program are called. The bridge has one connection for all
-    /// X11 programs, so the process does not tell them apart.
-    classes: HashSet<String>,
+    /// X11 programs, so the process does not tell them apart. None while they are looked up.
+    classes: Option<HashSet<String>>,
+    /// Its window, which opened before `classes` were known.
+    opened: Option<Window>,
     /// The window that had the keyboard at the time.
     front: Option<WinId>,
     since: Instant,
@@ -127,6 +155,16 @@ fn surface(window: &Window) -> Option<&WlSurface> {
 
 fn win_id(window: &Window) -> Option<WinId> {
     window_state(window).map(|s| s.id)
+}
+
+fn client_is(window: &Window, f: impl FnOnce(&ClientState) -> bool) -> bool {
+    let client = surface(window).and_then(|s| s.client());
+    client.is_some_and(|c| c.get_data::<ClientState>().is_some_and(f))
+}
+
+/// Is it a window of an X11 app?
+fn is_x11(window: &Window) -> bool {
+    client_is(window, |client| client.x11_bridge)
 }
 
 /// The dialogs that a program waits for before it takes clicks in `window`, each one the
@@ -311,140 +349,212 @@ impl WorkspaceCore {
     /// A portal is about to open a window for a program.
     pub(crate) fn dialog_called(&mut self, call: Call) {
         let now = Instant::now();
-        self.dialogs
-            .calls
-            .retain(|w| now.saturating_duration_since(w.since) < CALL_WAITS);
-        if self.dialogs.calls.len() >= CALLS || call.dialog == 0 {
+        self.dialogs.calls.retain(|w| {
+            now.saturating_duration_since(w.since) < CALL_WAITS && w.call.id != call.id
+        });
+        if self.dialogs.calls.len() >= CALLS {
             return;
         }
         // A program with Wayland windows is known by its process. For any other, ask the X
         // server which windows are its own. Never without an X11 window: that would start
         // the X server.
         let wayland = self.every_window().any(|w| self.is_of(&call, w));
-        let x11 = !wayland
-            && call.asker != 0
-            && self
-                .every_window()
-                .filter_map(surface)
-                .any(|s| self.is_x11_bridge(s));
-        if let Some(tx) = self.dbus_cmd_tx.clone().filter(|_| x11) {
-            let call = call.clone();
-            let _ = std::thread::Builder::new()
-                .name("dialog-x11".into())
-                .spawn(move || {
-                    let classes = crate::memory::x11_classes(|pid| {
-                        pid == call.asker
-                            || call.scope.is_some()
-                                && crate::authz::process_flatpak_scope(pid) == call.scope
-                    });
-                    let _ = tx.send(DbusCmd::DialogClasses(call, classes));
+        let x11 = !wayland && self.every_window().any(is_x11);
+        let looks = call.asker.filter(|_| x11).is_some_and(|asker| {
+            let Some(tx) = self.dbus_cmd_tx.clone() else {
+                return false;
+            };
+            let (id, scope) = (call.id, call.scope.clone());
+            let look = std::thread::Builder::new().name("dialog-x11".into());
+            look.spawn(move || {
+                let classes = crate::memory::x11_classes(|pid| {
+                    pid == asker.pid
+                        || scope.is_some() && crate::authz::process_flatpak_scope(pid) == scope
                 });
-        }
+                let _ = tx.send(DbusCmd::DialogClasses(id, classes));
+            })
+            .is_ok()
+        });
+        self.await_dialog(call, looks);
+    }
+
+    /// Remember `call` until its window opens. `looks`: its X11 windows are looked up.
+    pub(crate) fn await_dialog(&mut self, call: Call, looks: bool) {
         self.dialogs.calls.push(Waiting {
             call,
-            classes: HashSet::new(),
+            classes: (!looks).then(HashSet::new),
+            opened: None,
             front: self.focused_window_id(),
-            since: now,
+            since: Instant::now(),
         });
     }
 
-    pub(crate) fn dialog_classes(&mut self, call: Call, classes: HashSet<String>) {
-        let mut calls = self.dialogs.calls.iter_mut();
-        if let Some(waiting) = calls.find(|w| w.call == call && w.classes.is_empty()) {
-            waiting.classes = classes;
+    /// The portal has its answer, so no window of call `id` opens any more.
+    pub(crate) fn dialog_gone(&mut self, id: u64) {
+        self.dialogs.calls.retain(|w| w.call.id != id);
+    }
+
+    /// What the X11 windows of the program behind call `id` are called. Its dialog can be open
+    /// already.
+    pub(crate) fn dialog_classes(&mut self, id: u64, classes: HashSet<String>) {
+        let looked = |w: &Waiting| w.call.id == id && w.classes.is_none();
+        let Some(at) = self.dialogs.calls.iter().position(looked) else {
+            return;
+        };
+        let waiting = &mut self.dialogs.calls[at];
+        waiting.classes = Some(classes);
+        let Some(window) = waiting.opened.take() else {
+            return;
+        };
+        let waiting = self.dialogs.calls.remove(at);
+        let Some(toplevel) = window.toplevel().filter(|t| t.alive()).cloned() else {
+            return;
+        };
+        let modal = waiting.call.modal;
+        if toplevel.parent().is_none() {
+            let Some(parent) = self.window_that_asked(&waiting, &window) else {
+                return;
+            };
+            self.belongs_to(&window, Some(parent), modal);
+            // The move would end what the user drags.
+            if !self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
+                self.join_parent_screen(&window);
+            }
+            self.maybe_autofloat(toplevel.wl_surface());
+        } else {
+            self.belongs_to(&window, None, modal);
         }
+        self.dialog_joins_parent(&window);
     }
 
     /// Is `window` a Wayland window of the program that made `call`?
     fn is_of(&self, call: &Call, window: &Window) -> bool {
-        if call.asker != 0 && self.client_pid_of(window) == call.asker {
+        let pid = self.client_pid_of(window);
+        if call.asker.is_some_and(|asker| asker.is(pid)) {
             return true;
         }
         let scope = call.scope.as_ref();
         // The windows of an AI workspace share the connection of its screen.
         scope.is_some()
             && crate::agent_desk::origin(window).is_none()
-            && surface(window).and_then(|s| s.client()).is_some_and(|c| {
-                c.get_data::<crate::state::ClientState>()
-                    .is_some_and(|c| c.flatpak_scope.as_ref() == scope)
-            })
+            && client_is(window, |client| client.flatpak_scope.as_ref() == scope)
     }
 
     fn asked(&self, waiting: &Waiting, window: &Window) -> bool {
         self.is_of(&waiting.call, window)
-            || crate::layout::app_id_of(window).is_some_and(|id| waiting.classes.contains(&id))
-                && surface(window).is_some_and(|s| self.is_x11_bridge(s))
+            || waiting.classes.as_ref().is_some_and(|classes| {
+                is_x11(window)
+                    && crate::layout::app_id_of(window).is_some_and(|id| classes.contains(&id))
+            })
     }
 
     /// `window` is about to show its first picture. If a portal opened it, it gets the window
     /// of the program that asked as its parent, unless it has one, and the mark that the
     /// program waits for it. Before the layout looks at it, so that it floats and is placed
     /// like any other dialog.
+    ///
+    /// One process can open windows for several programs. If more than one call fits and they
+    /// do not say the same, nobody knows whose window this is, and it stays one like any other.
     pub(crate) fn tie_dialog(&mut self, window: &Window) {
         let Some(toplevel) = window.toplevel().cloned() else {
             return;
         };
+        let own = toplevel.wl_surface();
         let parent = toplevel.parent();
-        let now = Instant::now();
-        let pid = self.client_pid_of(window);
-        let is_its = |parent: &WlSurface, waiting: &Waiting| {
-            let mut all = self.every_window();
-            all.find(|w| surface(w) == Some(parent))
-                .is_none_or(|w| self.asked(waiting, w))
-        };
-        let at = self.dialogs.calls.iter().position(|w| {
-            w.call.dialog == pid
-                && now.saturating_duration_since(w.since) < CALL_WAITS
-                // A portal has other windows too. This one is for another program.
-                && parent.as_ref().is_none_or(|p| is_its(p, w))
-        });
-        let Some(at) = at else {
-            self.mark_gtk_dialog(&toplevel, pid);
-            return;
-        };
-        let waiting = self.dialogs.calls.remove(at);
-        let modal = waiting.call.modal;
-        if parent.is_some() {
-            role(toplevel.wl_surface(), |role| role.modal |= modal);
+        // A dialog of the portal's own dialog.
+        if parent
+            .as_ref()
+            .is_some_and(|p| p.id().same_client_as(&own.id()))
+        {
             return;
         }
-        // The window that had the keyboard when it asked, else the one used last.
+        let now = Instant::now();
+        let pid = self.client_pid_of(window);
+        let title = role(own, |role| {
+            let title = role.title.as_deref().unwrap_or_default();
+            title.chars().take(TITLE).collect::<String>()
+        });
+        let calls = &self.dialogs.calls;
+        let mut fits: Vec<usize> = (0..calls.len())
+            .filter(|at| {
+                let Waiting { call, since, .. } = &calls[*at];
+                calls[*at].opened.is_none()
+                    && now.saturating_duration_since(*since) < CALL_WAITS
+                    && (call.title.is_none() || call.title == title)
+                    && call.dialog.is(pid)
+            })
+            .collect();
+        if let Some(parent) = &parent {
+            // The program named its window, so only the calls of that program count. A window
+            // can be of another process than the call, then the title has to do.
+            let named = self.every_window().find(|w| surface(w) == Some(parent));
+            let of_app = |at: &usize| named.is_some_and(|w| self.asked(&calls[*at], w));
+            if fits.iter().any(of_app) {
+                fits.retain(of_app);
+            }
+        }
+        let Some(&first) = fits.first() else {
+            return;
+        };
+        let modal = calls[first].call.modal;
+        let mut same = fits.iter().all(|at| calls[*at].call.modal == modal);
+        let mut found = None;
+        if parent.is_none() {
+            if fits.len() == 1 && calls[first].classes.is_none() {
+                self.dialogs.calls[first].opened = Some(window.clone());
+                return;
+            }
+            let whose = |at: &usize| self.window_that_asked(&calls[*at], window);
+            found = whose(&first);
+            same &= fits
+                .iter()
+                .all(|at| calls[*at].classes.is_some() && whose(at) == found);
+        }
+        if !same {
+            tracing::debug!("a portal's dialog could be for more than one program");
+            for at in fits.into_iter().rev() {
+                self.dialogs.calls.remove(at);
+            }
+            return;
+        }
+        self.dialogs.calls.remove(first);
+        if parent.is_some() {
+            self.belongs_to(window, None, modal);
+        } else if found.is_some() {
+            self.belongs_to(window, found, modal);
+            self.join_parent_screen(window);
+        }
+    }
+
+    /// The window that `dialog` is for: the one that had the keyboard when the program asked,
+    /// else the one of its windows that was used last.
+    fn window_that_asked(&self, waiting: &Waiting, dialog: &Window) -> Option<WlSurface> {
+        let own = surface(dialog)?;
         let of_app: Vec<&Window> = self
             .every_window()
-            .filter(|w| *w != window && w.alive() && self.asked(&waiting, w))
+            // One without a picture has nothing to show that waits.
+            .filter(|w| *w != dialog && w.alive() && window_has_buffer(w))
+            .filter(|w| self.asked(waiting, w))
             .collect();
         let find = |id: WinId| of_app.iter().find(|w| win_id(w) == Some(id));
-        let found = waiting
+        waiting
             .front
             .and_then(find)
             .or_else(|| self.mru_windows.iter().copied().find_map(find))
             .or_else(|| of_app.last())
-            .and_then(|w| surface(w).cloned());
-        let Some(parent) = found.filter(|p| is_valid_parent(toplevel.wl_surface(), p)) else {
-            tracing::debug!(
-                asker = waiting.call.asker,
-                "a portal's dialog has no window"
-            );
-            return;
-        };
-        role(toplevel.wl_surface(), |role| {
-            role.parent = Some(parent);
-            role.modal |= modal;
-        });
-        self.join_parent_screen(window);
+            .and_then(|w| surface(w).cloned())
+            .filter(|parent| is_valid_parent(own, parent))
     }
 
-    /// GTK 3 has no way to say that a program waits for a dialog, and the portal of GTK uses
-    /// that. The parent of its dialog is the window that the program named, so a program can
-    /// only hold up its own window with this.
-    fn mark_gtk_dialog(&self, toplevel: &ToplevelSurface, pid: u32) {
-        let own = toplevel.wl_surface();
-        let other = toplevel
-            .parent()
-            .is_some_and(|p| !p.id().same_client_as(&own.id()));
-        if other && crate::authz::pid_is_gtk_portal(pid) {
-            role(own, |role| role.modal = true);
-        }
+    /// Give `dialog` this `parent`, or leave it the one it has.
+    fn belongs_to(&self, dialog: &Window, parent: Option<WlSurface>, modal: bool) {
+        let Some(own) = surface(dialog) else {
+            return;
+        };
+        role(own, |role| {
+            role.parent = parent.or(role.parent.take());
+            role.modal |= modal;
+        });
     }
 
     /// `window` has shown its first picture. If its program waits for it, it belongs on the

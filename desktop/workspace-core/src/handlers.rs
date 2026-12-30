@@ -1544,8 +1544,10 @@ impl WorkspaceCore {
         Some((id, until))
     }
 
-    /// Is this the client that speaks for the X11 apps?
-    pub(crate) fn is_x11_bridge(&self, surface: &WlSurface) -> bool {
+    /// Does this client call itself what the bridge for X11 apps is called? Any program can. That
+    /// is enough here, where it only costs the program that says so, and it also finds a bridge
+    /// that somebody installed elsewhere. For more, see [`ClientState::x11_bridge`].
+    fn is_x11_bridge(&self, surface: &WlSurface) -> bool {
         self.display_handle
             .get_client(surface.id())
             .ok()
@@ -2525,7 +2527,7 @@ impl WorkspaceCore {
     /// parent was set after mapping) — or whose app the user pinned to always-float —
     /// in a Mixed workspace, float it. Cheap no-op for non-toplevel surfaces and
     /// non-Mixed layouts.
-    fn maybe_autofloat(&mut self, surface: &WlSurface) {
+    pub(crate) fn maybe_autofloat(&mut self, surface: &WlSurface) {
         let Some(window) = self
             .space
             .elements()

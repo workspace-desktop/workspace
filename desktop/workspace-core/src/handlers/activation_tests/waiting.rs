@@ -1,6 +1,6 @@
 //! Programs that wait for a dialog: whoever chooses the window behind it gets the dialog.
 use super::*;
-use crate::dialogs::Call;
+use crate::dialogs::{Call, Process};
 use crate::layout::{window_state, LayoutKind};
 use crate::state::with_test_layout;
 use smithay::desktop::Window;
@@ -655,13 +655,23 @@ fn of(scope: &str) -> ClientState {
 }
 
 fn call(scope: &str, modal: bool) -> Call {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(1);
     Call {
-        dialog: std::process::id(),
+        id: CALLS.fetch_add(1, Ordering::Relaxed),
+        dialog: Process::of(std::process::id()).unwrap(),
+        title: None,
         modal,
         // Its bus proxy, which has no window.
-        asker: u32::MAX - 1,
+        asker: Process::of(std::os::unix::process::parent_id()),
         scope: Some(scope.into()),
     }
+}
+
+/// The program of a portal opens a window called `title`. Returns its id.
+fn titled(desk: &mut Desk, portal: &mut Peer, title: &str) -> u32 {
+    desk.quiet_window(portal, |_, top| top.set_title(title.into()));
+    newest(desk)
 }
 
 /// Discord on X11, or with a desktop that does not let it name its window: the portal gets no
@@ -713,7 +723,7 @@ fn a_portal_window_is_never_tied_to_another_program() {
     assert_eq!(desk.front(), Some(writing));
     // Nobody knows which program asked.
     let nobody = Call {
-        asker: 0,
+        asker: None,
         scope: None,
         ..call("", true)
     };
@@ -781,21 +791,270 @@ fn a_portal_window_keeps_the_parent_it_names() {
     toplevel.destroy();
 }
 
-/// The X11 windows of a program are found by their class, which takes a moment longer.
+/// One process opens the windows of several calls. Which one is whose shows in the title, and
+/// where it does not, the window belongs to nobody.
 #[test]
-fn the_names_of_x11_windows_come_later() {
+fn a_portal_window_that_could_be_for_two_programs_is_tied_to_none() {
+    for titles in [None, Some(["Send a file", "Open"]), Some(["Open", "Open"])] {
+        for turned in [false, true] {
+            let mut desk = Desk::new();
+            let mut chat = desk.connect(of("chat.scope"));
+            let (_, talking) = desk.window(&mut chat);
+            let mut editor = desk.connect(of("editor.scope"));
+            let (_, writing) = desk.window(&mut editor);
+            let title = |at: usize| titles.map(|t| t[at].to_string());
+            for (at, scope) in ["chat.scope", "editor.scope"].into_iter().enumerate() {
+                let title = title(at);
+                let call = call(scope, true);
+                desk.data.state.dialog_called(Call { title, ..call });
+            }
+            let mut portal = desk.app();
+            let mut order = [(0, talking), (1, writing)];
+            if turned {
+                order.reverse();
+            }
+            for (at, whose) in order {
+                let name = title(at).unwrap_or_default();
+                let window = titled(&mut desk, &mut portal, &name);
+                let clear = titles.is_some_and(|t| t[0] != t[1]);
+                let found = parent(&desk, window);
+                assert_eq!(found, clear.then_some(whose), "{titles:?}, {turned}");
+            }
+            assert_eq!(desk.data.state.dialog_calls(), 0);
+        }
+    }
+    // Two calls of one program say the same.
     let mut desk = Desk::new();
-    let asked = call("chat.scope", true);
-    desk.data.state.dialog_called(asked.clone());
+    let mut chat = desk.connect(of("chat.scope"));
+    let (_, talking) = desk.window(&mut chat);
+    let mut portal = desk.app();
+    for _ in 0..2 {
+        desk.data.state.dialog_called(call("chat.scope", true));
+    }
+    for _ in 0..2 {
+        let window = titled(&mut desk, &mut portal, "Open");
+        assert_eq!(parent(&desk, window), Some(talking));
+    }
+}
+
+/// The user cancels before the portal of GTK has opened anything. Its next window is for
+/// another program, or has another title than the call.
+#[test]
+fn a_call_that_is_over_ties_nothing() {
+    let mut desk = Desk::new();
+    let mut chat = desk.connect(of("chat.scope"));
+    let (_, talking) = desk.window(&mut chat);
+    let mut portal = desk.app();
+    let over = call("chat.scope", true);
+    desk.data.state.dialog_called(over.clone());
+    desk.data.state.dialog_gone(over.id);
+    let window = titled(&mut desk, &mut portal, "Print");
+    assert_eq!(parent(&desk, window), None);
+    let title = Some("Send a file".to_string());
+    let call = call("chat.scope", true);
+    desk.data.state.dialog_called(Call { title, ..call });
+    let window = titled(&mut desk, &mut portal, "Print");
+    assert_eq!(parent(&desk, window), None);
+    let window = titled(&mut desk, &mut portal, "Send a file");
+    assert_eq!(parent(&desk, window), Some(talking));
+    // Another process, or one that had this number before.
+    let other = Process::of(std::os::unix::process::parent_id()).unwrap();
+    let call = self::call("chat.scope", true);
+    let dialog = other;
+    desk.data.state.dialog_called(Call { dialog, ..call });
+    let window = titled(&mut desk, &mut portal, "Send a file");
+    assert_eq!(parent(&desk, window), None);
+}
+
+/// The option of the call decides whether the program waits, also for a window of another
+/// process than the one that asked.
+#[test]
+fn the_call_says_whether_the_program_waits() {
+    for asker in ["chat.scope", "helper.scope"] {
+        for modal in [Some(true), Some(false), None] {
+            let mut desk = Desk::new();
+            let mut chat = desk.connect(of("chat.scope"));
+            let (named, main) = desk.window(&mut chat);
+            let q = chat.queue.handle();
+            let exporter = chat.app.exporter.clone().unwrap();
+            exporter.export_toplevel(&named, &q, ());
+            desk.pump(&mut chat);
+            let handle = chat.app.token.take().unwrap();
+            let mut portal = desk.app();
+            let surface = desk.quiet_window(&mut portal, |_, _| {});
+            // Before its first picture in real life, which `quiet_window` leaves no room for.
+            let window = window(&desk, newest(&desk));
+            let q = portal.queue.handle();
+            let importer = portal.app.importer.clone().unwrap();
+            importer
+                .import_toplevel(handle, &q, ())
+                .set_parent_of(&surface);
+            desk.pump(&mut portal);
+            if let Some(modal) = modal {
+                desk.data.state.dialog_called(call(asker, modal));
+            }
+            desk.data.state.tie_dialog(&window);
+            assert_eq!(parent(&desk, id_of(&window)), Some(main));
+            desk.data.state.focus_window_by_id(main);
+            let waits = desk.front() == Some(id_of(&window));
+            assert_eq!(waits, modal == Some(true), "{asker}, {modal:?}");
+        }
+    }
+}
+
+/// The X11 windows of a program are found by their class. That can take longer than the
+/// dialog, as for Discord on X11.
+#[test]
+fn an_x11_program_gets_its_dialog_in_either_order() {
+    for mode in modes() {
+        for late in [false, true] {
+            let case = format!("{mode}, late {late}");
+            let mut desk = Desk::new();
+            let kind = LayoutKind::from_mode(mode).unwrap();
+            desk.data.state.set_workspace_layout(0, kind);
+            // One client for all X11 programs, and a Wayland program with the same name.
+            let mut x11 = desk.connect(ClientState {
+                x11_bridge: true,
+                ..Default::default()
+            });
+            desk.quiet_window(&mut x11, |_, top| top.set_app_id("discord".into()));
+            let chat = newest(&desk);
+            desk.quiet_window(&mut x11, |_, top| top.set_app_id("steam".into()));
+            let mut other = desk.app();
+            desk.quiet_window(&mut other, |_, top| top.set_app_id("discord".into()));
+            let front = newest(&desk);
+            desk.data.state.focus_window_by_id(front);
+            let names = std::collections::HashSet::from(["discord".to_string()]);
+            let asked = call("discord.scope", true);
+            desk.data.state.await_dialog(asked.clone(), true);
+            // Another call has other names.
+            desk.data.state.dialog_classes(0, names.clone());
+            let mut portal = desk.app();
+            if !late {
+                desk.data.state.dialog_classes(asked.id, names.clone());
+            }
+            let window = titled(&mut desk, &mut portal, "Upload");
+            if late {
+                assert_eq!(parent(&desk, window), None, "{case}");
+                // The next window is not for that call.
+                let next = titled(&mut desk, &mut portal, "Upload");
+                desk.data.state.dialog_classes(asked.id, names.clone());
+                assert_eq!(parent(&desk, next), None, "{case}");
+            }
+            assert_eq!(parent(&desk, window), Some(chat), "{case}");
+            assert_eq!(desk.data.state.dialog_calls(), 0, "{case}");
+            if mode == "mixed" {
+                let window = self::window(&desk, window);
+                assert!(desk.data.state.window_floats(&window), "{case}");
+            }
+            desk.data.state.focus_window_by_id(front);
+            desk.data.state.focus_window_by_id(chat);
+            assert_eq!(desk.front(), Some(window), "{case}");
+        }
+    }
+}
+
+/// The answer about the X11 windows comes when the dialog has closed, or its call is over.
+#[test]
+fn a_late_answer_for_a_dialog_that_closed_is_harmless() {
     let names = std::collections::HashSet::from(["discord".to_string()]);
-    desk.data.state.dialog_classes(asked, names.clone());
-    // The window has opened meanwhile, or nobody asked.
-    desk.data.state.dialog_classes(call("else", true), names);
-    assert_eq!(desk.data.state.dialog_calls(), 1);
-    // A Wayland window with that name is not one of the X11 program.
-    let mut other = desk.app();
-    desk.quiet_window(&mut other, |_, top| top.set_app_id("discord".into()));
-    let mut picker = desk.app();
-    let (_, dialog) = desk.window(&mut picker);
-    assert_eq!(parent(&desk, dialog), None);
+    for closes in [true, false] {
+        let mut desk = Desk::new();
+        let mut x11 = desk.connect(ClientState {
+            x11_bridge: true,
+            ..Default::default()
+        });
+        desk.quiet_window(&mut x11, |_, top| top.set_app_id("discord".into()));
+        let asked = call("discord.scope", true);
+        desk.data.state.await_dialog(asked.clone(), true);
+        let mut portal = desk.app();
+        let window = titled(&mut desk, &mut portal, "Upload");
+        if closes {
+            drop(portal);
+            desk.pump(&mut x11);
+        } else {
+            desk.data.state.dialog_gone(asked.id);
+        }
+        desk.data.state.dialog_classes(asked.id, names.clone());
+        assert_eq!(desk.data.state.dialog_calls(), 0);
+        if !closes {
+            assert_eq!(parent(&desk, window), None);
+        }
+    }
+}
+
+/// A window that shows nothing yet is not the one that waits.
+#[test]
+fn a_dialog_is_not_tied_to_a_window_without_a_picture() {
+    let mut desk = Desk::new();
+    let mut chat = desk.connect(of("chat.scope"));
+    let (_, main) = desk.window(&mut chat);
+    let q = chat.queue.handle();
+    let surface = chat.app.compositor.clone().unwrap().create_surface(&q, ());
+    let shell = chat.app.shell.clone().unwrap();
+    let _empty = shell.get_xdg_surface(&surface, &q, ()).get_toplevel(&q, ());
+    surface.commit();
+    desk.pump(&mut chat);
+    assert_eq!(every(&desk).len(), 2);
+    let mut editor = desk.app();
+    desk.window(&mut editor);
+    desk.data.state.mru_windows.clear();
+    desk.data.state.dialog_called(call("chat.scope", true));
+    let mut portal = desk.app();
+    let window = titled(&mut desk, &mut portal, "Open");
+    assert_eq!(parent(&desk, window), Some(main));
+}
+
+/// The session is locked and unlocked for real. The dialog has the keyboard after that, whether
+/// it was open before or opened meanwhile, for a program that names its window or not.
+#[test]
+fn a_dialog_has_the_keyboard_after_the_lock_screen() {
+    for before in [true, false] {
+        for named in [true, false] {
+            let case = format!("before {before}, named {named}");
+            let mut desk = Desk::new();
+            let mut app = desk.connect(of("chat.scope"));
+            let (_, main) = desk.window(&mut app);
+            let main_top = app.app.toplevel.clone().unwrap();
+            let mut portal = desk.app();
+            let mut open = |desk: &mut Desk, app: &mut Peer| {
+                if named {
+                    return dialog(desk, app, &main_top, true).id;
+                }
+                // On the way that the portal takes.
+                let called = crate::bus::DbusCmd::DialogCalled(call("chat.scope", true));
+                desk.data
+                    .state
+                    .dbus_cmd_tx
+                    .as_ref()
+                    .unwrap()
+                    .send(called)
+                    .unwrap();
+                desk.pump(app);
+                titled(desk, &mut portal, "Open")
+            };
+            let mut id = before.then(|| open(&mut desk, &mut app));
+            desk.data.state.cover_session();
+            let mut locker = desk.locker();
+            let q = locker.queue.handle();
+            let lock = locker.app.locker.as_ref().unwrap().lock(&q, ());
+            desk.pump(&mut locker);
+            desk.data.state.lock.nested_frame();
+            desk.data.state.update_lock();
+            desk.pump(&mut locker);
+            assert!(locker.app.locked && desk.data.state.locked(), "{case}");
+            let id = *id.get_or_insert_with(|| open(&mut desk, &mut app));
+            // Nothing gets the keyboard behind the lock screen.
+            desk.data.state.focus_window_by_id(main);
+            assert_eq!(desk.front(), None, "{case}");
+            lock.unlock_and_destroy();
+            desk.pump(&mut locker);
+            desk.pump(&mut app);
+            assert!(!desk.data.state.locked(), "{case}");
+            assert_eq!(parent(&desk, id), Some(main), "{case}");
+            assert_eq!(desk.front(), Some(id), "{case}");
+            desk.data.state.focus_window_by_id(main);
+            assert_eq!(desk.front(), Some(id), "{case}");
+        }
+    }
 }

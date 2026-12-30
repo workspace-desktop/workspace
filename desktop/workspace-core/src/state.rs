@@ -1316,6 +1316,9 @@ impl WorkspaceCore {
                                 | DbusCmd::AgentsChanged
                                 | DbusCmd::AgentFrame
                                 | DbusCmd::IdleOwners(..)
+                                | DbusCmd::DialogCalled(_)
+                                | DbusCmd::DialogClasses(..)
+                                | DbusCmd::DialogGone(_)
                                 | DbusCmd::LockerGone(_)
                                 | DbusCmd::PromptGone(_)
                                 | DbusCmd::CancelPrompt(_)
@@ -1359,9 +1362,10 @@ impl WorkspaceCore {
                         }
                         DbusCmd::IdleOwners(id, owners) => data.state.idle_owners(id, owners),
                         DbusCmd::DialogCalled(call) => data.state.dialog_called(call),
-                        DbusCmd::DialogClasses(call, classes) => {
-                            data.state.dialog_classes(call, classes)
+                        DbusCmd::DialogClasses(id, classes) => {
+                            data.state.dialog_classes(id, classes)
                         }
+                        DbusCmd::DialogGone(id) => data.state.dialog_gone(id),
                         DbusCmd::Lock => data.state.request_lock(),
                         DbusCmd::LockerGone(id) => data.state.locker_gone(id),
                         DbusCmd::Activate(id) => data.state.activate_workspace(id),
@@ -6308,6 +6312,9 @@ pub struct ClientState {
     /// Is this workspace-prompt? Decided once at accept time from the pid, like the fields
     /// above. See [`WorkspaceCore::is_prompt_surface`].
     pub(crate) prompt: bool,
+    /// Does it speak for the X11 apps? Decided once at accept time, like the fields above.
+    /// See [`crate::authz::peer_is_x11_bridge`].
+    pub(crate) x11_bridge: bool,
 }
 
 impl ClientState {
@@ -6338,6 +6345,7 @@ impl ClientState {
             screencast_allowed,
             layer_shell_allowed: sandbox.is_none(),
             prompt: pid.is_ok_and(|pid| prompts.any(|p| p == pid)),
+            x11_bridge: sandbox.is_none() && crate::authz::peer_is_x11_bridge(stream.as_fd()),
             flatpak_scope,
         }
     }

@@ -252,8 +252,10 @@ export async function viewFile(uri, inside, look) {
 /**
  * Answer the calls on `bus`. `trusted(sender)` tells whether the portal itself calls, which knows
  * the app. `look()` resolves to the colors and the font. `useGtk()` tells whether the person needs
- * the window of GTK, which a screen reader can read. `opens(window, modal, asker)` hears of each
- * window before it is there: its process, whether the app waits for it, and the process that asked.
+ * the window of GTK, which a screen reader can read. `opens({ window, modal, asker, title })` hears
+ * of each window before it is there: its process, whether the app waits for it, and the process that
+ * asked. The process of GTK has other windows too, so there the title comes along. It returns a
+ * function that takes this back.
  */
 export function exportFileChooser(bus, { trusted, look, useGtk = () => false, opens = () => {} }) {
     const open = new Map(); // handle -> { sender, app, close }
@@ -299,6 +301,7 @@ export function exportFileChooser(bus, { trusted, look, useGtk = () => false, op
         open.set(handle, call);
         let object = 0;
         let watch = 0;
+        let takeBack = () => {};
         try {
             object = bus.register_object(handle, request, (_c, from, _p, _i, _m, _a, reply) => {
                 if (from !== sender) {
@@ -313,9 +316,11 @@ export function exportFileChooser(bus, { trusted, look, useGtk = () => false, op
             read.ask.app_name = app ? Gio.DesktopAppInfo.new(`${app}.desktop`)?.get_name() ?? '' : '';
             read.ask.look = await look();
             const asker = await askingPid(sender, fromPortal, handle);
-            const tell = (pid) => {
+            const tell = (window, more = {}) => {
+                takeBack();
+                takeBack = () => {};
                 try {
-                    if (pid) opens(pid, read.ask.modal, asker);
+                    if (window) takeBack = opens({ window, modal: read.ask.modal, asker, ...more }) ?? takeBack;
                 } catch (e) {
                     logError(e, 'workspace-portal: Core does not know whose window opens');
                 }
@@ -336,9 +341,13 @@ export function exportFileChooser(bus, { trusted, look, useGtk = () => false, op
                 answer(OTHER);
             } else if (!shown) {
                 await callBus('StartServiceByName', new GLib.Variant('(su)', [GTK, 0]));
-                tell(await pidOf(GTK));
-                if (closed) answer(OTHER);
-                else await askGtk(method, invocation, handle, call);
+                const window = await pidOf(GTK);
+                if (closed) {
+                    answer(OTHER);
+                } else {
+                    tell(window, { title });
+                    await askGtk(method, invocation, handle, call);
+                }
             } else {
                 log(`workspace-portal: the file picker ended without an answer (${code ?? 'signal'})`);
                 answer(CANCELLED);
@@ -348,6 +357,8 @@ export function exportFileChooser(bus, { trusted, look, useGtk = () => false, op
             answer(OTHER);
         } finally {
             open.delete(handle);
+            // Else a later window of GTK could be taken for the one of this call.
+            takeBack();
             if (object) bus.unregister_object(object);
             if (watch) Gio.bus_unwatch_name(watch);
             collectGarbage();

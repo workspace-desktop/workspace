@@ -332,7 +332,7 @@ impl WorkspaceCore {
         self.register_locker(server)
     }
 
-    fn register_locker(
+    pub(crate) fn register_locker(
         &mut self,
         server: std::os::unix::net::UnixStream,
     ) -> Result<(), Box<dyn std::error::Error>> {

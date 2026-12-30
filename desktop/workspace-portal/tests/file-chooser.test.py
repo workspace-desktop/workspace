@@ -55,14 +55,20 @@ import { exportFileManager, folderProgram } from '%(manager)s';
 const bus = Gio.DBus.session;
 const folder = GLib.getenv('PLAN');
 const has = (name) => GLib.file_test(`${folder}/${name}`, GLib.FileTest.EXISTS);
+const write = (line) => {
+    const file = Gio.File.new_for_path(`${folder}/opens`).append_to(0, null);
+    file.write_all(new TextEncoder().encode(`${JSON.stringify(line)}\n`), null);
+    file.close(null);
+};
+let opened = 0;
 exportFileChooser(bus, {
     trusted: (peer) => peer === '%(front)s',
     look: async () => ({ dark: true }),
     useGtk: () => has('screen-reader'),
-    opens: (...said) => {
-        const file = Gio.File.new_for_path(`${folder}/opens`).append_to(0, null);
-        file.write_all(new TextEncoder().encode(`${JSON.stringify(said)}\n`), null);
-        file.close(null);
+    opens: ({ window, modal, asker, title = null }) => {
+        const at = ++opened;
+        write([at, window, modal, asker, title]);
+        return () => write([at, 'over']);
     },
 });
 let minute = 0;
@@ -90,14 +96,17 @@ new GLib.MainLoop(null, false).run();
 
 class FileChooserTest(unittest.TestCase):
     def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.folder = Path(scratch.name)
+        services = self.folder / 'services'
+        services.mkdir()
         bus = Gio.TestDBus.new(Gio.TestDBusFlags.NONE)
+        bus.add_service_dir(str(services))
         bus.up()
         self.addCleanup(bus.down)
         self.address = bus.get_bus_address()
         self.front = self.client()
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.folder = Path(scratch.name)
         picker = self.folder / 'picker'
         picker.write_text(PICKER)
         picker.chmod(0o755)
@@ -218,12 +227,14 @@ class FileChooserTest(unittest.TestCase):
         self.assertEqual(ask['look'], {'dark': True})
         self.assertFalse(ask['several'] or ask['folders'])
 
+    def opens(self):
+        """What the Core has heard since the last look. Each window has a number of its own."""
+        file = self.folder / 'opens'
+        lines = file.read_text().splitlines() if file.exists() else []
+        file.unlink(missing_ok=True)
+        return [json.loads(line) for line in lines]
+
     def test_core_hears_whose_window_opens(self):
-        def opens():
-            file = self.folder / 'opens'
-            lines = file.read_text().splitlines() if file.exists() else []
-            file.unlink(missing_ok=True)
-            return [json.loads(line) for line in lines]
         self.plan('{}')
         app = self.client()
         caller = app.get_unique_name()[1:].replace('.', '_')
@@ -232,11 +243,12 @@ class FileChooserTest(unittest.TestCase):
         self.choose('OpenFile', {'modal': GLib.Variant('b', False)}, caller=caller)
         self.assertFalse(self.ask()['modal'])
         first, second = self.pids()
-        self.assertEqual(opens(), [[int(first), True, os.getpid()], [int(second), False, os.getpid()]])
+        self.assertEqual(self.opens(), [[1, int(first), True, os.getpid(), None], [1, 'over'],
+                                        [2, int(second), False, os.getpid(), None], [2, 'over']])
         # It has left, the handle has no name, or another program calls by itself.
         for more, asker in (({'caller': '1_999999'}, 0), ({'caller': 'x_y'}, 0), ({'client': app}, os.getpid())):
             self.choose('OpenFile', **more)
-            self.assertEqual(opens(), [[int(self.pids()[-1]), True, asker]], more)
+            self.assertEqual(self.opens()[0][1:], [int(self.pids()[-1]), True, asker, None], more)
 
     def test_several_and_folder(self):
         self.plan({'uris': ['file:///a', 'file:///b']})
@@ -392,8 +404,10 @@ class FileChooserTest(unittest.TestCase):
         other.call_sync('org.freedesktop.DBus', '/', 'org.freedesktop.DBus', 'RequestName',
                         GLib.Variant('(su)', (GTK, 0)), None, 0, 3000, None)
         self.assertEqual(self.choose('OpenFile'), (0, {'uris': ['file:///gtk']}))
-        told = (self.folder / 'opens').read_text().splitlines()[-1]
-        self.assertEqual(json.loads(told)[:2], [os.getpid(), True], 'the window is of the portal of GTK')
+        ours, no_window, gtk, over = self.opens()[-4:]
+        self.assertEqual(no_window, [ours[0], 'over'], 'our own window never came')
+        self.assertEqual(gtk[1:3] + gtk[4:], [os.getpid(), True, 'Title'], 'the window is of the portal of GTK')
+        self.assertEqual(over, [gtk[0], 'over'])
         # A crash before there was a window, but not one after it, and not a bad call.
         self.plan('crash')
         self.assertEqual(self.choose('OpenFile', title='Crash'), (0, {'uris': ['file:///gtk']}))
@@ -406,6 +420,24 @@ class FileChooserTest(unittest.TestCase):
         self.assertEqual(self.choose('OpenFile', title='Read'), (0, {'uris': ['file:///gtk']}))
         self.assertEqual(got, ['Title', 'Crash', 'Read'])
         self.assertEqual(len(self.pids()), started, 'no window of ours')
+
+    def test_a_call_that_ends_while_gtk_starts(self):
+        # The bus starts the portal of GTK, which takes its time. The test takes the name for it.
+        slow = self.folder / 'slow'
+        slow.write_text(f'#!/bin/sh\ntouch "{self.folder}/starting"\nexec sleep 5\n')
+        slow.chmod(0o755)
+        (self.folder / 'services' / f'{GTK}.service').write_text(f'[D-BUS Service]\nName={GTK}\nExec={slow}\n')
+        other = self.client()
+        other.call_sync('org.freedesktop.DBus', '/', 'org.freedesktop.DBus', 'ReloadConfig', None, None, 0, 3000, None)
+        self.plan('no-window')
+        handle, wait = self.start('OpenFile')
+        self.until((self.folder / 'starting').exists, 'GTK was not asked')
+        self.close(handle)
+        other.call_sync('org.freedesktop.DBus', '/', 'org.freedesktop.DBus', 'RequestName',
+                        GLib.Variant('(su)', (GTK, 0)), None, 0, 3000, None)
+        self.assertEqual(wait(), (2, {}))
+        # Only of our own window, which never came.
+        self.assertEqual(self.opens(), [[1, int(self.pids()[0]), True, 0, None], [1, 'over']])
 
     def show(self, manager, uris, method='ShowItems'):
         if manager is None:

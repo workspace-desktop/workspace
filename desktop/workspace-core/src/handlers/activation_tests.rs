@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 
 use smithay::output::Scale;
 use smithay::reexports::rustix::fs::{memfd_create, MemfdFlags};
+use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::{
+    ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+    ext_session_lock_v1::{self, ExtSessionLockV1},
+};
 use smithay::reexports::wayland_protocols::xdg::activation::v1::client::{
     xdg_activation_token_v1::{self, XdgActivationTokenV1},
     xdg_activation_v1::XdgActivationV1,
@@ -53,6 +57,8 @@ struct App {
     exporter: Option<ZxdgExporterV2>,
     importer: Option<ZxdgImporterV2>,
     dialogs: Option<XdgWmDialogV1>,
+    locker: Option<ExtSessionLockManagerV1>,
+    locked: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
@@ -76,6 +82,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                 "zxdg_exporter_v2" => app.exporter = Some(reg.bind(name, 1, q, ())),
                 "zxdg_importer_v2" => app.importer = Some(reg.bind(name, 1, q, ())),
                 "xdg_wm_dialog_v1" => app.dialogs = Some(reg.bind(name, 1, q, ())),
+                "ext_session_lock_manager_v1" => app.locker = Some(reg.bind(name, 1, q, ())),
                 _ => {}
             }
         }
@@ -93,6 +100,18 @@ impl Dispatch<ZxdgExportedV2, ()> for App {
         if let zxdg_exported_v2::Event::Handle { handle } = event {
             app.token = Some(handle);
         }
+    }
+}
+impl Dispatch<ExtSessionLockV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &ExtSessionLockV1,
+        event: ext_session_lock_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        app.locked = matches!(event, ext_session_lock_v1::Event::Locked);
     }
 }
 impl Dispatch<XdgSurface, ()> for App {
@@ -139,7 +158,8 @@ noop!(
     ZxdgImporterV2,
     ZxdgImportedV2,
     XdgWmDialogV1,
-    XdgDialogV1
+    XdgDialogV1,
+    ExtSessionLockManagerV1
 );
 
 struct Peer {
@@ -192,6 +212,17 @@ impl Desk {
             .display_handle
             .insert_client(server, Arc::new(state))
             .unwrap();
+        self.peer(client)
+    }
+
+    /// The lock screen.
+    fn locker(&mut self) -> Peer {
+        let (server, client) = UnixStream::pair().unwrap();
+        self.data.state.register_locker(server).unwrap();
+        self.peer(client)
+    }
+
+    fn peer(&mut self, client: UnixStream) -> Peer {
         let conn = Connection::from_socket(client).unwrap();
         let queue = conn.new_event_queue();
         conn.display().get_registry(&queue.handle(), ());
