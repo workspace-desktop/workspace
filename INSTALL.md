@@ -144,8 +144,8 @@ out and choose your old desktop. To remove Workspace, remove its package:
 | Ubuntu, Linux Mint | `sudo apt remove workspace-desktop` |
 | NixOS | take the module out of your configuration, run `sudo nixos-rebuild switch`, then restart |
 
-Until that restart the login screen of NixOS still lists Workspace, and choosing it leads back
-to the login screen.
+Until that restart GDM, the login screen of GNOME, still lists Workspace on NixOS. Choosing it
+leads back to the login screen.
 
 On Arch, a package you made with `packaging/arch/git` is called `workspace-desktop-git`, and
 one from the archive of a release `workspace-desktop-bin`. On Ubuntu and Mint, `sudo apt

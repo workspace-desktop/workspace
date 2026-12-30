@@ -158,6 +158,13 @@ takes the RPM recipe for Fedora and openSUSE, the `.dsc` for Ubuntu and the `PKG
 for Arch. Build `xwayland-satellite` only for Ubuntu and `gtk4-layer-shell` only for Leap.
 Arch has two packages with cargo, so the project there needs `Prefer: rust` for Arch in its
 configuration.
+
+Two files of one name with different contents break updates, because a mirror can still have
+the old one and `apt` then refuses the package. So the repositories for Ubuntu and Arch need
+`rebuild="local"` in the project, which stops the service from building the same version
+again when a library changes. When the recipe of the X11 bridge changes, raise the number at
+the end of `VERSION` in `debian/build-xwayland-satellite.sh`.
+
 `arch/source-package.sh` and `debian/source-package.sh` make the parts for one system.
 
 ## Not supported
