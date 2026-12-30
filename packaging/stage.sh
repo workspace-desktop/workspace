@@ -100,15 +100,17 @@ if grep -rn '%h/\.local' "$DEST$PREFIX/lib/systemd/user" >&2; then
     exit 1
 fi
 
-# The apps, with the full path of their start script.
+# The apps, with the full path of their start script. An icon of our own goes into the icon
+# theme, because the overview does not open one from another folder.
 app() { # NAME FOLDER SCRIPT [ICON]
     mkdir -p "$DEST$PREFIX/share/applications"
-    sed -e "s|^Exec=.*|Exec=$LIB/$2/$3|" ${4:+-e "s|^Icon=.*|Icon=$LIB/$2/$4|"} \
+    sed -e "s|^Exec=.*|Exec=$LIB/$2/$3|" ${4:+-e "s|^Icon=.*|Icon=$1|"} \
         "$DESKTOP/$2/$1.desktop" > "$DEST$PREFIX/share/applications/$1.desktop"
     chmod 644 "$DEST$PREFIX/share/applications/$1.desktop"
+    [ -z "${4:-}" ] || put 644 "$DESKTOP/$2/$4" "$PREFIX/share/icons/hicolor/scalable/apps/$1.svg"
 }
 app org.workspacedesktop.Settings workspace-settings run-settings.sh
-app org.workspacedesktop.Monitor tools/workspace-monitor run-monitor.sh
+app org.workspacedesktop.Monitor tools/workspace-monitor run-monitor.sh org.workspacedesktop.Monitor.svg
 app org.workspacedesktop.Check tools/workspace-check run-check.sh
 app org.workspacedesktop.Tour workspace-tour run-tour.sh org.workspacedesktop.Tour.svg
 app org.workspacedesktop.Setup workspace-setup run-setup.sh

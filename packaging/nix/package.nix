@@ -11,6 +11,7 @@
   rustPlatform,
   symlinkJoin,
   writeText,
+  adwaita-icon-theme-legacy,
   aws-lc,
   bash,
   dconf,
@@ -324,6 +325,16 @@ stdenvNoCC.mkDerivation {
     mkdir -p "$(dirname "$out")"
     mv "$TMPDIR/stage$out" "$out"
     mv "$TMPDIR/stage/etc" "$out/etc"
+
+    # Icons our apps use by name. Adwaita in nixpkgs does not look into the older theme that
+    # has them. Every theme falls back to hicolor.
+    mkdir -p "$out/share/icons/hicolor/48x48/apps"
+    for icon in preferences-desktop preferences-system; do
+      grep -qx "Icon=$icon" "$out"/share/applications/*.desktop
+      file=${adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy/48x48/legacy/$icon.png
+      [ -f "$file" ] || { echo "no $file" >&2; exit 1; }
+      ln -s "$file" "$out/share/icons/hicolor/48x48/apps/"
+    done
 
     # These two only work for root from the path they were built with.
     ln -sf ${programs.workspace-resolver}/bin/workspace-resolver-ctl "$out/lib/workspace/"

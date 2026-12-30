@@ -28,6 +28,10 @@ BuildRequires:  pkgconfig(wayland-server) pkgconfig(xkbcommon)
 Requires:       bash coreutils curl findutils gawk grep sed systemd util-linux
 Requires:       gjs xdg-desktop-portal xdg-desktop-portal-gtk xdg-utils xkeyboard-config
 Recommends:     NetworkManager bluez bubblewrap openssl pipewire wireplumber
+# The icons of our apps, for example of Settings.
+Recommends:     adwaita-icon-theme adwaita-icon-theme-legacy
+BuildRequires:  hicolor-icon-theme
+Requires:       hicolor-icon-theme
 # Fedora and openSUSE have eglinfo in packages of different names.
 Recommends:     /usr/bin/eglinfo
 # The volume in the bar.
@@ -98,6 +102,7 @@ packaging/stage.sh %{buildroot} --pam fedora
 %{_prefix}/lib/systemd/system/workspace-resolver.service
 %{_prefix}/lib/systemd/user/workspace-*
 %{_datadir}/applications/org.workspacedesktop.*.desktop
+%{_datadir}/icons/hicolor/scalable/apps/org.workspacedesktop.*.svg
 %{_datadir}/wayland-sessions/workspace.desktop
 %{_datadir}/xdg-desktop-portal/portals/workspace.portal
 %{_datadir}/xdg-desktop-portal/workspace-portals.conf
