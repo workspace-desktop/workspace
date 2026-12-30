@@ -85,8 +85,8 @@ exportFileManager(bus, {
     now: () => (has('hurry') ? minute : (minute += 60000)),
     defaultApp: () => {
         if (!has('manager')) return null;
-        const id = new TextDecoder().decode(GLib.file_get_contents(`${folder}/manager`)[1]);
-        return { get_id: () => id, get_executable: () => (has('flatpak') ? '/usr/bin/flatpak' : id) };
+        const [id, command] = new TextDecoder().decode(GLib.file_get_contents(`${folder}/manager`)[1]).split('\\n');
+        return { get_id: () => id, get_commandline: () => command };
     },
 });
 tell(...picks.map((pick) => folderProgram(...pick)?.get_id() ?? null));
@@ -460,11 +460,11 @@ class FileChooserTest(unittest.TestCase):
         # Only of our own window, which never came.
         self.assertEqual(self.opens(), [[1, int(self.pids()[0]), True, 0, None], [1, 'over']])
 
-    def show(self, manager, uris, method='ShowItems'):
+    def show(self, manager, uris, method='ShowItems', command='files %U'):
         if manager is None:
             (self.folder / 'manager').unlink(missing_ok=True)
         else:
-            (self.folder / 'manager').write_text(manager)
+            (self.folder / 'manager').write_text(f'{manager}\n{command}')
         self.front.call_sync(BUS, MANAGER_PATH, MANAGER, method,
                              GLib.Variant('(ass)', (uris, 'token')), None, 0, 3000, None)
 
@@ -484,11 +484,13 @@ class FileChooserTest(unittest.TestCase):
         self.show('pcmanfm.desktop', files)
         self.assertEqual(self.told(), ['launch', 'pcmanfm.desktop', folders, 'token'])
         for manager in ('filespace.desktop', 'org.kde.dolphin.desktop'):
-            self.show(manager, files)
-            self.assertEqual(self.told(), ['run', manager, [manager, '--select', *files], 'token'])
-        (self.folder / 'flatpak').touch()
-        self.show('org.kde.dolphin.desktop', files)
-        self.assertEqual(self.told(), ['launch', 'org.kde.dolphin.desktop', folders, 'token'])
+            for command, argv in (('files %U', ['files']), ('"/home/a b/.local/bin/files" %U', ['/home/a b/.local/bin/files']),
+                                  ('env A=1 files --new %u', ['env', 'A=1', 'files', '--new'])):
+                self.show(manager, files, command=command)
+                self.assertEqual(self.told(), ['run', manager, [*argv, '--select', *files], 'token'])
+            for command in ('/usr/bin/flatpak run --file-forwarding org.example.Files @@u %U @@', '"files %U', ''):
+                self.show(manager, files, command=command)
+                self.assertEqual(self.told(), ['launch', manager, folders, 'token'], command)
         self.show(None, files)
         self.assertEqual(self.told(), ['view', files[0], True])
         self.show('pcmanfm.desktop', ['-x', files[0].replace('file://', 'file://localhost')])
