@@ -306,6 +306,8 @@ fn robust_renderer(display: &EGLDisplay) -> Result<(GlesRenderer, GpuContext), S
     // SAFETY: single calloop thread, as above.
     let mut renderer =
         unsafe { GlesRenderer::new(wrapped) }.map_err(|e| format!("GlesRenderer::new: {e}"))?;
+    // `RawContext` goes after the renderer, see its drop.
+    crate::readback::outlives_renderer(renderer.egl_context());
     let status = renderer
         .with_context(|gl| unsafe { reset_status_fn(gl) })
         .map_err(|e| format!("make current: {e}"))?
