@@ -87,7 +87,7 @@ exportFileManager(bus, {
     defaultApp: () => {
         if (!has('manager')) return null;
         const [id, command] = new TextDecoder().decode(GLib.file_get_contents(`${folder}/manager`)[1]).split('\\n');
-        return { get_id: () => id, get_commandline: () => command };
+        return { get_id: () => id, get_name: () => 'My files', get_commandline: () => command };
     },
 });
 tell(...picks.map((pick) => folderProgram(...pick)?.get_id() ?? null));
@@ -487,7 +487,7 @@ class FileChooserTest(unittest.TestCase):
             self.assertEqual(self.told(), ['launch', manager, folders, 'token'])
         for manager in ('filespace.desktop', 'org.kde.dolphin.desktop'):
             for command, argv in (('files %U', ['files']), ('"/home/a b/.local/bin/files" %U', ['/home/a b/.local/bin/files']),
-                                  ('env A=1 files --new %u', ['env', 'A=1', 'files', '--new'])):
+                                  ('env A=1 files -caption %c %u', ['env', 'A=1', 'files', '-caption', 'My files'])):
                 self.show(manager, files, command=command)
                 self.assertEqual(self.told(), ['run', manager, [*argv, '--select', *files], 'token'])
             for command in ('/usr/bin/flatpak run --file-forwarding org.example.Files @@u %U @@', '"files %U', ''):

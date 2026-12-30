@@ -116,7 +116,7 @@ const selectorFor = (id) => SELECT[(id ?? '').replace(/\.desktop$/, '').toLowerC
  */
 function commandOf(app) {
     try {
-        const argv = execArgv(app.get_commandline());
+        const argv = execArgv(app.get_commandline(), { name: app.get_name() });
         return GLib.path_get_basename(argv[0]) === 'flatpak' ? null : argv;
     } catch (e) {
         logError(e, `workspace-portal: the command of ${app.get_id()}`);
