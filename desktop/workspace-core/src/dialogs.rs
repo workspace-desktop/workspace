@@ -280,10 +280,10 @@ impl WorkspaceCore {
                 self.activate_workspace(to as u32);
             }
         }
-        for window in std::iter::once(&window).chain(&chain) {
-            if let Some(id) = win_id(window) {
-                self.unminimize(id as u32);
-            }
+        let all = || std::iter::once(&window).chain(&chain);
+        let ids: Vec<u32> = all().filter_map(win_id).map(|id| id as u32).collect();
+        self.unminimize(&ids);
+        for window in all() {
             if self.space.elements().any(|w| w == window) {
                 self.space.raise_element(window, false);
             }

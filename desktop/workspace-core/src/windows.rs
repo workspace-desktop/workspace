@@ -692,11 +692,17 @@ impl WorkspaceCore {
         self.refresh_windows_snapshot();
         true
     }
-    /// Bring a window back if it is minimised, without the focus.
-    pub(crate) fn unminimize(&mut self, id: u32) {
-        if let Some((window, on)) = self.restore_minimized(id) {
-            self.refit_fullscreen(&window, &on);
-        }
+    /// Bring those of `ids` back that are minimised, without the focus.
+    pub(crate) fn unminimize(&mut self, ids: &[u32]) {
+        restore_then_refit(
+            self,
+            ids,
+            |s, id| s.restore_minimized(id),
+            |s, (w, on)| {
+                s.refit_fullscreen(w, on);
+            },
+            |_, _| {},
+        );
     }
     /// Restore several minimised windows, then refit the fullscreen ones among
     /// them. Each restore re-arranges every screen, which would undo a refit done
