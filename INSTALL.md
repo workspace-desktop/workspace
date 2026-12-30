@@ -24,11 +24,19 @@ sudo zypper addrepo https://workspacedesktop.org/packages/workspace-tumbleweed.r
 sudo zypper install workspace-desktop
 ```
 
-Ubuntu 26.04 and Linux Mint 27, or Debian 13 with `workspace-debian.sources` in the first
-line:
+Ubuntu 26.04 and Linux Mint 27:
 
 ```sh
 sudo wget -O /etc/apt/sources.list.d/workspace-desktop.sources https://workspacedesktop.org/packages/workspace-ubuntu.sources
+sudo apt update
+sudo apt install workspace-desktop
+```
+
+Debian 13. If your account may not use `sudo`, become root with `su -` first and leave out
+every `sudo`:
+
+```sh
+sudo wget -O /etc/apt/sources.list.d/workspace-desktop.sources https://workspacedesktop.org/packages/workspace-debian.sources
 sudo apt update
 sudo apt install workspace-desktop
 ```
@@ -52,8 +60,8 @@ Ubuntu and Debian have no `xwayland-satellite`, which X11 apps need, and Leap ha
 `gtk4-layer-shell`, so their repositories have these too.
 
 Linux Mint 27 uses the package for Ubuntu 26.04. The Debian Edition 7 of Mint is based on
-Debian 13 and can use its package, but we have not tried it. Ubuntu 24.04, Mint 22 and
-Debian 12 are too old for Workspace.
+Debian 13 and should be able to use its package, but we have not tried it. Ubuntu 24.04,
+Mint 22 and Debian 12 are too old for Workspace.
 
 The BSDs have no systemd and no logind, which start and watch the session.
 

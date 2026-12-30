@@ -49,7 +49,8 @@ pacman hook runs it, because pacman ignores a failed `pre_remove()`.
 
 ## Build
 
-Build the seven crates in release mode, with Rust 1.92 or newer:
+Build the seven crates in release mode, with Rust 1.92 or newer. On Debian 13 that is in the
+packages `rustc-web` and `cargo-web`:
 
 ```sh
 export CARGO_TARGET_DIR=$PWD/target
