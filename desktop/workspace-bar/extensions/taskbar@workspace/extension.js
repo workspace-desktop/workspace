@@ -45,7 +45,7 @@ import {
     sizeDockButton,
     validIndicators,
 } from '../../indicators.js';
-import { appIcon, desktopAppInfo, onAppsChanged, windowAppInfo, windowKey } from '../../appinfo.js';
+import { appIcon, desktopAppInfo, onAppsChanged, pinAppInfo, pinAppKey, windowAppInfo, windowKeys } from '../../appinfo.js';
 import { focusedIn, fullScreenEntry, idKey, makeRefresher, planKeyed, taskbarClick, taskbarEntries } from '../../winlist.js';
 import { touchedNames } from '../../filewatch.js';
 import { attachMagnify, dockIconSize, installMagnifyCss, magnifyFit, refreshMagnify, setMagnifyEdge } from '../../magnify.js';
@@ -177,11 +177,11 @@ export function enable(ctx) {
 
     const pinsDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace', 'bar', PINS_UUID]);
     const pinsPath = GLib.build_filenamev([pinsDir, 'pins.json']);
-    let pinnedIds = new Set(); // as pinned; windowKey matches them to windows, as in the dock
+    let pinnedApps = [];
     // Through pins.js, which reads only a regular file of bounded size: a FIFO
     // put in place of pins.json would otherwise block the bar.
     const readPinned = () => {
-        pinnedIds = new Set(readPins(pinsPath).filter((p) => p.kind === 'app').map((p) => p.app));
+        pinnedApps = readPins(pinsPath).filter((p) => p.kind === 'app');
     };
     const dockActive = () => !!(ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID));
     // Beside the pinned apps, which show one icon each, the other apps do too.
@@ -201,11 +201,12 @@ export function enable(ctx) {
             if (pinsDebounce) ctx.timeoutRemove(pinsDebounce);
             pinsDebounce = ctx.timeoutAdd(150, () => {
                 pinsDebounce = 0;
-                const before = [...pinnedIds].sort().join('\n');
+                const apps = () => pinnedApps.map((p) => JSON.stringify(p)).sort().join('\n');
+                const before = apps();
                 readPinned();
                 // "Pin <app>" reaches the screen only through here. A reorder in the
                 // dock rewrites the file without changing the pinned set.
-                if ([...pinnedIds].sort().join('\n') !== before) render();
+                if (apps() !== before) render();
                 return GLib.SOURCE_REMOVE;
             });
         });
@@ -375,8 +376,8 @@ export function enable(ctx) {
         rendered = taskbarEntries(wins, {
             group: grouped(),
             reverse: settings.reverse,
-            pinned: dockActive() && !named() ? new Set([...pinnedIds].map(windowKey)) : null,
-            key: windowKey,
+            pinned: dockActive() && !named() ? new Set(pinnedApps.map(pinAppKey)) : null,
+            key: windowKeys(pinnedApps),
         });
         const keys = rendered.map((e) => e.key);
         const plan = planKeyed(shownKeys, keys);
@@ -532,11 +533,11 @@ export function enable(ctx) {
         return null;
     };
 
-    const pinApp = (appId, exec) => {
-        const entry = { kind: 'app', app: appId };
+    const pinFor = (appId, pid) => {
+        const pin = { kind: 'app', app: appId };
         // Only for apps the desktop database can't launch on its own.
-        if (exec && !desktopAppInfo(appId, { fresh: true })) entry.exec = exec;
-        addPins(pinsPath, [entry]);
+        const exec = desktopAppInfo(appId, { fresh: true }) ? null : execForPid(pid);
+        return exec ? { ...pin, exec } : pin;
     };
 
     // Files and folders dropped on the taskbar go to the dock's pins, when a dock
@@ -625,9 +626,10 @@ export function enable(ctx) {
             // in a wall of settings (user report).
             const entries = [];
             if (w.app_id && ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID)) {
-                // Human name over raw reverse-DNS app_id where a .desktop provides one.
-                const info = windowAppInfo(w.app_id);
-                const name = (info && info.get_display_name()) || w.app_id;
+                // Human name over raw reverse-DNS app_id where a .desktop provides one:
+                // the name the pin will have.
+                const pin = pinFor(w.app_id, w.pid ?? w.wins?.[0]?.pid);
+                const name = pinAppInfo(pin)?.get_display_name() || w.app_id;
                 entries.push({
                     // The id is what survives a re-render while this menu is open. The
                     // label alone nearly does — "Pin Firefox" names its app — but only
@@ -636,7 +638,7 @@ export function enable(ctx) {
                     // same string. The id is the app, always (see inbar.js).
                     id: `pin:${idKey(w.app_id)}`,
                     label: `Pin ${name}`,
-                    activate: () => pinApp(w.app_id, execForPid(w.pid ?? (w.wins && w.wins[0] && w.wins[0].pid))),
+                    activate: () => addPins(pinsPath, [pin]),
                 });
             }
             if (w.app_id) {

@@ -1107,6 +1107,12 @@ impl WindowAppIndex {
     }
 
     fn lookup(&self, app_id: &str) -> Option<WindowAppInfo> {
+        self.find(app_id, false)
+    }
+
+    /// [`Self::lookup`], or with `sole_class` no answer from a `StartupWMClass` that
+    /// several visible entries have (or several hidden ones, if no visible one has it).
+    fn find(&self, app_id: &str, sole_class: bool) -> Option<WindowAppInfo> {
         let trimmed = app_id.trim();
         if trimmed.is_empty() || trimmed.len() > MAX_APP_ID_LEN {
             return None;
@@ -1152,19 +1158,21 @@ impl WindowAppIndex {
 
         // Next, match StartupWMClass against the unstripped case-folded input
         // first so values ending in `.desktop` still match, preferring visible entries.
-        let mut hidden_wm: Option<&WindowAppInfo> = None;
-        for entry in &self.entries {
-            let wm_match = entry.wm_class.as_deref() == Some(lower.as_str())
-                || (needle != lower.as_str() && entry.wm_class.as_deref() == Some(needle));
-            if wm_match {
-                if !entry.no_display {
-                    return Some(entry.info.clone());
-                }
-                hidden_wm.get_or_insert(&entry.info);
+        let with_class = |no_display: bool| {
+            let (lower, needle) = (lower.as_str(), needle);
+            self.entries.iter().filter(move |e| {
+                let class = e.wm_class.as_deref();
+                e.no_display == no_display && (class == Some(lower) || class == Some(needle))
+            })
+        };
+        let mut found = with_class(false).chain(with_class(true));
+        if let Some(entry) = found.next() {
+            let shared = found
+                .next()
+                .is_some_and(|e| e.no_display == entry.no_display);
+            if !(sole_class && shared) {
+                return Some(entry.info.clone());
             }
-        }
-        if let Some(info) = hidden_wm {
-            return Some(info.clone());
         }
 
         // Finally, match the last reverse-DNS segment, preferring visible entries.
@@ -1529,13 +1537,14 @@ pub fn lookup_window_app(app_id: &str) -> Option<WindowAppInfo> {
 
 /// The name and icon to show for a window, and whether they are a guess from the
 /// program its app id names. An app picks its id freely, so nothing may be decided
-/// by a guess: [`lookup_window_app`] never makes one.
+/// by a guess: [`lookup_window_app`] never makes one. It also takes the first of
+/// several apps with one `StartupWMClass`, which are shown as neither, as in the bar.
 pub(crate) fn lookup_window_look(app_id: &str) -> (Option<WindowAppInfo>, bool) {
     if app_id.trim().is_empty() || app_id.len() > MAX_APP_ID_LEN {
         return (None, false);
     }
     let index = window_app_index();
-    match index.lookup(app_id) {
+    match index.find(app_id, true) {
         Some(info) => (Some(info), false),
         None => (index.lookup_program(app_id), true),
     }
@@ -3421,6 +3430,43 @@ mod tests {
             "",
         ] {
             assert_eq!(find(id), None, "{id}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_class_of_two_apps_shows_neither() {
+        let base = std::env::temp_dir().join(format!("appsearch-class-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Two folders, because the first one is read first.
+        for (n, (first, second, shown)) in [
+            ("", "", None),
+            ("NoDisplay=true", "", Some("app-b")),
+            ("", "NoDisplay=true", Some("app-a")),
+            ("NoDisplay=true", "NoDisplay=true", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dirs = [base.join(format!("{n}-1")), base.join(format!("{n}-2"))];
+            for (dir, id, more) in [(&dirs[0], "app-a", first), (&dirs[1], "app-b", second)] {
+                std::fs::create_dir_all(dir).unwrap();
+                let text = format!(
+                    "[Desktop Entry]\nType=Application\nName={id}\nStartupWMClass=Twin\n{more}\n"
+                );
+                std::fs::write(dir.join(format!("{id}.desktop")), text).unwrap();
+            }
+            for reverse in [false, true] {
+                let mut dirs = dirs.clone();
+                if reverse {
+                    dirs.reverse();
+                }
+                let index = WindowAppIndex::from_dirs(&dirs, &[]);
+                let found = index.find("Twin", true).map(|i| i.name);
+                assert_eq!(found.as_deref(), shown, "{n} {reverse}");
+                // What decides about an app has an answer as before.
+                assert!(index.lookup("Twin").is_some(), "{n} {reverse}");
+            }
         }
         let _ = std::fs::remove_dir_all(&base);
     }

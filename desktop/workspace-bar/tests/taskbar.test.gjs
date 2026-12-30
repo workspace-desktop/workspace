@@ -114,7 +114,7 @@ async function runFakeCore() {
                 focused: new GLib.Variant('b', !!w.focused),
                 states: new GLib.Variant('as', w.states ?? []),
                 geometry: new GLib.Variant('(iiii)', w.geometry ?? [0, 0, 100, 100]),
-                pid: new GLib.Variant('u', 0),
+                pid: new GLib.Variant('u', w.pid ?? 0),
             })));
         },
         Activate(id) { calls.push(`activate ${id}`); },
@@ -184,11 +184,33 @@ async function checkAppIndex() {
         ['org.gnome.maps', false], ['bash', false], ['python3', false], ['electron-38', false], ['', false]])
         assert(namesProgram(name) === is, `'${name}' names a program: ${!is}`);
 
+    // A class that two apps have names neither, whichever is read first. Hidden entries
+    // only count when no app that shows has it.
+    const a = entry('app-a', 'a', { wmClass: 'Twin' });
+    const b = entry('app-b', 'b', { wmClass: 'twin' });
+    const hidden = (e) => ({ ...e, visible: false });
+    for (const [list, id] of [
+        [[a, b], null], [[hidden(a), b], 'app-b'], [[a, hidden(b)], 'app-a'],
+        [[hidden(a), hidden(b)], null], [[hidden(a)], 'app-a'],
+    ]) {
+        for (const order of [list, [...list].reverse()]) {
+            const found = makeAppIndex(order).findApp('Twin');
+            assert(found === id, `the class of ${order.map((e) => `${e.id} ${e.visible}`)}: ${found}, not ${id}`);
+        }
+    }
+
     const wins = [{ id: 1, app_id: 'xed', title: '' }, { id: 2, app_id: 'foot', title: '' }];
     const key = (appId) => (findApp(appId) ?? appId).toLowerCase();
     assert(runningByApp(wins, key).get('org.x.editor')?.count === 1, 'the pin counts the window');
     assert(taskbarEntries(wins, { pinned: new Set(['org.x.editor']), key }).map((e) => e.id).join() === '2',
         'the taskbar leaves the pinned app to the dock');
+    // One group for the windows of one app, whatever they call themselves. Apps that
+    // share a class or a program stay apart.
+    const grouped = (find, ...ids) => taskbarEntries(ids.map((app_id, id) => ({ id, app_id, title: '' })),
+        { group: true, key: (appId) => (find(appId) ?? appId).toLowerCase() }).map((e) => e.wins.length).join();
+    assert(grouped(findApp, 'xed', 'foot', 'org.x.editor') === '2,1', 'one button for one app');
+    assert(grouped(makeAppIndex([a, b]).findApp, 'Twin', 'app-a', 'app-b') === '1,1,1', 'two apps, two buttons');
+    assert(grouped(findApp, 'cinnamon-settings', 'settings-display') === '1,1', 'a shared program names no app');
 }
 
 async function runChild() {
@@ -272,9 +294,18 @@ async function runChild() {
         for (const id of ['firefox', 'foot']) install(id, 'true', id);
         const listFolder = Gio._LocalFilePrototype.enumerate_children;
         let foldersRead = 0;
+        let closeFails = false;
         Gio._LocalFilePrototype.enumerate_children = function (...args) {
             if (this.get_path()?.endsWith('/applications')) foldersRead += 1;
-            return listFolder.apply(this, args);
+            const list = listFolder.apply(this, args);
+            if (!closeFails) return list;
+            return {
+                next_file: (c) => list.next_file(c),
+                close: () => {
+                    list.close(null);
+                    throw new Error('a test: close failed');
+                },
+            };
         };
 
         const { enable } = await import('../extensions/taskbar@workspace/extension.js');
@@ -651,7 +682,7 @@ async function runChild() {
                 ...ctx, extensionEnabled: () => true, launchApp: (info) => launched.push(info.get_id()),
             };
             const pins = dock.enable({ ...both, dataDir: dirs[0] }).widget;
-            const others = enable({ ...both, dataDir: dirs[1] }).widget;
+            const { widget: others, contextMenu } = enable({ ...both, dataDir: dirs[1] });
             const row = (w) => {
                 const out = [];
                 for (let c = w.get_first_child(); c; c = c.get_next_sibling()) out.push(c);
@@ -682,6 +713,136 @@ async function runChild() {
             await emit(1);
             await wait(300);
             assert(foldersRead === 0, `an unknown window made it read ${foldersRead} folders`);
+
+            // "Pin ..." for a window that has the name of an app's program. The pin starts
+            // the window's own program, so it is called as the app only if that is the
+            // app's. Here gjs under another name plays both.
+            const programs = [];
+            const run = (folder) => {
+                const path = GLib.build_filenamev([state, folder, 'workspace-pin-editor']);
+                GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o700);
+                Gio.File.new_for_path(GLib.find_program_in_path('gjs')).copy(
+                    Gio.File.new_for_path(path), Gio.FileCopyFlags.NONE, null, null);
+                const p = Gio.Subprocess.new([path, '-c', 'new imports.gi.GLib.MainLoop(null, false).run()'],
+                    Gio.SubprocessFlags.NONE);
+                programs.push(p);
+                return { path, pid: Number(p.get_identifier()) };
+            };
+            try {
+                const [real, other] = [run('real'), run('other')];
+                // The Exec line has the name of a link in PATH.
+                const bin = GLib.build_filenamev([state, 'bin']);
+                GLib.mkdir_with_parents(bin, 0o700);
+                Gio.File.new_for_path(`${bin}/workspace-pin-editor`).make_symbolic_link(
+                    '../real/./workspace-pin-editor', null);
+                GLib.setenv('PATH', `${bin}:${GLib.getenv('PATH')}`, true);
+
+                // Two files that do not count must not hold up or hide the others.
+                const names = GLib.build_filenamev([applications, 'workspace-names']);
+                GLib.mkdir_with_parents(names, 0o700);
+                const text = (n, more = '') => `[Desktop Entry]\nType=Application\nName=${n}\nExec=true\n`
+                    + `StartupWMClass=Workspace ${n}\n${more}`;
+                Gio.File.new_for_uri(`${Gio.File.new_for_path(names).get_uri()}/%FF.desktop`).replace_contents(
+                    text('Bad'), null, false, Gio.FileCreateFlags.NONE, null);
+                const ids = [...Array(20).keys()].map((n) => `Name${n}`);
+                for (const n of ids) GLib.file_set_contents(`${names}/${n}.desktop`, text(n));
+                GLib.file_set_contents(`${names}/huge.desktop`, text('Huge', `Comment=${'x'.repeat(128 * 1024)}\n`));
+                install('org.workspacedesktop.PinEditor', 'workspace-pin-editor %U', 'workspace-pin-icon');
+                install('org.workspacedesktop.PinWeb', 'workspace-pin-editor --app=web', 'workspace-web-icon',
+                    'StartupWMClass=Workspace Web\nNoDisplay=true\n');
+
+                const { windowAppInfo } = await import('../appinfo.js');
+                const known = (id) => windowAppInfo(id)?.get_id();
+                await until(() => known('workspace-pin-editor') === 'org.workspacedesktop.PinEditor.desktop',
+                    () => `the app of the program: ${known('workspace-pin-editor')}`);
+                const missing = ids.filter((n) => known(`Workspace ${n}`) !== `workspace-names-${n}.desktop`);
+                assert(missing.length === 0, `after a name that is not UTF-8: no ${missing}`);
+                assert(!known('Workspace Huge'), 'a huge file is not read');
+
+                const window = new Gtk.Window({ child: others, default_width: 300, default_height: 300 });
+                window.present();
+                const saved = () => JSON.parse(new TextDecoder().decode(
+                    GLib.file_get_contents(GLib.build_filenamev([dirs[0], 'pins.json']))[1]));
+                const first = () => row(pins)[0];
+                for (const [appId, { path, pid }, name, icon] of [
+                    ['workspace-pin-editor', real, 'Name of org.workspacedesktop.PinEditor', 'workspace-pin-icon'],
+                    ['workspace-pin-editor', other, 'workspace-pin-editor', 'application-x-executable'],
+                    // The same program, but the app is what an option makes of it.
+                    ['Workspace Web', real, 'Workspace Web', 'application-x-executable'],
+                ]) {
+                    const what = `${appId} from ${path}`;
+                    GLib.file_set_contents(GLib.build_filenamev([dirs[0], 'pins.json']), '[]');
+                    windows = [win(10, appId, 'ten', { pid })];
+                    await setWindows(windows);
+                    await emit(1);
+                    await until(() => !first() && row(others).length === 1, () => `${what}: no pin, one window`);
+                    const pin = () => {
+                        const [, r] = row(others)[0].compute_bounds(others);
+                        return contextMenu(r.get_x() + r.get_width() / 2, r.get_y() + r.get_height() / 2)
+                            .find((e) => e.id?.startsWith('pin:'));
+                    };
+                    await until(pin, () => `${what}: its menu`);
+                    assert(pin().label === `Pin ${name}`, `${what}: ${pin().label}`);
+                    pin().activate();
+                    assert(JSON.stringify(saved()) === JSON.stringify([{ kind: 'app', app: appId, exec: path }]),
+                        `${what}: saved ${JSON.stringify(saved())}`);
+                    await until(() => first(), () => `${what}: a pin`);
+                    assert(first().get_tooltip_text() === name, `${what}: called ${first().get_tooltip_text()}`);
+                    const shown = first().get_child().get_child().get_gicon().to_string();
+                    assert(shown.includes(icon) && !shown.includes(appId), `${what}: icon ${shown}`);
+                    // Whatever it is called, it is the pin of this window.
+                    await until(() => running() === 'true' && row(others).length === 0,
+                        () => `${what}: runs ${running()}, ${row(others).length} beside the dock`);
+                }
+                window.child = null;
+                window.destroy();
+
+                // After an error while the .desktop files are read, what was known stays, and
+                // the next change reads them again.
+                const systemDirs = GLib.get_system_data_dirs;
+                let failed = false;
+                GLib.get_system_data_dirs = () => {
+                    failed = true;
+                    throw new Error('a test: no folders');
+                };
+                install('org.workspacedesktop.Late', 'workspace-pin-editor', 'x', 'StartupWMClass=Workspace Late\n');
+                await until(() => known('Workspace Late') || failed, () => 'the folders are read again');
+                await wait(100);
+                assert(known('Workspace Name1') && !known('Workspace Late'), 'the index from before the error');
+                GLib.get_system_data_dirs = systemDirs;
+                closeFails = true;
+                install('org.workspacedesktop.Other', 'true', 'x');
+
+                // A pin's app opens its window before the bar knows that it is its app's:
+                // here because two entries start its program. The spinner goes once it does.
+                const spins = () => {
+                    const look = (w) => w instanceof Gtk.Spinner
+                        || row(w).some(look);
+                    return look(pins);
+                };
+                GLib.file_set_contents(GLib.build_filenamev([dirs[0], 'pins.json']),
+                    JSON.stringify([{ kind: 'app', app: 'org.workspacedesktop.PinEditor' }]));
+                windows = [];
+                await setWindows(windows);
+                await emit(1);
+                await until(() => running() === 'false' && first().get_tooltip_text() === 'Name of org.workspacedesktop.PinEditor',
+                    () => `the pin of the closed app: ${running()}`);
+                await until(() => known('Workspace Late') && !known('workspace-pin-editor'), () => 'two apps for one program');
+                first().emit('clicked');
+                await until(spins, () => 'a spinner after the click');
+                windows = [win(11, 'workspace-pin-editor', 'eleven')];
+                await setWindows(windows);
+                await emit(1);
+                await wait(300);
+                assert(spins() && running() === 'false', 'a window of nobody ends no spinner');
+                GLib.unlink(GLib.build_filenamev([applications, 'org.workspacedesktop.Late.desktop']));
+                await until(() => running() === 'true', () => 'the window belongs to the pin');
+                await wait(100);
+                assert(!spins(), 'the spinner stays beside the dot');
+                closeFails = false;
+            } finally {
+                for (const p of programs) p.force_exit();
+            }
         }
 
         for (const fn of cleanups) fn();

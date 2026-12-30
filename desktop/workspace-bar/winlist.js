@@ -109,14 +109,18 @@ export const namesProgram = (id) => id !== '' && /^[^.]*(\.\d*)*$/.test(id)
 // (lookup_program in appsearch.rs).
 export function makeAppIndex(entries) {
     const ids = new Map();
-    const classes = new Map();
+    const classes = new Map(); // class -> { visible: [id], hidden: [id] }
     const programs = new Map(); // program -> { all: [id], named: [id] }
     const low = (s) => (s || '').toLowerCase();
     for (const e of [...entries].sort((a, b) => Number(b.visible) - Number(a.visible))) {
         const id = idKey(e.id);
         if (!ids.has(id)) ids.set(id, e.id);
         const wmClass = low(e.wmClass);
-        if (wmClass && !classes.has(wmClass)) classes.set(wmClass, e.id);
+        if (wmClass) {
+            const list = classes.get(wmClass) ?? { visible: [], hidden: [] };
+            (e.visible ? list.visible : list.hidden).push(e.id);
+            classes.set(wmClass, list);
+        }
         const program = low(e.program);
         if (!e.visible || !namesProgram(program)) continue;
         const list = programs.get(program) ?? { all: [], named: [] };
@@ -126,6 +130,12 @@ export function makeAppIndex(entries) {
         programs.set(program, list);
     }
     const only = (list) => (list?.length === 1 ? list[0] : null);
+    // Two apps can have the same class. A hidden entry, such as one for links, only
+    // counts when there is no other.
+    const classed = (name) => {
+        const list = classes.get(name);
+        return only(list?.visible.length ? list.visible : list?.hidden);
+    };
     return {
         // The id of the app a window with this app_id belongs to, or null. A guess,
         // because a program picks its app_id freely: for names, icons and grouping,
@@ -133,7 +143,7 @@ export function makeAppIndex(entries) {
         findApp(appId) {
             const key = idKey(appId);
             const found = programs.get(key);
-            return ids.get(key) ?? classes.get(low(appId)) ?? classes.get(key)
+            return ids.get(key) ?? classed(low(appId)) ?? classed(key)
                 ?? only(found?.all) ?? only(found?.named) ?? null;
         },
     };
@@ -142,14 +152,15 @@ export function makeAppIndex(entries) {
 // The taskbar's buttons for a window list. Each entry is the first window of
 // its group plus `wins` (every window in the group) and a stable `key`.
 // `pinned` is a Set of idKeys whose windows the pinned dock already shows, or
-// null when the dock is not on the bar. `key` gives the key of an app_id among them.
+// null when the dock is not on the bar. `key` gives the app of an app_id, for the groups
+// and among the pinned ones.
 export function taskbarEntries(wins, { group = false, reverse = false, pinned = null, key = idKey } = {}) {
     const shown = pinned ? wins.filter((w) => !pinned.has(key(w.app_id))) : wins;
     let entries;
     if (group) {
         const byApp = new Map();
         for (const w of shown) {
-            const k = idKey(w.app_id) || `win:${w.id}`;
+            const k = key(w.app_id) || `win:${w.id}`;
             if (!byApp.has(k)) byApp.set(k, { ...w, key: `app:${k}`, wins: [] });
             const e = byApp.get(k);
             e.wins.push(w);
