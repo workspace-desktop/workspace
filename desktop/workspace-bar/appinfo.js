@@ -23,7 +23,7 @@ import { idKey, makeAppIndex, makeLru, startsOthers } from './winlist.js';
 const LIMIT = 256;
 
 const cache = makeLru(LIMIT);
-const programPaths = makeLru(LIMIT); // program of an Exec line -> [path, real path]
+const programs = makeLru(LIMIT); // id of a .desktop file -> what programOf says
 let watching = false;
 let monitor = null;
 
@@ -35,7 +35,7 @@ function watch() {
         // Process lifetime, like the cache it clears: never disconnected.
         monitor.connect('changed', () => {
             cache.clear();
-            programPaths.clear();
+            programs.clear();
             indexOld = true;
         });
     } catch (e) {
@@ -160,23 +160,33 @@ function* desktopFiles() {
         yield* walk(GLib.build_filenamev([dir, 'applications']), '', 0);
 }
 
+// What makeAppIndex needs of a .desktop file, or null. Gio.DesktopAppInfo would also look
+// for the program of each app, and one can be on a network drive that does not answer.
 function readEntry(id, path) {
-    try {
-        const info = Gio.DesktopAppInfo.new_from_filename(path);
-        if (!info || info.get_is_hidden()) return null;
-        let program = '';
+    const file = new GLib.KeyFile();
+    const read = (get, key) => {
         try {
-            program = GLib.path_get_basename(execArgv(info.get_commandline() ?? '')[0]);
-        } catch (e) { /* no program that could be started */ }
-        return {
-            id, program,
-            wmClass: info.get_startup_wm_class(),
-            icon: info.get_string('Icon'),
-            visible: !info.get_nodisplay(),
-        };
+            return file[get]('Desktop Entry', key);
+        } catch (e) {
+            return null; // not there, or not of this kind
+        }
+    };
+    try {
+        file.load_from_file(path, GLib.KeyFileFlags.NONE);
     } catch (e) {
         return null; // broken, or gone since
     }
+    if (read('get_string', 'Type') !== 'Application' || read('get_boolean', 'Hidden')) return null;
+    let program = '';
+    try {
+        program = GLib.path_get_basename(execArgv(read('get_string', 'Exec') ?? '')[0]);
+    } catch (e) { /* no program that could be started */ }
+    return {
+        id, program,
+        wmClass: read('get_string', 'StartupWMClass'),
+        icon: read('get_string', 'Icon'),
+        visible: !read('get_boolean', 'NoDisplay'),
+    };
 }
 
 function readIndex() {
@@ -228,7 +238,9 @@ export function windowAppInfo(appId) {
         if (answered.size < LIMIT) answered.set(appId, id);
         readIndex();
     }
-    return id ? desktopAppInfo(id) : null;
+    const info = id ? desktopAppInfo(id) : null;
+    if (info) programOf(info);
+    return info;
 }
 
 // Where `path` ends after every link in it, as /proc/<pid>/exe has it. Null for a loop,
@@ -258,22 +270,29 @@ function realPath(path) {
     return `/${done.join('/')}`;
 }
 
+// What the app `info` starts: every path of its program, and whether the Exec line has
+// nothing else. Looked up once until the apps change, on the main loop. windowAppInfo asks
+// right after GIO loaded the entry. GIO looks for the program then, too, so a drive that
+// stops answering later holds up nothing.
+function programOf(info) {
+    return programs.get(info.get_id(), () => {
+        try {
+            const argv = execArgv(info.get_commandline() ?? '');
+            const found = GLib.find_program_in_path(argv[0]);
+            return { paths: [argv[0], ...(found ? [found, realPath(found)] : [])], alone: argv.length === 1 };
+        } catch (e) {
+            return { paths: [], alone: false }; // no Exec line that could be started
+        }
+    });
+}
+
 // Whether `path` is the program that the app `info` starts, or with `alone` all that its
 // Exec line has. `path` is a real path already (/proc/<pid>/exe) and is not looked up,
-// because it can be on a drive that does not answer. The other one is, on the main loop:
-// GIO does the same for every entry it loads, and this is once until the apps change.
+// because it can be on a drive that does not answer.
 function isProgramOf(path, info, alone = false) {
     if (!path) return false;
-    try {
-        const argv = execArgv(info.get_commandline() ?? '');
-        if (alone && argv.length > 1) return false;
-        return argv[0] === path || programPaths.get(argv[0], () => {
-            const found = GLib.find_program_in_path(argv[0]);
-            return found ? [found, realPath(found)] : [];
-        }).includes(path);
-    } catch (e) {
-        return false; // no Exec line that could be started
-    }
+    const program = programOf(info);
+    return program.paths.includes(path) && (program.alone || !alone);
 }
 
 // The path of the program of a window, or null when it is not known. Every X11 window
