@@ -56,5 +56,68 @@
       "system/newer/wallpapers.json": { "version": 2, "light": "x.jpg" }, "system/newer/x.jpg": "x"
     },
     "light": null, "dark": null
+  },
+  {
+    "name": "a config that names no picture",
+    "wallpaper": {"mode": "cover", "theme": "auto", "default": {"light": null}, "outputs": {}},
+    "files": { "system/one/wallpapers.json": { "version": 1, "light": "day.jpg" }, "system/one/day.jpg": "x" },
+    "light": "system/one/day.jpg", "dark": "system/one/day.jpg"
+  },
+  {
+    "name": "a picked picture",
+    "wallpaper": {"default": {"dark": "/x.jpg"}},
+    "files": { "system/one/wallpapers.json": { "version": 1, "light": "day.jpg" }, "system/one/day.jpg": "x" },
+    "light": null, "dark": null
+  },
+  {
+    "name": "a picture for one screen",
+    "wallpaper": {"outputs": {"DP-1": "/x.jpg"}},
+    "files": { "system/one/wallpapers.json": { "version": 1, "light": "day.jpg" }, "system/one/day.jpg": "x" },
+    "light": null, "dark": null
+  },
+  {
+    "name": "images, but none picked",
+    "wallpaper": {"source": "image"},
+    "files": { "system/one/wallpapers.json": { "version": 1, "light": "day.jpg" }, "system/one/day.jpg": "x" },
+    "light": null, "dark": null
+  },
+  {
+    "name": "a folder, but an empty one",
+    "wallpaper": {"source": "folder"},
+    "files": { "system/one/wallpapers.json": { "version": 1, "light": "day.jpg" }, "system/one/day.jpg": "x" },
+    "light": null, "dark": null
+  },
+  {
+    "name": "a named folder",
+    "wallpaper": {"folder": {"light": "/x"}},
+    "files": { "system/one/wallpapers.json": { "version": 1, "light": "day.jpg" }, "system/one/day.jpg": "x" },
+    "light": null, "dark": null
+  },
+  {
+    "name": "pictures for dark mode only",
+    "files": { "system/one/wallpapers.json": { "version": 1, "light": "day.jpg" }, "system/one/day.jpg": "x", "Pictures/wallpaper-dark/mine.PNG": "x" },
+    "light": null, "dark": null
+  },
+  {
+    "name": "a picture that only the desktop can show",
+    "files": { "system/one/wallpapers.json": { "version": 1, "light": "day.jpg" }, "system/one/day.jpg": "x", "Pictures/wallpaper/mine.svg": "x" },
+    "light": null, "dark": null
+  },
+  {
+    "name": "other files under Pictures",
+    "files": { "system/one/wallpapers.json": { "version": 1, "light": "day.jpg" }, "system/one/day.jpg": "x", "Pictures/wallpaper/notes.txt": "x" },
+    "light": "system/one/day.jpg", "dark": "system/one/day.jpg"
+  },
+  {
+    "name": "a theme that paints the desktop",
+    "theme": ".bar { color: red; }\n.wp-dark, .wp-light { background: #3a6ea5; }",
+    "files": { "system/one/wallpapers.json": { "version": 1, "light": "day.jpg" }, "system/one/day.jpg": "x" },
+    "light": null, "dark": null
+  },
+  {
+    "name": "a theme that only talks about it",
+    "theme": "/* .wp-dark { } */ .wp-darker, .my-wp-none { color: red; } /* .wp-none",
+    "files": { "system/one/wallpapers.json": { "version": 1, "light": "day.jpg" }, "system/one/day.jpg": "x" },
+    "light": "system/one/day.jpg", "dark": "system/one/day.jpg"
   }
 ]

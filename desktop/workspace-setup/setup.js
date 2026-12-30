@@ -38,7 +38,7 @@ import { holdClicks } from '../workspace-theme/clicks.js';
 import { changeLook, switchStyle } from '../workspace-theme/style-switch.js';
 import { resolveConfigPath, settingsTarget, userConfigPath, writeNext } from '../workspace-theme/config-path.js';
 import { installUserTheme } from '../workspace-theme/theme.js';
-import { packLabels, unpickedPictures, wallpaperPacks } from '../workspace-theme/wallpapers.js';
+import { packLabels, themePaintsDesktop, unpickedPictures, wallpaperPacks } from '../workspace-theme/wallpapers.js';
 import { labOn } from '../workspace-settings/lib/labs.js';
 import { segmentedControl } from '../workspace-settings/lib/widgets.js';
 import { modePick, themedPair, withPick } from '../workspace-settings/lib/mode-pick.js';
@@ -965,7 +965,7 @@ function pageLook() {
     const packs = wallpaperPacks();
     const shown = () => {
         const wp = compose()?.wallpaper;
-        return unpickedPictures(wp, packs) ?? (wp?.source === 'folder' ? null : wp?.default);
+        return unpickedPictures(wp, packs, themePaintsDesktop(chosenPreset()?.data.theme_css)) ?? (wp?.source === 'folder' ? null : wp?.default);
     };
     const wallpapers = wallpaperTiles(flow, packs, {
         current: () => themedPair(shown()),

@@ -16,8 +16,8 @@ import Gio from 'gi://Gio';
 import { fadeWallpaper } from '../workspace-theme/style-switch.js';
 import { installUserTheme, readReducedAnimations } from '../workspace-theme/theme.js';
 import { swapTogether, windowSwap } from './swap.js';
-import { resolveConfigPath, userConfigPath, watchConfig, writeSettings } from '../workspace-theme/config-path.js';
-import { defaultFolder, listImages, packDefault, wallpaperPacks } from '../workspace-theme/wallpapers.js';
+import { resolveConfigPath, userConfigPath, watchConfig, watchPaths, writeSettings } from '../workspace-theme/config-path.js';
+import { THEME_CSS, defaultFolder, listImages, themePaintsDesktop, unpickedPictures, wallpaperPacks } from '../workspace-theme/wallpapers.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
 let _colorScheme = null; // GSettings handle for the system light/dark preference
@@ -469,13 +469,16 @@ function makeSlideshow(images, mode, interval, fade, target) {
     return stack;
 }
 
-// The installed packages of wallpapers, read again for every build and change of style.
+// The installed packages of wallpapers, and whether the theme paints the desktop. Read
+// again for every build and change of style.
 let _packs = null;
+let _painted = null;
 const packs = () => (_packs ??= wallpaperPacks());
+const painted = () => (_painted ??= themePaintsDesktop());
+const forgetPacks = () => { _packs = _painted = null; };
 
-// The picture a package brings for this mode. It shows while nobody chose a picture or a
-// folder, and the folders under Pictures are empty.
-const packPicture = (wp, theme) => (wp.source === 'folder' ? null : packDefault(packs())?.[theme] ?? null);
+// The picture a package brings for this mode, while nobody picked one.
+const packPicture = (wp, theme) => unpickedPictures(wp, packs(), painted())?.[theme] ?? null;
 
 // A stable key for the content a workspace resolves to on a monitor. Two workspaces that
 // share the same (global) wallpaper get the same key, so switching between them skips a
@@ -531,9 +534,7 @@ function makeContent(wp, theme, mode, connector, ws, target) {
         if (images.length === 0) {
             const path = packPicture(wp, theme);
             const widget = path ? makeImageWidget(path, mode, target) : null;
-            // A theme that paints the desktop itself hides it by this class.
-            if (widget) widget.add_css_class('wp-default');
-            else log(`workspace-wallpaper: folder source has no images for '${connector}' (${theme})`);
+            if (!widget) log(`workspace-wallpaper: folder source has no images for '${connector}' (${theme})`);
             return widget;
         }
         const rotation = resolveRotation(wp);
@@ -603,6 +604,7 @@ const app = new Gtk.Application({ application_id: 'org.workspacedesktop.Wallpape
 // Each entry: { win, applyWorkspace } — applyWorkspace(ws) swaps that monitor's image.
 const _windows = [];
 let _configMonitor = null;
+let _themeWatch = null;
 
 // Workspaces1: the active workspace drives per-workspace wallpapers. Read the initial
 // value + follow ActiveChanged (same interface the bar/grid use).
@@ -659,6 +661,10 @@ app.connect('activate', () => {
         wpSig = sig;
         scheduleRebuild('wallpaper config changed');
     });
+    // A theme that paints the desktop takes the place of a package's picture.
+    _themeWatch = watchPaths(() => [THEME_CSS], () => {
+        if (packs().length > 0 && themePaintsDesktop() !== painted()) scheduleRebuild('theme changed');
+    }, { delayMs: 150 });
     // Follow the active workspace so per-workspace wallpapers switch live. Seed from the
     // property (may be unset until the first signal — 0 is a fine default); on a change,
     // swap every monitor's image to the new workspace.
@@ -686,7 +692,7 @@ app.connect('activate', () => {
 // Restart=always would trip the start-limit when the user click-browses
 // wallpapers. Reloading in place has no such cliff, and no black flash.
 function rebuildAll() {
-    _packs = null;
+    forgetPacks();
     // The texture cache DELIBERATELY SURVIVES a rebuild.
     //
     // Clearing it here meant every rebuild re-decoded the source for every monitor, and
@@ -729,7 +735,7 @@ function scheduleRebuild(reason) {
 function restyle(wp, theme) {
     // A rebuild is due anyway and reads the style itself.
     if (_rebuildPending) return;
-    _packs = null;
+    forgetPacks();
     const used = new Set();
     _activeBuildKeys = used;
     try {

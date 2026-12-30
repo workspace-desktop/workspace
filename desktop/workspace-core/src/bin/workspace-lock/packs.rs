@@ -1,30 +1,156 @@
 //! The picture for a desktop where nobody picked one, from a package of wallpapers.
-//! `workspace-theme/wallpapers.js` reads the same files for the desktop, and
-//! docs/wallpapers.md describes them.
+//! `workspace-theme/wallpapers.js` decides the same for the desktop, and docs/wallpapers.md
+//! describes the packages.
 
 use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use workspace_core::shellcfg;
 
 const MAX_PACKS: usize = 32;
 const MAX_BYTES: u64 = 256 * 1024;
+/// What the desktop shows from a folder.
+const TYPES: [&str; 7] = ["jpg", "jpeg", "png", "webp", "bmp", "gif", "svg"];
 
-/// Where packages lie. The user's own come first.
-pub fn roots(home: Option<PathBuf>) -> Vec<PathBuf> {
-    let user = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| Some(home?.join(".local/share")));
-    let own = user.map(|data| data.join("workspace/wallpapers"));
-    let system = [
-        "/usr/local/share/workspace/wallpapers",
-        "/usr/share/workspace/wallpapers",
-    ];
-    own.into_iter().chain(system.map(PathBuf::from)).collect()
+/// What the answer depends on, besides the config.
+pub struct Places {
+    /// Where packages lie. The user's own come first.
+    pub packages: Vec<PathBuf>,
+    /// The user's Pictures folder.
+    pub pictures: PathBuf,
+    /// The text of the user's theme.
+    pub theme: String,
 }
 
-/// The picture for `theme`, "light" or "dark", from the package with the highest priority.
-pub fn default_picture(roots: &[PathBuf], theme: &str) -> Option<PathBuf> {
+impl Places {
+    pub fn of_user(pictures: PathBuf) -> Self {
+        let own =
+            folder_of("XDG_DATA_HOME", ".local/share").map(|d| d.join("workspace/wallpapers"));
+        let system = [
+            "/usr/local/share/workspace/wallpapers",
+            "/usr/share/workspace/wallpapers",
+        ];
+        let theme = std::env::var_os("WORKSPACE_THEME")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| Some(shellcfg::user_dir()?.join("theme.css")));
+        Self {
+            packages: own.into_iter().chain(system.map(PathBuf::from)).collect(),
+            pictures,
+            theme: theme.and_then(|path| read(&path)).unwrap_or_default(),
+        }
+    }
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn folder_of(name: &str, in_home: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| Some(home()?.join(in_home)))
+}
+
+/// The user's Pictures folder. Its name is in user-dirs.dirs, `~/Bilder` for example.
+pub fn pictures_folder() -> Option<PathBuf> {
+    let list = folder_of("XDG_CONFIG_HOME", ".config")?.join("user-dirs.dirs");
+    let home = home()?;
+    Some(pictures_in(&read(&list).unwrap_or_default(), &home))
+}
+
+fn pictures_in(list: &str, home: &Path) -> PathBuf {
+    list.lines()
+        .filter_map(|line| {
+            let value = line.trim().strip_prefix("XDG_PICTURES_DIR")?.trim_start();
+            let value = value.strip_prefix('=')?.trim_start().strip_prefix('"')?;
+            let path = value.split_once('"')?.0;
+            match path.strip_prefix("$HOME") {
+                Some(rest) => Some(home.join(rest.trim_matches('/'))),
+                None => path.starts_with('/').then(|| PathBuf::from(path)),
+            }
+        })
+        .next_back()
+        .unwrap_or_else(|| home.join("Pictures"))
+}
+
+/// Where a mode draws from while the config names no folder.
+pub fn default_folder(pictures: &Path, theme: &str) -> PathBuf {
+    pictures.join(if theme == "dark" {
+        "wallpaper-dark"
+    } else {
+        "wallpaper"
+    })
+}
+
+pub fn has_type(path: &Path, types: &[&str]) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| types.iter().any(|t| s.eq_ignore_ascii_case(t)))
+}
+
+/// The pictures in a folder by name, also those that only the desktop can show.
+pub fn pictures(folder: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .take(1024)
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| has_type(path, &TYPES) && path.is_file())
+        .collect();
+    all.sort();
+    all
+}
+
+/// The picture of a package for `theme`, "light" or "dark". None when the wallpaper config
+/// `wp` names a picture or a folder, when a folder of the user has pictures, or when the
+/// theme paints the desktop.
+pub fn unpicked(wp: &Value, places: &Places, theme: &str) -> Option<PathBuf> {
+    fn named(v: &Value) -> bool {
+        match v {
+            Value::String(s) => !s.is_empty(),
+            Value::Object(o) => o.values().any(named),
+            _ => false,
+        }
+    }
+    let folder = &wp["folder"];
+    let picked = wp["source"] == "image"
+        || wp["source"] == "folder"
+        || [
+            &wp["default"],
+            &wp["outputs"],
+            &folder["light"],
+            &folder["dark"],
+        ]
+        .into_iter()
+        .any(named);
+    let own = |mode| !pictures(&default_folder(&places.pictures, mode)).is_empty();
+    if picked || own("light") || own("dark") || paints_desktop(&places.theme) {
+        return None;
+    }
+    default_picture(&places.packages, theme)
+}
+
+/// Whether a theme styles the desktop itself.
+fn paints_desktop(css: &str) -> bool {
+    let mut code = String::new();
+    let mut rest = css;
+    while let Some((before, after)) = rest.split_once("/*") {
+        code.push_str(before);
+        rest = after.split_once("*/").map_or("", |(_, after)| after);
+    }
+    code.push_str(rest);
+    [".wp-dark", ".wp-light", ".wp-none"].iter().any(|class| {
+        code.split(class).skip(1).any(|after| {
+            !after.starts_with(|c: char| c.is_ascii_alphanumeric() || "-_".contains(c))
+        })
+    })
+}
+
+/// The picture for `theme` from the package with the highest priority.
+fn default_picture(roots: &[PathBuf], theme: &str) -> Option<PathBuf> {
     let mut best: Option<(f64, PathBuf)> = None;
     for root in roots {
         let mut folders: Vec<PathBuf> = std::fs::read_dir(root)
@@ -38,7 +164,7 @@ pub fn default_picture(roots: &[PathBuf], theme: &str) -> Option<PathBuf> {
         for (priority, picture) in folders
             .iter()
             .take(MAX_PACKS)
-            .filter_map(|d| read(d, theme))
+            .filter_map(|dir| read_pack(dir, theme))
         {
             if best.as_ref().is_none_or(|(most, _)| priority > *most) {
                 best = Some((priority, picture));
@@ -48,19 +174,8 @@ pub fn default_picture(roots: &[PathBuf], theme: &str) -> Option<PathBuf> {
     best.map(|(_, picture)| picture)
 }
 
-fn read(dir: &Path, theme: &str) -> Option<(f64, PathBuf)> {
-    let list = dir.join("wallpapers.json");
-    let meta = std::fs::metadata(&list).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
-        return None;
-    }
-    let mut text = String::new();
-    std::fs::File::open(&list)
-        .ok()?
-        .take(MAX_BYTES)
-        .read_to_string(&mut text)
-        .ok()?;
-    let doc: Value = serde_json::from_str(&text).ok()?;
+fn read_pack(dir: &Path, theme: &str) -> Option<(f64, PathBuf)> {
+    let doc: Value = serde_json::from_str(&read(&dir.join("wallpapers.json"))?).ok()?;
     if doc["version"].as_f64() != Some(1.0) {
         return None;
     }
@@ -77,11 +192,26 @@ fn read(dir: &Path, theme: &str) -> Option<(f64, PathBuf)> {
     Some((doc["priority"].as_f64().unwrap_or(0.0), path))
 }
 
+/// The text of a plain file that is not too long.
+fn read(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The cases that the desktop's reader has to pass too.
+    /// The cases that the desktop has to pass too.
     #[test]
     fn the_lock_screen_shows_what_the_desktop_shows() {
         let cases: Value = serde_json::from_str(include_str!(
@@ -91,16 +221,20 @@ mod tests {
         let base = std::env::temp_dir().join(format!("workspace-packs-{}", std::process::id()));
         for (number, case) in cases.as_array().unwrap().iter().enumerate() {
             let top = base.join(number.to_string());
-            let roots = ["user", "system"].map(|name| top.join(name));
             for (path, content) in case["files"].as_object().unwrap() {
                 let file = top.join(path);
                 std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                 let text = content.as_str().map(str::to_owned);
                 std::fs::write(file, text.unwrap_or_else(|| content.to_string())).unwrap();
             }
+            let places = Places {
+                packages: ["user", "system"].map(|name| top.join(name)).to_vec(),
+                pictures: top.join("Pictures"),
+                theme: case["theme"].as_str().unwrap_or_default().into(),
+            };
             for theme in ["light", "dark"] {
                 assert_eq!(
-                    default_picture(&roots, theme),
+                    unpicked(&case["wallpaper"], &places, theme),
                     case[theme].as_str().map(|path| top.join(path)),
                     "{}, {theme}",
                     case["name"]
@@ -108,5 +242,24 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_pictures_folder_can_have_another_name() {
+        let home = Path::new("/home/a");
+        let of = |list| pictures_in(list, home);
+        assert_eq!(of(""), Path::new("/home/a/Pictures"));
+        assert_eq!(
+            of("# XDG_PICTURES_DIR=\"$HOME/No\"\nXDG_PICTURES_DIR=\"$HOME/Bilder\"\n"),
+            Path::new("/home/a/Bilder")
+        );
+        assert_eq!(
+            of("XDG_PICTURES_DIR=\"/data/Bilder\""),
+            Path::new("/data/Bilder")
+        );
+        assert_eq!(
+            of("XDG_PICTURES_DIR=\"Bilder\""),
+            Path::new("/home/a/Pictures")
+        );
     }
 }

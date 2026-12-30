@@ -125,48 +125,37 @@ fn wallpaper(wp: &serde_json::Value, output: &str) -> Option<PathBuf> {
         Ok(p) => home().map(|dir| dir.join(p)),
         Err(_) => path.is_absolute().then_some(path),
     };
+    // The same steps as in workspace-wallpaper/wallpaper.js, so both show one picture.
     let ws = std::env::var("WORKSPACE_LOCK_WORKSPACE").unwrap_or_default();
-    for scope in [&wp["workspaces"][ws], wp] {
-        if std::ptr::eq(scope, wp) && wp["source"] == "folder" {
-            break;
-        }
-        if let Some(path) = pick(&scope["outputs"][output]).or_else(|| pick(&scope["default"])) {
-            return expand(path);
-        }
-    }
-    let first_in_folder = |theme: &str| {
-        let folder = wp["folder"][theme]
-            .as_str()
-            .and_then(|s| expand(s.into()))
-            .or_else(|| {
-                Some(home()?.join("Pictures").join(if theme == "dark" {
-                    "wallpaper-dark"
-                } else {
-                    "wallpaper"
-                }))
-            })?;
-        std::fs::read_dir(folder)
-            .ok()?
-            .take(1024)
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension().and_then(|s| s.to_str()).is_some_and(|s| {
-                    matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "jpg" | "jpeg" | "png" | "webp"
-                    )
-                })
-            })
-            .min()
+    let own = |scope: &serde_json::Value| {
+        pick(&scope["outputs"][output]).or_else(|| pick(&scope["default"]))
     };
-    // As on the desktop: an empty folder for dark mode falls back to the one for light mode.
-    first_in_folder(theme)
-        .or_else(|| first_in_folder("light"))
-        .or_else(|| {
-            let chosen = matches!(wp["source"].as_str(), Some("image" | "folder"));
-            (!chosen).then(|| packs::default_picture(&packs::roots(home()), theme))?
+    if let Some(path) = own(&wp["workspaces"][ws]) {
+        return expand(path);
+    }
+    let any = pick(&wp["default"]).is_some()
+        || wp["outputs"]
+            .as_object()
+            .is_some_and(|all| all.values().any(|entry| pick(entry).is_some()));
+    if wp["source"] == "image" || (wp["source"] != "folder" && any) {
+        return own(wp).and_then(expand);
+    }
+    let pictures = packs::pictures_folder()?;
+    let folder = |theme: &str| {
+        let chosen = wp["folder"][theme].as_str().filter(|s| !s.is_empty());
+        chosen
+            .and_then(|s| expand(s.into()))
+            .unwrap_or_else(|| packs::default_folder(&pictures, theme))
+    };
+    // An empty folder for dark mode falls back to the one for light mode.
+    [theme, "light"]
+        .into_iter()
+        .find_map(|theme| {
+            packs::pictures(&folder(theme))
+                .into_iter()
+                .find(|path| packs::has_type(path, &["jpg", "jpeg", "png", "webp"]))
         })
+        .or_else(|| packs::unpicked(wp, &packs::Places::of_user(pictures.clone()), theme))
 }
 
 impl Ui {

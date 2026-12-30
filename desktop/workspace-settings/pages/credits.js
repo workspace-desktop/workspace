@@ -8,7 +8,7 @@ import { page, group, row, buttonRow, dim, openLink, readFile, ROOT } from '../l
 import { wallpaperPacks } from '../../workspace-theme/wallpapers.js';
 
 const NAMES = { 'OFL-1.1': 'OFL 1.1', 'CC-BY-4.0': 'CC BY 4.0', 'CC0-1.0': 'CC0' };
-export const licenseName = (id) => NAMES[id] ?? id;
+export const licenseName = (id) => (Object.hasOwn(NAMES, id) ? NAMES[id] : id);
 
 /** The licence texts: next to the programs, or at the top of a checkout. */
 export function licensesFile(root = ROOT) {

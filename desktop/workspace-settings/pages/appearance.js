@@ -1105,6 +1105,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
     const oneLookNote = dim('');
     const accentNote = new Gtk.Label({ xalign: 0, wrap: true, visible: false });
     let syncAccent = () => {};
+    let syncWallpaper = () => {};
     let shownTheme = null;
     let themesTried = 0;
     const rebuildCards = (cur = currentThemeId()) => {
@@ -1139,12 +1140,14 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
                         if (!undoAccent()) ctx.oops(ACCENT_STAYS);
                         rebuildCards();
                         syncAccent();
+                        syncWallpaper();
                     },
                     files: ['theme.css'],
                 });
                 if (err) ctx.oops(err);
                 else rebuildCards();
                 syncAccent();
+                syncWallpaper();
             }));
         }
     };
@@ -1532,6 +1535,8 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             : 'Rotating through your wallpaper folders (default).');
     };
 
+    syncWallpaper = () => { syncPreview(); syncWallSelection(); };
+
     let ensureTileForPath = () => {};
     const pickImage = new Gtk.Button({ label: 'Choose image…' });
     pickImage.connect('clicked', () => {
@@ -1650,8 +1655,8 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
     };
 
     const applyWall = (path, mode = null, scope = scopeNow()) => {
-        const everywhere = scope.screen === null && scope.workspace === null;
-        const next = withPick((everywhere && unpickedPictures(wp(), packs)) || scopeImage(scope), path, mode);
+        const packed = scope.workspace === null ? unpickedPictures(wp(), packs) : null;
+        const next = withPick(packed ?? scopeImage(scope), path, mode);
         // A per-monitor override does nothing while the folder slideshow is running:
         // resolveSource is global, so folder mode draws from the folder on every screen
         // and never consults `outputs`. Rather than silently do nothing, or silently
@@ -1673,7 +1678,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             const outs = w.outputs && typeof w.outputs === 'object' ? w.outputs : {};
             return !Object.keys(outs).some((k) => themed(outs[k]));
         };
-        const folderMode = resolvesToFolder();
+        const folderMode = !packed && resolvesToFolder();
         if (folderMode && scope.screen !== null && scope.workspace === null) {
             ctx.oops(
                 'Per-monitor wallpapers require image mode. Folder slideshow uses the '
@@ -1683,7 +1688,10 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         }
         // A wallpaper that is fixed to one mode would never show the other's picture.
         const fixed = mode && ['light', 'dark'].includes(wp().theme);
-        patchScope({ source: 'image', default: next, ...(fixed ? { theme: 'auto' } : {}) }, scope);
+        const patch = { source: 'image', default: next, ...(fixed ? { theme: 'auto' } : {}) };
+        // The other screens keep the picture of the package.
+        if (packed && scope.screen !== null) patchWp({ ...patch, default: packed, outputs: { [scope.screen]: next } });
+        else patchScope(patch, scope);
         refreshOverrides();
     };
 
@@ -1929,8 +1937,8 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         const w = cfg ?? wp();
         const screenConn = pickScreen > 0 && screens[pickScreen - 1] ? screens[pickScreen - 1].name : null;
         const wsIdx = pickWorkspace > 0 ? pickWorkspace - 1 : null;
-        const now = (screenConn === null && wsIdx === null && unpickedPictures(w, packs))
-            || currentWallpapers(w, { screen: screenConn, workspace: wsIdx });
+        const picked = currentWallpapers(w, { screen: screenConn, workspace: wsIdx });
+        const now = picked.light ? picked : unpickedPictures(w, packs) ?? picked;
         // A current wallpaper outside the scanned folders has no tile, so the
         // grid would show nothing as current. Add one once the scan is done, so
         // the scanned order stays intact.

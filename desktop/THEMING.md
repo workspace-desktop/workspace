@@ -122,8 +122,7 @@ Widgets:
 | `.shot-chosen` / `.shot-veil` | screenshot Screen mode on several screens: the frame around the chosen screen, the veil over the others |
 | `.identify-badge` / `.identify-number` / `.identify-name` | the numbered screen badges in Settings → Displays and the screenshot tool (`.shot-badge-chosen` marks the chosen screen's badge in the screenshot tool) |
 | `.wp-dark` / `.wp-light` | the desktop beside an image that leaves margins, and the base under everything |
-| `.wp-none` | added to them while there is no image. It paints the accent color, darker towards the bottom, and `background` on `.wp-dark` or `.wp-light` in a theme replaces that |
-| `.wp-default` | the picture from a [wallpaper package](../docs/wallpapers.md) while nobody picked one. A theme that paints the desktop itself hides it with `opacity: 0` |
+| `.wp-none` | added to them while there is no image. It paints the accent color, darker towards the bottom, and `background` on `.wp-dark` or `.wp-light` in a theme replaces that. While nobody has picked a picture, a theme that styles any of the three also keeps the one from a [wallpaper package](../docs/wallpapers.md) away |
 | `.toast` / `.toast-critical` | notification toasts; a critical one also gets the second class |
 | `.toast-app` / `.toast-summary` / `.toast-body` | a toast's app name, title and body |
 | `.toast-action` / `.toast-close` | a toast's action buttons and its close button |

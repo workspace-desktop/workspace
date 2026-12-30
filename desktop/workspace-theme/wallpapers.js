@@ -53,15 +53,24 @@ export function defaultFolder(theme) {
     return GLib.build_filenamev([pictures, theme === 'dark' ? 'wallpaper-dark' : 'wallpaper']);
 }
 
+// Nothing for a file that is not there, is no plain file, or is not UTF-8.
+function readText(path) {
+    try {
+        const info = Gio.File.new_for_path(path).query_info(
+            'standard::type,standard::size', Gio.FileQueryInfoFlags.NONE, null);
+        if (info.get_file_type() !== Gio.FileType.REGULAR || info.get_size() > MAX_BYTES) return '';
+        return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(GLib.file_get_contents(path)[1]);
+    } catch (e) {
+        return '';
+    }
+}
+
 const text = (v) => (typeof v === 'string' && v.trim() && v.length <= 200 ? v.trim() : null);
 
 function readPack(dir) {
     let doc;
     try {
-        const file = Gio.File.new_for_path(GLib.build_filenamev([dir, 'wallpapers.json']));
-        const info = file.query_info('standard::type,standard::size', Gio.FileQueryInfoFlags.NONE, null);
-        if (info.get_file_type() !== Gio.FileType.REGULAR || info.get_size() > MAX_BYTES) return null;
-        doc = JSON.parse(new TextDecoder().decode(GLib.file_get_contents(file.get_path())[1]));
+        doc = JSON.parse(readText(GLib.build_filenamev([dir, 'wallpapers.json'])));
     } catch (e) {
         return null;
     }
@@ -84,8 +93,8 @@ function readPack(dir) {
                 title: text(w.title) ?? w.file,
                 by: text(w.by),
                 license: text(w.license),
-                url: /^https:\/\//.test(w.url) ? text(w.url) : null,
-                color: /^#[0-9a-f]{6}$/i.test(w.color) ? w.color.toLowerCase() : null,
+                url: text(w.url)?.match(/^https:\/\/\S+$/)?.[0] ?? null,
+                color: text(w.color)?.match(/^#[0-9a-f]{6}$/i)?.[0].toLowerCase() ?? null,
             }))
             .filter((w) => w.path),
     };
@@ -100,8 +109,8 @@ export function wallpaperPacks(roots = PACK_ROOTS) {
         .sort((a, b) => b.priority - a.priority);
 }
 
-/** The pictures a package gives light and dark mode, as { light, dark }, or null without such a package. */
-export function packDefault(packs = wallpaperPacks()) {
+// The pictures a package gives light and dark mode, or null without such a package.
+function packDefault(packs) {
     const pack = packs.find((p) => p.light);
     return pack ? { light: pack.light, dark: pack.dark } : null;
 }
@@ -110,15 +119,25 @@ export function packDefault(packs = wallpaperPacks()) {
 export const packLabels = (packs) => new Map(packs.flatMap((p) => p.pictures.map(
     ({ path, title, by }) => [path, by ? `${title} by ${by}` : title])));
 
+/** The user's theme. */
+export const THEME_CSS = GLib.getenv('WORKSPACE_THEME')
+    || GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace', 'theme.css']);
+
+/** Whether a theme paints the desktop itself. No package puts a picture over that. */
+export const themePaintsDesktop = (css = readText(THEME_CSS)) => /\.wp-(dark|light|none)(?![\w-])/
+    .test(css.replace(/\/\*[^]*?(\*\/|$)/g, ''));
+
 /**
  * What both modes show while the wallpaper config `wp` names no picture, as { light, dark }.
- * Null when it names one, or when a folder of the user has some.
+ * Null when it names one, when a folder of the user has some, or when the theme paints
+ * the desktop.
  */
-export function unpickedPictures(wp, packs = undefined) {
+export function unpickedPictures(wp, packs = wallpaperPacks(), painted = themePaintsDesktop(),
+    folders = ['light', 'dark'].map(defaultFolder)) {
     const w = isObject(wp) ? wp : {};
     const named = (v) => (isObject(v) ? Object.values(v).some(named) : typeof v === 'string' && v !== '');
     if (['image', 'folder'].includes(w.source) || named(w.default) || named(w.outputs)
         || named({ light: w.folder?.light, dark: w.folder?.dark })) return null;
-    if (['light', 'dark'].some((theme) => listImages(defaultFolder(theme)).length > 0)) return null;
+    if (painted || folders.some((folder) => listImages(folder).length > 0)) return null;
     return packDefault(packs);
 }

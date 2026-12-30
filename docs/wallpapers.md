@@ -41,11 +41,13 @@ A package is a folder with pictures and a list. Workspace looks for these folder
 
 - `light` and `dark` show while the user has not picked a picture or a folder and has
   none in `Pictures/wallpaper`. With only one of the two, both modes show it. Also the
-  lock screen shows them.
+  lock screen shows them. A theme that paints the desktop itself, such as Meadow, keeps
+  them away.
 - The package with the highest `priority` wins. Workspace's own has 0. With the same
   number the folders above count in their order, then the name.
-- `wallpapers` is what Settings and the first setup offer, at most 200 pictures. Only
-  `file` has to be there. Pictures with `by` are also listed in Settings, Credits.
+- `wallpapers` is what Settings and the first setup offer. Settings shows the first 30
+  pictures of all packages, the setup the first 6. Only `file` has to be there. Pictures
+  with `by` are also listed in Settings, Credits.
 - File names stand for files in the same folder. Names with a slash or a dot at the
   start do not count.
 - Use JPEG or PNG. Debian and openSUSE Leap do not open WebP by themselves, and the lock
