@@ -4,7 +4,7 @@ use crate::dialogs::{Call, Process};
 use crate::layout::{window_state, LayoutKind};
 use crate::state::with_test_layout;
 use smithay::desktop::Window;
-use smithay::utils::{Logical, Point};
+use smithay::utils::{Logical, Point, Rectangle};
 
 pub(super) fn draw(desk: &mut Desk, p: &mut Peer, surface: &WlSurface) {
     let q = p.queue.handle();
@@ -485,6 +485,248 @@ fn a_dialog_opens_on_the_workspace_of_its_window() {
     assert_eq!(desk.front(), Some(modal.id));
 }
 
+/// The tiles of the first workspace, and its tabs with the one in front.
+type Tiles = (Vec<(u64, Rectangle<i32, Logical>)>, Vec<Vec<(u64, bool)>>);
+
+fn tiles(desk: &mut Desk) -> Tiles {
+    desk.data.state.activate_workspace(0);
+    let layout = desk.data.state.workspaces[0].layout("DP-1").unwrap();
+    let mut tiles = layout.tiles();
+    tiles.sort_by_key(|(_, rect)| (rect.loc.x, rect.loc.y));
+    let tabs = |bar: &crate::layout::TabBar| bar.tabs.iter().map(|t| (t.win, t.active)).collect();
+    (tiles, layout.tab_bars().iter().map(tabs).collect())
+}
+
+/// Two windows of `app` in tabs next to a third one, in a split that the user has moved.
+/// Returns the first window and its toplevel, which is the tab behind.
+fn tabs(desk: &mut Desk, app: &mut Peer, mode: &str) -> (u32, XdgToplevel) {
+    let kind = LayoutKind::from_mode(mode).unwrap();
+    desk.data.state.set_workspace_layout(0, kind);
+    let (_, main) = desk.window(app);
+    let main_top = app.app.toplevel.clone().unwrap();
+    desk.window(app);
+    let (_, tab) = desk.window(app);
+    let (_, all) = tiles(desk)
+        .0
+        .iter()
+        .find(|t| t.0 == main as u64)
+        .copied()
+        .unwrap();
+    let middle = all.loc + all.size.downscale(2).to_point();
+    let dragged = window(desk, tab);
+    let state = &mut desk.data.state;
+    state.end_drag_tile(&dragged, middle.to_f64());
+    let gutter = (0..1600).step_by(2).find_map(|x| {
+        let at = Point::from((x as f64, 500.0));
+        let action = state.with_layout_on("DP-1", |layout, space, area| {
+            layout.pointer_action(space, area, at)
+        });
+        match action {
+            crate::layout::PointerAction::ResizeGutter { gutter } => Some(gutter),
+            _ => None,
+        }
+    });
+    state.resize_active_gutter(&gutter.unwrap(), "DP-1", 0.2);
+    state.flush_gutter_resize();
+    desk.pump(app);
+    let (sizes, tabs) = tiles(desk);
+    let widths: std::collections::HashSet<i32> = sizes.iter().map(|t| t.1.size.w).collect();
+    assert_eq!((widths.len(), tabs.len()), (2, 1), "{mode}: {sizes:?}");
+    (main, main_top)
+}
+
+/// The user looks at another workspace when the dialog comes to its window, or any window goes
+/// there. The tabs stay together and the split stays where they put it.
+#[test]
+fn a_window_that_comes_to_a_hidden_workspace_leaves_the_others_as_they_are() {
+    for mode in ["mixed", "tiled"] {
+        for way in ["opens", "is chosen", "is moved", "is new to tiles"] {
+            let case = format!("{mode}, the window {way}");
+            let mut desk = Desk::new();
+            let mut app = desk.app();
+            let (main, main_top) = tabs(&mut desk, &mut app, mode);
+            let before = tiles(&mut desk);
+            let state = &mut desk.data.state;
+            let elsewhere = if way == "is new to tiles" {
+                "floating"
+            } else {
+                mode
+            };
+            state.set_workspace_layout(1, LayoutKind::from_mode(elsewhere).unwrap());
+            state.activate_workspace(1);
+            let mut editor = desk.app();
+            let (_, writing) = desk.window(&mut editor);
+            let (came, close) = match way {
+                "opens" | "is chosen" => {
+                    let came = dialog(&mut desk, &mut app, &main_top, true);
+                    assert_eq!(
+                        desk.data.state.window_by_id(came.id).unwrap().1,
+                        0,
+                        "{case}"
+                    );
+                    if way == "is chosen" {
+                        let state = &mut desk.data.state;
+                        state.move_window_by_id(came.id, 1);
+                        state.focus_window_by_id(main);
+                        assert_eq!(state.active_workspace, 0, "{case}");
+                        assert_eq!(desk.front(), Some(came.id), "{case}");
+                    }
+                    came.said.destroy();
+                    (came.id, came.top)
+                }
+                _ => {
+                    desk.data.state.move_window_by_id(writing, 0);
+                    (writing, editor.app.toplevel.clone().unwrap())
+                }
+            };
+            let with = tiles(&mut desk);
+            let tiled = mode == "tiled" || way.contains("moved") || way.contains("new");
+            let its = with.0.iter().filter(|t| t.0 == came as u64).count();
+            assert_eq!(its, usize::from(tiled), "{case}");
+            assert_eq!(
+                desk.data.state.window_floats(&window(&desk, came)),
+                !tiled,
+                "{case}"
+            );
+            // The tab with the keyboard comes to the front.
+            let who = |tiles: &Tiles| -> Vec<Vec<u64>> {
+                tiles
+                    .1
+                    .iter()
+                    .map(|bar| bar.iter().map(|t| t.0).collect())
+                    .collect()
+            };
+            assert_eq!(who(&with), who(&before), "{case}");
+            let rects =
+                |tiles: &Tiles| -> Vec<_> { tiles.0.iter().map(|(_, rect)| *rect).collect() };
+            if !tiled {
+                assert_eq!(rects(&with), rects(&before), "{case}");
+            }
+            // The apps answer what came until now while the window is there.
+            desk.pump(&mut app);
+            desk.pump(&mut editor);
+            close.destroy();
+            desk.pump(&mut app);
+            desk.pump(&mut editor);
+            let after = tiles(&mut desk);
+            assert_eq!(rects(&after), rects(&before), "{case}");
+            assert_eq!(who(&after), who(&before), "{case}");
+        }
+    }
+}
+
+/// A click on a tab whose window waits for a minimised dialog. The app never hears of the
+/// button, and the dialog comes when it is up.
+#[test]
+fn a_click_on_a_tab_brings_the_dialog() {
+    let mut desk = Desk::new();
+    let mut app = desk.app();
+    let (main, main_top) = tabs(&mut desk, &mut app, "mixed");
+    let modal = dialog(&mut desk, &mut app, &main_top, true);
+    let hidden = window(&desk, modal.id);
+    assert!(desk.data.state.minimize_window(&hidden));
+    let layout = desk.data.state.workspaces[0].layout("DP-1").unwrap();
+    let tab = layout.tab_bars()[0].tabs.iter();
+    let tab = tab.copied().find(|t| t.win == main as u64).unwrap().rect;
+    let shown = |desk: &Desk| desk.data.state.space.elements().any(|w| *w == hidden);
+    for clicks in 0..2 {
+        point(&mut desk, (tab.loc.x + 12, tab.loc.y + tab.size.h / 2));
+        Desk::button(&mut desk.data.state, true);
+        desk.pump(&mut app);
+        assert!(!shown(&desk), "{clicks}");
+        Desk::button(&mut desk.data.state, false);
+        desk.pump(&mut app);
+        assert!(shown(&desk), "{clicks}");
+        assert_eq!(desk.front(), Some(modal.id), "{clicks}");
+        assert!(desk.data.state.minimize_window(&hidden));
+    }
+}
+
+/// Both were minimised. The window fills the screen again behind its dialog.
+#[test]
+fn a_fullscreen_window_still_fills_the_screen_after_both_were_minimised() {
+    let config = serde_json::json!({ "fullscreenToNewWorkspace": false });
+    with_test_layout(config, || {
+        for (mode, own) in modes().map(|mode| [(mode, true), (mode, false)]).concat() {
+            let mut desk = Desk::new();
+            let kind = LayoutKind::from_mode(mode).unwrap();
+            desk.data.state.set_workspace_layout(0, kind);
+            let mut app = desk.app();
+            let (surface, main) = desk.window(&mut app);
+            let main_top = app.app.toplevel.clone().unwrap();
+            // The app does it, or the desktop does without telling the app.
+            if own {
+                main_top.set_fullscreen(None);
+            } else {
+                let window = self::window(&desk, main);
+                desk.data.state.set_compositor_fullscreen(&window, true);
+            }
+            desk.pump(&mut app);
+            draw(&mut desk, &mut app, &surface);
+            let modal = dialog(&mut desk, &mut app, &main_top, true);
+            let window = window(&desk, main);
+            let fills = |desk: &Desk| {
+                let toplevel = window.toplevel().unwrap();
+                let size = toplevel.with_pending_state(|state| state.size);
+                let at = desk.data.state.space.element_location(&window);
+                (at, size) == (Some((0, 0).into()), Some((1600, 1000).into()))
+            };
+            assert!(fills(&desk), "{mode}, own {own}: before");
+            for id in [modal.id, main] {
+                let window = self::window(&desk, id);
+                assert!(
+                    desk.data.state.minimize_window(&window),
+                    "{mode}, own {own}"
+                );
+            }
+            desk.data.state.focus_window_by_id(main);
+            assert_eq!(desk.front(), Some(modal.id), "{mode}, own {own}");
+            assert!(fills(&desk), "{mode}, own {own}: after");
+        }
+    });
+}
+
+/// The keyboard needs a new window, because the one that had it went to another workspace, or a
+/// menu or the lock screen is gone. The one on top waits for a dialog.
+#[test]
+fn a_window_that_waits_does_not_inherit_the_keyboard() {
+    let mut c = chat("floating", true);
+    let desk = &mut c.desk;
+    desk.quiet_window(&mut c.app, |_, _| {});
+    let closes = window(desk, newest(desk));
+    let gone = closes.toplevel().unwrap().wl_surface().downgrade();
+    drop(closes);
+    c.app.app.toplevel.take().unwrap().destroy();
+    desk.pump(&mut c.app);
+    let main = window(desk, c.main);
+    let own = main.toplevel().unwrap().wl_surface().clone();
+    let state = &mut desk.data.state;
+    state.space.raise_element(&main, false);
+    let top = state.top_window_surface().unwrap();
+    assert_eq!(state.answering_surface(own.clone()), top);
+    let dialog = window(desk, c.dialog.id);
+    assert_eq!(dialog.toplevel().unwrap().wl_surface(), &top);
+    let state = &mut desk.data.state;
+    let keyboard = state.seat.get_keyboard().unwrap();
+    for before in [Some(own.downgrade()), None] {
+        keyboard.set_focus(state, None, 0.into());
+        // The window that had it before the menu, or one that has closed since.
+        let before = before.or_else(|| Some(gone.clone()));
+        let root = own.downgrade();
+        state.popup_focus_return = Some(crate::popupfocus::Opened { before, root });
+        state.hand_back_popup_focus(1.into());
+        assert_eq!(keyboard.current_focus().as_ref(), Some(&top));
+    }
+    state.focus_window_by_id(c.other);
+    let other = window(desk, c.other);
+    let state = &mut desk.data.state;
+    state.space.raise_element(&main, false);
+    state.space.raise_element(&other, false);
+    state.move_window_by_id(c.other, 1);
+    assert_eq!(desk.front(), Some(c.dialog.id));
+    assert_eq!(active(desk), [c.dialog.id]);
+}
+
 /// A dialog opens while the launcher has the keyboard, and goes on having it.
 #[test]
 fn a_dialog_waits_for_the_launcher() {
@@ -960,6 +1202,63 @@ fn an_x11_program_gets_its_dialog_in_either_order() {
             assert_eq!(desk.front(), Some(window), "{case}");
         }
     }
+}
+
+/// The window that asked closes, and another X11 program opens one with the same class before
+/// the dialog is there.
+#[test]
+fn an_x11_window_that_came_later_did_not_ask() {
+    let names = std::collections::HashSet::from(["electron".to_string()]);
+    for late in [false, true] {
+        let mut desk = Desk::new();
+        let mut x11 = desk.connect(ClientState {
+            x11_bridge: true,
+            ..Default::default()
+        });
+        desk.quiet_window(&mut x11, |_, top| top.set_app_id("electron".into()));
+        let renamed = x11.app.toplevel.clone().unwrap();
+        desk.quiet_window(&mut x11, |_, top| top.set_app_id("electron".into()));
+        let closes = x11.app.toplevel.clone().unwrap();
+        let mut asked = call("chat.scope", true);
+        // The windows of a test are all of one process.
+        asked.title = Some("Upload".into());
+        desk.data.state.await_dialog(asked.clone(), true);
+        if !late {
+            desk.data.state.dialog_classes(asked.id, names.clone());
+        }
+        closes.destroy();
+        renamed.set_app_id("steam".into());
+        desk.quiet_window(&mut x11, |_, top| top.set_app_id("electron".into()));
+        let mut portal = desk.app();
+        let window = titled(&mut desk, &mut portal, "Upload");
+        if late {
+            desk.data.state.dialog_classes(asked.id, names.clone());
+        }
+        assert_eq!(parent(&desk, window), None, "late {late}");
+        assert_eq!(desk.data.state.dialog_calls(), 0, "late {late}");
+    }
+}
+
+/// Two programs without a window ask, and one of the dialogs opens. When the second one opens,
+/// one of the programs has a window, but it can still be the dialog of the other.
+#[test]
+fn a_dialog_of_nobody_does_not_use_up_the_call_of_another() {
+    let mut desk = Desk::new();
+    let mut portal = desk.app();
+    for scope in ["chat.scope", "editor.scope"] {
+        desk.data.state.dialog_called(call(scope, true));
+    }
+    let window = titled(&mut desk, &mut portal, "Open");
+    assert_eq!(parent(&desk, window), None);
+    assert_eq!(desk.data.state.dialog_calls(), 2);
+    let mut editor = desk.connect(of("editor.scope"));
+    desk.window(&mut editor);
+    let window = titled(&mut desk, &mut portal, "Open");
+    assert_eq!(parent(&desk, window), None);
+    // A call that is alone has its dialog.
+    desk.data.state.dialog_called(call("chat.scope", true));
+    titled(&mut desk, &mut portal, "Open");
+    assert_eq!(desk.data.state.dialog_calls(), 0);
 }
 
 /// The answer about the X11 windows comes when the dialog has closed, or its call is over.
