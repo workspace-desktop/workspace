@@ -240,11 +240,15 @@ with subtest("Settings changes the accent, and a new login keeps it"):
     for _ in range(8):
         press("wheel-down")
     pause(2)
-    click(1044, 285)
-    pause(2)
-    machine.screenshot("11-accent")
     accent = "sed -n 's/.*\"accent\": *\"\\(#[0-9a-f]*\\)\".*/\\1/p' /home/alice/.config/workspace/config.json"
-    chosen = machine.succeed(accent).split()
+    # A new row on the page moves the purple dot a little. There is nothing else to press between these heights.
+    for height in range(255, 300, 10):
+        click(1044, height)
+        pause(1)
+        chosen = machine.succeed(accent).split()
+        if chosen:
+            break
+    machine.screenshot("11-accent")
     assert chosen and chosen[0] != "#3584e4", chosen
     no_failures()
 
