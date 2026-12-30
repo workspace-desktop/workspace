@@ -36,6 +36,9 @@ export function selected(status, list) {
     return list.findIndex((c) => c.id === kind);
 }
 
+/** NixOS writes the files that decide this from its configuration, so Settings cannot. */
+export const NIXOS_TEXT = 'Your NixOS configuration sets this and when old files are deleted, with boot.tmp and systemd.tmpfiles.';
+
 const BY = { fstab: 'A line in /etc/fstab sets this.', admin: 'A file in /etc/systemd sets this.', system: '', workspace: '' };
 
 /** The line under "Where it is". */

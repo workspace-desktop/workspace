@@ -259,6 +259,19 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     systemctl --user unset-environment DISPLAY 2>/dev/null || true
 fi
 
+# Whether this user has another graphical session, one that is not about to end.
+other_desktop() {
+    local id about
+    for id in $(loginctl show-user "$(id -u)" -p Sessions --value 2>/dev/null); do
+        [ "$id" != "${XDG_SESSION_ID:-}" ] || continue
+        about="$(loginctl show-session "$id" -p Type -p Class -p State 2>/dev/null)"
+        case "$about" in *Class=user*) ;; *) continue ;; esac
+        case "$about" in *State=closing*) continue ;; esac
+        case "$about" in *Type=wayland* | *Type=x11* | *Type=mir*) return 0 ;; esac
+    done
+    return 1
+}
+
 # Teardown must be armed BEFORE anything starts: the failed-start exit below is
 # exactly the path that used to strand the socket (it bound wayland-0, the
 # target's failed job never propagated a stop, and under linger it survived
@@ -289,6 +302,12 @@ cleanup_units() {
         fi
     fi
     systemctl --user stop workspace-session.target 2>/dev/null || true
+    # On NixOS its unit needs graphical-session.target, which then outlives the session, and
+    # the next one gets a portal that answers before our backend is there: no font setting.
+    # Another desktop of the same user shares the portal and keeps it.
+    if [ -e "${WORKSPACE_NIXOS_FILE:-/etc/NIXOS}" ] && ! other_desktop; then
+        systemctl --user stop xdg-desktop-portal.service 2>/dev/null || true
+    fi
     # Explicitly, not only via PartOf: a FAILED target start never propagates
     # stop to units that already started.
     systemctl --user stop workspace-wayland.socket workspace-compositor.service 2>/dev/null || true

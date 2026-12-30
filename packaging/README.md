@@ -7,8 +7,10 @@
 | openSUSE Tumbleweed | the same RPM recipe | December 2026 |
 | openSUSE Leap | the same RPM recipe | Leap 16.1 |
 | Ubuntu, Debian | `debian/build-deb.sh` | Ubuntu 26.04 |
+| NixOS | `../flake.nix` and `nix/` | NixOS 26.11 in a virtual machine |
 
-None of them is in a distribution or a public repository yet.
+The openSUSE Build Service makes a repository of the packages for all but NixOS, see
+[below](#for-a-build-service). No distribution has Workspace itself yet.
 
 All recipes call `stage.sh`, which puts the same files in the same places:
 
@@ -108,6 +110,39 @@ cd packaging/arch/git && makepkg -si
 A package runs only on systems whose C library is at least as new as the one it was
 built with. Build on the oldest system you want to support.
 
+### NixOS
+
+```sh
+nix build            # the package
+nix flake check      # and a virtual machine that logs in and uses the desktop
+```
+
+The machine needs `/dev/kvm`. GitHub runs it for every pull request that changes the recipe
+(`.github/workflows/nix-machine.yml`), so you do not have to.
+
+NixOS has nothing in `/usr`. Workspace starts some programs by their fixed path, so that no
+other program of the same name can take their place, and here the build gives it other
+fixed paths. `nix/paths.nix` is the table. A program that Workspace needs gets its path in
+`/nix/store`. An app that somebody may have installed gets `/run/current-system/sw`, and a
+setuid program gets `/run/wrappers/bin`. Only root can write to these.
+
+`nix/paths.py` puts them in, and stops the build when the code names a path in `/usr` or
+`/bin` that the table does not know. If your change did that, add the path to `paths`, or
+to `allow` with the reason why it can stay.
+
+`nix/module.nix` does what a package cannot do on NixOS: the entry on the login screen,
+the PAM file, `pkexec`, the portals and the system services. `/etc/systemd/system` is
+read-only there, so Settings switches the DNS resolver on with the file
+`/etc/workspace/resolver.on`, and the unit looks for it. The module leaves the network, the
+sound server and the passwords to whatever the system already uses. The check `neighbours`
+in `nix/test.nix` evaluates it next to GNOME, Plasma, Sway and PulseAudio.
+
+An update gives everything a new path, but the Core only accepts callers of its own version.
+So the start scripts that `nix/paths.nix` changes hand over to the version of the running
+session until the next login.
+
+`nix flake update` moves `flake.lock` to a newer nixpkgs.
+
 ## For a build service
 
 The openSUSE Build Service compiles for Arch, Fedora, openSUSE and Ubuntu and signs a
@@ -127,7 +162,5 @@ configuration.
 
 ## Not supported
 
-- NixOS keeps programs outside `/usr`. Workspace names some by their fixed path, so
-  that another program of the same name can't take their place.
 - The BSDs have no systemd and no logind, which start and watch the session.
 - Debian 13 ships Rust 1.85, which is too old to build Workspace.

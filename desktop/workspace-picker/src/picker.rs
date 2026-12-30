@@ -110,6 +110,8 @@ pub struct Picker {
     /// The numbers of the files to show.
     view: Vec<u32>,
     stale: bool,
+    /// Recent is shown because nobody said where to start, and nothing in it fits so far.
+    unsure: bool,
     /// Where the cursor was before the list changed.
     kept: Option<PathBuf>,
     takes: Takes,
@@ -123,6 +125,8 @@ pub struct Picker {
     anchor: Option<PathBuf>,
     /// The file that was clicked last, and when.
     pub clicked: Option<(PathBuf, f64)>,
+    /// The keys that were held when the mouse button went down.
+    pub held_keys: Modifiers,
     /// Files to choose as soon as they are there.
     awaited: Vec<PathBuf>,
     /// Scroll to the cursor.
@@ -140,6 +144,8 @@ pub struct Picker {
     /// Something that went wrong, until the next action.
     pub note: Option<String>,
     job: u64,
+    /// The last job that the path field asked for.
+    path_job: u64,
     pub busy: Option<Instant>,
     /// One thread writes the stars, so that quick clicks stay in their order.
     star_writer: Option<mpsc::Sender<(PathBuf, bool)>>,
@@ -211,6 +217,7 @@ impl Picker {
             look,
             fonts,
             memory,
+            unsure: source == Source::Recent,
             source: source.clone(),
             before: Vec::new(),
             loader: Loader::default(),
@@ -228,6 +235,7 @@ impl Picker {
             cursor: None,
             anchor: None,
             clicked: None,
+            held_keys: Modifiers::NONE,
             reveal: false,
             columns: 1,
             page: 10,
@@ -237,6 +245,7 @@ impl Picker {
             closed: false,
             note: None,
             job: 0,
+            path_job: 0,
             busy: None,
             star_writer: None,
             stars_on_the_way: 0,
@@ -414,6 +423,7 @@ impl Picker {
 
     fn enter(&mut self, ctx: &Context, source: Source) {
         self.drop_check();
+        self.unsure = false;
         self.chosen.clear();
         self.awaited.clear();
         self.cursor = None;
@@ -428,6 +438,28 @@ impl Picker {
         } else {
             leave_fields(ctx);
         }
+    }
+
+    /// Recent has nothing to start with, for example on a new computer. The home folder has. What
+    /// somebody has typed by now stays.
+    fn start_at_home(&mut self, ctx: &Context) {
+        if !self.unsure {
+            return;
+        }
+        let mut steps = STEPS;
+        let fits = self.files.iter().any(|file| self.fits(file, &mut steps));
+        self.unsure = self.loading && !fits;
+        if !self.loading && !fits {
+            self.show(ctx, Source::Folder(folders::home()));
+        }
+    }
+
+    /// The same search, but in the home folder.
+    pub fn search_home(&mut self, ctx: &Context) {
+        let query = std::mem::take(&mut self.query);
+        self.go(ctx, Source::Folder(folders::home()));
+        self.query = query;
+        focus(ctx, Field::Search);
     }
 
     pub fn back(&mut self, ctx: &Context) {
@@ -495,6 +527,12 @@ impl Picker {
         self.reveal = true;
     }
 
+    /// Whether the list has this file while nobody searches.
+    fn fits(&self, file: &Entry, steps: &mut u32) -> bool {
+        (self.memory.hidden || !file.is_hidden() || self.folder().is_none())
+            && (file.is_folder() || !self.ask.what.folders() && self.takes.takes(file, steps))
+    }
+
     fn refresh(&mut self) {
         let before = if std::mem::take(&mut self.stale) {
             self.kept.take()
@@ -508,12 +546,7 @@ impl Picker {
             .map(str::to_owned)
             .collect();
         let mut steps = STEPS;
-        let mut shown = |file: &Entry| {
-            (self.memory.hidden || !file.is_hidden() || self.folder().is_none())
-                && (file.is_folder()
-                    || !self.ask.what.folders() && self.takes.takes(file, &mut steps))
-                && file.matches(&words)
-        };
+        let mut shown = |file: &Entry| self.fits(file, &mut steps) && file.matches(&words);
         let mut view = Vec::with_capacity(self.files.len());
         let mut cursor = None;
         // What is not to be seen is not chosen either.
@@ -656,6 +689,7 @@ impl Picker {
             Next::Close => self.result = Some(None),
             Next::Follow(path) => {
                 self.go_to(ctx, path);
+                self.path_job = self.job;
                 // The button has taken the keyboard. The path stays, in case it leads nowhere.
                 focus(ctx, Field::Path);
             }
@@ -798,7 +832,10 @@ impl Picker {
 
     /// The keyboard went somewhere else, so nobody wants to go to the path any more.
     pub fn path_left(&mut self) {
-        self.drop_check();
+        // Another check, such as the one before saving, goes on.
+        if self.job == self.path_job {
+            self.drop_check();
+        }
         self.path = None;
     }
 
@@ -883,6 +920,7 @@ impl Picker {
                 }
             })
         });
+        self.path_job = self.job;
     }
 
     /// The folder that is shown, as the field for a path has it at first.
@@ -1072,6 +1110,17 @@ impl Picker {
         if let Some(from) = next_frame(&input.events, at) {
             self.held = input.events.split_off(from);
         }
+        for event in &input.events {
+            if let Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            {
+                self.held_keys = *modifiers;
+            }
+        }
         if std::mem::take(&mut self.grabbed) {
             // The desktop moves the window from here on, and egui never hears of the release.
             input.events.push(Event::PointerButton {
@@ -1118,6 +1167,7 @@ impl Picker {
         if self.stale {
             self.refresh();
             self.choose_awaited();
+            self.start_at_home(ctx);
         }
         if self.fonts.ready(ctx) {
             // egui has the new font from the next frame on.
@@ -1485,10 +1535,13 @@ mod tests {
         folder: PathBuf,
         /// Held in the next frame.
         keys: Modifiers,
+        /// What the last frame says, each text for itself.
+        texts: Vec<String>,
     }
 
     impl Desk {
-        /// A window for `call` in a folder with these files. A name that ends with "/" is a folder.
+        /// A window for `call` in a folder with these files, unless `call` has another one. A name
+        /// that ends with "/" is a folder.
         fn new(test: &str, files: &[&str], call: Value) -> Self {
             let folder = std::env::temp_dir().join(format!("picker-{}-{test}", std::process::id()));
             let _ = std::fs::remove_dir_all(&folder);
@@ -1500,7 +1553,9 @@ mod tests {
                 }
             }
             let mut call = call;
-            call["folder"] = json!(crate::folders::address_of(&folder));
+            if call.get("folder").is_none() {
+                call["folder"] = json!(crate::folders::address_of(&folder));
+            }
             let ask = Ask::read(&call.to_string()).unwrap();
             let ctx = Context::default();
             let known = Known::read(&ask, Memory::load());
@@ -1512,6 +1567,7 @@ mod tests {
                 ctx,
                 folder,
                 keys: Modifiers::NONE,
+                texts: Vec::new(),
             };
             desk.picker.memory.icons = false;
             desk.picker.memory.hidden = false;
@@ -1537,12 +1593,21 @@ mod tests {
             };
             self.picker.filter_input(&self.ctx, &mut input);
             let picker = &mut self.picker;
-            let _ = self.ctx.run_ui(input, |ui| {
+            let out = self.ctx.run_ui(input, |ui| {
                 let ctx = ui.ctx().clone();
                 picker.update(&ctx);
                 picker.draw(ui);
                 picker.shown();
             });
+            let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            });
+            self.texts = texts.collect();
+        }
+
+        fn says(&self, text: &str) -> bool {
+            self.texts.iter().any(|shown| shown == text)
         }
 
         #[track_caller]
@@ -2081,11 +2146,15 @@ mod tests {
     const ACCEPT: egui::Pos2 = egui::pos2(860.0, 575.0);
 
     fn button(pos: egui::Pos2, pressed: bool) -> Event {
+        button_with(pos, pressed, Modifiers::NONE)
+    }
+
+    fn button_with(pos: egui::Pos2, pressed: bool, modifiers: Modifiers) -> Event {
         Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
             pressed,
-            modifiers: Modifiers::NONE,
+            modifiers,
         }
     }
 
@@ -2574,10 +2643,213 @@ mod tests {
         for chosen in [1, 0] {
             for pressed in [true, false] {
                 desk.keys = Modifiers::COMMAND;
-                desk.frame(vec![Event::PointerMoved(pos), button(pos, pressed)]);
+                let click = button_with(pos, pressed, Modifiers::COMMAND);
+                desk.frame(vec![Event::PointerMoved(pos), click]);
             }
             assert_eq!((desk.picker.chosen.len(), desk.asked()), (chosen, false));
         }
+    }
+
+    #[test]
+    fn ctrl_and_shift_count_when_the_button_goes_down() {
+        let call = json!({"what": "open", "several": true});
+        let mut desk = Desk::ready("let-go", &["a", "b", "c", "d"], call);
+        // The keys are held for the first half of the click or for the second one.
+        let click = |desk: &mut Desk, name: &str, keys: [Modifiers; 2]| {
+            let pos = desk.place(name);
+            for (pressed, keys) in [true, false].into_iter().zip(keys) {
+                desk.keys = keys;
+                desk.frame(vec![
+                    Event::PointerMoved(pos),
+                    button_with(pos, pressed, keys),
+                ]);
+            }
+            let mut chosen: Vec<_> = desk.picker.chosen.iter().collect();
+            chosen.sort();
+            let names = chosen.iter().map(|path| path.file_name().unwrap());
+            names.map(|name| name.to_string_lossy()).collect::<String>()
+        };
+        let (none, ctrl, shift) = (Modifiers::NONE, Modifiers::COMMAND, Modifiers::SHIFT);
+        assert_eq!(click(&mut desk, "a", [none, none]), "a");
+        assert_eq!(click(&mut desk, "c", [ctrl, none]), "ac");
+        // The second one takes the file back and is no double click.
+        assert_eq!(click(&mut desk, "c", [ctrl, none]), "a");
+        assert!(!desk.asked());
+        assert_eq!(click(&mut desk, "b", [none, none]), "b");
+        assert_eq!(click(&mut desk, "d", [shift, none]), "bcd");
+        // A key that comes only after the button went down changes nothing.
+        assert_eq!(click(&mut desk, "a", [none, ctrl]), "a");
+        // Both halves in one frame.
+        let pos = desk.place("d");
+        let halves = [(true, ctrl), (false, none)];
+        let mut events = vec![Event::PointerMoved(pos)];
+        events.extend(halves.map(|(pressed, keys)| button_with(pos, pressed, keys)));
+        desk.frame(events);
+        assert_eq!(desk.picker.chosen.len(), 2);
+    }
+
+    impl Desk {
+        /// As if the window had just opened in Recent. Only what the test sends comes.
+        fn start_in_recent(&mut self) {
+            let ctx = self.ctx.clone();
+            self.picker.enter(&ctx, Source::Recent);
+            self.picker.unsure = true;
+            self.picker.load += 1;
+        }
+
+        fn list(&mut self, files: Vec<Entry>) {
+            let (load, letters) = (self.picker.load, BTreeSet::new());
+            let news = News::Files {
+                load,
+                files,
+                letters,
+            };
+            self.picker.tx.send(Message::News(news)).unwrap();
+        }
+
+        /// The list has no more files. This draws one frame.
+        fn list_ends(&mut self) {
+            let (load, wrong) = (self.picker.load, None);
+            let end = News::End { load, wrong };
+            self.picker.tx.send(Message::News(end)).unwrap();
+            self.frame(vec![]);
+        }
+    }
+
+    #[test]
+    fn without_recent_files_the_window_starts_at_home() {
+        let home = Source::Folder(folders::home());
+        // The real list of this computer, whatever it has.
+        let call = json!({"what": "open", "folder": null});
+        let desk = Desk::new("start", &[], call);
+        assert!(desk.picker.source == home || desk.picker.len() > 0);
+
+        let text = json!({"label": "Text", "rules": [[0, "*.txt"]]});
+        let call = json!({"what": "open", "filters": [text]});
+        let mut desk = Desk::ready("start-home", &["a.txt", "b.txt"], call.clone());
+        let fitting = desk.picker.files.clone();
+        let mut other = fitting.clone();
+        for file in &mut other {
+            let path = file.path.with_extension("png");
+            *file = Entry::new(path, None);
+        }
+        let empty =
+            |desk: &Desk| desk.says("No recent files") || desk.says("This folder is empty.");
+
+        for files in [vec![], other.clone()] {
+            desk.start_in_recent();
+            desk.frame(vec![]);
+            assert!(!empty(&desk));
+            // Another program had the keyboard for a moment.
+            let ctx = desk.ctx.clone();
+            desk.picker.again(&ctx);
+            desk.picker.load += 1;
+            desk.list(files);
+            desk.list_ends();
+            assert_eq!(desk.picker.source, home);
+            assert!(!empty(&desk), "not even for one frame");
+            assert!(desk.says("Recent") && !desk.picker.can_go_back());
+            assert_eq!(desk.picker.order.by, By::Name);
+        }
+
+        // Files that fit stay, also when nothing fits later on.
+        desk.start_in_recent();
+        desk.list(fitting.clone());
+        desk.frame(vec![]);
+        desk.picker.ask.filters = vec![];
+        desk.picker.search("nothing");
+        desk.list_ends();
+        assert_eq!(desk.picker.source, Source::Recent);
+        assert!(desk.says("No recent file has this name."));
+
+        // Somebody who goes to Recent stays there, also before the first list is complete.
+        desk.start_in_recent();
+        let ctx = desk.ctx.clone();
+        desk.picker.go(&ctx, Source::Recent);
+        desk.picker.load += 1;
+        desk.list_ends();
+        assert_eq!(desk.picker.source, Source::Recent);
+        assert!(desk.says("No recent files"));
+    }
+
+    #[test]
+    fn starting_at_home_keeps_what_was_typed() {
+        let mut desk = Desk::ready("start-typed", &["a", "b"], json!({"what": "open"}));
+        let home = Source::Folder(folders::home());
+        desk.start_in_recent();
+        desk.type_in("so");
+        desk.list_ends();
+        desk.type_in("me");
+        assert_eq!(desk.picker.source, home);
+        assert_eq!(desk.picker.query, "some");
+
+        desk.start_in_recent();
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.type_in("/so");
+        desk.list_ends();
+        desk.type_in("me");
+        assert_eq!(desk.picker.source, home);
+        assert_eq!(desk.picker.path.as_deref(), Some("/some"));
+
+        // The path is already on its way to be opened.
+        desk.start_in_recent();
+        slow_check(&mut desk);
+        desk.list_ends();
+        assert_eq!(desk.answer().unwrap(), ["/late"]);
+    }
+
+    #[test]
+    fn a_file_chosen_while_recent_loads_stays_chosen() {
+        let mut desk = Desk::ready("start-chosen", &["a", "b"], json!({"what": "open"}));
+        let files = desk.picker.files.clone();
+        desk.start_in_recent();
+        desk.list(files);
+        desk.frame(vec![]);
+        desk.pick("b", Modifiers::NONE);
+        desk.list_ends();
+        assert_eq!(desk.picker.source, Source::Recent);
+        desk.press(Key::Enter);
+        assert_eq!(desk.answer().unwrap(), ["b"]);
+    }
+
+    #[test]
+    fn recent_and_starred_are_not_called_folders() {
+        let mut desk = Desk::ready("words", &["a"], json!({"what": "open"}));
+        let ctx = desk.ctx.clone();
+        for (source, empty, not_found) in [
+            (
+                Source::Recent,
+                "No recent files",
+                "No recent file has this name.",
+            ),
+            (
+                Source::Starred,
+                "Nothing is starred yet",
+                "Nothing with a star has this name.",
+            ),
+        ] {
+            desk.picker.go(&ctx, source);
+            desk.picker.load += 1;
+            desk.list_ends();
+            assert!(desk.says(empty), "{:?}", desk.texts);
+            assert!(!desk.says("Search in Home"));
+            desk.type_in("zz");
+            assert!(desk.says(not_found), "{:?}", desk.texts);
+            assert!(desk.says("Search in Home") && !desk.says(empty));
+            let button = desk.ctx.read_response(Id::new("search-home")).unwrap();
+            desk.click(button.rect.center());
+            assert_eq!(desk.picker.source, Source::Folder(folders::home()));
+            assert_eq!(desk.picker.query, "zz");
+            // More letters go into the same search.
+            desk.type_in("z");
+            assert_eq!(desk.picker.query, "zzz");
+        }
+        // A folder has no such button.
+        let folder = desk.folder.clone();
+        desk.picker.go(&ctx, Source::Folder(folder));
+        desk.until(|picker| !picker.loading);
+        desk.type_in("zz");
+        assert!(desk.says("Nothing here has this name.") && !desk.says("Search in Home"));
     }
 
     #[test]
@@ -2661,13 +2933,39 @@ mod tests {
         let mut desk = Desk::ready("left", &["a"], json!({"what": "open"}));
         desk.key(Key::L, Modifiers::COMMAND);
         slow_check(&mut desk);
+        desk.picker.path_job = desk.picker.job;
         desk.click(egui::pos2(600.0, 400.0));
         assert!(desk.picker.path.is_none() && !desk.asked());
+        // Both ways to ask for one in the field.
+        for key in [Key::Enter, Key::Tab] {
+            desk.key(Key::L, Modifiers::COMMAND);
+            let ctx = desk.ctx.clone();
+            desk.picker
+                .press(&ctx, key, Modifiers::NONE, false, Some(Field::Path));
+            assert!(desk.picker.busy.is_some());
+            desk.picker.path_left();
+            assert!(desk.picker.busy.is_none(), "{key:?}");
+        }
         // The check for saving is not the one of the path.
         let mut desk = Desk::ready("left-save", &[], json!({"what": "save", "name": "x"}));
         desk.key(Key::L, Modifiers::COMMAND);
         desk.click(ACCEPT);
         assert_eq!(desk.answer().unwrap(), ["x"]);
+    }
+
+    #[test]
+    fn leaving_the_path_does_not_end_another_check() {
+        let mut desk = Desk::ready("left-other", &[], json!({"what": "save", "name": "x"}));
+        // An earlier one of the field, which is over.
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.press(Key::Tab);
+        desk.until(|picker| picker.busy.is_none());
+        desk.picker.path_left();
+        slow_check(&mut desk);
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.click(egui::pos2(600.0, 400.0));
+        assert!(desk.picker.path.is_none(), "the field is gone");
+        assert_eq!(desk.answer().unwrap(), ["/late"]);
     }
 
     #[test]
