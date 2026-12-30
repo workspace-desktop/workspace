@@ -59,6 +59,23 @@ pub(super) fn shown() -> Option<Vec<Named>> {
     with(named)
 }
 
+/// What the X11 windows of one program are called. A name that a window of another program
+/// has too is left out, because it does not tell them apart.
+pub(crate) fn classes_of(own: impl Fn(u32) -> bool) -> HashSet<String> {
+    own_classes(&with(named).unwrap_or_default(), own)
+}
+
+fn own_classes(found: &[Named], own: impl Fn(u32) -> bool) -> HashSet<String> {
+    let mut ours = HashSet::new();
+    let mut others = HashSet::new();
+    for w in found.iter().filter(|w| !w.class.is_empty()) {
+        let list = if own(w.pid) { &mut ours } else { &mut others };
+        list.insert(w.class.clone());
+    }
+    ours.retain(|class| !others.contains(class));
+    ours
+}
+
 /// Who has the X11 windows of one class.
 #[derive(Debug, PartialEq)]
 pub(super) enum Owner {
@@ -286,6 +303,24 @@ fn windows(conn: &impl Connection, allowed: Option<&dyn Fn(u32) -> bool>) -> Opt
         found.insert(owner);
     }
     Some(found)
+}
+
+#[test]
+fn a_name_of_two_programs_tells_nothing() {
+    let named = |pid, class: &str| Named {
+        pid,
+        class: class.into(),
+    };
+    let found = [
+        named(1, "discord"),
+        named(2, "electron"),
+        named(1, "electron"),
+        named(1, ""),
+        named(3, "steam"),
+    ];
+    let own = |own: u32| own_classes(&found, move |pid| pid == own);
+    assert_eq!(own(1), HashSet::from(["discord".to_string()]));
+    assert!(own(2).is_empty() && own(4).is_empty());
 }
 
 #[test]

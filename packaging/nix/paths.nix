@@ -32,6 +32,7 @@
   xdg-desktop-portal,
   xdg-desktop-portal-wlr,
   xdg-utils,
+  xwayland-satellite,
   # The two starters of package.nix that know where typelibs and settings schemas are, and
   # the folder with every GStreamer plugin.
   startGjs,
@@ -48,6 +49,7 @@ let
   # The package itself, for files in the home folder that have to outlive an update.
   own = "${system}/lib/workspace";
   screencast = "${xdg-desktop-portal-wlr}/libexec/.xdg-desktop-portal-wlr-wrapped";
+  x11Bridge = "${xwayland-satellite}/bin/.xwayland-satellite-wrapped";
   # `/usr/lib` has folders for each processor on some systems.
   optional = path: why: { inherit path why; };
 
@@ -145,6 +147,7 @@ in
     # Services that authorization or a sandbox knows by their file. nixpkgs has the real
     # programs behind small starters.
     "/usr/lib/xdg-desktop-portal-wlr" = screencast;
+    "/usr/bin/xwayland-satellite" = x11Bridge;
     "/usr/lib/xdg-desktop-portal" = "${xdg-desktop-portal}/libexec/.xdg-desktop-portal-wrapped";
     "/usr/libexec/at-spi-bus-launcher" = "${at-spi2-core}/libexec/at-spi-bus-launcher";
     "/usr/share/dbus-1/accessibility-services" = "${at-spi2-core}/share/dbus-1/accessibility-services";
@@ -187,6 +190,10 @@ in
       [
         ''const PORTAL_NAME: &str = "xdg-desktop-portal-wlr";''
         ''const PORTAL_NAME: &str = "${baseNameOf screencast}";''
+      ]
+      [
+        ''const BRIDGE_NAME: &str = "xwayland-satellite";''
+        ''const BRIDGE_NAME: &str = "${baseNameOf x11Bridge}";''
       ]
     ];
     # Icons are links from the system profile to other folders of the store. The Core only

@@ -320,8 +320,17 @@ impl CompositorHandler for WorkspaceCore {
                 self.copy_out_of_sight(toplevel.wl_surface(), surface);
             }
         }
+        if let Some(window) = &newly_mapped {
+            self.tie_dialog(window);
+        }
         if let Some(window) = opened_hidden {
             self.comes_first(&window);
+            self.tie_dialog(&window);
+            // Outside the commit dispatch, like the focus below.
+            self.loop_handle.insert_idle(move |data| {
+                data.state.dialog_joins_parent(&window);
+                data.state.focus_new_window(&window);
+            });
         }
         // Another window can be under a pointer that does not move now.
         if new_size {
@@ -404,8 +413,10 @@ impl CompositorHandler for WorkspaceCore {
                 // not steal the keyboard. It gets focused when the overview
                 // closes (set_overview drains this) or when the layer goes
                 // away (refresh_layer_keyboard_focus drains it).
-                self.pending_map_focus = Some(win);
+                self.pending_map_focus = Some(win.clone());
                 self.pending_forward = None;
+                self.loop_handle
+                    .insert_idle(move |data| data.state.dialog_joins_parent(&win));
             } else {
                 // Focus OUTSIDE the commit dispatch: set_focus fans out enter/
                 // leave + configures to arbitrary clients, and doing that from
@@ -414,6 +425,7 @@ impl CompositorHandler for WorkspaceCore {
                 // on the next loop turn with no dispatch on the stack.
                 let handle = self.loop_handle.clone();
                 handle.insert_idle(move |data| {
+                    data.state.dialog_joins_parent(&win);
                     data.state.focus_new_window(&win);
                 });
             }
@@ -750,25 +762,9 @@ impl XdgShellHandler for WorkspaceCore {
             .user_data()
             .get::<FocusOnMap>()
             .is_some_and(|f| f.0.get());
-        if !unseen {
-            return;
+        if unseen {
+            self.join_parent_screen(&window);
         }
-        let Some(target) = self.parent_screen(&window) else {
-            return;
-        };
-        if self.layout_output_for_window(&window) == target {
-            return;
-        }
-        tracing::debug!(output = %target, "new dialog: moved to its parent's screen");
-        let names: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
-        for name in &names {
-            self.with_layout_on(name, |layout, _space, _area| layout.forget(&window));
-        }
-        let (out, at) = self.layout_target_named(target);
-        self.with_layout_in(&out, at, |layout, space, area| {
-            layout.map_new(space, area, window)
-        });
-        self.arrange_all();
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -800,6 +796,7 @@ impl XdgShellHandler for WorkspaceCore {
     }
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.forget_agent_window(&surface);
+        self.dialogs_lose_parent(&surface);
         // Whatever is kept by window ID goes, above all the workspace a fullscreen
         // window pins. Asked from the surface: a client can destroy the wl_surface
         // before its xdg_toplevel, and by then the space has dropped the window.
@@ -1475,6 +1472,28 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for WorkspaceCore {
 smithay::delegate_xdg_activation!(WorkspaceCore);
 
 impl WorkspaceCore {
+    /// Moves `window`, which nobody has seen yet, to the screen of its parent.
+    pub(crate) fn join_parent_screen(&mut self, window: &Window) {
+        let Some(target) = self.parent_screen(window) else {
+            return;
+        };
+        if self.layout_output_for_window(window) == target
+            || !self.space.elements().any(|w| w == window)
+        {
+            return;
+        }
+        tracing::debug!(output = %target, "new dialog: moved to its parent's screen");
+        let names: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
+        for name in &names {
+            self.with_layout_on(name, |layout, _space, _area| layout.forget(window));
+        }
+        let (out, at) = self.layout_target_named(target);
+        self.with_layout_in(&out, at, |layout, space, area| {
+            layout.map_new(space, area, window.clone())
+        });
+        self.arrange_all();
+    }
+
     /// The id of the window `surface` belongs to, if the user asked for it, and until
     /// when it may come forward.
     ///
@@ -1532,15 +1551,15 @@ impl WorkspaceCore {
         Some((id, until))
     }
 
-    /// Is this the client that speaks for the X11 apps?
+    /// Does this client call itself what the bridge for X11 apps is called? Any program can. That
+    /// is enough here, where it only costs the program that says so, and it also finds a bridge
+    /// that somebody installed elsewhere. For more, see [`ClientState::x11_bridge`].
     fn is_x11_bridge(&self, surface: &WlSurface) -> bool {
         self.display_handle
             .get_client(surface.id())
             .ok()
             .and_then(|c| c.get_credentials(&self.display_handle).ok())
-            .and_then(|c| std::fs::read_to_string(format!("/proc/{}/comm", c.pid)).ok())
-            // The kernel keeps 15 characters of a name.
-            .is_some_and(|name| name.trim_end() == "xwayland-satell")
+            .is_some_and(|c| crate::authz::named_like_x11_bridge(c.pid as u32))
     }
 }
 
@@ -2409,7 +2428,8 @@ impl WorkspaceCore {
                 });
                 t.send_pending_configure();
             }
-            self.space.map_element(window.clone(), loc, true);
+            let leads = self.leads(&window);
+            self.space.map_element(window.clone(), loc, leads);
             initial_window_location = loc;
             restore_size = Some(prev.size);
             // The restored window is anchored at the pointer as it is now, which a
@@ -2512,7 +2532,7 @@ impl WorkspaceCore {
     /// parent was set after mapping) — or whose app the user pinned to always-float —
     /// in a Mixed workspace, float it. Cheap no-op for non-toplevel surfaces and
     /// non-Mixed layouts.
-    fn maybe_autofloat(&mut self, surface: &WlSurface) {
+    pub(crate) fn maybe_autofloat(&mut self, surface: &WlSurface) {
         let Some(window) = self
             .space
             .elements()
@@ -2764,7 +2784,7 @@ impl WorkspaceCore {
         let mut drawn = stack.iter().rev().filter(drawn);
         let here = |w: &&Window| screen.as_ref() == Some(&self.shown_screen(w));
         let top = drawn.clone().find(here).or_else(|| drawn.next())?;
-        let window = self.typed_in(&stack, top)?;
+        let window = self.answering(&self.typed_in(&stack, top)?);
         Some(window.toplevel()?.wl_surface().clone())
     }
 
@@ -2957,9 +2977,10 @@ impl WorkspaceCore {
                         Some(self.typed_in(&stack, window).unwrap_or(window.clone()))
                     });
                     let restore = match saved {
-                        Some(_) if saved_window.is_some() => {
-                            saved_window.as_ref().and_then(surface)
-                        }
+                        Some(_) if saved_window.is_some() => saved_window
+                            .as_ref()
+                            .and_then(surface)
+                            .map(|s| self.answering_surface(s)),
                         // The saved window is not here any more: it has closed, is
                         // minimised, or is on another workspace (a switch from
                         // inside the app grid). The top window of the workspace

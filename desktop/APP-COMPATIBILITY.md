@@ -83,6 +83,26 @@ raw motion from the relative pointer, and grabs with a confine window or a
 hidden, warped cursor become Wayland confinements and locks. XFixes pointer
 barriers stay inside Xwayland and do not stop the Wayland pointer.
 
+## Dialogs that an app waits for
+
+When a window waits for a dialog, choosing the window brings its newest dialog to the
+front, gives it the keyboard and outlines it for a moment (see
+`workspace-core/src/dialogs.rs`). The Core learns of such a dialog in these ways:
+
+| Dialog | How the Core knows its window | Whether the app waits |
+|---|---|---|
+| GTK 4, and other toolkits with `xdg_wm_dialog_v1` | `xdg_toplevel.set_parent` | `xdg_dialog_v1.set_modal` |
+| The file picker of Workspace | `xdg-foreign`, from the handle that the app gave the portal | the `modal` option of the call |
+| The file picker of xdg-desktop-portal-gtk | the same | the `modal` option of the call |
+| Either picker for an app that gave no handle, or an X11 one | workspace-portal tells the Core which process asked, and the title of a window of GTK. The Core takes a window of that process, of its Flatpak app or with its X11 class, and the one that had the keyboard first. | the `modal` option of the call |
+| Other dialogs of xdg-desktop-portal-gtk, for example for printing | `xdg-foreign` | not known, so they only stay in front of their window |
+| GTK 3 and older Qt, native dialogs | `xdg_toplevel.set_parent` | not known, so they only stay in front of their window |
+| Dialogs that an X11 app draws itself | `xdg_toplevel.set_parent` from xwayland-satellite | not known: xwayland-satellite 0.8.3 does not pass it on |
+
+If no window of the program that asked is there, the dialog stands for itself. The same goes
+for a window of xdg-desktop-portal-gtk that two calls of different programs could mean. The
+Core finds the windows of X11 apps only behind `/usr/bin/xwayland-satellite`.
+
 ## Appearance in other apps
 
 workspace-portal is the session's settings portal backend. It serves the shell's

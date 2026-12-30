@@ -20,6 +20,9 @@
 //! ```text
 //!   IDLE [SLEEP] [<pid>[:<sandbox id>] ...]  -> no reply (portal only)
 //!   ICON_THEME [<base64 name>]\n  -> no reply (portal only; no name: GNOME has none)
+//!   DIALOG <id> <pid> <0|1> <asking pid> [title:<base64>]
+//!                                 -> no reply (portal only; 1: the program waits for it)
+//!   DIALOG_GONE <id>              -> no reply (portal only; that call is over)
 //!   FULL [+pointer|+pointer-also] [<output>] <name>\n   -> OK <path>\n | ERR <reason>\n
 //!   AREA [+pointer] <x> <y> <w> <h> <name>\n
 //!   WINDOW [+pointer] <id> <name>\n
@@ -435,6 +438,29 @@ pub fn serve(
     serve_with_memory(stream, cmd_tx, channel, gone_token, locked, None)
 }
 
+/// Reads a `DIALOG` line. The Flatpak app of the asking process is looked up
+/// here, away from the main thread.
+fn dialog_call(line: &str) -> Option<crate::dialogs::Call> {
+    use crate::dialogs::{Call, Process};
+    let mut words = line.split_whitespace().skip(1);
+    let id = words.next()?.parse().ok()?;
+    let dialog = Process::of(words.next()?.parse().ok()?)?;
+    let modal = words.next()? == "1";
+    let asker = words.next()?.parse().ok()?;
+    let title = match words.next().and_then(|w| w.strip_prefix("title:")) {
+        Some(title) => Some(b64_decode(title).ok()?),
+        None => None,
+    };
+    Some(Call {
+        id,
+        dialog,
+        title,
+        modal,
+        asker: Process::of(asker),
+        scope: crate::authz::process_flatpak_scope(asker),
+    })
+}
+
 pub(crate) fn serve_with_memory(
     stream: UnixStream,
     cmd_tx: Sender<DbusCmd>,
@@ -540,6 +566,26 @@ pub(crate) fn serve_with_memory(
                         });
                     if cmd_tx.send(DbusCmd::IconTheme(name)).is_err() {
                         break;
+                    }
+                    continue;
+                }
+                if channel == Channel::Portal && line.split_whitespace().next() == Some("DIALOG") {
+                    if let Some(call) = dialog_call(line) {
+                        if cmd_tx.send(DbusCmd::DialogCalled(call)).is_err() {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if channel == Channel::Portal && line.starts_with("DIALOG_GONE") {
+                    let id = line
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|id| id.parse().ok());
+                    if let Some(id) = id {
+                        if cmd_tx.send(DbusCmd::DialogGone(id)).is_err() {
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -1034,6 +1080,39 @@ mod tests {
             assert_eq!(holds.sleep, sleep);
             assert!(holds.owners.is_empty());
         }
+        for line in [
+            "DIALOG",
+            "DIALOG 7 1 1",
+            "DIALOG x 1 1 1",
+            "DIALOG 7 1 1 -8",
+            // No such process, and a title that is none.
+            "DIALOG 7 0 1 1",
+            "DIALOG 7 1 1 1 title:?",
+            "DIALOG_GONE",
+            "DIALOG_GONE x",
+        ] {
+            writeln!(client, "{line}").unwrap();
+        }
+        let own = std::process::id();
+        writeln!(client, "DIALOG 7 {own} 0 0").unwrap();
+        writeln!(client, "DIALOG 8 {own} 1 {own} title:U2VuZCBh more").unwrap();
+        writeln!(client, "DIALOG 9 {own} 1 {own} title:").unwrap();
+        for (id, modal, asker, title) in [
+            (7, false, None, None),
+            (8, true, Some(own), Some("Send a")),
+            (9, true, Some(own), Some("")),
+        ] {
+            let DbusCmd::DialogCalled(call) = receive() else {
+                panic!()
+            };
+            assert_eq!((call.id, call.dialog.pid), (id, own));
+            assert_eq!((call.modal, call.asker.map(|a| a.pid)), (modal, asker));
+            assert_eq!(call.title.as_deref(), title);
+        }
+        writeln!(client, "DIALOG_GONE 8").unwrap();
+        let DbusCmd::DialogGone(8) = receive() else {
+            panic!()
+        };
         reply.try_send("cancel".into()).unwrap();
         let mut result = String::new();
         reader.read_line(&mut result).unwrap();

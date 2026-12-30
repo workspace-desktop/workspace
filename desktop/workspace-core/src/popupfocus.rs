@@ -302,6 +302,7 @@ impl WorkspaceCore {
         let HandBack::Focus(target) = decision else {
             return;
         };
+        let target = target.map(|s| self.answering_surface(s));
         if target_is_toplevel {
             self.set_window_activation(target.as_ref());
         }

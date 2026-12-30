@@ -882,6 +882,13 @@ pub trait Layout {
         self.allows_floating()
     }
 
+    /// `win` comes to this workspace while it is hidden, and gets a tile where a new window
+    /// would get one. The others keep theirs. The next arrange places it. Returns false when
+    /// this layout has to be built again for that.
+    fn take_tile(&mut self, _win: WinId) -> bool {
+        false
+    }
+
     /// Where `win` has its tile or its place in the group, for [`Self::put_back`]. None for
     /// any other window. It is still in `space` and leaves the workspace next. `away` are the
     /// others that have a workspace of their own, with their spots.

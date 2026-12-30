@@ -671,6 +671,10 @@ impl WorkspaceCore {
     /// Put a minimised window back where it was, on the workspace it came from,
     /// adopted by that screen's layout as tiled or floating as it was, and focus it.
     pub fn restore_window_by_id(&mut self, id: u32) -> bool {
+        // Its program can wait for a dialog, which comes back with it.
+        if self.minimized_index(id).is_some() && self.choose_dialog_of(id) {
+            return self.minimized_index(id).is_none();
+        }
         let Some((window, on)) = self.restore_minimized(id) else {
             return false;
         };
@@ -687,6 +691,18 @@ impl WorkspaceCore {
         self.queue_redraw();
         self.refresh_windows_snapshot();
         true
+    }
+    /// Bring those of `ids` back that are minimised, without the focus.
+    pub(crate) fn unminimize(&mut self, ids: &[u32]) {
+        restore_then_refit(
+            self,
+            ids,
+            |s, id| s.restore_minimized(id),
+            |s, (w, on)| {
+                s.refit_fullscreen(w, on);
+            },
+            |_, _| {},
+        );
     }
     /// Restore several minimised windows, then refit the fullscreen ones among
     /// them. Each restore re-arranges every screen, which would undo a refit done
@@ -780,7 +796,8 @@ impl WorkspaceCore {
                     .into();
             }
         }
-        self.space.map_element(m.window.clone(), loc, true);
+        let leads = self.leads(&m.window);
+        self.space.map_element(m.window.clone(), loc, leads);
         // The screen it is on now; its layout adopts it the way a cross-screen
         // hand-off does. This is also the screen a fullscreen window fills again
         // when the caller refits it. The layout may put it in a tile whose centre sits on the next
@@ -801,7 +818,7 @@ impl WorkspaceCore {
                 // Its app has made it larger since, and the middle went over the next screen.
                 Some(screen) if there.as_ref() != Some(&on) => {
                     loc = crate::screenfit::moved_inside(place, screen).loc;
-                    self.space.map_element(m.window.clone(), loc, true);
+                    self.space.map_element(m.window.clone(), loc, leads);
                     on
                 }
                 _ => there.unwrap_or(on),
@@ -998,8 +1015,18 @@ impl WorkspaceCore {
     /// `Windows1.Activate`: focus the window, switching to its workspace first when it
     /// lives on another one (the taskbar's click behaviour). Leaves the overview if
     /// it's open — activating a concrete window is a "take me there" action.
+    ///
+    /// A window whose program waits for a dialog brings that instead, see
+    /// [`crate::dialogs`].
     pub fn focus_window_by_id(&mut self, id: u32) {
         self.pending_forward = None;
+        if !self.choose_dialog_of(id) {
+            self.focus_window_itself(id);
+        }
+    }
+
+    /// [`Self::focus_window_by_id`] once it is clear which window gets the keyboard.
+    pub(crate) fn focus_window_itself(&mut self, id: u32) {
         // Activating a minimised window is how it comes back (the taskbar's click).
         if self.minimized_index(id).is_some() {
             self.restore_window_by_id(id);
@@ -1113,6 +1140,9 @@ impl WorkspaceCore {
             self.pending_map_focus = Some(window.clone());
             return;
         }
+        self.space.raise_element(window, true);
+        let dialog = self.answering(window);
+        let window = &dialog;
         self.space.raise_element(window, true);
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         for w in self.space.elements() {

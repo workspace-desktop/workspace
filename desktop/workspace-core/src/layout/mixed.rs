@@ -371,6 +371,11 @@ impl Layout for Mixed {
         back
     }
 
+    fn take_tile(&mut self, win: WinId) -> bool {
+        self.auto_handled.insert(win);
+        self.tiled.take_tile(win)
+    }
+
     fn keep_float(&mut self, win: WinId) -> bool {
         self.floating.insert(win);
         self.auto_handled.insert(win);

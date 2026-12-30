@@ -1569,6 +1569,12 @@ impl Layout for Tiled {
         back
     }
 
+    fn take_tile(&mut self, win: WinId) -> bool {
+        self.tree.insert(win, self.last_focus);
+        self.last_focus = Some(win);
+        true
+    }
+
     fn forget(&mut self, window: &Window) {
         if let Some(id) = window_state(window).map(|s| s.id) {
             self.tree.remove(id);

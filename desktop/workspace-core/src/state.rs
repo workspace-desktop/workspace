@@ -693,6 +693,10 @@ pub struct WorkspaceCore {
     pub xdg_activation_state: smithay::wayland::xdg_activation::XdgActivationState,
     /// Lets the window of a portal name the window of the app that called it as its parent.
     pub xdg_foreign_state: smithay::wayland::xdg_foreign::XdgForeignState,
+    /// Lets a program say that it waits for a dialog.
+    #[allow(dead_code)] // Kept alive to hold the Wayland protocol global.
+    pub xdg_dialog_state: smithay::wayland::shell::xdg::dialog::XdgDialogState,
+    pub(crate) dialogs: crate::dialogs::Dialogs,
     /// Rio mode's menu, sweep and pending swept rectangle (see [`crate::rio`]).
     pub rio: crate::rio::RioState,
     pub(crate) force_close: crate::forceclose::ForceClose,
@@ -913,6 +917,8 @@ impl WorkspaceCore {
         let xdg_activation_state =
             smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(&dh);
         let xdg_foreign_state = smithay::wayland::xdg_foreign::XdgForeignState::new::<Self>(&dh);
+        let xdg_dialog_state =
+            smithay::wayland::shell::xdg::dialog::XdgDialogState::new::<Self>(&dh);
         // Hidden from Flatpak and Snap clients (see `ClientState::layer_shell_allowed`).
         let layer_shell_state =
             WlrLayerShellState::new_with_filter::<Self, _>(&dh, layer_shell_visible);
@@ -1252,6 +1258,8 @@ impl WorkspaceCore {
             xdg_shell_state,
             xdg_activation_state,
             xdg_foreign_state,
+            xdg_dialog_state,
+            dialogs: Default::default(),
             rio: crate::rio::RioState::default(),
             force_close: Default::default(),
             bare_desktop: Default::default(),
@@ -1318,6 +1326,9 @@ impl WorkspaceCore {
                                 | DbusCmd::AgentFrame
                                 | DbusCmd::IdleOwners(..)
                                 | DbusCmd::IconTheme(_)
+                                | DbusCmd::DialogCalled(_)
+                                | DbusCmd::DialogClasses(..)
+                                | DbusCmd::DialogGone(_)
                                 | DbusCmd::LockerGone(_)
                                 | DbusCmd::PromptGone(_)
                                 | DbusCmd::CancelPrompt(_)
@@ -1361,6 +1372,11 @@ impl WorkspaceCore {
                         }
                         DbusCmd::IdleOwners(id, owners) => data.state.idle_owners(id, owners),
                         DbusCmd::IconTheme(name) => data.state.set_icon_theme(name),
+                        DbusCmd::DialogCalled(call) => data.state.dialog_called(call),
+                        DbusCmd::DialogClasses(id, classes) => {
+                            data.state.dialog_classes(id, classes)
+                        }
+                        DbusCmd::DialogGone(id) => data.state.dialog_gone(id),
                         DbusCmd::Lock => data.state.request_lock(),
                         DbusCmd::LockerGone(id) => data.state.locker_gone(id),
                         DbusCmd::Activate(id) => data.state.activate_workspace(id),
@@ -3669,15 +3685,19 @@ impl WorkspaceCore {
             })
     }
 
-    /// The screen whose layout holds `window`'s parent, when it is a dialog whose
-    /// parent is on the active workspace.
+    /// The screen whose layout holds `window`'s parent, when it is a dialog. The parent can be on
+    /// a hidden workspace. One that is minimised is on no screen.
     pub(crate) fn parent_screen(&self, window: &Window) -> Option<String> {
         let parent = window.toplevel()?.parent()?;
-        let parent = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == parent))?;
-        let name = self.layout_output_for_window(parent);
+        let is = |w: &Window| w.toplevel().is_some_and(|t| *t.wl_surface() == parent);
+        let name = match self.space.elements().find(|w| is(w)) {
+            Some(parent) => self.layout_output_for_window(parent),
+            None => {
+                let mut hidden = self.workspaces.iter().flat_map(|ws| &ws.stashed);
+                let (parent, loc) = hidden.find(|(w, _)| is(w))?;
+                self.stash_screen(parent, *loc)
+            }
+        };
         (!name.is_empty()).then_some(name)
     }
 
@@ -6311,6 +6331,9 @@ pub struct ClientState {
     /// Is this workspace-prompt? Decided once at accept time from the pid, like the fields
     /// above. See [`WorkspaceCore::is_prompt_surface`].
     pub(crate) prompt: bool,
+    /// Does it speak for the X11 apps? Decided once at accept time, like the fields above.
+    /// See [`crate::authz::peer_is_x11_bridge`].
+    pub(crate) x11_bridge: bool,
 }
 
 impl ClientState {
@@ -6341,6 +6364,7 @@ impl ClientState {
             screencast_allowed,
             layer_shell_allowed: sandbox.is_none(),
             prompt: pid.is_ok_and(|pid| prompts.any(|p| p == pid)),
+            x11_bridge: sandbox.is_none() && crate::authz::peer_is_x11_bridge(stream.as_fd()),
             flatpak_scope,
         }
     }
