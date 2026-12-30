@@ -6,9 +6,11 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, buttonRow, infoRow, setRowVisible, dim, readFile, runCmd, activeConfig, ROOT } from '../lib/widgets.js';
+import { page, group, buttonRow, infoRow, openLink, setRowVisible, dim, readFile, runCmd, activeConfig, ROOT } from '../lib/widgets.js';
 import { labOn } from '../lib/labs.js';
 import { openCheck, openSetup, openTour, tourScript } from '../lib/tour.js';
+
+const GITHUB = 'https://github.com/workspace-desktop/workspace';
 
 const gb = (bytes) => `${(bytes / (1024 ** 3)).toFixed(1)} GB`;
 
@@ -70,6 +72,15 @@ function build(ctx) {
         widget.connect('map', show);
     }
 
+    const web = (row, uri) => openLink(uri, () => row._subtitle.set_label(`No browser opened. The address is ${uri}`));
+    const guide = buttonRow('Guide', 'How Workspace works and how to change it.', 'Open',
+        () => web(guide, `${GITHUB}/wiki`));
+    const ask = buttonRow('Questions and ideas', 'Ask for help, report a bug or suggest something. To write there you need a GitHub account.', 'Open',
+        () => web(ask, `${GITHUB}/discussions`));
+    const known = buttonRow('Known problems', 'Bugs we know about and what is planned next.', 'Open',
+        () => web(known, `${GITHUB}/issues`));
+    box.append(group('Help', [guide, ask, known]));
+
     // An installed session has no git repository, and asking git there could answer
     // for a home directory kept in git. With a BUILD-INFO, git is never asked.
     const buildInfo = readFile(GLib.build_filenamev([ROOT, 'BUILD-INFO']));
@@ -114,12 +125,7 @@ function build(ctx) {
         buttonRow('Credits', 'Workspace is free software under the GPL 3.0. See whose work it uses.', 'Open',
             () => ctx.openPage('credits')),
     ]));
-    box.append(group('Documentation', [
-        infoRow('Configuration', 'CONFIG.md covers bars, wallpaper, and displays.json'),
-        infoRow('Theming', 'THEMING.md covers custom CSS themes'),
-        infoRow('Bar extensions', 'workspace-bar/EXTENSIONS.md covers bar extensions'),
-    ]));
-    box.append(dim('Right-click any bar to edit it in place. Controls marked "Planned" are not wired up yet.'));
+    box.append(dim('Right-click any bar to edit it in place.'));
     return widget;
 }
 
@@ -131,6 +137,9 @@ export default {
     keywords: ['about', 'version', 'system', 'kernel', 'hardware', 'info'],
     sections: [
         { title: "First setup", keywords: ["wizard", "welcome", "start over", "layout"] },
+        { title: "Guide", keywords: ["wiki", "manual", "documentation", "how to", "theming", "extensions"] },
+        { title: "Questions and ideas", keywords: ["support", "bug", "report", "feedback", "github", "discussions"] },
+        { title: "Known problems", keywords: ["issues", "bugs", "github"] },
         { title: "Shell version", keywords: ["git", "build"] },
         { title: "Operating system", keywords: ["distro", "os"] },
         { title: "Kernel", keywords: [] },

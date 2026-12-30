@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Question, bug or idea
+    url: https://github.com/workspace-desktop/workspace/discussions
+    about: Only people with access to the repository can open issues. Everybody can write here.
   - name: Security vulnerability
     url: https://github.com/workspace-desktop/workspace/blob/develop/SECURITY.md
     about: Report privately. Do not open a public issue for a security bug.
