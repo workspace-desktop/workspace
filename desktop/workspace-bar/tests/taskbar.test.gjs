@@ -846,8 +846,9 @@ async function runChild() {
                     GLib.file_read_link = readLink;
                 }
                 // A window that only calls itself like the app's program is not the app's. It is
-                // when its file has the same name, as behind a start script in another folder,
-                // when nobody knows its program, as for X11, or when that only runs a script.
+                // when its file has the same name, as behind a start script in another folder (with
+                // NixOS's change to it), when nobody knows its program, as for X11, or when that
+                // only runs a script.
                 const script = Gio.Subprocess.new([GLib.find_program_in_path('gjs'), '-c',
                     'new imports.gi.GLib.MainLoop(null, false).run()'], Gio.SubprocessFlags.NONE);
                 programs.push(script);
@@ -856,7 +857,8 @@ async function runChild() {
                 windows = [win(21, appId, 'real', { pid: real.pid }), theirs,
                     win(22, appId, 'script', { pid: Number(script.get_identifier()) }), win(23, appId, 'unknown'),
                     win(25, appId, 'x11', { pid: run('x11', 'xwayland-satellite').pid }),
-                    win(26, appId, 'same file name', { pid: twin.pid })];
+                    win(26, appId, 'same file name', { pid: twin.pid }),
+                    win(27, appId, 'nixos', { pid: run('nixos', `.${appId}-wrapped`).pid })];
                 GLib.file_set_contents(GLib.build_filenamev([dirs[0], 'pins.json']), '[]');
                 await setWindows(windows);
                 await emit(1);
@@ -895,7 +897,7 @@ async function runChild() {
                 quit().activate();
                 await wait(200);
                 const closed = (await call('TakeCalls', null, '(s)')).deepUnpack()[0];
-                assert(closed === 'close 21, close 22, close 23, close 25, close 26', `Quit closes: ${closed}`);
+                assert(closed === 'close 21, close 22, close 23, close 25, close 26, close 27', `Quit closes: ${closed}`);
                 window.child = null;
                 window.destroy();
 

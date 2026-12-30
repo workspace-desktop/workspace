@@ -293,10 +293,11 @@ function windowProgram(w) {
 
 // Whether a window named like the program of the app `info` is known to be of another
 // program. A script has a name of its own, but the program is the one that runs it.
+// NixOS puts a start script in place of many programs, and `NAME` runs `.NAME-wrapped`.
 function isOfAnother(w, info) {
     const path = windowProgram(w);
     if (!path) return false;
-    const name = GLib.path_get_basename(path).toLowerCase();
+    const name = GLib.path_get_basename(path).toLowerCase().replace(/^\.(.+)-wrapped$/, '$1');
     return name !== idKey(w.app_id) && !startsOthers(name) && !isProgramOf(path, info);
 }
 
