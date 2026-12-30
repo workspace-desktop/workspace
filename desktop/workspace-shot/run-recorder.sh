@@ -7,7 +7,9 @@
 #
 #   run-recorder.sh [--audio none|desktop|desktop+mic] [--start-ns <ns>]
 #                   [--encoder <name>]
-#                              record from stdin, with the sound the user picked
+#                              record from stdin, with the sound the user picked.
+#                              The Core writes the time of the stop to the descriptor
+#                              WORKSPACE_STOP_FD, where rec-pipeline.js ends the sound
 #   run-recorder.sh --probe    print the encoder it would use and exit 0, or print
 #                              "none: <reason>" and exit 1
 #   run-recorder.sh --probe-audio
@@ -93,7 +95,7 @@ va_quality() {
 # x264 keeps one quality too, but its "bitrate" (2 Mbit/s if not set) is a hard limit
 # on top, and it turned every movement into blocks. The same goes for VP9 and VP8,
 # which aim for even less. "ultrafast" at 20 looks better than "superfast" at 22 and
-# takes less time.
+# takes less time. OpenH264 has a fixed bit rate (8 Mbit/s).
 pick() {
     if ! command -v gst-launch-1.0 >/dev/null 2>&1; then
         REASON="gst-launch-1.0 is not installed (GStreamer tools)"
@@ -193,7 +195,7 @@ check_audio() {
     local why="" info sink source
     if ! have pulsesrc; then
         why="the GStreamer PulseAudio plugin is not installed (gst-plugins-good)"
-    elif ! have audiomixer || ! have audioconvert || ! have audioresample; then
+    elif ! have audiomixer || ! have audioconvert || ! have audioresample || ! have appsink || ! have appsrc; then
         why="the GStreamer audio plugins are not installed (gst-plugins-base)"
     elif ! have fdkaacenc && ! have avenc_aac && ! have faac && ! have opusenc; then
         why="no sound encoder (install the GStreamer Opus plugin)"
@@ -255,17 +257,21 @@ pipeline_for() {
     # server would drop what somebody says over a still picture.
     local out="queue name=audio-out max-size-buffers=0 max-size-bytes=33554432 max-size-time=0 ! mux."
     local aqueue="queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000"
+    # rec-pipeline.js carries the sound over this gap, so that it ends with the recording.
+    # It sends the end of the stream itself, and must not wait then for its own reading.
+    # Fraunhofer's encoder takes two channels only when it knows that they are left and right.
+    local gate="appsink name=sound-out sync=false async=false wait-on-eos=false appsrc name=sound-in format=time caps=$caps,channel-mask=(bitmask)0x3,layout=interleaved"
     local sound
     case "$AUDIO" in
         desktop)
-            sound="$src name=audio-desktop device=@DEFAULT_MONITOR@ ! $raw ! $AENC ! $out"
+            sound="$src name=audio-desktop device=@DEFAULT_MONITOR@ ! $raw ! $gate ! $AENC ! $out"
             ;;
         desktop+mic)
             sound="$src name=audio-desktop device=@DEFAULT_MONITOR@ ! $raw ! $aqueue ! mix."
             sound="$sound $src name=audio-mic ! $raw ! $aqueue ! mix."
             sound="$sound audiomixer name=mix start-time-selection=first latency=100000000"
             # Stereo into the encoder too: left to itself, an AAC encoder settles on mono.
-            sound="$sound ! $caps ! $AENC ! $out"
+            sound="$sound ! $caps ! $gate ! $AENC ! $out"
             ;;
         *) return 1 ;;
     esac
