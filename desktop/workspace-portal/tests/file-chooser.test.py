@@ -527,10 +527,19 @@ class FileChooserTest(unittest.TestCase):
             got.append((method, *parameters.unpack()))
             invocation.return_value(None)
         nautilus = self.client()
-        nautilus.register_object(MANAGER_PATH, Gio.DBusNodeInfo.new_for_xml(MANAGER_XML).interfaces[0],
-                                 answer, None, None)
         nautilus.call_sync('org.freedesktop.DBus', '/', 'org.freedesktop.DBus', 'RequestName',
                            GLib.Variant('(su)', ('org.gnome.Nautilus', 0)), None, 0, 3000, None)
+        # It never takes the call.
+        self.show('org.gnome.Nautilus.desktop', [file])
+        self.assertEqual(self.told(), ['launch', 'org.gnome.Nautilus.desktop', [f'{top}/a/'], 'token'])
+        # It takes the call a moment after it has its name.
+        self.show('org.gnome.Nautilus.desktop', [file])
+        for _ in range(60):
+            self.turn()
+        nautilus.register_object(MANAGER_PATH, Gio.DBusNodeInfo.new_for_xml(MANAGER_XML).interfaces[0],
+                                 answer, None, None)
+        self.until(lambda: got, 'nobody asked again')
+        self.assertEqual(got.pop(), ('ShowItems', [file], 'token'))
         for method in ('ShowItems', 'ShowItemProperties', 'ShowFolders'):
             self.show('org.gnome.Nautilus.desktop', [file], method)
             self.until(lambda: got, 'nobody asked Nautilus')
