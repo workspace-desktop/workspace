@@ -1990,6 +1990,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             desk.frame(vec![]);
             assert!(!desk.asked(), "{what}");
+            // The next step can need a file of the folder above.
+            desk.until(|picker| !picker.loading);
         }
         // Typing in the field does it too.
         desk.picker.question = None;
@@ -2977,6 +2979,22 @@ mod tests {
         desk.key(Key::L, Modifiers::COMMAND);
         desk.click(ACCEPT);
         assert_eq!(desk.answer().unwrap(), ["x"]);
+    }
+
+    #[test]
+    fn tab_completes_the_path() {
+        let mut desk = Desk::ready("tab", &["sub/"], json!({"what": "open"}));
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.type_in("su");
+        desk.press(Key::Tab);
+        desk.until(|picker| picker.busy.is_none());
+        assert_eq!(desk.picker.path.as_deref(), Some("sub/"));
+        // The keyboard is still there.
+        desk.type_in("x");
+        assert_eq!(desk.picker.path.as_deref(), Some("sub/x"));
+        // Escape gives the folders back.
+        desk.press(Key::Escape);
+        assert!(desk.picker.path.is_none() && !desk.asked());
     }
 
     #[test]

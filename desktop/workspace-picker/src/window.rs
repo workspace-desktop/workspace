@@ -1285,6 +1285,8 @@ fn text_field(
         .min_size(inner.size())
         .desired_width(inner.width())
         .vertical_align(Align::Center)
+        // Tab completes a path, so it must not move the keyboard away.
+        .lock_focus(field == Field::Path)
         .char_limit(4096);
     ui.put(inner, edit)
 }
