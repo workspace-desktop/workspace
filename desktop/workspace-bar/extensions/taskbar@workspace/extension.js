@@ -533,6 +533,16 @@ export function enable(ctx) {
         return null;
     };
 
+    // The program of a window for the name in its menu. Only the link: the file can be on a
+    // drive that does not answer, and the menu must open anyway.
+    const programLink = (pid) => {
+        try {
+            return sameMountNs(pid) ? GLib.file_read_link(`/proc/${pid}/exe`) : null;
+        } catch (e) {
+            return null; // gone, or not readable
+        }
+    };
+
     const pinFor = (appId, pid) => {
         const pin = { kind: 'app', app: appId };
         // Only for apps the desktop database can't launch on its own.
@@ -628,8 +638,9 @@ export function enable(ctx) {
             if (w.app_id && ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID)) {
                 // Human name over raw reverse-DNS app_id where a .desktop provides one:
                 // the name the pin will have.
-                const pin = pinFor(w.app_id, w.pid ?? w.wins?.[0]?.pid);
-                const name = pinAppInfo(pin)?.get_display_name() || w.app_id;
+                const pid = w.pid ?? w.wins?.[0]?.pid;
+                const info = pinAppInfo({ app: w.app_id, get exec() { return programLink(pid); } });
+                const name = info?.get_display_name() || w.app_id;
                 entries.push({
                     // The id is what survives a re-render while this menu is open. The
                     // label alone nearly does — "Pin Firefox" names its app — but only
@@ -638,7 +649,7 @@ export function enable(ctx) {
                     // same string. The id is the app, always (see inbar.js).
                     id: `pin:${idKey(w.app_id)}`,
                     label: `Pin ${name}`,
-                    activate: () => addPins(pinsPath, [pin]),
+                    activate: () => addPins(pinsPath, [pinFor(w.app_id, pid)]),
                 });
             }
             if (w.app_id) {

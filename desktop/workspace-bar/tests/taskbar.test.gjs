@@ -751,13 +751,37 @@ async function runChild() {
                 install('org.workspacedesktop.PinWeb', 'workspace-pin-editor --app=web', 'workspace-web-icon',
                     'StartupWMClass=Workspace Web\nNoDisplay=true\n');
 
-                const { windowAppInfo } = await import('../appinfo.js');
+                const { pinAppInfo, pinAppKey, windowAppInfo, windowKeys } = await import('../appinfo.js');
                 const known = (id) => windowAppInfo(id)?.get_id();
                 await until(() => known('workspace-pin-editor') === 'org.workspacedesktop.PinEditor.desktop',
                     () => `the app of the program: ${known('workspace-pin-editor')}`);
                 const missing = ids.filter((n) => known(`Workspace ${n}`) !== `workspace-names-${n}.desktop`);
                 assert(missing.length === 0, `after a name that is not UTF-8: no ${missing}`);
                 assert(!known('Workspace Huge'), 'a huge file is not read');
+
+                // A pin of another program does not get the windows of an app whose id differs
+                // from its own only in case. Without such an app, case does not matter.
+                const pinOf = (app, exec) => ({ kind: 'app', app, ...exec && { exec } });
+                const foreign = pinOf('Firefox', other.path);
+                const editorPin = pinOf('workspace-pin-editor', real.path);
+                const editorKey = 'org.workspacedesktop.pineditor';
+                for (const [list, name, pid, key] of [
+                    [[foreign], 'firefox', undefined, 'firefox'],
+                    [[foreign], 'Firefox', other.pid, 'pin:Firefox'],
+                    [[pinOf('firefox'), foreign], 'firefox', undefined, 'firefox'],
+                    [[pinOf('firefox'), foreign], 'Firefox', other.pid, 'pin:Firefox'],
+                    [[pinOf('MyOwnApp')], 'myownapp', undefined, 'pin:MyOwnApp'],
+                    [[pinOf('MyOwnApp')], '', undefined, ''],
+                    [[editorPin], 'workspace-pin-editor', real.pid, editorKey],
+                    [[editorPin], 'workspace-pin-editor', other.pid, 'workspace-pin-editor'],
+                    [[pinOf('Workspace-Pin-Editor', other.path)], 'workspace-pin-editor', real.pid, editorKey],
+                    [[pinOf('Workspace-Pin-Editor', other.path)], 'workspace-pin-editor', other.pid,
+                        'pin:Workspace-Pin-Editor'],
+                ]) {
+                    const got = windowKeys(list)(name, { id: 30, app_id: name, pid });
+                    assert(got === key, `'${name}' of ${pid} beside ${JSON.stringify(list)}: ${got}, not ${key}`);
+                }
+                assert(pinAppKey(pinOf('firefox')) !== pinAppKey(foreign), 'two pins, two keys');
 
                 const window = new Gtk.Window({ child: others, default_width: 300, default_height: 300 });
                 window.present();
@@ -783,6 +807,16 @@ async function runChild() {
                     await until(() => !first() && row(others).length === 1, () => `${what}: no pin, one window`);
                     const pin = () => menuOf(others, contextMenu).find((e) => e.id?.startsWith('pin:'));
                     await until(pin, () => `${what}: its menu`);
+                    // The menu does not ask the drive of the program.
+                    const { file_test: fileTest } = GLib;
+                    const tested = [];
+                    GLib.file_test = (file, test) => {
+                        tested.push(file);
+                        return fileTest(file, test);
+                    };
+                    pin();
+                    GLib.file_test = fileTest;
+                    assert(!tested.includes(path), `${what}: the menu looked at ${tested}`);
                     assert(pin().label === `Pin ${name}`, `${what}: ${pin().label}`);
                     pin().activate();
                     assert(JSON.stringify(saved()) === JSON.stringify([{ kind: 'app', app: appId, exec: path }]),
@@ -794,6 +828,22 @@ async function runChild() {
                     // Whatever it is called, it is the pin of this window.
                     await until(() => running() === 'true' && row(others).length === 0,
                         () => `${what}: runs ${running()}, ${row(others).length} beside the dock`);
+                }
+                // An app with a .desktop file of its own has its name without the program.
+                {
+                    windows = [win(12, 'foot', 'twelve', { pid: other.pid })];
+                    await setWindows(windows);
+                    await emit(1);
+                    const label = () => menuOf(others, contextMenu).find((e) => e.id === 'pin:foot')?.label;
+                    await until(() => row(others).length === 1 && label(), () => 'the menu of foot');
+                    const { file_read_link: readLink } = GLib;
+                    const read = [];
+                    GLib.file_read_link = (path) => {
+                        read.push(path);
+                        return readLink(path);
+                    };
+                    assert(label() === 'Pin Name of foot' && !read.length, `${label()} after reading ${read}`);
+                    GLib.file_read_link = readLink;
                 }
                 // A window that only calls itself like the app's program is not the app's. It is
                 // when its file has the same name, as behind a start script in another folder,
@@ -848,6 +898,13 @@ async function runChild() {
                 assert(closed === 'close 21, close 22, close 23, close 25, close 26', `Quit closes: ${closed}`);
                 window.child = null;
                 window.destroy();
+
+                // A relative folder in PATH gives no path to compare with.
+                install('org.workspacedesktop.Relative', 'gjs', 'x', 'StartupWMClass=Workspace Relative\n');
+                await until(() => known('Workspace Relative'), () => 'the app from a relative folder');
+                GLib.find_program_in_path = (name) => findProgram(name).slice(1);
+                assert(!pinAppInfo(pinOf('Workspace Relative', readLink('/proc/self/exe'))), 'a relative path is not looked up from /');
+                GLib.find_program_in_path = findProgram;
 
                 // What was looked up counts until the apps change.
                 GLib.file_set_contents(GLib.build_filenamev([dirs[0], 'pins.json']),

@@ -231,8 +231,10 @@ export function windowAppInfo(appId) {
     return id ? desktopAppInfo(id) : null;
 }
 
-// Where `path` ends after every link in it, as /proc/<pid>/exe has it. Null for a loop.
+// Where `path` ends after every link in it, as /proc/<pid>/exe has it. Null for a loop,
+// and for a path from a relative folder in PATH.
 function realPath(path) {
+    if (!path.startsWith('/')) return null;
     const todo = path.split('/').reverse();
     let done = [];
     let links = 0;
@@ -309,20 +311,34 @@ export function pinAppInfo(pin) {
     return guess && isProgramOf(pin.exec, guess, true) ? guess : null;
 }
 
-// The key (idKey) of the app of a pin.
+// The key (idKey) of the app of a pin. A pin of no known app has one of its own: idKey
+// ignores case, so its app_id could give the key of an app that it is not.
 export function pinAppKey(pin) {
-    return idKey(pinAppInfo(pin)?.get_id() ?? pin.app);
+    const info = pinAppInfo(pin);
+    return info ? idKey(info.get_id()) : `pin:${pin.app}`;
 }
 
 // The key of the app of a window, by its app_id, beside these pins. The same as a pin's
-// when they belong together: to the pin with this very app_id, else to its app's. A window
-// that only has the name of an app's program, and is of another one, stays on its own.
+// when they belong together: to the pin with this very app_id, else to its app's, else to
+// a pin whose app_id differs only in case. A window that only has the name of an app's
+// program, and is of another one, is never the app's.
 export function windowKeys(pins) {
-    const own = new Map(pins.filter((p) => p.kind === 'app').map((p) => [idKey(p.app), pinAppKey(p)]));
+    const exact = new Map();
+    const similar = new Map();
+    for (const p of pins) {
+        if (p.kind !== 'app') continue;
+        const key = pinAppKey(p);
+        exact.set(p.app, key);
+        similar.set(idKey(p.app), key);
+    }
     return (appId, w) => {
+        const raw = idKey(appId);
         const info = windowAppInfo(appId);
-        if (info && !desktopAppInfo(appId) && index.byProgram(appId) && isOfAnother(w, info)) return idKey(appId);
-        return own.get(idKey(appId)) ?? idKey(info?.get_id() ?? appId);
+        const app = info && idKey(info.get_id());
+        const own = [exact.get(appId), similar.get(raw)];
+        if (info && !desktopAppInfo(appId) && index.byProgram(appId) && isOfAnother(w, info))
+            return own.find((key) => key && key !== app) ?? raw;
+        return own[0] ?? app ?? own[1] ?? raw;
     };
 }
 
