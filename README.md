@@ -35,8 +35,8 @@ NVIDIA's own driver has not been tested. Virtual machines work for a first look.
 
 ## Install
 
-Arch, Fedora, openSUSE and Ubuntu install Workspace from our package repository, and new
-versions come with the updates of the system. The [install page](INSTALL.md) has the
+Arch, Fedora, openSUSE, Ubuntu and Linux Mint install Workspace from our package repository,
+and new versions come with the updates of the system. The [install page](INSTALL.md) has the
 commands for each system, the way to build it yourself, and the way back. NixOS has a module.
 
 Then log out and choose Workspace on the login screen. Your other desktop stays installed.
