@@ -172,8 +172,8 @@ class FileChooserTest(unittest.TestCase):
     def start(self, method, options=None, client=None, title='Title', app='org.example.App', caller=None):
         """Call the portal. Returns the handle and a function that waits for the answer."""
         self.calls += 1
-        # The portal names the connection of the app in the handle.
-        handle = f'{PATH}/request/{caller or "1_1"}/t{self.calls}'
+        # The portal names the connection of the app in the handle. Without a caller nobody has it.
+        handle = f'{PATH}/request/{caller or "1_999999"}/t{self.calls}'
         answers = []
 
         def done(connection, result):
@@ -246,7 +246,7 @@ class FileChooserTest(unittest.TestCase):
         self.assertEqual(self.opens(), [[1, int(first), True, os.getpid(), None], [1, 'over'],
                                         [2, int(second), False, os.getpid(), None], [2, 'over']])
         # It has left, the handle has no name, or another program calls by itself.
-        for more, asker in (({'caller': '1_999999'}, 0), ({'caller': 'x_y'}, 0), ({'client': app}, os.getpid())):
+        for more, asker in (({}, 0), ({'caller': 'x_y'}, 0), ({'client': app}, os.getpid())):
             self.choose('OpenFile', **more)
             self.assertEqual(self.opens()[0][1:], [int(self.pids()[-1]), True, asker, None], more)
 
@@ -423,12 +423,12 @@ class FileChooserTest(unittest.TestCase):
 
     def test_a_call_that_ends_while_gtk_starts(self):
         # The bus starts the portal of GTK, which takes its time. The test takes the name for it.
+        # The bus looks for new services by itself when it does not know a name.
         slow = self.folder / 'slow'
         slow.write_text(f'#!/bin/sh\ntouch "{self.folder}/starting"\nexec sleep 5\n')
         slow.chmod(0o755)
         (self.folder / 'services' / f'{GTK}.service').write_text(f'[D-BUS Service]\nName={GTK}\nExec={slow}\n')
         other = self.client()
-        other.call_sync('org.freedesktop.DBus', '/', 'org.freedesktop.DBus', 'ReloadConfig', None, None, 0, 3000, None)
         self.plan('no-window')
         handle, wait = self.start('OpenFile')
         self.until((self.folder / 'starting').exists, 'GTK was not asked')
