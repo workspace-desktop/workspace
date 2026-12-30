@@ -3,6 +3,8 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
+import { execArgv } from '../workspace-launcher/exec-line.js';
+
 export const NAME = 'org.freedesktop.FileManager1';
 const PATH = '/org/freedesktop/FileManager1';
 const FOLDER = 'inode/directory';
@@ -29,14 +31,16 @@ const STARTING_MS = 200;
 
 // How a program shows files in their folder. `bus` offers the same object under the program's own
 // name. `flag` goes before the files on its command line. Every other program gets the folder.
+// Caja has `--select`, but only passes the files on to `NAME`, which is us.
 const SELECT = {
     'org.gnome.nautilus': { bus: 'org.gnome.Nautilus' },
     nemo: { bus: 'org.Nemo' },
     thunar: { bus: 'org.xfce.Thunar' },
     'thunar-file-manager': { bus: 'org.xfce.Thunar' },
+    filespace: { flag: '--select' },
     'org.kde.dolphin': { flag: '--select' },
-    caja: { flag: '--select' },
-    'caja-folder-handler': { flag: '--select' },
+    caja: {},
+    'caja-folder-handler': {},
 };
 
 /**
@@ -103,8 +107,22 @@ async function onlyFolders(uris) {
     return [...new Set(found.filter((uri) => uri !== null))];
 }
 
-/** How `id`, a desktop file, shows files: `{ bus }`, `{ flag }` or null. */
+/** How `id`, a desktop file, shows files: `{ bus }`, `{ flag }`, `{}` for only the folder, or null if it is not known. */
 const selectorFor = (id) => SELECT[(id ?? '').replace(/\.desktop$/, '').toLowerCase()] ?? null;
+
+/**
+ * The command line of `app` without files, or null if it takes no option of ours: the command of
+ * an app from Flatpak is `flatpak`, which would take the option for itself.
+ */
+function commandOf(app) {
+    try {
+        const argv = execArgv(app.get_commandline(), { name: app.get_name() });
+        return GLib.path_get_basename(argv[0]) === 'flatpak' ? null : argv;
+    } catch (e) {
+        logError(e, `workspace-portal: the command of ${app.get_id()}`);
+        return null;
+    }
+}
 
 /** Whether a program is on the bus, but not what was called. */
 const notThere = (e) => [Gio.DBusError.UNKNOWN_METHOD, Gio.DBusError.UNKNOWN_OBJECT].some((code) => e.matches(Gio.DBusError, code));
@@ -151,9 +169,9 @@ export function exportFileManager(bus, { launch, run, view, defaultApp = null, n
             if (there.length) launch(app, there, token);
         };
         const selector = selectorFor(app.get_id());
-        // The command of an app from Flatpak is `flatpak`, which would take the option for itself.
-        if (inside && selector?.flag && GLib.path_get_basename(app.get_executable()) !== 'flatpak') {
-            run([app.get_executable(), selector.flag, ...uris], app, token);
+        const command = inside && selector?.flag ? commandOf(app) : null;
+        if (command) {
+            run([...command, selector.flag, ...uris], app, token);
         } else if (selector?.bus) {
             const files = inside ? uris : await onlyFolders(uris);
             if (files.length === 0) return;

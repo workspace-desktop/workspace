@@ -1,7 +1,7 @@
 //! Where things are: the person's folders, bookmarks and drives, the addresses of files, and what
 //! the window remembers.
 //!
-//! The choice of drives and the addresses are from Filespace (https://github.com/SilasVogt/Cockpit, Apache-2.0),
+//! The choice of drives and the addresses are from Filespace (https://github.com/workspace-desktop/filespace, Apache-2.0),
 //! shortened.
 
 use crate::ask::plain;

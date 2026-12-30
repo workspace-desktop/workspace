@@ -76,8 +76,9 @@ let minute = 0;
 const tell = (...words) => print(JSON.stringify(words));
 const app = (id, kinds) => ({ get_id: () => id, get_categories: () => kinds });
 const [music, files, nemo] = [app('music.desktop', 'Audio;'), app('files.desktop', 'System;FileManager;'), app('nemo.desktop', null)];
+const caja = app('caja-folder-handler.desktop', null);
 const picks = [[music, [music, files], []], [music, [music], []], [music, [music, files], ['music.desktop']],
-    [files, [nemo, files], []], [music, [music, nemo], []], [null, [], []]];
+    [files, [nemo, files], []], [music, [music, nemo], []], [music, [music, caja], []], [null, [], []]];
 exportFileManager(bus, {
     launch: (app, uris, token) => tell('launch', app.get_id(), uris, token),
     run: (argv, app, token) => tell('run', app.get_id(), argv, token),
@@ -85,8 +86,8 @@ exportFileManager(bus, {
     now: () => (has('hurry') ? minute : (minute += 60000)),
     defaultApp: () => {
         if (!has('manager')) return null;
-        const id = new TextDecoder().decode(GLib.file_get_contents(`${folder}/manager`)[1]);
-        return { get_id: () => id, get_executable: () => (has('flatpak') ? '/usr/bin/flatpak' : id) };
+        const [id, command] = new TextDecoder().decode(GLib.file_get_contents(`${folder}/manager`)[1]).split('\\n');
+        return { get_id: () => id, get_name: () => 'My files', get_commandline: () => command };
     },
 });
 tell(...picks.map((pick) => folderProgram(...pick)?.get_id() ?? null));
@@ -125,7 +126,7 @@ class FileChooserTest(unittest.TestCase):
                      WORKSPACE_PICKER_BIN=str(picker), WAYLAND_DISPLAY='none', DISPLAY='',
                      XDG_DATA_HOME=str(self.folder / 'data'), GSETTINGS_BACKEND='memory'))
         self.addCleanup(self.stop)
-        self.assertEqual(self.told(), ['files.desktop', None, 'music.desktop', 'files.desktop', 'nemo.desktop', None],
+        self.assertEqual(self.told(), ['files.desktop', None, 'music.desktop', 'files.desktop', 'nemo.desktop', 'caja-folder-handler.desktop', None],
                          'the program for folders')
         self.assertEqual(self.told(), 'ready')
         self.calls = 0
@@ -460,11 +461,11 @@ class FileChooserTest(unittest.TestCase):
         # Only of our own window, which never came.
         self.assertEqual(self.opens(), [[1, int(self.pids()[0]), True, 0, None], [1, 'over']])
 
-    def show(self, manager, uris, method='ShowItems'):
+    def show(self, manager, uris, method='ShowItems', command='files %U'):
         if manager is None:
             (self.folder / 'manager').unlink(missing_ok=True)
         else:
-            (self.folder / 'manager').write_text(manager)
+            (self.folder / 'manager').write_text(f'{manager}\n{command}')
         self.front.call_sync(BUS, MANAGER_PATH, MANAGER, method,
                              GLib.Variant('(ass)', (uris, 'token')), None, 0, 3000, None)
 
@@ -481,23 +482,25 @@ class FileChooserTest(unittest.TestCase):
         top = self.tree()
         files = [f'{top}/a/b%20c.txt', f'{top}/a/d', f'{top}/e/f/']
         folders = [f'{top}/a/', f'{top}/e/']
-        for manager in ('filespace.desktop', 'cockpit.desktop', 'pcmanfm.desktop'):
+        for manager in ('pcmanfm.desktop', 'caja-folder-handler.desktop'):
             self.show(manager, files)
             self.assertEqual(self.told(), ['launch', manager, folders, 'token'])
-        self.show('org.kde.dolphin.desktop', files)
-        self.assertEqual(self.told(), ['run', 'org.kde.dolphin.desktop',
-                                       ['org.kde.dolphin.desktop', '--select', *files], 'token'])
-        (self.folder / 'flatpak').touch()
-        self.show('org.kde.dolphin.desktop', files)
-        self.assertEqual(self.told(), ['launch', 'org.kde.dolphin.desktop', folders, 'token'])
+        for manager in ('filespace.desktop', 'org.kde.dolphin.desktop'):
+            for command, argv in (('files %U', ['files']), ('"/home/a b/.local/bin/files" %U', ['/home/a b/.local/bin/files']),
+                                  ('env A=1 files -caption %c %u', ['env', 'A=1', 'files', '-caption', 'My files'])):
+                self.show(manager, files, command=command)
+                self.assertEqual(self.told(), ['run', manager, [*argv, '--select', *files], 'token'])
+            for command in ('/usr/bin/flatpak run --file-forwarding org.example.Files @@u %U @@', '"files %U', ''):
+                self.show(manager, files, command=command)
+                self.assertEqual(self.told(), ['launch', manager, folders, 'token'], command)
         self.show(None, files)
         self.assertEqual(self.told(), ['view', files[0], True])
-        self.show('filespace.desktop', ['-x', files[0].replace('file://', 'file://localhost')])
+        self.show('pcmanfm.desktop', ['-x', files[0].replace('file://', 'file://localhost')])
         self.assertEqual(self.told()[2], folders[:1], 'the bad ones are left out')
-        self.show('filespace.desktop', ['file:///'])
+        self.show('pcmanfm.desktop', ['file:///'])
         self.assertEqual(self.told()[2], ['file:///'])
         # A name that is not UTF-8.
-        self.show('filespace.desktop', [f'{top}/a/caf%E9.txt'])
+        self.show('pcmanfm.desktop', [f'{top}/a/caf%E9.txt'])
         self.assertEqual(self.told()[2], folders[:1])
 
     def test_only_files_of_this_computer(self):
@@ -518,7 +521,7 @@ class FileChooserTest(unittest.TestCase):
             self.show(None, [uri], 'ShowFolders')
             self.assertEqual(self.told(), ['view', shown, False])
         # What is said to be in a file must not open that file either.
-        self.show('filespace.desktop', [f'{top}/run.desktop/x'])
+        self.show('pcmanfm.desktop', [f'{top}/run.desktop/x'])
         self.assertEqual(self.told()[2], [f'{top}/'])
         self.show('org.kde.dolphin.desktop', [f'{top}/a', f'{top}/run.desktop', f'{top}/gone'], 'ShowFolders')
         self.assertEqual(self.told(), ['launch', 'org.kde.dolphin.desktop', [f'{top}/a', f'{top}/'], 'token'])
