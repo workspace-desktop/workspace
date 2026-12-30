@@ -26,6 +26,7 @@ const NATIVE = new Map([
     ['workspace-voice', { name: 'workspace-voice', kind: 'rust', role: 'voice' }],
     ['workspace-storage', { name: 'workspace-storage', kind: 'rust', role: 'storage' }],
     ['workspace-usage', { name: 'workspace-usage', kind: 'rust', role: 'usage' }],
+    ['workspace-picker', { name: 'workspace-picker', kind: 'rust', role: 'file picker' }],
     ['workspace-agent', { name: 'workspace-agent', kind: 'rust', role: 'agent bridge' }],
     ['xwayland-satellite', { name: 'xwayland-satellite', kind: 'x11', role: 'X11 bridge' }],
     ['Xwayland', { name: 'Xwayland', kind: 'x11', role: 'X server' }],
@@ -88,6 +89,7 @@ const EXPECTED_BY_NAME = new Map([
     ['workspace-storage', { level: 'burst', warnCpu: 120 }],
     ['workspace-voice', { level: 'burst', warnCpu: 120 }],
     ['workspace-usage', { level: 'burst', warnCpu: 120 }],
+    ['workspace-picker', { level: 'burst', warnCpu: 120 }],
     ['icon helper', { level: 'burst', warnCpu: 120 }],
     ['file starter', { level: 'burst', warnCpu: 120 }],
 ]);

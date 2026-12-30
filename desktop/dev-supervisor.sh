@@ -84,6 +84,7 @@ if command -v cargo >/dev/null 2>&1; then
     ( cd "$HERE/workspace-core" && cargo build --release --locked ) || { echo "[supervisor] build failed"; exit 1; }
     ( cd "$HERE/workspace-storage" && cargo build --release --locked ) || exit 1
     ( cd "$HERE/workspace-usage" && cargo build --release --locked ) || exit 1
+    ( cd "$HERE/workspace-picker" && cargo build --release --locked ) || exit 1
     if [ -f "$HERE/workspace-voice/Cargo.toml" ]; then
         ( cd "$HERE/workspace-voice" && cargo build --release --locked ) || exit 1
     fi
@@ -122,6 +123,9 @@ export WORKSPACE_STORAGE_BIN="$_storage_target/release/workspace-storage"
 _usage_target="${CARGO_TARGET_DIR:-$HERE/workspace-usage/target}"
 case "$_usage_target" in /*) ;; *) _usage_target="$HERE/workspace-usage/$_usage_target" ;; esac
 export WORKSPACE_USAGE_BIN="$_usage_target/release/workspace-usage"
+_picker_target="${CARGO_TARGET_DIR:-$HERE/workspace-picker/target}"
+case "$_picker_target" in /*) ;; *) _picker_target="$HERE/workspace-picker/$_picker_target" ;; esac
+export WORKSPACE_PICKER_BIN="$_picker_target/release/workspace-picker"
 
 if [ -z "${WORKSPACE_VOICE_BIN:-}" ]; then
     _voice_target="${CARGO_TARGET_DIR:-$HERE/workspace-voice/target}"

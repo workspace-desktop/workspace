@@ -19,7 +19,7 @@ ExclusiveArch:  x86_64 aarch64
 
 BuildRequires:  zstd systemd-rpm-macros
 %if %{without prebuilt}
-BuildRequires:  cargo >= 1.89 clang gcc pkgconf-pkg-config
+BuildRequires:  cargo >= 1.92 clang gcc pkgconf-pkg-config
 BuildRequires:  pkgconfig(gbm) pkgconfig(libdrm) pkgconfig(libinput) pkgconfig(libpipewire-0.3)
 BuildRequires:  pkgconfig(libseat) pkgconfig(libudev) pkgconfig(pixman-1) pkgconfig(sqlite3)
 BuildRequires:  pkgconfig(wayland-server) pkgconfig(xkbcommon)
@@ -67,7 +67,7 @@ Smithay. Separate GTK programs draw the bar, dock, launcher, settings and wallpa
 %build
 %if %{without prebuilt}
 export CARGO_TARGET_DIR=$PWD/target
-for crate in workspace-core workspace-voice workspace-scratch workspace-storage workspace-usage workspace-resolver; do
+for crate in workspace-core workspace-voice workspace-scratch workspace-storage workspace-usage workspace-picker workspace-resolver; do
     cargo build --release --locked --offline --manifest-path desktop/$crate/Cargo.toml
 done
 %endif

@@ -21,9 +21,10 @@ AGENT="desktop/workspace-core/target/release/workspace-agent"
 STORAGE="desktop/workspace-storage/target/release/workspace-storage"
 TMP="desktop/workspace-storage/target/release/workspace-tmp"
 USAGE="desktop/workspace-usage/target/release/workspace-usage"
+PICKER="desktop/workspace-picker/target/release/workspace-picker"
 RESOLVER="desktop/workspace-resolver/target/release/workspace-resolver"
 RESOLVER_CTL="desktop/workspace-resolver/target/release/workspace-resolver-ctl"
-for bin in "$CORE" "$SCRATCH" "$LOCK" "$AGENT" "$STORAGE" "$TMP" "$USAGE" "$XSETTINGS" "$RESOLVER" "$RESOLVER_CTL"; do
+for bin in "$CORE" "$SCRATCH" "$LOCK" "$AGENT" "$STORAGE" "$TMP" "$USAGE" "$PICKER" "$XSETTINGS" "$RESOLVER" "$RESOLVER_CTL"; do
     [ -x "$bin" ] || { echo "package-nightly: missing release binary $bin" >&2; exit 1; }
 done
 
@@ -45,6 +46,7 @@ install -Dm755 "$SCRATCH" "$TREE/$SCRATCH"
 install -Dm755 "$STORAGE" "$TREE/$STORAGE"
 install -Dm755 "$TMP" "$TREE/$TMP"
 install -Dm755 "$USAGE" "$TREE/$USAGE"
+install -Dm755 "$PICKER" "$TREE/$PICKER"
 install -Dm755 "$AGENT" "$TREE/$AGENT"
 install -Dm755 "$XSETTINGS" "$TREE/$XSETTINGS"
 install -Dm755 "$LOCK" "$TREE/$LOCK"

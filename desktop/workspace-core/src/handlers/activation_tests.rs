@@ -1,4 +1,5 @@
-//! Apps that ask to bring a window forward, over a real socket pair.
+//! Apps that ask to bring a window forward or to float above another app, over a real
+//! socket pair.
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
@@ -10,6 +11,12 @@ use smithay::reexports::rustix::fs::{memfd_create, MemfdFlags};
 use smithay::reexports::wayland_protocols::xdg::activation::v1::client::{
     xdg_activation_token_v1::{self, XdgActivationTokenV1},
     xdg_activation_v1::XdgActivationV1,
+};
+use smithay::reexports::wayland_protocols::xdg::foreign::zv2::client::{
+    zxdg_exported_v2::{self, ZxdgExportedV2},
+    zxdg_exporter_v2::ZxdgExporterV2,
+    zxdg_imported_v2::ZxdgImportedV2,
+    zxdg_importer_v2::ZxdgImporterV2,
 };
 use smithay::reexports::wayland_protocols::xdg::shell::client::{
     xdg_popup::XdgPopup,
@@ -37,6 +44,9 @@ struct App {
     activation: Option<XdgActivationV1>,
     token: Option<String>,
     latest: Option<XdgSurface>,
+    toplevel: Option<XdgToplevel>,
+    exporter: Option<ZxdgExporterV2>,
+    importer: Option<ZxdgImporterV2>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
@@ -57,8 +67,24 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                 "xdg_wm_base" => app.shell = Some(reg.bind(name, 2, q, ())),
                 "wl_shm" => app.shm = Some(reg.bind(name, 1, q, ())),
                 "xdg_activation_v1" => app.activation = Some(reg.bind(name, 1, q, ())),
+                "zxdg_exporter_v2" => app.exporter = Some(reg.bind(name, 1, q, ())),
+                "zxdg_importer_v2" => app.importer = Some(reg.bind(name, 1, q, ())),
                 _ => {}
             }
+        }
+    }
+}
+impl Dispatch<ZxdgExportedV2, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &ZxdgExportedV2,
+        event: zxdg_exported_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_exported_v2::Event::Handle { handle } = event {
+            app.token = Some(handle);
         }
     }
 }
@@ -101,7 +127,10 @@ noop!(
     XdgToplevel,
     XdgPositioner,
     XdgPopup,
-    XdgActivationV1
+    XdgActivationV1,
+    ZxdgExporterV2,
+    ZxdgImporterV2,
+    ZxdgImportedV2
 );
 
 struct Peer {
@@ -140,11 +169,19 @@ impl Desk {
         }
     }
 
+    /// A program that runs outside of a sandbox.
     fn app(&mut self) -> Peer {
+        self.connect(ClientState {
+            layer_shell_allowed: true,
+            ..Default::default()
+        })
+    }
+
+    fn connect(&mut self, state: ClientState) -> Peer {
         let (server, client) = UnixStream::pair().unwrap();
         self.data
             .display_handle
-            .insert_client(server, Arc::new(ClientState::default()))
+            .insert_client(server, Arc::new(state))
             .unwrap();
         let conn = Connection::from_socket(client).unwrap();
         let queue = conn.new_event_queue();
@@ -182,7 +219,7 @@ impl Desk {
             .as_ref()
             .unwrap()
             .get_xdg_surface(&surface, &q, ());
-        xdg.get_toplevel(&q, ());
+        p.app.toplevel = Some(xdg.get_toplevel(&q, ()));
         p.app.latest = Some(xdg);
         surface.commit();
         self.pump(p);
@@ -563,4 +600,162 @@ fn waiting_does_not_add_time() {
     desk.activate(&mut editor, token, &log);
     let (_, until) = desk.data.state.pending_forward.unwrap();
     assert_eq!(until, click + crate::inputserial::CLICK_ANSWER);
+}
+
+#[test]
+fn a_portal_puts_its_window_above_the_app_that_called() {
+    let mut desk = Desk::new();
+    let tiled = crate::layout::LayoutKind::from_mode("mixed").unwrap();
+    desk.data.state.set_workspace_layout(0, tiled);
+    let mut app = desk.app();
+    let (called, _) = desk.window(&mut app);
+    let q = app.queue.handle();
+    let exporter = app.app.exporter.as_ref().unwrap();
+    exporter.export_toplevel(&called, &q, ());
+    desk.pump(&mut app);
+    let handle = app.app.token.take().unwrap();
+    let under = desk.data.state.focused_window().unwrap();
+
+    let mut portal = desk.app();
+    let (dialog, _) = desk.window(&mut portal);
+    let above = desk.data.state.focused_window().unwrap();
+    assert!(!desk.data.state.window_floats(&above));
+    let importer = portal.app.importer.clone().unwrap();
+    // A made up name changes nothing.
+    importer
+        .import_toplevel("made up".into(), &portal.queue.handle(), ())
+        .set_parent_of(&dialog);
+    desk.pump(&mut portal);
+    assert_eq!(above.toplevel().unwrap().parent(), None);
+    let named = importer.import_toplevel(handle, &portal.queue.handle(), ());
+    named.set_parent_of(&dialog);
+    dialog.commit();
+    desk.pump(&mut portal);
+    let parent = above.toplevel().unwrap().parent();
+    assert_eq!(
+        parent.as_ref(),
+        Some(under.toplevel().unwrap().wl_surface())
+    );
+    assert!(desk.data.state.window_floats(&above));
+}
+
+/// Fails if `test` stands still after it has called what it is given. Before that it may take
+/// long, because a new desktop reads files. The thread of one that waits for itself can't be
+/// ended, so it stays until the program ends.
+fn in_time(test: fn(&dyn Fn())) {
+    use std::sync::mpsc::{channel, RecvTimeoutError::Timeout};
+    let (tell, wait) = channel();
+    let thread = std::thread::spawn(move || {
+        test(&|| tell.send(()).unwrap());
+    });
+    if wait.recv().is_ok() && wait.recv_timeout(Duration::from_secs(30)) == Err(Timeout) {
+        panic!("the desktop stands still");
+    }
+    thread.join().unwrap();
+}
+
+#[test]
+fn a_window_that_names_itself_as_its_parent_gets_none() {
+    in_time(|from_here| {
+        let mut desk = Desk::new();
+        let mut app = desk.app();
+        let (surface, id) = desk.window(&mut app);
+        let q = app.queue.handle();
+        let exporter = app.app.exporter.clone().unwrap();
+        exporter.export_toplevel(&surface, &q, ());
+        desk.pump(&mut app);
+        let handle = app.app.token.take().unwrap();
+        let importer = app.app.importer.clone().unwrap();
+        from_here();
+        importer
+            .import_toplevel(handle, &q, ())
+            .set_parent_of(&surface);
+        surface.commit();
+        desk.pump(&mut app);
+        let window = desk.data.state.focused_window().unwrap();
+        assert_eq!(window.toplevel().unwrap().parent(), None);
+        // The desktop goes on.
+        let (_, other) = desk.window(&mut app);
+        assert_ne!(id, other);
+    });
+}
+
+#[test]
+fn only_a_window_can_be_exported() {
+    for popup in [false, true] {
+        let mut desk = Desk::new();
+        let mut app = desk.app();
+        desk.window(&mut app);
+        let q = app.queue.handle();
+        let surface = app.app.compositor.as_ref().unwrap().create_surface(&q, ());
+        if popup {
+            let shell = app.app.shell.as_ref().unwrap();
+            let place = shell.create_positioner(&q, ());
+            place.set_size(120, 80);
+            place.set_anchor_rect(0, 0, 40, 24);
+            shell.get_xdg_surface(&surface, &q, ()).get_popup(
+                app.app.latest.as_ref(),
+                &place,
+                &q,
+                (),
+            );
+        }
+        app.app
+            .exporter
+            .as_ref()
+            .unwrap()
+            .export_toplevel(&surface, &q, ());
+        app.conn.flush().unwrap();
+        for _ in 0..3 {
+            desk.events
+                .dispatch(Duration::ZERO, &mut desk.data)
+                .unwrap();
+            desk.data.display_handle.flush_clients().unwrap();
+        }
+        for _ in 0..3 {
+            if let Some(read) = app.conn.prepare_read() {
+                let _ = read.read();
+            }
+            let _ = app.queue.dispatch_pending(&mut app.app);
+        }
+        let error = app.conn.protocol_error().expect("an error");
+        assert_eq!(
+            (error.object_interface.as_str(), error.code),
+            ("zxdg_exporter_v2", 0),
+            "popup: {popup}"
+        );
+        assert_eq!(app.app.token, None);
+        // The others go on.
+        let mut next = desk.app();
+        desk.window(&mut next);
+    }
+}
+
+#[test]
+fn a_sandboxed_app_can_be_a_parent_but_not_name_one() {
+    let mut desk = Desk::new();
+    let app = desk.connect(ClientState::default());
+    assert!(app.app.exporter.is_some());
+    assert!(app.app.importer.is_none());
+    let native = desk.app();
+    assert!(native.app.exporter.is_some() && native.app.importer.is_some());
+}
+
+#[test]
+fn the_file_picker_floats_without_a_parent() {
+    let mut desk = Desk::new();
+    let tiled = crate::layout::LayoutKind::from_mode("mixed").unwrap();
+    desk.data.state.set_workspace_layout(0, tiled);
+    let mut picker = desk.app();
+    let (surface, _) = desk.window(&mut picker);
+    let window = desk.data.state.focused_window().unwrap();
+    let toplevel = picker.app.toplevel.clone().unwrap();
+    toplevel.set_app_id("org.example.App".into());
+    surface.commit();
+    desk.pump(&mut picker);
+    assert!(!desk.data.state.window_floats(&window));
+    toplevel.set_app_id("org.workspacedesktop.Picker".into());
+    surface.commit();
+    desk.pump(&mut picker);
+    assert!(desk.data.state.window_floats(&window));
 }
