@@ -17,6 +17,7 @@ import { fadeWallpaper } from '../workspace-theme/style-switch.js';
 import { installUserTheme, readReducedAnimations } from '../workspace-theme/theme.js';
 import { swapTogether, windowSwap } from './swap.js';
 import { resolveConfigPath, userConfigPath, watchConfig, writeSettings } from '../workspace-theme/config-path.js';
+import { defaultFolder, listImages, packDefault, wallpaperPacks } from '../workspace-theme/wallpapers.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
 let _colorScheme = null; // GSettings handle for the system light/dark preference
@@ -263,6 +264,12 @@ function decodeForScreen(path, mode, target) {
 // The image widget for a mode: a tiled DrawingArea, or a Gtk.Picture. Returns null if the
 // image can't be loaded (the caller then shows the desktop without an image).
 function makeImageWidget(path, mode, target) {
+    const widget = makePlainWidget(path, mode, target);
+    if (widget) widget._wpColor = packs().flatMap((p) => p.pictures).find((p) => p.path === path)?.color ?? null;
+    return widget;
+}
+
+function makePlainWidget(path, mode, target) {
     if (mode === 'tile') {
         const pixbuf = decodeTile(path, target);
         if (!pixbuf) return null;
@@ -358,8 +365,6 @@ function imageSizeSane(path) {
 
 // ---- Folder source (slideshow / random / static from a directory of images) ------------
 
-const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.svg'];
-
 function expandPath(p) {
     if (typeof p !== 'string' || p === '') return null;
     if (p === '~') return GLib.get_home_dir();
@@ -367,19 +372,10 @@ function expandPath(p) {
     return p;
 }
 
-function picturesDir() {
-    return (
-        GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) ||
-        GLib.build_filenamev([GLib.get_home_dir(), 'Pictures'])
-    );
-}
-
 // The folder for a theme: an explicit `folder.<theme>`, else ~/Pictures/wallpaper[-dark].
 function resolveFolder(wp, theme) {
     const f = wp.folder && typeof wp.folder === 'object' ? wp.folder : {};
-    const explicit = expandPath(f[theme]);
-    if (explicit) return explicit;
-    return GLib.build_filenamev([picturesDir(), theme === 'dark' ? 'wallpaper-dark' : 'wallpaper']);
+    return expandPath(f[theme]) ?? defaultFolder(theme);
 }
 
 function resolveSource(wp) {
@@ -388,7 +384,7 @@ function resolveSource(wp) {
     // without setting `source`), but with no image configured anywhere it
     // defaults to the folder source: "image" mode could only ever render the
     // fallback fill, while a fresh session with pictures in ~/Pictures/wallpaper
-    // should just show them (an empty folder still falls back to the fill).
+    // should just show them (without any, `packPicture` below).
     if (wp.source === 'folder') return 'folder';
     if (wp.source === 'image') return 'image';
     return anyConfiguredImage(wp) ? 'image' : 'folder';
@@ -420,33 +416,6 @@ function resolveInterval(wp) {
 }
 function resolveFade(wp) {
     return !(wp.folder && wp.folder.fade === false); // default on
-}
-
-// Sorted list of image file paths in a directory (empty + logged-silent on any error).
-function listImages(dir) {
-    const out = [];
-    try {
-        const en = Gio.File.new_for_path(dir).enumerate_children(
-            'standard::name,standard::type',
-            Gio.FileQueryInfoFlags.NONE,
-            null
-        );
-        let info;
-        while ((info = en.next_file(null)) !== null) {
-            // Skip non-regular files (dirs/FIFOs/sockets): a FIFO named *.jpg would block
-            // the main loop forever in a synchronous decode. Symlinks resolve to REGULAR.
-            if (info.get_file_type() !== Gio.FileType.REGULAR) continue;
-            const name = info.get_name();
-            if (IMAGE_EXTS.some((e) => name.toLowerCase().endsWith(e))) {
-                out.push(GLib.build_filenamev([dir, name]));
-            }
-        }
-        en.close(null);
-    } catch (e) {
-        // missing / unreadable dir → no images
-    }
-    out.sort();
-    return out;
 }
 
 // The first image (scanning forward from `start`) that actually decodes, as { widget, idx },
@@ -500,6 +469,14 @@ function makeSlideshow(images, mode, interval, fade, target) {
     return stack;
 }
 
+// The installed packages of wallpapers, read again for every build and change of style.
+let _packs = null;
+const packs = () => (_packs ??= wallpaperPacks());
+
+// The picture a package brings for this mode. It shows while nobody chose a picture or a
+// folder, and the folders under Pictures are empty.
+const packPicture = (wp, theme) => (wp.source === 'folder' ? null : packDefault(packs())?.[theme] ?? null);
+
 // A stable key for the content a workspace resolves to on a monitor. Two workspaces that
 // share the same (global) wallpaper get the same key, so switching between them skips a
 // rebuild and doesn't restart a running slideshow. Per-workspace overrides key by path.
@@ -529,7 +506,7 @@ function globalFolderPick(wp, theme) {
         const memo = _staticFolderPick;
         return memo && memo.list === images.join('\0') ? memo.path : images[0];
     }
-    return null;
+    return images.length === 0 ? packPicture(wp, theme) : null;
 }
 
 // The content widget for an output on workspace `ws`: a PER-WORKSPACE image override if
@@ -552,8 +529,12 @@ function makeContent(wp, theme, mode, connector, ws, target) {
             images = listImages(resolveFolder(wp, 'light')); // dark folder empty → use light
         }
         if (images.length === 0) {
-            log(`workspace-wallpaper: folder source has no images for '${connector}' (${theme})`);
-            return null;
+            const path = packPicture(wp, theme);
+            const widget = path ? makeImageWidget(path, mode, target) : null;
+            // A theme that paints the desktop itself hides it by this class.
+            if (widget) widget.add_css_class('wp-default');
+            else log(`workspace-wallpaper: folder source has no images for '${connector}' (${theme})`);
+            return widget;
         }
         const rotation = resolveRotation(wp);
         if (rotation === 'slideshow' && images.length > 1) {
@@ -572,6 +553,21 @@ function makeContent(wp, theme, mode, connector, ws, target) {
         return null;
     }
     return path ? makeImageWidget(path, mode, target) : null;
+}
+
+// The class that paints the color a package names for its picture, beside a picture that
+// leaves margins.
+const _colorClasses = new Set();
+function colorClass(hex) {
+    const name = `wp-color-${hex.slice(1)}`;
+    if (!_colorClasses.has(name)) {
+        _colorClasses.add(name);
+        const css = new Gtk.CssProvider();
+        css.load_from_data(`.wp-dark.${name}, .wp-light.${name} { background-color: ${hex}; }`, -1);
+        const display = Gdk.Display.get_default();
+        if (display) Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    return name;
 }
 
 // What shows without an image: the accent color, darker towards the bottom. Beside an
@@ -690,6 +686,7 @@ app.connect('activate', () => {
 // Restart=always would trip the start-limit when the user click-browses
 // wallpapers. Reloading in place has no such cliff, and no black flash.
 function rebuildAll() {
+    _packs = null;
     // The texture cache DELIBERATELY SURVIVES a rebuild.
     //
     // Clearing it here meant every rebuild re-decoded the source for every monitor, and
@@ -732,6 +729,7 @@ function scheduleRebuild(reason) {
 function restyle(wp, theme) {
     // A rebuild is due anyway and reads the style itself.
     if (_rebuildPending) return;
+    _packs = null;
     const used = new Set();
     _activeBuildKeys = used;
     try {
@@ -926,7 +924,8 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     let iconsWidget = null; // set below; must stay ABOVE every content swap
     let iconsTeardown = null;
     const paintBase = () => {
-        base.css_classes = [theme === 'dark' ? 'wp-dark' : 'wp-light', ...(curContent ? [] : ['wp-none'])];
+        base.css_classes = [theme === 'dark' ? 'wp-dark' : 'wp-light', ...(!curContent ? ['wp-none']
+            : curContent._wpColor ? [colorClass(curContent._wpColor)] : [])];
     };
     // Swap this monitor's wallpaper to workspace `wsIdx`, unless it resolves to the same
     // wallpaper (then keep the current widget so a running slideshow isn't restarted).

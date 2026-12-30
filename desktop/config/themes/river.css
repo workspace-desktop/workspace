@@ -65,3 +65,4 @@
 .monitor-badge-stale { color: #644200; }
 
 .wp-dark, .wp-light { background: #777777; }
+.wp-default { opacity: 0; }

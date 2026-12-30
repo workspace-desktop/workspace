@@ -31,6 +31,7 @@ optdepends=(
     'python: emptying old trash, passwords, account pictures and GitHub runners in Settings'
     'ttf-font: text in apps and the shell'
     'wireplumber: sound'
+    'workspace-wallpapers: pictures for the desktop'
     'xdg-desktop-portal-wlr: screen sharing'
     'xorg-xwayland: X11 apps'
     'xwayland-satellite: X11 apps'

@@ -25,5 +25,6 @@ start at the repository root unless a section specifies another directory.
 - [Desktop widgets: the guide for writing one](../desktop/workspace-widgets/WIDGETS.md)
 - [Extension registry format](../desktop/docs/extension-registry.md)
 - [Starred files, for programs that share them](stars.md)
+- [Wallpaper packages, for distributions](wallpapers.md)
 
 The root [AGENTS.md](../AGENTS.md) is reserved for maintainer-written agent instructions.

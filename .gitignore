@@ -21,9 +21,8 @@ stall-probe.jsonl
 # committed deliberately under desktop/config.
 /scratch/
 
-# Wallpapers are not shipped in the repository (the ones used for testing were AI
-# generated throwaways). Anything you drop here is picked up by the setup wizard
-# but stays local.
+# Wallpapers come in packages of their own, see docs/wallpapers.md. This folder held
+# throwaways for testing, and nothing reads it any more.
 /desktop/config/wallpapers/
 
 # A release archive carries its own desktop/BUILD-INFO (package-nightly.sh writes it). In a

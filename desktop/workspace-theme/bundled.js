@@ -33,6 +33,7 @@ export const BUNDLED = {
         '0a9e2884190d3088e71b82dc2e9e3d929ef62b57c1f93b54b3dc301af43b4ee4',
         'e34b505ec41d5da5a03dcc6e67e4e9c2ab7479a83475c26c80246e73ef4dc5b7',
         '5ae00ebd88e3a1e58db3a218fd89c6c9613c5921fa5d728dd47a24ffa9b6f703',
+        'f5dd0abcd8b1794644640edd2d3ef2bd18ecc490aaf62ea27b9bd22aebc6c70b',
     ],
     'themes/sunset.css': [
         '602a17fa5ef60e485a726321184163316056d85b37c6731e9ff58f5d01d79cf1',
@@ -41,14 +42,17 @@ export const BUNDLED = {
     'themes/meadow.css': [
         '7519e76d144e2b0c5c762df4ce003899c4dd1be206cd393eb993f0bc763b0270',
         '86330210ea35da26b07e7aad14c3b4604a0534248dcc09e12a13eba52f080368',
+        '004be38d4bbef4740148fb52df93f10f94d5af27f2efd895386febebbd69880d',
     ],
     'themes/olive.css': [
         '8c4c552c71207373b78cb1864a98734cec194c376e6445ca4cc1ed31e6fcd90d',
         'f85e946fe7f82858e54772c83024e8324176ce5fb7cacf2a712d1f0644043eb8',
+        'd5add69649d2378a2d57eab1b519c90ccc670601eb283f0be0ce90d821c5762f',
     ],
     'themes/silver.css': [
         '66bc4e9ea234c405ce17f0d5ccf896985089fc252b2de35af8c7048b3dfa4ba6',
         '3db2019c737cce63eb4ed360e51b3188bbda042b240dcac0013bda1dbb7477b5',
+        '6d06c1f1f15ca4fc4e2578f2d0c18be25ed4332f608b07873b66e6d3711901b0',
     ],
 };
 

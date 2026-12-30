@@ -316,3 +316,4 @@
 .monitor-badge-stale { color: light-dark(#644200, #f8d675); }
 
 .wp-dark, .wp-light { background: var(--desk); }
+.wp-default { opacity: 0; }

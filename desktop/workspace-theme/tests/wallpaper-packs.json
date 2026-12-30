@@ -1,0 +1,60 @@
+[
+  { "name": "no package", "files": {}, "light": null, "dark": null },
+  {
+    "name": "a picture for each mode",
+    "files": {
+      "system/workspace/wallpapers.json": { "version": 1, "light": "day.jpg", "dark": "night.jpg" },
+      "system/workspace/day.jpg": "x", "system/workspace/night.jpg": "x"
+    },
+    "light": "system/workspace/day.jpg", "dark": "system/workspace/night.jpg"
+  },
+  {
+    "name": "one picture is for both modes",
+    "files": { "system/one/wallpapers.json": { "version": 1, "dark": "night.jpg" }, "system/one/night.jpg": "x" },
+    "light": "system/one/night.jpg", "dark": "system/one/night.jpg"
+  },
+  {
+    "name": "the higher priority wins, also against the user's own",
+    "files": {
+      "user/mine/wallpapers.json": { "version": 1, "light": "mine.jpg" }, "user/mine/mine.jpg": "x",
+      "system/a/wallpapers.json": { "version": 1, "light": "a.jpg" }, "system/a/a.jpg": "x",
+      "system/distro/wallpapers.json": { "version": 1, "priority": 10, "light": "distro.jpg" }, "system/distro/distro.jpg": "x"
+    },
+    "light": "system/distro/distro.jpg", "dark": "system/distro/distro.jpg"
+  },
+  {
+    "name": "with the same priority the user's own wins, then the first name",
+    "files": {
+      "system/a/wallpapers.json": { "version": 1, "light": "a.jpg" }, "system/a/a.jpg": "x",
+      "user/n/wallpapers.json": { "version": 1, "light": "n.jpg" }, "user/n/n.jpg": "x",
+      "user/m/wallpapers.json": { "version": 1, "light": "m.jpg" }, "user/m/m.jpg": "x"
+    },
+    "light": "user/m/m.jpg", "dark": "user/m/m.jpg"
+  },
+  {
+    "name": "a package without a picture that is there does not hide the next one",
+    "files": {
+      "system/gone/wallpapers.json": { "version": 1, "priority": 9, "light": "gone.jpg" },
+      "system/list/wallpapers.json": { "version": 1, "priority": 8, "wallpapers": [{ "file": "x.jpg" }] }, "system/list/x.jpg": "x",
+      "system/ok/wallpapers.json": { "version": 1, "light": "ok.jpg" }, "system/ok/ok.jpg": "x"
+    },
+    "light": "system/ok/ok.jpg", "dark": "system/ok/ok.jpg"
+  },
+  {
+    "name": "a name cannot lead out of the folder",
+    "files": {
+      "system/bad/wallpapers.json": { "version": 1, "light": "../other/x.jpg", "dark": ".hidden.jpg" },
+      "system/bad/.hidden.jpg": "x", "system/other/x.jpg": "x"
+    },
+    "light": null, "dark": null
+  },
+  {
+    "name": "broken and newer lists count as none",
+    "files": {
+      "system/broken/wallpapers.json": "{ \"version\": 1, \"light\": ", "system/broken/x.jpg": "x",
+      "system/array/wallpapers.json": "[]",
+      "system/newer/wallpapers.json": { "version": 2, "light": "x.jpg" }, "system/newer/x.jpg": "x"
+    },
+    "light": null, "dark": null
+  }
+]

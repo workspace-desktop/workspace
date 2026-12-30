@@ -38,6 +38,7 @@ import { holdClicks } from '../workspace-theme/clicks.js';
 import { changeLook, switchStyle } from '../workspace-theme/style-switch.js';
 import { resolveConfigPath, settingsTarget, userConfigPath, writeNext } from '../workspace-theme/config-path.js';
 import { installUserTheme } from '../workspace-theme/theme.js';
+import { packLabels, unpickedPictures, wallpaperPacks } from '../workspace-theme/wallpapers.js';
 import { labOn } from '../workspace-settings/lib/labs.js';
 import { segmentedControl } from '../workspace-settings/lib/widgets.js';
 import { modePick, themedPair, withPick } from '../workspace-settings/lib/mode-pick.js';
@@ -961,11 +962,15 @@ function pageLook() {
                                    min_children_per_line: 4, max_children_per_line: 4, row_spacing: 2, column_spacing: 2,
                                    valign: Gtk.Align.START });
     holdClicks(Gtk, flow);
-    const wallpapers = wallpaperTiles(flow, {
-        current: () => { const wp = compose()?.wallpaper; return themedPair(wp?.source === 'folder' ? null : wp?.default); },
+    const packs = wallpaperPacks();
+    const shown = () => {
+        const wp = compose()?.wallpaper;
+        return unpickedPictures(wp, packs) ?? (wp?.source === 'folder' ? null : wp?.default);
+    };
+    const wallpapers = wallpaperTiles(flow, packs, {
+        current: () => themedPair(shown()),
         choose: (path, mode) => {
-            const wp = compose()?.wallpaper;
-            answer('wallpaper', withPick(wp?.source === 'folder' ? null : wp?.default, path, mode));
+            answer('wallpaper', withPick(shown(), path, mode));
             wallpapers.show();
         },
     });
@@ -1001,9 +1006,10 @@ function pageLook() {
 const WALLPAPER_TILES = 12;
 
 /** The pictures Settings offers too, each with a sun and a moon. */
-function wallpaperTiles(flow, { current, choose }) {
+function wallpaperTiles(flow, packs, { current, choose }) {
     const W = 152;
     const tiles = new Map();   // path: { child, pic, modes }
+    const labels = packLabels(packs);
     let cancel = null;
 
     const show = () => {
@@ -1022,7 +1028,7 @@ function wallpaperTiles(flow, { current, choose }) {
         const pic = new Gtk.Picture({ content_fit: Gtk.ContentFit.COVER, can_shrink: true, width_request: W, height_request: H,
                                       overflow: Gtk.Overflow.HIDDEN });
         pic.add_css_class('setup-picture');
-        const name = GLib.path_get_basename(path);
+        const name = labels.get(path) ?? GLib.path_get_basename(path);
         const modes = modePick(name, (mode) => choose(path, mode));
         const over = new Gtk.Overlay({ child: pic });
         over.add_overlay(modes.widget);
@@ -1060,9 +1066,8 @@ function wallpaperTiles(flow, { current, choose }) {
         },
         fill: async (stop) => {
             cancel = stop;
-            const { SYSTEM_WP_DIRS, USER_WP_DIRS, scanWallpaperDirsAsync } = await import('../workspace-settings/pages/appearance.js');
-            const shipped = GLib.build_filenamev([ROOT, 'config', 'wallpapers']);
-            const found = await scanWallpaperDirsAsync(USER_WP_DIRS, [shipped, ...SYSTEM_WP_DIRS], cancel, WALLPAPER_TILES);
+            const { offeredWallpapers } = await import('../workspace-settings/pages/appearance.js');
+            const found = await offeredWallpapers(packs, cancel, WALLPAPER_TILES);
             if (cancel.is_cancelled()) return;
             // The ones in use come first, wherever they are.
             const now = current();

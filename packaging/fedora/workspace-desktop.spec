@@ -43,6 +43,8 @@ Recommends:     xdg-desktop-portal-wlr xwayland-satellite
 Recommends:     /usr/bin/pkexec
 # Settings empties old trash, sets account pictures and shows GitHub runners with it.
 Recommends:     /usr/bin/python3
+# The pictures on the desktop. Another package of wallpapers can take their place.
+Recommends:     workspace-wallpapers
 Suggests:       ddcutil
 %if 0%{?suse_version}
 Requires:       dbus-1-daemon dbus-1-tools Mesa-libEGL1 procps

@@ -1,4 +1,4 @@
-use super::auth::User;
+use super::{auth::User, packs};
 use image::metadata::Orientation;
 use image::{imageops::FilterType, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::{
@@ -134,30 +134,39 @@ fn wallpaper(wp: &serde_json::Value, output: &str) -> Option<PathBuf> {
             return expand(path);
         }
     }
-    let folder = wp["folder"][theme]
-        .as_str()
-        .and_then(|s| expand(s.into()))
-        .or_else(|| {
-            Some(home()?.join("Pictures").join(if theme == "dark" {
-                "wallpaper-dark"
-            } else {
-                "wallpaper"
-            }))
-        })?;
-    std::fs::read_dir(folder)
-        .ok()?
-        .take(1024)
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension().and_then(|s| s.to_str()).is_some_and(|s| {
-                matches!(
-                    s.to_ascii_lowercase().as_str(),
-                    "jpg" | "jpeg" | "png" | "webp"
-                )
+    let first_in_folder = |theme: &str| {
+        let folder = wp["folder"][theme]
+            .as_str()
+            .and_then(|s| expand(s.into()))
+            .or_else(|| {
+                Some(home()?.join("Pictures").join(if theme == "dark" {
+                    "wallpaper-dark"
+                } else {
+                    "wallpaper"
+                }))
+            })?;
+        std::fs::read_dir(folder)
+            .ok()?
+            .take(1024)
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+                    matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "jpg" | "jpeg" | "png" | "webp"
+                    )
+                })
             })
+            .min()
+    };
+    // As on the desktop: an empty folder for dark mode falls back to the one for light mode.
+    first_in_folder(theme)
+        .or_else(|| first_in_folder("light"))
+        .or_else(|| {
+            let chosen = matches!(wp["source"].as_str(), Some("image" | "folder"));
+            (!chosen).then(|| packs::default_picture(&packs::roots(home()), theme))?
         })
-        .min()
 }
 
 impl Ui {
