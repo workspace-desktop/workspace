@@ -52,7 +52,7 @@ test('the second colour stands against every accent, and text reads on it', () =
     }
     assert.notEqual(palette('#ed5b00', false).pop, '#ed5b00');
     assert.equal(palette('#3584e4', false).pop, '#ed5b00');
-    assert.equal(palette('nonsense', false).acc, '#3584e4');
+    assert.equal(palette('nonsense', false).acc, '#3a944a');
     assert.equal(palette(' #FFFFFF ', false).accInk, palette('#ffffff', false).accInk);
 });
 

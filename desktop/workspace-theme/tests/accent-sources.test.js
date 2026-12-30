@@ -16,9 +16,9 @@ const FILES = [
     'tools/workspace-monitor/style.css',
     'tools/workspace-check/style.css',
 ];
-// GNOME's blue and its hover shade, the older blues the bar and grid used, and
+// The default accent, GNOME's blue and its hover shade, the older blues the bar and grid used, and
 // the orange Workspace Monitor had hardcoded.
-const LITERAL = /#3584e4|#4a90e[89]|rgba?\(\s*80,\s*110,\s*255|rgba?\(\s*120,\s*140,\s*255|#ed5b00/i;
+const LITERAL = /#3a944a|#3584e4|#4a90e[89]|rgba?\(\s*80,\s*110,\s*255|rgba?\(\s*120,\s*140,\s*255|#ed5b00/i;
 for (const f of FILES) {
     const lines = readFileSync(join(tree, f), 'utf8').split('\n');
     lines.forEach((line, i) => assert.doesNotMatch(line, LITERAL, `${f}:${i + 1}`));

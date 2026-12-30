@@ -8,11 +8,11 @@
 
 use std::sync::Mutex;
 
-/// The accent when `shell.accent` is unset or invalid: workspace-theme's default, #3584e4.
+/// The accent when `shell.accent` is unset or invalid: workspace-theme's default, #3a944a.
 pub const DEFAULT: [f32; 3] = [
-    0x35 as f32 / 255.0,
-    0x84 as f32 / 255.0,
-    0xe4 as f32 / 255.0,
+    0x3a as f32 / 255.0,
+    0x94 as f32 / 255.0,
+    0x4a as f32 / 255.0,
 ];
 
 /// `shell.accent` ("#rrggbb", surrounding spaces allowed) from a config

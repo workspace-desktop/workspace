@@ -201,7 +201,7 @@ has a gradient.
 `--workspace-panel-fg` (default `#eceaf0`) is the text color on the panel tint. A
 theme with a light panel tint sets a dark one, as River does.
 `--workspace-accent` is the accent color from Settings (`shell.accent`, default
-`#3584e4`). A theme can read it. `--workspace-accent-fg` is the text color on the
+`#3a944a`). A theme can read it. `--workspace-accent-fg` is the text color on the
 accent for controls at 3:1 contrast. For small labels set
 `--workspace-accent-fg: var(--workspace-accent-text)` to choose black or white
 at 4.5:1 against the user's solid accent. Keep the fill behind the text at

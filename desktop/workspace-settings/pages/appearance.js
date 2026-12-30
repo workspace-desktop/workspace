@@ -17,7 +17,7 @@ import {
     page, group, row, comboRow, switchRow, spinRow, sliderRow, dim, readFile, writeConfigPatch, mutateConfig, ROOT,
     debounce, shellConfig, patchShell, watchBlurActive, activeConfig, segmentedControl, addRow, clearCard, isPlainObject, saveGuard,
 } from '../lib/widgets.js';
-import { ACCENT_MARK, accentIsThemes, shellForTheme } from '../../workspace-theme/accent.js';
+import { ACCENT_MARK, DEFAULT_ACCENT, accentIsThemes, shellForTheme } from '../../workspace-theme/accent.js';
 import { bundledThemeFile, THEME_ACCENTS } from '../../workspace-theme/bundled.js';
 import { MAX_TRANSPARENCY, MIN_STRENGTH, MAX_STRENGTH, mergeShell, shellTranslucency } from '../../workspace-theme/translucency.js';
 import { curveFromConfig } from '../../workspace-theme/easing.js';
@@ -529,7 +529,7 @@ const PreviewAspectLayout = GObject.registerClass(class WallpaperPreviewAspectLa
 export const THEMES = [
     { id: 'workspace', name: 'Workspace', desc: 'Layered glass', file: 'config/themes/workspace.css',
         sw: ['#fafafa', null, '#171717'], dark: ['#13151b', null, '#ededed'] },
-    { id: 'stock', name: 'Stock', desc: 'No theme file', always: 'dark', file: null, sw: ['#241f31', '#3584e4', '#ffffff'] },
+    { id: 'stock', name: 'Stock', desc: 'No theme file', always: 'dark', file: null, sw: ['#241f31', DEFAULT_ACCENT, '#ffffff'] },
     { id: 'garden', name: 'Garden', desc: 'Soft, round buttons', file: 'config/themes/garden.css',
         sw: ['#ffffff', null, '#191919'], dark: ['#303030', null, '#ffffff'] },
     { id: 'nord', name: 'Nord', desc: 'Arctic blue palette', always: 'dark', file: 'config/themes/nord.css', sw: ['#2e3440', '#88c0d0', '#eceff4'] },
@@ -1118,7 +1118,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
 
     const themePreview = {
         dark: ifaceSettings?.get_string('color-scheme') === 'prefer-dark',
-        accent: '#3584e4',
+        accent: DEFAULT_ACCENT,
         adaptive: [],
     };
     const cards = new Gtk.FlowBox({
@@ -1302,10 +1302,10 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         };
         syncAccent = (cfg = shellConfig()) => {
             syncTheme(cfg);
-            const cur = cfg.accent || '#3584e4';
+            const cur = cfg.accent || DEFAULT_ACCENT;
             // The other themes come with the user's own accent.
             const own = shellForTheme(cfg, null).accent;
-            const accent = /^#[0-9a-f]{6}$/i.test(own) ? own : '#3584e4';
+            const accent = /^#[0-9a-f]{6}$/i.test(own) ? own : DEFAULT_ACCENT;
             if (themePreview.accent !== accent) {
                 themePreview.accent = accent;
                 for (const area of themePreview.adaptive) area.queue_draw();

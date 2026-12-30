@@ -211,7 +211,7 @@ The installed session appends logs to `~/.local/state/workspace/session.log`.
 The directory is mode 0700 and the log 0600; each login resets both.
 Startup failures can also appear in `journalctl --user -u workspace-compositor.service`.
 Inspect both if no session log appears. Redact private paths, window titles, and
-other personal data before attaching logs to a public issue.
+other personal data before you post a log in public.
 
 If the shell cannot start, switch to a TTY, sign in, and inspect snapshots:
 

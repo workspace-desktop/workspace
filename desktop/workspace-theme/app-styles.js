@@ -3,7 +3,7 @@
 // the text of the files; app-styles-io.js puts them in place and takes them
 // away again. No gi imports, so node can test it.
 
-import { accentForeground } from './accent.js';
+import { DEFAULT_ACCENT, accentForeground } from './accent.js';
 import { translateTheme } from './contract.js';
 
 const HEX = /^#[0-9a-f]{6}$/i;
@@ -43,7 +43,7 @@ function readable(color, bg, fg) {
  * it fits: Nord is dark, so in light mode an app keeps a light background and
  * takes only the accent. Every text color is checked against its background.
  */
-export function appPalette({ themeCss = '', dark = false, accent = '#3584e4' } = {}) {
+export function appPalette({ themeCss = '', dark = false, accent = DEFAULT_ACCENT } = {}) {
     const { css } = translateTheme(themeCss, dark);
     const token = (name, depth = 0) => {
         // GTK uses the last one when a theme sets a color twice.
@@ -59,7 +59,7 @@ export function appPalette({ themeCss = '', dark = false, accent = '#3584e4' } =
     const bg = fits ? tint : dark ? '#222226' : '#fafafb';
     const wanted = token('panel_fg');
     const fg = wanted && contrast(wanted, bg) >= 7 ? wanted : plain;
-    const main = token('accent') ?? (HEX.test(accent) ? accent.toLowerCase() : '#3584e4');
+    const main = token('accent') ?? (HEX.test(accent) ? accent.toLowerCase() : DEFAULT_ACCENT);
     // Workspace was called Bouncepad until 2026-12-18. An unedited old copy
     // loads the new file, an edited one still starts with the old name.
     const found = /^\s*\/\*\s*(Garden|Workspace|Bouncepad)\b/.exec(themeCss)?.[1]?.toLowerCase() ?? '';

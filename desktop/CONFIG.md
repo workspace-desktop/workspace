@@ -1846,7 +1846,7 @@ using the machine.
 
 ```jsonc
 "shell": {
-  "accent": "#3584e4",   // color of switches, sliders, highlights and the desktop without a wallpaper
+  "accent": "#3a944a",   // color of switches, sliders, highlights and the desktop without a wallpaper
   "applyAppearanceToApps": true, // hand the accent to other apps (see below)
   "styleGtkApps": false, // restyle other GTK apps (see "Styles for other apps")
   "styleQtApps": false,  // restyle other Qt apps, needs qt6ct
