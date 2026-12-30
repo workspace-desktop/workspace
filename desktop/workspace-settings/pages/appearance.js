@@ -59,6 +59,18 @@ export function currentWallpapers(wpConfig, { screen = null, workspace = null } 
 }
 
 /**
+ * The wallpaper that light and dark mode show in one scope. A scope without a picture of
+ * its own takes the next one the desktop asks: the workspace, the screen, every screen,
+ * and last the packages in `packs`.
+ */
+export function shownWallpapers(wpConfig, { screen = null, workspace = null } = {}, packs = []) {
+    const scopes = [{ screen }, {}];
+    if (workspace !== null) scopes.unshift({ screen, workspace }, { workspace });
+    return scopes.map((scope) => currentWallpapers(wpConfig, scope)).find((now) => now.light)
+        ?? unpickedPictures(wpConfig, packs) ?? { light: null, dark: null };
+}
+
+/**
  * Every image path the wallpaper config names, in any scope and either mode.
  */
 export function configuredWallpaperPaths(wpConfig) {
@@ -1493,7 +1505,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
 
     const syncPreview = (cfg = null) => {
         const c = cfg ?? wp();
-        const now = unpickedPictures(c, packs) ?? currentWallpapers(c);
+        const now = shownWallpapers(c, {}, packs);
         const img = now.light;
         if (img) {
             const split = now.light !== now.dark;
@@ -1643,20 +1655,10 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         return patchWp(root);
     };
 
-    /** What a scope currently holds, so light/dark edits build on it. */
-    const scopeImage = ({ screen, workspace }) => {
-        const w = wp();
-        const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
-        if (workspace === null) {
-            return screen === null ? w.default : obj(w.outputs)[screen];
-        }
-        const one = obj(obj(w.workspaces)[workspace]);
-        return screen === null ? one.default : obj(one.outputs)[screen];
-    };
-
     const applyWall = (path, mode = null, scope = scopeNow()) => {
         const packed = scope.workspace === null ? unpickedPictures(wp(), packs) : null;
-        const next = withPick(packed ?? scopeImage(scope), path, mode);
+        // A pick for one mode keeps what the grid marks for the other.
+        const next = withPick(shownWallpapers(wp(), scope, packs), path, mode);
         // A per-monitor override does nothing while the folder slideshow is running:
         // resolveSource is global, so folder mode draws from the folder on every screen
         // and never consults `outputs`. Rather than silently do nothing, or silently
@@ -1937,8 +1939,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         const w = cfg ?? wp();
         const screenConn = pickScreen > 0 && screens[pickScreen - 1] ? screens[pickScreen - 1].name : null;
         const wsIdx = pickWorkspace > 0 ? pickWorkspace - 1 : null;
-        const picked = currentWallpapers(w, { screen: screenConn, workspace: wsIdx });
-        const now = picked.light ? picked : unpickedPictures(w, packs) ?? picked;
+        const now = shownWallpapers(w, { screen: screenConn, workspace: wsIdx }, packs);
         // A current wallpaper outside the scanned folders has no tile, so the
         // grid would show nothing as current. Add one once the scan is done, so
         // the scanned order stays intact.
@@ -2064,8 +2065,8 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         if (wsIdx === null) {
             const outputs = obj(root.outputs);
             delete outputs[connector];
-            if (Object.keys(outputs).length) root.outputs = outputs;
-            else delete root.outputs;
+            // patchWp merges, so a key that goes has to be there without a value.
+            root.outputs = Object.keys(outputs).length ? outputs : undefined;
         } else {
             const all = obj(root.workspaces);
             const one = obj(all[String(wsIdx)]);
@@ -2081,8 +2082,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             // nothing anyway, and a config full of empty objects is harder to read.
             if (Object.keys(one).length) all[String(wsIdx)] = one;
             else delete all[String(wsIdx)];
-            if (Object.keys(all).length) root.workspaces = all;
-            else delete root.workspaces;
+            root.workspaces = Object.keys(all).length ? all : undefined;
         }
         patchWp(root);
         refreshOverrides();

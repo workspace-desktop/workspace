@@ -663,7 +663,8 @@ app.connect('activate', () => {
     });
     // A theme that paints the desktop takes the place of a package's picture.
     _themeWatch = watchPaths(() => [THEME_CSS], () => {
-        if (packs().length > 0 && themePaintsDesktop() !== painted()) scheduleRebuild('theme changed');
+        const shows = (paints) => unpickedPictures(loadWallpaper(), packs(), paints) !== null;
+        if (shows(painted()) !== shows(themePaintsDesktop())) scheduleRebuild('theme changed');
     }, { delayMs: 150 });
     // Follow the active workspace so per-workspace wallpapers switch live. Seed from the
     // property (may be unset until the first signal — 0 is a fine default); on a change,

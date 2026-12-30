@@ -67,8 +67,10 @@ fn pictures_in(list: &str, home: &Path) -> PathBuf {
             let value = value.strip_prefix('=')?.trim_start().strip_prefix('"')?;
             let path = value.split_once('"')?.0;
             match path.strip_prefix("$HOME") {
-                Some(rest) => Some(home.join(rest.trim_matches('/'))),
-                None => path.starts_with('/').then(|| PathBuf::from(path)),
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                    Some(home.join(rest.trim_matches('/')))
+                }
+                _ => path.starts_with('/').then(|| PathBuf::from(path)),
             }
         })
         .next_back()
@@ -84,10 +86,15 @@ pub fn default_folder(pictures: &Path, theme: &str) -> PathBuf {
     })
 }
 
+/// The name of a file, unless it is not UTF-8. The desktop cannot read such a name.
+fn name(path: &Path) -> Option<&str> {
+    path.file_name()?.to_str()
+}
+
 pub fn has_type(path: &Path, types: &[&str]) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| types.iter().any(|t| s.eq_ignore_ascii_case(t)))
+    name(path)
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(_, end)| types.iter().any(|t| end.eq_ignore_ascii_case(t)))
 }
 
 /// The pictures in a folder by name, also those that only the desktop can show.
@@ -102,6 +109,12 @@ pub fn pictures(folder: &Path) -> Vec<PathBuf> {
         .collect();
     all.sort();
     all
+}
+
+/// The pictures of the first folder that has any. The one for dark mode can be empty.
+pub fn pictures_in_use(folders: [PathBuf; 2]) -> Vec<PathBuf> {
+    let mut all = folders.iter().map(|folder| pictures(folder));
+    all.find(|all| !all.is_empty()).unwrap_or_default()
 }
 
 /// The picture of a package for `theme`, "light" or "dark". None when the wallpaper config
@@ -158,7 +171,7 @@ fn default_picture(roots: &[PathBuf], theme: &str) -> Option<PathBuf> {
             .flatten()
             .flatten()
             .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
+            .filter(|path| name(path).is_some() && path.is_dir())
             .collect();
         folders.sort();
         for (priority, picture) in folders
@@ -245,6 +258,24 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_counts_with_pictures_that_only_the_desktop_can_show() {
+        use std::os::unix::ffi::OsStrExt;
+        let top = std::env::temp_dir().join(format!("workspace-folders-{}", std::process::id()));
+        let [dark, light] = ["dark", "light"].map(|name| top.join(name));
+        for folder in [&dark, &light] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let in_use = || pictures_in_use([dark.clone(), light.clone()]);
+        std::fs::write(light.join("sun.jpg"), "x").unwrap();
+        std::fs::write(dark.join("notes.txt"), "x").unwrap();
+        std::fs::write(dark.join(std::ffi::OsStr::from_bytes(b"\xff.jpg")), "x").unwrap();
+        assert_eq!(in_use(), [light.join("sun.jpg")]);
+        std::fs::write(dark.join("moon.bmp"), "x").unwrap();
+        assert_eq!(in_use(), [dark.join("moon.bmp")]);
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[test]
     fn the_pictures_folder_can_have_another_name() {
         let home = Path::new("/home/a");
         let of = |list| pictures_in(list, home);
@@ -256,6 +287,10 @@ mod tests {
         assert_eq!(
             of("XDG_PICTURES_DIR=\"/data/Bilder\""),
             Path::new("/data/Bilder")
+        );
+        assert_eq!(
+            of("XDG_PICTURES_DIR=\"$HOMER/Bilder\""),
+            Path::new("/home/a/Pictures")
         );
         assert_eq!(
             of("XDG_PICTURES_DIR=\"Bilder\""),

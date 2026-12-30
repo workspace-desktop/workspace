@@ -147,15 +147,12 @@ fn wallpaper(wp: &serde_json::Value, output: &str) -> Option<PathBuf> {
             .and_then(|s| expand(s.into()))
             .unwrap_or_else(|| packs::default_folder(&pictures, theme))
     };
-    // An empty folder for dark mode falls back to the one for light mode.
-    [theme, "light"]
-        .into_iter()
-        .find_map(|theme| {
-            packs::pictures(&folder(theme))
-                .into_iter()
-                .find(|path| packs::has_type(path, &["jpg", "jpeg", "png", "webp"]))
-        })
-        .or_else(|| packs::unpicked(wp, &packs::Places::of_user(pictures.clone()), theme))
+    let own = packs::pictures_in_use([folder(theme), folder("light")]);
+    if own.is_empty() {
+        return packs::unpicked(wp, &packs::Places::of_user(pictures.clone()), theme);
+    }
+    own.into_iter()
+        .find(|path| packs::has_type(path, &["jpg", "jpeg", "png", "webp"]))
 }
 
 impl Ui {

@@ -965,7 +965,9 @@ function pageLook() {
     const packs = wallpaperPacks();
     const shown = () => {
         const wp = compose()?.wallpaper;
-        return unpickedPictures(wp, packs, themePaintsDesktop(chosenPreset()?.data.theme_css)) ?? (wp?.source === 'folder' ? null : wp?.default);
+        // The file can still hold the theme of a layout that was only tried out.
+        const css = chosenPreset()?.data.theme_css ?? new TextDecoder().decode(themeBefore ?? new Uint8Array());
+        return unpickedPictures(wp, packs, themePaintsDesktop(css)) ?? (wp?.source === 'folder' ? null : wp?.default);
     };
     const wallpapers = wallpaperTiles(flow, packs, {
         current: () => themedPair(shown()),

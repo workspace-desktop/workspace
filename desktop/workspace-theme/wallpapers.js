@@ -30,7 +30,12 @@ function names(dir, type) {
         while ((info = en.next_file(null)) !== null) {
             // Only regular files are pictures (a FIFO named *.jpg would block the main loop
             // forever in a synchronous decode). Links count as what they lead to.
-            if (info.get_file_type() === type) out.push(info.get_name());
+            if (info.get_file_type() !== type) continue;
+            try {
+                out.push(info.get_name());
+            } catch (e) {
+                // a name that is not UTF-8: no config could hold it
+            }
         }
         en.close(null);
     } catch (e) {
