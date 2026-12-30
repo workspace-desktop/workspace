@@ -290,7 +290,7 @@ class AgentTest(unittest.TestCase):
             config.write_text('{"shell": {}}')
             saved = Path(home, 'glib-2.0/settings/keyfile')
             saved.parent.mkdir(parents=True)
-            saved.write_text("[org/gnome/desktop/interface]\naccent-color='green'\n")
+            saved.write_text("[org/gnome/desktop/interface]\naccent-color='purple'\n")
             mine, child = socket.socketpair()
             with mine, child:
                 env = dict(self.portal_env, WORKSPACE_CONTROL_FD=str(child.fileno()), GSETTINGS_BACKEND='keyfile',
@@ -301,7 +301,7 @@ class AgentTest(unittest.TestCase):
                 try:
                     self.assertTrue(wait(owned))
                     time.sleep(1)  # it writes right after it gets the name
-                    self.assertIn("accent-color='green'", saved.read_text())
+                    self.assertIn("accent-color='purple'", saved.read_text())
                     config.write_text('{"shell": {"accent": "#ff0000"}}')
                     self.assertTrue(wait(lambda: "accent-color='red'" in saved.read_text()))
                 finally:

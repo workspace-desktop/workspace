@@ -273,7 +273,7 @@ function withDeadline(promise, ms) {
         const many = await withDeadline(scanWallpaperDirsAsync([user], [sys], null, 2), 5000);
         check('user pictures alone may fill the limit',
             Array.isArray(many) && many.length === 2 && many.every((p) => p.startsWith(user)));
-        for (const [file, w, h] of [[`${sys}/s0.png`, 256, 256], [`${sys}/s1.png`, 1280, 720], [`${user}/mine-a.jpg`, 64, 64]]) {
+        for (const [file, w, h] of [[`${sys}/s0.png`, 256, 256], [`${sys}/s1.png`, 1280, 720], [`${user}/small.png`, 64, 64]]) {
             GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, false, 8, w, h).savev(file, 'png', [], []);
         }
         const large = await withDeadline(scanWallpaperDirsAsync([user], [sys]), 5000);
@@ -281,7 +281,7 @@ function withDeadline(promise, ms) {
             && large.includes(`${sys}/s1.png`));
         const [first] = await withDeadline(scanWallpaperDirsAsync([], [sys], null, 1), 5000);
         check('and takes no place from one', first === `${sys}/s1.png`);
-        check('a small picture of the user stays', Array.isArray(large) && large.includes(`${user}/mine-a.jpg`));
+        check('a small picture of the user stays', Array.isArray(large) && large.includes(`${user}/small.png`));
     } finally {
         GLib.spawn_sync(null, ['/bin/rm', '-rf', '--', sys, user], null, 0, null);
     }

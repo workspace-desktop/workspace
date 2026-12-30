@@ -344,7 +344,7 @@ const SYSTEM_WP_DIRS = ['/usr/share/backgrounds'];
 const USER_WP_DIRS = ['Wallpapers', 'Wallpaper', 'wallpapers', 'wallpaper', 'wallpaper-dark']
     .map((d) => GLib.build_filenamev([GLib.get_home_dir(), 'Pictures', d]));
 
-// The smallest width or height a picture of the system needs to be a wallpaper.
+// A picture of the system is a wallpaper from this many pixels on its larger side.
 const SMALLEST = 640;
 
 /**

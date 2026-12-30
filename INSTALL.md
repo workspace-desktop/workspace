@@ -14,14 +14,14 @@ Fedora 44:
 
 ```sh
 sudo dnf config-manager addrepo --from-repofile=https://workspacedesktop.org/packages/workspace-fedora.repo
-sudo dnf install workspace-desktop
+sudo dnf install workspace-desktop filespace
 ```
 
 openSUSE Tumbleweed, or Leap 16.1 with `workspace-leap.repo` in the first line:
 
 ```sh
 sudo zypper addrepo https://workspacedesktop.org/packages/workspace-tumbleweed.repo
-sudo zypper install workspace-desktop
+sudo zypper install workspace-desktop filespace
 ```
 
 Ubuntu 26.04 and Linux Mint 27:
@@ -29,7 +29,7 @@ Ubuntu 26.04 and Linux Mint 27:
 ```sh
 sudo wget -O /etc/apt/sources.list.d/workspace-desktop.sources https://workspacedesktop.org/packages/workspace-ubuntu.sources
 sudo apt update
-sudo apt install workspace-desktop
+sudo apt install workspace-desktop filespace
 ```
 
 Debian 13. If your account may not use `sudo`, become root with `su -` first and leave out
@@ -38,7 +38,7 @@ every `sudo`:
 ```sh
 sudo wget -O /etc/apt/sources.list.d/workspace-desktop.sources https://workspacedesktop.org/packages/workspace-debian.sources
 sudo apt update
-sudo apt install workspace-desktop
+sudo apt install workspace-desktop filespace
 ```
 
 Arch and CachyOS:
@@ -47,8 +47,13 @@ Arch and CachyOS:
 curl -fsS https://workspacedesktop.org/packages/workspace.asc | sudo pacman-key --add -
 sudo pacman-key --lsign-key 640851E3AA19FBF54DA4DFDF39A4B71B221B4E0B
 printf "\n[workspace-desktop]\nServer = https://workspacedesktop.org/packages/arch\n" | sudo tee -a /etc/pacman.conf
-sudo pacman -Syu workspace-desktop
+sudo pacman -Syu workspace-desktop workspace-wallpapers filespace
 ```
+
+`filespace` is [our file manager](https://workspacedesktop.org/filespace). It is a package of its
+own, so leave it out if you do not want it. With install.sh, write `sh -s -- --no-apps` at the end
+instead of `sh`. `workspace-wallpapers` has the photos. dnf, zypper and apt install it with
+Workspace, and you can remove it.
 
 dnf and zypper show the key that signs the packages and ask if you trust it. It is
 `6408 51E3 AA19 FBF5 4DA4 DFDF 39A4 B71B 221B 4E0B`. The
@@ -96,6 +101,8 @@ under "Extras" lists, except `ddcutil` and NetworkManager. The network pages in 
 need `networking.networkmanager.enable = true;`, which most configurations already have.
 There is no binary cache yet, so your computer builds Workspace itself.
 
+Our file manager has a flake of its own. `nix run github:workspace-desktop/filespace` starts it.
+
 To update, run `nix flake update` in the folder of your configuration and
 `sudo nixos-rebuild switch` again. The update is complete after your next login. Until then
 the session you are in stays on the old version. After you change to a new release of NixOS,
@@ -141,14 +148,15 @@ with the package, and every Arch system has `openssl`.
 First undo three things in Settings, if you use them. Turn off the DNS server of Workspace.
 Turn off the styles under "Other apps" on the Appearance page, otherwise your apps keep
 them. Stop and remove the GitHub runners, because their services need the package. Then log
-out and choose your old desktop. To remove Workspace, remove its package:
+out and choose your old desktop. To remove Workspace, remove its packages. Add `filespace` if you
+do not want to keep the file manager:
 
 | system | command |
 | --- | --- |
-| Arch, CachyOS | `sudo pacman -Rs workspace-desktop` |
-| Fedora | `sudo dnf remove workspace-desktop` |
-| openSUSE | `sudo zypper remove workspace-desktop` |
-| Debian, Ubuntu, Linux Mint | `sudo apt remove workspace-desktop` |
+| Arch, CachyOS | `sudo pacman -Rs workspace-desktop workspace-wallpapers` |
+| Fedora | `sudo dnf remove workspace-desktop workspace-wallpapers` |
+| openSUSE | `sudo zypper remove workspace-desktop workspace-wallpapers` |
+| Debian, Ubuntu, Linux Mint | `sudo apt remove workspace-desktop workspace-wallpapers` |
 | NixOS | take the module out of your configuration, run `sudo nixos-rebuild switch`, then restart |
 
 Until that restart GDM, the login screen of GNOME, still lists Workspace on NixOS. Choosing it
