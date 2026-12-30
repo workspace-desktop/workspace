@@ -14,11 +14,12 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use smithay::backend::renderer::buffer_dimensions;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::utils::{
     import_surface_tree, with_renderer_surface_state, RendererSurfaceStateUserData,
 };
+use smithay::backend::renderer::{buffer_dimensions, Renderer};
+use smithay::backend::session::Session;
 use smithay::desktop::utils::bbox_from_surface_tree;
 use smithay::desktop::Window;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
