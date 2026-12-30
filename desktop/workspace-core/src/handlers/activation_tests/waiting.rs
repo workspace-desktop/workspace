@@ -14,6 +14,9 @@ pub(super) fn draw(desk: &mut Desk, p: &mut Peer, surface: &WlSurface) {
     let pool = shm.create_pool(pixels.as_fd(), 200 * 100 * 4, &q, ());
     let buffer = pool.create_buffer(0, 200, 100, 800, wl_shm::Format::Xrgb8888, &q, ());
     surface.attach(Some(&buffer), 0, 0);
+    let opaque = p.app.compositor.as_ref().unwrap().create_region(&q, ());
+    opaque.add(0, 0, 200, 100);
+    surface.set_opaque_region(Some(&opaque));
     surface.commit();
     desk.pump(p);
 }
@@ -611,6 +614,184 @@ fn a_window_that_comes_to_a_hidden_workspace_leaves_the_others_as_they_are() {
             let after = tiles(&mut desk);
             assert_eq!(rects(&after), rects(&before), "{case}");
             assert_eq!(who(&after), who(&before), "{case}");
+        }
+    }
+}
+
+/// The desk with a second screen to the right.
+fn two_screens() -> Desk {
+    let mut desk = Desk::new();
+    let id = crate::screenfit::desk::DP2_ID;
+    let (size, scale) = ((1600, 1000), Scale::Integer(1));
+    let state = &mut desk.data.state;
+    plug(state, "DP-2", id, size, Transform::Normal, scale, (1600, 0));
+    desk
+}
+
+/// The user is at the other screen. The dialog opens on the screen of its window, and a window that
+/// comes from the side screen stays there. Neither changes the main screen, also when only that one
+/// has workspaces, and the hidden one has no layout for the other.
+#[test]
+fn a_window_from_the_side_screen_leaves_the_main_screen_as_it_is() {
+    let ways = [
+        ("mixed", true),
+        ("tiled", true),
+        ("mixed", false),
+        ("tiled", false),
+    ];
+    for (only, (mode, opens)) in ways.map(|way| [(true, way), (false, way)]).concat() {
+        let config = serde_json::json!({ "workspacesOnlyOnPrimary": only });
+        with_test_layout(config, || {
+            let case = format!("{mode}, opens {opens}, workspaces only on the main screen {only}");
+            let mut desk = two_screens();
+            let mut app = desk.app();
+            let (_, main_top) = tabs(&mut desk, &mut app, mode);
+            let before = tiles(&mut desk);
+            desk.data.state.activate_workspace(1);
+            point(&mut desk, (2400, 500));
+            let mut editor = desk.app();
+            let (_, writing) = desk.window(&mut editor);
+            let has = |desk: &Desk, at: usize| {
+                let layout = desk.data.state.workspaces[at].layout("DP-2");
+                layout.is_some()
+            };
+            assert!(has(&desk, 1) && has(&desk, 0) != only, "{case}");
+            let came = if opens {
+                let came = dialog(&mut desk, &mut app, &main_top, true).id;
+                let at = desk.data.state.workspaces[0].stashed.iter();
+                let mut at = at.filter(|(w, _)| id_of(w) == came).map(|(_, at)| at.x);
+                assert!(at.next().is_some_and(|x| x < 1600), "{case}");
+                assert_ne!(has(&desk, 0), only, "{case}");
+                came
+            } else {
+                desk.data.state.move_window_by_id(writing, 0);
+                writing
+            };
+            assert_eq!(desk.data.state.window_by_id(came).unwrap().1, 0, "{case}");
+            let mut with = tiles(&mut desk);
+            if opens && mode == "tiled" {
+                assert_eq!(with.0.len(), before.0.len() + 1, "{case}");
+                let dialog = window(&desk, came);
+                assert!(desk.data.state.minimize_window(&dialog));
+                with = tiles(&mut desk);
+            }
+            let rects = |tiles: &Tiles| tiles.0.iter().map(|t| t.1).collect::<Vec<_>>();
+            assert_eq!(rects(&with), rects(&before), "{case}");
+            assert_eq!(with.1.len(), before.1.len(), "{case}");
+            if !opens {
+                let window = window(&desk, writing);
+                let on = desk.data.state.output_name_for_window(&window);
+                assert_eq!(on, "DP-2", "{case}");
+                let side = desk.data.state.workspaces[0].layout("DP-2").unwrap();
+                assert!(side.tracks(writing.into()), "{case}");
+            }
+        });
+    }
+}
+
+/// Only the main screen has workspaces. The user drags a tile to the side screen and switches
+/// before they let go, so the layout of the hidden workspace still has it. When the window comes
+/// back there it has one tile.
+#[test]
+fn a_window_that_comes_back_to_a_hidden_workspace_has_one_tile() {
+    let config = serde_json::json!({ "workspacesOnlyOnPrimary": true });
+    with_test_layout(config, || {
+        for mode in ["tiled", "mixed", "smeary"] {
+            let mut desk = two_screens();
+            let kind = LayoutKind::from_mode(mode).unwrap();
+            desk.data.state.set_workspace_layout(0, kind);
+            let mut app = desk.app();
+            let (_, stays) = desk.window(&mut app);
+            let (_, goes) = desk.window(&mut app);
+            let dragged = window(&desk, goes);
+            let state = &mut desk.data.state;
+            state.space.map_element(dragged.clone(), (2100, 300), false);
+            state.activate_workspace(1);
+            let left = state.workspaces[0].layout("DP-1").unwrap();
+            assert!(left.tracks(goes.into()), "{mode}");
+            assert_eq!(state.window_by_id(goes).unwrap().1, 1, "{mode}");
+            state.space.map_element(dragged, (300, 300), false);
+            state.move_window_by_id(goes, 0);
+            let (tiles, _) = tiles(&mut desk);
+            let mut has: Vec<u64> = tiles.iter().map(|t| t.0).collect();
+            has.sort_unstable();
+            assert_eq!(has, [u64::from(stays), u64::from(goes)], "{mode}");
+        }
+    });
+}
+
+/// The same for a strip that the user has scrolled, and for the layouts that go by where the
+/// windows are.
+#[test]
+fn a_dialog_that_comes_to_a_hidden_workspace_moves_no_window() {
+    for mode in ["smeary", "chill", "floating"] {
+        let mut desk = Desk::new();
+        let kind = LayoutKind::from_mode(mode).unwrap();
+        desk.data.state.set_workspace_layout(0, kind);
+        let mut app = desk.app();
+        let windows = [(); 4].map(|_| desk.window(&mut app).1);
+        let main_top = app.app.toplevel.clone().unwrap();
+        let places = |desk: &Desk| {
+            windows.map(|id| {
+                let window = window(desk, id);
+                desk.data.state.space.element_location(&window).unwrap()
+            })
+        };
+        if mode == "smeary" {
+            let there = places(&desk);
+            let at = Point::from((800.0, 500.0));
+            // To the start first, because it can still be on its way to the last window.
+            desk.data.state.layout_scroll_at(at, -9000.0);
+            assert!(desk.data.state.layout_scroll_at(at, 300.0));
+            assert_ne!(places(&desk), there);
+        }
+        let before = places(&desk);
+        desk.data.state.activate_workspace(1);
+        let modal = dialog(&mut desk, &mut app, &main_top, true);
+        assert_eq!(desk.data.state.window_by_id(modal.id).unwrap().1, 0);
+        desk.data.state.activate_workspace(0);
+        assert_eq!(places(&desk), before, "{mode}");
+        assert_eq!(desk.front(), Some(modal.id), "{mode}");
+    }
+}
+
+/// The user put the dialog in the same stack as its window, and it has the keyboard. A click on the
+/// tab of the window leaves it in front, so it goes on painting.
+#[test]
+fn a_click_on_the_tab_of_the_window_leaves_the_dialog_in_front() {
+    for mode in ["tiled", "mixed"] {
+        let mut desk = Desk::new();
+        let mut app = desk.app();
+        let (main, main_top) = tabs(&mut desk, &mut app, mode);
+        let modal = dialog(&mut desk, &mut app, &main_top, true);
+        let dialog = window(&desk, modal.id);
+        // In Mixed it floats at first. Tiled gives it a tile.
+        if desk.data.state.window_floats(&dialog) {
+            desk.data.state.toggle_focused_window_float();
+        }
+        let layout = desk.data.state.workspaces[0].layout("DP-1").unwrap();
+        let middle = layout.tab_bars()[0].tabs[0].rect.loc + Point::from((200, 400));
+        desk.data.state.end_drag_tile(&dialog, middle.to_f64());
+        desk.pump(&mut app);
+        desk.data.state.focus_window_by_id(modal.id);
+        let bar = |desk: &Desk| {
+            let layout = desk.data.state.workspaces[0].layout("DP-1").unwrap();
+            let bars = layout.tab_bars().iter();
+            let mut bars = bars.filter(|bar| bar.tabs.iter().any(|t| t.win == modal.id as u64));
+            bars.next().expect(mode).tabs.clone()
+        };
+        let tab = bar(&desk).into_iter().find(|t| t.win == main as u64);
+        let tab = tab.expect(mode).rect;
+        assert_eq!(desk.front(), Some(modal.id), "{mode}");
+        point(&mut desk, (tab.loc.x + 12, tab.loc.y + tab.size.h / 2));
+        for pressed in [true, false] {
+            Desk::button(&mut desk.data.state, pressed);
+            desk.pump(&mut app);
+            assert_eq!(desk.front(), Some(modal.id), "{mode}");
+            let active = bar(&desk).into_iter().find(|t| t.active).unwrap();
+            assert_eq!(active.win, modal.id as u64, "{mode}, pressed {pressed}");
+            assert!(!crate::layout::is_covered(&dialog), "{mode}");
+            assert!(crate::layout::is_covered(&window(&desk, main)), "{mode}");
         }
     }
 }

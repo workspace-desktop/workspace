@@ -35,8 +35,8 @@ use smithay::reexports::wayland_protocols::xdg::shell::client::{
 use smithay::reexports::wayland_server::{Display, Resource};
 use smithay::utils::Transform;
 use wayland_client::protocol::{
-    wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_registry, wl_shm, wl_shm_pool::WlShmPool,
-    wl_surface::WlSurface,
+    wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry, wl_shm,
+    wl_shm_pool::WlShmPool, wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 
@@ -145,6 +145,7 @@ impl Dispatch<XdgActivationTokenV1, ()> for App {
 macro_rules! noop { ($($t:ty),*) => { $(wayland_client::delegate_noop!(App: ignore $t);)* } }
 noop!(
     WlCompositor,
+    WlRegion,
     WlSurface,
     wl_shm::WlShm,
     WlShmPool,
