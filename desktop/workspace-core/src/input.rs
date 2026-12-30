@@ -1820,6 +1820,13 @@ impl WorkspaceCore {
                         if let Some(window) = win_handle {
                             self.press_chooses(&window, serial, true);
                         }
+                        // If the dialog of that window is in the same stack and has the keyboard
+                        // already, no focus change puts it in front of the stack again.
+                        let front = self.focused_window_id();
+                        if let Some((front, _)) = front.and_then(|id| self.window_by_id(id as u32))
+                        {
+                            self.layout_note_focus(&front);
+                        }
                         self.queue_redraw();
                         self.refresh_pointer_focus();
                         // The press landed on compositor chrome (a tab / its detach
