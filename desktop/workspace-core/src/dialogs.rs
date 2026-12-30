@@ -94,6 +94,8 @@ pub(crate) struct Dialogs {
     calls: Vec<Waiting>,
     flash: Option<Flash>,
     last_flash: Option<Instant>,
+    /// The window that the user holds with a button, whose dialog is out of sight.
+    held: Option<WinId>,
     slots: [Slot; 2],
 }
 
@@ -227,6 +229,8 @@ impl WorkspaceCore {
                 self.send_to_workspace(dialog, to);
             }
         }
+        // A window that opened behind the overview must not take the keyboard back below.
+        self.pending_map_focus = None;
         if self.overview_showing() {
             self.set_overview(false, true);
         }
@@ -282,15 +286,25 @@ impl WorkspaceCore {
         // The dialog is under a pointer that has not moved, once the button is up.
         self.needs_pointer_refresh = true;
         if here.len() < chain.len() {
-            // It is minimised or on another workspace. Bringing it here moves windows, and
-            // the press has to reach the one that was clicked first.
-            if let Some(id) = win_id(window) {
-                self.loop_handle.insert_idle(move |data| {
-                    data.state.choose_dialog_of(id as u32);
-                });
-            }
+            // It is minimised or on another workspace. Bringing it here moves windows and
+            // ends whatever the user does with this press.
+            self.dialogs.held = win_id(window);
         } else if flash {
             self.flash(&to);
+        }
+    }
+
+    /// The user let go of the window that they pressed. If its dialog was out of sight, it comes
+    /// now, unless they went to another window meanwhile.
+    pub(crate) fn dialog_after_press(&mut self) {
+        if self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
+            return;
+        }
+        let Some(id) = self.dialogs.held.take() else {
+            return;
+        };
+        if self.answers_for(id as u32) {
+            self.choose_dialog_of(id as u32);
         }
     }
 

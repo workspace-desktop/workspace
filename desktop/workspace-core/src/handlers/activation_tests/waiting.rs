@@ -252,6 +252,107 @@ fn a_window_that_waits_is_still_dragged() {
     assert_eq!(stack(desk), [c.other, c.main, c.dialog.id]);
 }
 
+/// The dialog is minimised or on another workspace. It comes when the user lets go: the drag
+/// goes on until then, and the close button gets the press and the release.
+#[test]
+fn a_dialog_out_of_sight_waits_until_the_button_is_up() {
+    for away in ["minimised", "workspace"] {
+        for drags in [false, true] {
+            let case = format!("{away}, drags {drags}");
+            let mut c = chat("floating", true);
+            let desk = &mut c.desk;
+            put(desk, c.main, (100, 100));
+            put(desk, c.other, (600, 600));
+            let hidden = window(desk, c.dialog.id);
+            let state = &mut desk.data.state;
+            if away == "minimised" {
+                assert!(state.minimize_window(&hidden));
+            } else {
+                state.move_window_by_id(c.dialog.id, 1);
+            }
+            state.focus_window_itself(c.other);
+            point(desk, (110, 110));
+            Desk::button(&mut desk.data.state, true);
+            let main = window(desk, c.main);
+            let state = &mut desk.data.state;
+            let pointer = state.seat.get_pointer().unwrap();
+            if drags {
+                let start = pointer.grab_start_data().unwrap();
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                assert!(state.start_window_move(main.clone(), start, serial));
+            }
+            // Everything that waits for the event loop runs.
+            desk.pump(&mut c.app);
+            assert!(pointer.is_grabbed(), "{case}");
+            let shown = |desk: &Desk| desk.data.state.space.elements().any(|w| *w == hidden);
+            assert!(!shown(desk), "{case}");
+            point(desk, (140, 150));
+            desk.pump(&mut c.app);
+            let heard = pointer.current_focus();
+            let own = main.toplevel().unwrap().wl_surface();
+            assert_eq!(heard.as_ref() == Some(own), !drags, "{case}");
+            assert!(pointer.is_grabbed() && !shown(desk), "{case}");
+            Desk::button(&mut desk.data.state, false);
+            desk.pump(&mut c.app);
+            assert!(shown(desk), "{case}");
+            assert_eq!(desk.front(), Some(c.dialog.id), "{case}");
+            assert_eq!(flashes(desk), Some(c.dialog.id), "{case}");
+            let at = desk.data.state.space.element_location(&main).unwrap();
+            let to = if drags { (130, 140) } else { (100, 100) };
+            assert_eq!((at.x, at.y), to, "{case}");
+        }
+    }
+}
+
+/// They went to another window with the button still down. Nothing pulls them back.
+#[test]
+fn a_dialog_out_of_sight_stays_there_when_the_user_goes_on() {
+    let mut c = chat("floating", true);
+    let desk = &mut c.desk;
+    put(desk, c.main, (100, 100));
+    put(desk, c.other, (600, 600));
+    let hidden = window(desk, c.dialog.id);
+    assert!(desk.data.state.minimize_window(&hidden));
+    point(desk, (110, 110));
+    Desk::button(&mut desk.data.state, true);
+    assert_eq!(desk.front(), Some(c.main));
+    desk.data.state.focus_window_by_id(c.other);
+    Desk::button(&mut desk.data.state, false);
+    desk.pump(&mut c.app);
+    assert_eq!(desk.front(), Some(c.other));
+    assert_eq!(flashes(desk), None);
+}
+
+/// Snapped or maximised, the window that waits does not look like the one with the keyboard.
+#[test]
+fn a_window_that_waits_is_snapped_without_getting_active() {
+    let mut c = chat("floating", true);
+    let desk = &mut c.desk;
+    desk.data.state.focus_window_by_id(c.main);
+    let main = window(desk, c.main);
+    let area = smithay::utils::Rectangle::new((0, 0).into(), (1600, 1000).into());
+    let half = smithay::utils::Rectangle::new((0, 0).into(), (800, 1000).into());
+    desk.data.state.snap_window(&main, half, area, None);
+    assert_eq!(active(desk), [c.dialog.id]);
+}
+
+/// A window opened behind the overview, and the user chooses the one that waits.
+#[test]
+fn a_new_window_does_not_take_the_keyboard_from_the_dialog() {
+    let mut c = chat("floating", true);
+    let desk = &mut c.desk;
+    desk.data.state.set_overview(true, true);
+    let mut app = desk.app();
+    desk.quiet_window(&mut app, |_, _| {});
+    assert!(desk.data.state.pending_map_focus.is_some());
+    let new = newest(desk);
+    desk.data.state.focus_window_by_id(c.main);
+    desk.pump(&mut app);
+    assert_eq!(desk.front(), Some(c.dialog.id));
+    assert!(desk.data.state.pending_map_focus.is_none());
+    assert_ne!(desk.data.state.mru_windows.first(), Some(&(new as _)));
+}
+
 /// The press reaches the window that was clicked, for its title bar and its close button.
 #[test]
 fn a_click_on_the_window_brings_the_dialog_and_still_arrives() {

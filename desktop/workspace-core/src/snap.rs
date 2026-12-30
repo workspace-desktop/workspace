@@ -1909,7 +1909,8 @@ impl WorkspaceCore {
             });
             t.send_pending_configure();
         }
-        self.space.map_element(window.clone(), placed.loc, raise);
+        let activate = raise && self.leads(window);
+        self.space.map_element(window.clone(), placed.loc, activate);
         self.update_preferred_scale_of(window);
         self.hold_on_screen(window, placed.size);
         self.queue_redraw();

@@ -2016,6 +2016,7 @@ impl WorkspaceCore {
             self.needs_pointer_refresh = false;
             self.refresh_pointer_focus();
         }
+        self.dialog_after_press();
     }
 
     /// Re-evaluate what surface the pointer is over at its current location and
