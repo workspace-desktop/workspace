@@ -1432,14 +1432,17 @@ fn ours(key: Key, keys: Modifiers, field: Option<Field>, button: bool) -> bool {
 
 /// The path that was typed while `folder` is shown.
 fn full_in(folder: &Path, typed: &str) -> PathBuf {
-    let typed = typed.trim();
-    if typed.starts_with("file:") {
-        return folders::path_of(typed).unwrap_or_default();
+    // A name can start with a space. In front of a whole path it was copied along.
+    let typed = typed.trim_end();
+    let whole = typed.trim_start();
+    if whole.starts_with("file:") {
+        return folders::path_of(whole).unwrap_or_default();
     }
-    folders::tidy(&match typed.strip_prefix('~') {
+    folders::tidy(&match whole.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
             folders::home().join(rest.trim_start_matches('/'))
         }
+        _ if whole.starts_with('/') => PathBuf::from(whole),
         _ => folder.join(typed),
     })
 }
@@ -2899,6 +2902,17 @@ mod tests {
         desk.type_in(" b");
         desk.press(Key::Enter);
         assert_eq!(desk.answer().unwrap(), [" b"]);
+        // Behind the folder that is shown, and as a whole path with a space in front.
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.press(Key::End);
+        desk.type_in(" b");
+        desk.press(Key::Enter);
+        assert_eq!(desk.answer().unwrap(), [" b"]);
+        let whole = format!(" {}", desk.folder.join("b").to_string_lossy());
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.type_in(&whole);
+        desk.press(Key::Enter);
+        assert_eq!(desk.answer().unwrap(), ["b"]);
     }
 
     #[test]
