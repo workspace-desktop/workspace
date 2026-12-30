@@ -336,7 +336,8 @@ fn a_window_that_waits_is_snapped_without_getting_active() {
     assert_eq!(active(desk), [c.dialog.id]);
 }
 
-/// A window opened behind the overview, and the user chooses the one that waits.
+/// A window opened behind the overview, and the user chooses the one that waits. The new one
+/// does not even get the keyboard for a moment, which would put it first in the switcher.
 #[test]
 fn a_new_window_does_not_take_the_keyboard_from_the_dialog() {
     let mut c = chat("floating", true);
@@ -346,11 +347,18 @@ fn a_new_window_does_not_take_the_keyboard_from_the_dialog() {
     desk.quiet_window(&mut app, |_, _| {});
     assert!(desk.data.state.pending_map_focus.is_some());
     let new = newest(desk);
+    let used = |desk: &Desk| {
+        let mut used = desk.data.state.mru_windows.clone();
+        used.retain(|id| ![c.main, c.dialog.id].contains(&(*id as u32)));
+        used
+    };
+    let before = used(desk);
     desk.data.state.focus_window_by_id(c.main);
     desk.pump(&mut app);
     assert_eq!(desk.front(), Some(c.dialog.id));
     assert!(desk.data.state.pending_map_focus.is_none());
-    assert_ne!(desk.data.state.mru_windows.first(), Some(&(new as _)));
+    assert_eq!(used(desk), before);
+    assert_ne!(before.first(), Some(&new.into()));
 }
 
 /// The press reaches the window that was clicked, for its title bar and its close button.
