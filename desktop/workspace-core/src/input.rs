@@ -1326,6 +1326,8 @@ impl WorkspaceCore {
                     && self.pending_tab_release
                 {
                     self.pending_tab_release = false;
+                    // Tiles moved under the pointer, and a dialog can wait for this.
+                    self.refresh_pointer_after_button();
                     return;
                 }
 
