@@ -122,8 +122,8 @@ export function arrangementToApply(config, cfg, profileName, { shipped = false, 
         // `default`. Leaving it out classified that choice as profile-owned and threw
         // it away, dropping the daemon back to its default directory.
         const IMAGE_KEYS = ['default', 'from_package', 'outputs', 'workspaces', 'folder', 'source'];
-        const hasImage = (w) =>
-            !!w && IMAGE_KEYS.some((k) => k !== 'source' && w[k] !== undefined);
+        // So does `source` alone: 'image' without a picture is the desktop without one.
+        const hasImage = (w) => !!w && IMAGE_KEYS.some((k) => w[k] !== undefined);
         if (currentWp) {
             for (const [k, v] of Object.entries(currentWp)) {
                 if (IMAGE_KEYS.includes(k) || k === 'from_profile') continue;

@@ -13,7 +13,7 @@ import {
     folderWithPath, introCfg, listWallpapersAsync, scanWallpaperDirsAsync, withIntro, withoutScreen,
 } from '../pages/appearance.js';
 import { withPick } from '../lib/mode-pick.js';
-import { unpickedPictures } from '../../workspace-theme/wallpapers.js';
+import { showsPlain, unpickedPictures } from '../../workspace-theme/wallpapers.js';
 import {
     layoutSpacing, riverLookInPlace, restoringPick, edgeSnapOn, snapGapOn, maximizeGapOn,
     hotCornerSection, hotCornerActions, withHotCornerAction, hotCornerNeighbours, hotCornerMeetsText,
@@ -279,6 +279,8 @@ function withDeadline(promise, ms) {
         const large = await withDeadline(scanWallpaperDirsAsync([user], [sys]), 5000);
         check('a small pattern of the system is no wallpaper', Array.isArray(large) && !large.includes(`${sys}/s0.png`)
             && large.includes(`${sys}/s1.png`));
+        const [first] = await withDeadline(scanWallpaperDirsAsync([], [sys], null, 1), 5000);
+        check('and takes no place from one', first === `${sys}/s1.png`);
         check('a small picture of the user stays', Array.isArray(large) && large.includes(`${user}/mine-a.jpg`));
     } finally {
         GLib.spawn_sync(null, ['/bin/rm', '-rf', '--', sys, user], null, 0, null);
@@ -334,6 +336,12 @@ function withDeadline(promise, ms) {
     check('another screen keeps its picture',
         same(without({ default: pack, from_package: pack, outputs: { 'DP-1': '/n.png', 'DP-2': '/m.png' } }),
             { source: 'image', mode: 'cover', default: pack, from_package: pack, outputs: { 'DP-2': '/m.png' } }));
+    const plain = (wp, own = [], theme = false) => showsPlain(wp, own, theme, []);
+    check('the ring is on "No picture" when the desktop shows none', [{ source: 'image' }, {}, undefined,
+        { folder: { rotation: 'random' } }, { outputs: { 'DP-1': '/n.png' }, folder: { light: '/f' } }].every((wp) => plain(wp))
+        && plain({}, packs, true));
+    check('and not when it shows one', [{ source: 'image', default: '/a.png' }, { source: 'folder' }, { default: '/a.png' },
+        { folder: { light: '/f' } }].every((wp) => !plain(wp)) && !plain({}, packs));
     check('a picture is for both modes', is(withPick({ light: '/l.png', dark: '/d.png' }, '/n.png'), '/n.png', '/n.png'));
     check('the moon leaves the light image alone', is(withPick('/a.png', '/n.png', 'dark'), '/a.png', '/n.png'));
     check('the sun leaves the dark image alone', is(withPick({ dark: '/d.png' }, '/n.png', 'light'), '/n.png', '/d.png'));

@@ -301,7 +301,7 @@ function enumerateDirAsync(dir, cancellable) {
     });
 }
 
-export async function listWallpapersAsync(dirs, cancellable = null, { max = MAX_WALLPAPERS } = {}) {
+export async function listWallpapersAsync(dirs, cancellable = null, { max = MAX_WALLPAPERS, skip = null } = {}) {
     const MAX = Math.max(0, max);
     const out = [];
     const seen = new Set();
@@ -321,10 +321,9 @@ export async function listWallpapersAsync(dirs, cancellable = null, { max = MAX_
             } else if (entry.type === Gio.FileType.REGULAR
                 && IMG_EXTS.some((ext) => entry.name.toLowerCase().endsWith(ext))) {
                 const full = GLib.build_filenamev([dir, entry.name]);
-                if (!seen.has(full)) {
-                    seen.add(full);
-                    out.push(full);
-                }
+                if (seen.has(full)) continue;
+                seen.add(full);
+                if (!await skip?.(full, cancellable)) out.push(full);
             }
         }
         for (const sub of subdirs) {
@@ -349,7 +348,7 @@ const USER_WP_DIRS = ['Wallpapers', 'Wallpaper', 'wallpapers', 'wallpaper', 'wal
 // The smallest width or height a picture of the system needs to be a wallpaper.
 const SMALLEST = 640;
 
-/** Whether a picture is only a small pattern, such as GNOME's 256 pixels wide "vnc-l.png". Reads no more than its header. */
+/** Whether a picture is only a small pattern, such as GNOME's 256 pixels wide "vnc-l.png". Stops reading once the size is known. */
 function isPattern(path, cancellable) {
     return new Promise((resolve) => GdkPixbuf.Pixbuf.get_file_info_async(path, cancellable, (_src, res) => {
         try {
@@ -373,10 +372,8 @@ function isPattern(path, cancellable) {
 export async function scanWallpaperDirsAsync(userDirs, systemDirs, cancellable = null, max = MAX_WALLPAPERS) {
     const user = await listWallpapersAsync(userDirs, cancellable, { max });
     const userSet = new Set(user);
-    const system = (await listWallpapersAsync(systemDirs, cancellable, { max: max - user.length }))
-        .filter((p) => !userSet.has(p));
-    const patterns = await Promise.all(system.map((p) => isPattern(p, cancellable)));
-    return [...system.filter((_p, i) => !patterns[i]), ...user];
+    const system = await listWallpapersAsync(systemDirs, cancellable, { max: max - user.length, skip: isPattern });
+    return [...system.filter((p) => !userSet.has(p)), ...user];
 }
 
 /** The pictures to choose from. Those of the wallpaper packages come first and take at most half of `max`. */

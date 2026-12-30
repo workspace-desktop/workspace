@@ -148,6 +148,17 @@ check('the marker of a package leaves with its pictures',
     arrangementToApply(current, packed, 'Mine').wallpaper.from_package === undefined
     && arrangementToApply(packed, withPic, 'Garden').wallpaper.from_package === '/p.jpg');
 
+// "No picture" in Settings leaves `source` alone. It is the user's choice like a picture.
+const none = { ...clone(current), wallpaper: { mode: 'cover', theme: 'auto', source: 'image' } };
+for (const [what, profile] of [['a preset', preset], ['a profile with a picture', withPic], ['a profile without wallpaper', noWp]]) {
+    const wp = arrangementToApply(none, profile, 'Garden').wallpaper;
+    check(`the desktop without a picture survives ${what}`,
+        wp.source === 'image' && wp.default === undefined && wp.from_profile === undefined);
+}
+const noneSaved = arrangementToApply({}, none, 'Mine').wallpaper;
+check('a profile can bring the desktop without a picture', noneSaved.source === 'image' && noneSaved.from_profile === 'Mine');
+check('and the next one takes it away', arrangementToApply({ wallpaper: noneSaved }, preset, 'Asthma').wallpaper.source === undefined);
+
 // Nothing current: the profile stands alone.
 const out8 = arrangementToApply({}, preset, 'Asthma');
 check('empty current: the preset applies as-is', out8.wallpaper.mode === 'fill' && out8.shell === undefined);

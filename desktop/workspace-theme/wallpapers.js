@@ -157,7 +157,8 @@ export function unpickedPictures(wp, packs = wallpaperPacks(), painted = themePa
 export function showsPlain(wp, packs = wallpaperPacks(), painted = themePaintsDesktop(), folders = defaultFolders()) {
     const w = isObject(wp) ? wp : {};
     if (w.source === 'image') return !named(w.default);
-    if (w.source === 'folder' || named(w.default) || named(w.folder)) return false;
-    return named(w.outputs) || (!unpickedPictures(w, packs, painted, folders)
-        && folders.every((folder) => listImages(folder).length === 0));
+    if (w.source === 'folder' || named(w.default)) return false;
+    if (named(w.outputs)) return true;
+    return !named({ light: w.folder?.light, dark: w.folder?.dark })
+        && folders.every((folder) => listImages(folder).length === 0) && (painted || !packDefault(packs));
 }
