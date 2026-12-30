@@ -3683,15 +3683,19 @@ impl WorkspaceCore {
             })
     }
 
-    /// The screen whose layout holds `window`'s parent, when it is a dialog whose
-    /// parent is on the active workspace.
+    /// The screen whose layout holds `window`'s parent, when it is a dialog. The parent can be on
+    /// a hidden workspace. One that is minimised is on no screen.
     pub(crate) fn parent_screen(&self, window: &Window) -> Option<String> {
         let parent = window.toplevel()?.parent()?;
-        let parent = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == parent))?;
-        let name = self.layout_output_for_window(parent);
+        let is = |w: &Window| w.toplevel().is_some_and(|t| *t.wl_surface() == parent);
+        let name = match self.space.elements().find(|w| is(w)) {
+            Some(parent) => self.layout_output_for_window(parent),
+            None => {
+                let mut hidden = self.workspaces.iter().flat_map(|ws| &ws.stashed);
+                let (parent, loc) = hidden.find(|(w, _)| is(w))?;
+                self.stash_screen(parent, *loc)
+            }
+        };
         (!name.is_empty()).then_some(name)
     }
 

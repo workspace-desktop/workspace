@@ -809,6 +809,10 @@ impl WorkspaceCore {
         loc: Point<i32, Logical>,
         decided: bool,
     ) {
+        // If the user dragged it to another screen while they switched, a layout here still has it.
+        for layout in self.workspaces[idx].layouts.values_mut() {
+            layout.forget(window);
+        }
         if self.take_in_hidden(idx, window, loc, decided).is_none() {
             let imported = layout::window_state(window).map(|s| s.id);
             let kind = self.workspaces[idx].kind;
@@ -830,7 +834,9 @@ impl WorkspaceCore {
         let on = self.stash_screen(window, loc);
         let ws = &self.workspaces[idx];
         let kind = self.kind_for_output(idx, ws.kind, &on);
-        if ws.kinds.get(&on) != Some(&kind) {
+        // With `layout.workspacesOnlyOnPrimary` a hidden workspace has no layout for side screens.
+        let has = ws.layout(&on).is_some();
+        if has && ws.kinds.get(&on) != Some(&kind) {
             return None;
         }
         let parked = self.fullscreen_origins.contains_key(&st.id);
@@ -851,16 +857,21 @@ impl WorkspaceCore {
             Some(node)
         });
         let node = nodes.max().map_or(0, |node| node.wrapping_add(1));
-        let taken = if !kind.tracks_windows() {
-            // It goes by where the windows are, and has nothing that this would lose but the
+        let mark = match floats {
+            true => layout::Placement::Floating,
+            false => layout::Placement::Tiled(node),
+        };
+        let taken = if !has || !kind.tracks_windows() {
+            // One that goes by where the windows are has nothing that this would lose but the
             // place of one that fills the screen. An old one would move those that come back.
             let items = ws.stashed.iter().filter_map(|(w, loc)| {
                 let st = layout::window_state(w).filter(|_| self.stash_screen(w, *loc) == on)?;
                 let geo = Rectangle::new(*loc, w.geometry().size);
-                Some((st.id, geo, st.placement))
+                let mark = if w == window { mark } else { st.placement };
+                Some((st.id, geo, mark))
             });
             let items = items.collect();
-            let waiting = ws.layouts.get(&on)?.incoming();
+            let waiting = ws.layout(&on).map_or(Vec::new(), |l| l.incoming());
             let area = self.work_area_for(&on);
             let mut layout = layout::build(kind, LayoutSnapshot { items }, area);
             waiting.into_iter().for_each(|id| layout.note_incoming(id));
@@ -875,10 +886,6 @@ impl WorkspaceCore {
         };
         // One that waits in its fullscreen home keeps the mark it goes back with.
         if taken && !parked {
-            let mark = match floats {
-                true => layout::Placement::Floating,
-                false => layout::Placement::Tiled(node),
-            };
             layout::set_placement(window, mark);
         }
         taken.then_some(())
