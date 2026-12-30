@@ -98,7 +98,7 @@ function build(ctx) {
             (c) => cancels.push(c), (v) => saveRepeat('repeatRate', v)),
     ]));
 
-    box.append(dim('The layout comes from the system. You cannot add another one or switch between them here yet.'));
+    box.append(dim('The layout comes from the system. You cannot add another one or switch between them here yet, and input methods, for example for Chinese, do not work yet.'));
     return widget;
 }
 
