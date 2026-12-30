@@ -20,7 +20,8 @@ import { sendReport } from './send.js';
 import { TILES, listed, sleepWords, stop, turned, wordsOf } from './tiles.js';
 import { SLEEP_S, Trial, forgetSleep, lastSleep, lockScreen, playBack, playSound, record, sleepTest } from './try.js';
 
-const ISSUES = 'https://github.com/workspace-desktop/workspace/issues/new';
+// Only people with access to the repository can open issues. Everybody can ask here.
+const QUESTIONS = 'https://github.com/workspace-desktop/workspace/discussions/new?category=q-a';
 const MARKS = { works: 'object-select-symbolic', problem: 'dialog-warning-symbolic', missing: 'list-remove-symbolic', untested: 'content-loading-symbolic' };
 const VERTICAL = Gtk.Orientation.VERTICAL;
 const { CROSSFADE, SLIDE_LEFT, SLIDE_RIGHT } = Gtk.StackTransitionType;
@@ -504,10 +505,10 @@ export function checkWindow(app, services = {}) {
             ], { orientation: Gtk.Orientation.HORIZONTAL, spacing: 8 }),
             wrong.length && box([box([
                 label('Do you want help with this?', ['check-large']),
-                label('Send only tells us that it happens. On GitHub somebody can answer you. The button copies the report and opens a new issue, where you paste it. You need an account there.', ['check-small']),
+                label('Send only tells us that it happens. On GitHub somebody can answer you. The button copies the report and opens a new question, where you paste it. You need an account there.', ['check-small']),
                 button('Get help on GitHub', () => {
-                    say(copy() ? 'Copied. Paste the report into the issue.' : 'The report could not be copied.');
-                    open(ISSUES, () => say(`No browser opened. The address is ${ISSUES}`));
+                    say(copy() ? 'Copied. Paste the report into your question.' : 'The report could not be copied.');
+                    open(QUESTIONS, () => say(`No browser opened. The address is ${QUESTIONS}`));
                 }, ['check-help-button']),
             ], { css_classes: ['check-tile', 'help'], spacing: 6 })], { css_classes: ['settings-card'] }),
             wrong.length && box([

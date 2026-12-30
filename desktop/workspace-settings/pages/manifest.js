@@ -2424,6 +2424,36 @@ export const PAGE_META = [
         ]
       },
       {
+        "title": "Guide",
+        "keywords": [
+          "wiki",
+          "manual",
+          "documentation",
+          "how to",
+          "theming",
+          "extensions"
+        ]
+      },
+      {
+        "title": "Questions and ideas",
+        "keywords": [
+          "support",
+          "bug",
+          "report",
+          "feedback",
+          "github",
+          "discussions"
+        ]
+      },
+      {
+        "title": "Known problems",
+        "keywords": [
+          "issues",
+          "bugs",
+          "github"
+        ]
+      },
+      {
         "title": "Shell version",
         "keywords": [
           "git",

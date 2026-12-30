@@ -509,7 +509,7 @@ function build(ctx) {
     });
     refresh(true);
     box.append(group(null, rows.map(({ row: widget }) => widget)));
-    box.append(dim('Manage startup apps on the Startup apps page under System. Per-app permissions are not wired up yet.'));
+    box.append(dim('Startup apps are on a page of their own under System. App permissions are under Privacy & security.'));
     return widget;
 }
 

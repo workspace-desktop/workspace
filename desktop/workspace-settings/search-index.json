@@ -3743,6 +3743,39 @@
      ]
     },
     {
+     "id": "guide",
+     "title": "Guide",
+     "keywords": [
+      "wiki",
+      "manual",
+      "documentation",
+      "how to",
+      "theming",
+      "extensions"
+     ]
+    },
+    {
+     "id": "questions-and-ideas",
+     "title": "Questions and ideas",
+     "keywords": [
+      "support",
+      "bug",
+      "report",
+      "feedback",
+      "github",
+      "discussions"
+     ]
+    },
+    {
+     "id": "known-problems",
+     "title": "Known problems",
+     "keywords": [
+      "issues",
+      "bugs",
+      "github"
+     ]
+    },
+    {
      "id": "shell-version",
      "title": "Shell version",
      "keywords": [
@@ -3807,6 +3840,11 @@
      "keywords": []
     },
     {
+     "id": "help",
+     "title": "Help",
+     "keywords": []
+    },
+    {
      "id": "windowing",
      "title": "Windowing",
      "keywords": []
@@ -3839,26 +3877,6 @@
     {
      "id": "credits",
      "title": "Credits",
-     "keywords": []
-    },
-    {
-     "id": "documentation",
-     "title": "Documentation",
-     "keywords": []
-    },
-    {
-     "id": "configuration",
-     "title": "Configuration",
-     "keywords": []
-    },
-    {
-     "id": "theming",
-     "title": "Theming",
-     "keywords": []
-    },
-    {
-     "id": "bar-extensions",
-     "title": "Bar extensions",
      "keywords": []
     }
    ]

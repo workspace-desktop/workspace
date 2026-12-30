@@ -296,7 +296,7 @@ const saved = reports().filter((name) => !older.includes(name));
 check(saved.length === 2, 'Two in one second are two files');
 check(saved.every((name) => new TextDecoder().decode(GLib.file_get_contents(`${folder}/${name}`)[1]) === shown), 'Save writes the same text');
 press('Get help on GitHub');
-check(opened === 'https://github.com/workspace-desktop/workspace/issues/new', 'The issue page gets no report in its address');
+check(opened === 'https://github.com/workspace-desktop/workspace/discussions/new?category=q-a', 'The page for questions gets no report in its address');
 check(forgotten > 0, 'A sent report needs no note about the sleep any more');
 press('Check again');
 await until(() => says('5 problems found') && button('Answer 10 questions'), 'It can check again right from the problems');

@@ -65,9 +65,13 @@ same settings as an installed Workspace.
 ## When something goes wrong
 
 Ctrl+Alt+F3 opens a text console. The log is `~/.local/state/workspace/session.log`.
-Every login adds to it, after a line that starts with `=== workspace session start`. For an
-issue, copy only the part you need and read it first, because it can hold window titles
-and paths. Report security problems [in private](SECURITY.md).
+Every login adds to it, after a line that starts with `=== workspace session start`.
+
+Ask questions, report bugs and suggest ideas in
+[Discussions](https://github.com/workspace-desktop/workspace/discussions). The
+[issues](https://github.com/workspace-desktop/workspace/issues) list known problems and
+planned changes. From the log, copy only the part you need and read it first, because it
+can hold window titles and paths. Report security problems [in private](SECURITY.md).
 
 ## Data
 

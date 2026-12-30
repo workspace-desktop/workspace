@@ -6,8 +6,10 @@ commands, and the distinction between headless checks and hardware testing.
 
 ## Bugs and feature requests
 
-Use the repository's issue templates. For bugs, include the commit, distribution,
-backend, reproduction steps, and relevant logs. Installed sessions normally log to
+Write in [Discussions](https://github.com/workspace-desktop/workspace/discussions). Only
+people with access to the repository can open issues. They make one for a confirmed bug or
+a planned change. For bugs, include the version or commit, distribution, backend,
+reproduction steps, and relevant logs. Installed sessions normally log to
 `~/.local/state/workspace/session.log`; nested development normally logs to the
 supervisor terminal. Redact personal paths, window titles, and other private data.
 
