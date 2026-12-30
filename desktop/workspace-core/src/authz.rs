@@ -319,7 +319,15 @@ fn same_mount_ns(pid: u32) -> bool {
 /// the real file, so this is what a running portal shows.
 const PORTAL_NAME: &str = "xdg-desktop-portal-wlr";
 /// The same for the bridge that speaks for the X11 apps.
-const BRIDGE_NAME: &str = "xwayland-satellite";
+pub const BRIDGE_NAME: &str = "xwayland-satellite";
+
+/// Does `pid` call itself what the bridge for X11 apps is called? Any program can. For more,
+/// see [`peer_is_x11_bridge`].
+pub fn named_like_x11_bridge(pid: u32) -> bool {
+    // The kernel keeps 15 bytes of a name.
+    let name = &BRIDGE_NAME.as_bytes()[..15];
+    std::fs::read(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim_ascii_end() == name)
+}
 
 /// Executables permitted to bind `zwlr_screencopy_v1`, and the ext-image-copy-capture
 /// and output source managers (`imagecopy.rs`), which the same check gates.

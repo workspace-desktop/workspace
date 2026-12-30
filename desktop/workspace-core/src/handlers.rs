@@ -1556,9 +1556,7 @@ impl WorkspaceCore {
             .get_client(surface.id())
             .ok()
             .and_then(|c| c.get_credentials(&self.display_handle).ok())
-            .and_then(|c| std::fs::read_to_string(format!("/proc/{}/comm", c.pid)).ok())
-            // The kernel keeps 15 characters of a name.
-            .is_some_and(|name| name.trim_end() == "xwayland-satell")
+            .is_some_and(|c| crate::authz::named_like_x11_bridge(c.pid as u32))
     }
 }
 
