@@ -51,9 +51,14 @@ sudo pacman -Syu workspace-desktop workspace-wallpapers filespace
 ```
 
 `filespace` is [our file manager](https://workspacedesktop.org/filespace). It is a package of its
-own, so leave it out if you do not want it. With install.sh, write `sh -s -- --no-apps` at the end
-instead of `sh`. `workspace-wallpapers` has the photos. dnf, zypper and apt install it with
-Workspace, and you can remove it.
+own, so leave it out if you do not want it. `workspace-wallpapers` has the photos. dnf, zypper and
+apt install it with Workspace by default, and you can remove it.
+
+The installer from the website leaves the file manager out with `--no-apps`:
+
+```sh
+curl -fsSL https://workspacedesktop.org/install.sh | sh -s -- --no-apps
+```
 
 dnf and zypper show the key that signs the packages and ask if you trust it. It is
 `6408 51E3 AA19 FBF5 4DA4 DFDF 39A4 B71B 221B 4E0B`. The
@@ -148,19 +153,21 @@ with the package, and every Arch system has `openssl`.
 First undo three things in Settings, if you use them. Turn off the DNS server of Workspace.
 Turn off the styles under "Other apps" on the Appearance page, otherwise your apps keep
 them. Stop and remove the GitHub runners, because their services need the package. Then log
-out and choose your old desktop. To remove Workspace, remove its packages. Add `filespace` if you
-do not want to keep the file manager:
+out and choose your old desktop. To remove Workspace, remove its package:
 
 | system | command |
 | --- | --- |
-| Arch, CachyOS | `sudo pacman -Rs workspace-desktop workspace-wallpapers` |
-| Fedora | `sudo dnf remove workspace-desktop workspace-wallpapers` |
-| openSUSE | `sudo zypper remove workspace-desktop workspace-wallpapers` |
-| Debian, Ubuntu, Linux Mint | `sudo apt remove workspace-desktop workspace-wallpapers` |
+| Arch, CachyOS | `sudo pacman -Rs workspace-desktop` |
+| Fedora | `sudo dnf remove workspace-desktop` |
+| openSUSE | `sudo zypper remove workspace-desktop` |
+| Debian, Ubuntu, Linux Mint | `sudo apt remove workspace-desktop` |
 | NixOS | take the module out of your configuration, run `sudo nixos-rebuild switch`, then restart |
 
 Until that restart GDM, the login screen of GNOME, still lists Workspace on NixOS. Choosing it
 leads back to the login screen.
+
+The photos and the file manager are packages of their own. The same command with
+`workspace-wallpapers` or `filespace` removes them.
 
 On Arch, a package you made with `packaging/arch/git` is called `workspace-desktop-git`, and
 one from the archive of a release `workspace-desktop-bin`. On Debian, Ubuntu and
