@@ -6,7 +6,7 @@
 | Fedora | `fedora/workspace-desktop.spec` | Fedora 44 |
 | openSUSE Tumbleweed | the same RPM recipe | December 2026 |
 | openSUSE Leap | the same RPM recipe | Leap 16.1 |
-| Ubuntu, Debian | `debian/build-deb.sh` | Ubuntu 26.04 |
+| Ubuntu, Mint, Debian | `debian/build-deb.sh` | Ubuntu 26.04, Linux Mint 27 |
 | NixOS | `../flake.nix` and `nix/` | NixOS 26.11 in a virtual machine |
 
 The openSUSE Build Service makes a repository of the packages for all but NixOS, see
