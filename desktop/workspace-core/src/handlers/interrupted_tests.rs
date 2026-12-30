@@ -233,6 +233,9 @@ impl Desk {
         let display = Display::new().unwrap();
         let mut display_handle = display.handle();
         let mut state = WorkspaceCore::new(&mut events, display);
+        // Off by itself on a computer with a virtual graphics card, as GitHub's machines are.
+        state.reduced_animations = false;
+        state.shared.set_reduced_animations(false);
         let mut screen = |name, id, x| {
             plug(
                 &mut state,
