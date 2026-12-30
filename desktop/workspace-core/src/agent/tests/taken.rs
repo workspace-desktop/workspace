@@ -469,6 +469,23 @@ fn follows() {
         assert_eq!(open(&mut desk, c), 1, "the user only closed Watch");
     }
 
+    // A worker that was busy hears of the focus only after the user went to Watch.
+    manager.take(&id, Keys::default()).unwrap();
+    focus(&mut desk, &mut client, false);
+    focus(&mut desk, &mut client, true);
+    for c in [&mut client, &mut hidden] {
+        assert_eq!(open(&mut desk, c), 1, "the focus came late");
+    }
+    manager.give();
+    desk.settle(&mut client);
+    client.app.keys.clear();
+    desk.key(38);
+    desk.settle(&mut client);
+    assert_eq!(client.app.keys, [(30, true), (30, false)]);
+    for c in [&mut client, &mut hidden] {
+        assert_eq!(open(&mut desk, c), 2, "the user is back in the window");
+    }
+
     // An app that runs already opens a window for what the agent starts.
     Manager::act(&mut manager.slot.lock().unwrap(), &id, &Act::Launch).unwrap();
     desk.key(38);
