@@ -16,8 +16,8 @@ fail() { echo "FAIL: $*" >&2; echo x >>"$TMP/fails"; }
 trap 'rm -rf "$TMP"' EXIT
 
 BASH_BIN="$(command -v bash)"
-mkdir -p "$TMP/bin" "$TMP/home"
-for tool in cat date dirname mkdir mv rm sed timeout sh; do
+mkdir -p "$TMP/bin" "$TMP/home" "$TMP/tmp"
+for tool in cat date dirname ln mkdir mktemp mv rm rmdir sed timeout sh; do
     ln -s "$(command -v "$tool")" "$TMP/bin/$tool"
 done
 # Every element is there.
@@ -25,6 +25,8 @@ done
 cat >"$TMP/bin/gst-inspect-1.0" <<'FAKE'
 #!/bin/sh
 for a in "$@"; do case " ${MISSING:-} " in *" $a "*) exit 1 ;; esac; done
+# The rate control modes of the graphics card's encoder.
+case "$*" in *--exists*) ;; *vah264enc) for m in ${MODES-cbr vbr cqp qvbr}; do echo "      (2): $m    - A mode"; done ;; esac
 exit 0
 FAKE
 # The encoder check (videotestsrc) passes; the real run writes down its tunables and
@@ -47,7 +49,7 @@ chmod +x "$TMP/bin/gst-inspect-1.0" "$TMP/bin/gst-launch-1.0"
 # printing $GJS_OUT.
 cat >"$TMP/bin/gjs" <<'FAKE'
 #!/bin/sh
-echo "GJS_DISABLE_JIT=${GJS_DISABLE_JIT-unset} gjs $*" >"$LOG"
+echo "GJS_DISABLE_JIT=${GJS_DISABLE_JIT-unset} ${0##*/} $*" >"$LOG"
 cat >/dev/null
 # $4 is the description; its location is quoted, with \\ and \" escaped.
 f="$(printf '%s' "$4" | sed -e 's/.*location="//' -e 's/"$//' -e 's/\\"/"/g' -e 's/\\\\/\\/g')"
@@ -74,38 +76,54 @@ run() { # [env assignments...] [-- recorder arguments...]: the fake gst tool's l
     [ $# -gt 0 ] && shift
     : >"$TMP/log"
     : >"$TMP/notify"
-    env -i PATH="$TMP/bin" HOME="$TMP/home" LOG="$TMP/log" NOTIFY="$TMP/notify" "${envs[@]}" \
+    env -i PATH="$TMP/bin" HOME="$TMP/home" TMPDIR="$TMP/tmp" LOG="$TMP/log" NOTIFY="$TMP/notify" "${envs[@]}" \
         "$BASH_BIN" "$SCRIPT" "$@" </dev/null 2>"$TMP/stderr" || fail "the recorder failed: $(cat "$TMP/stderr")"
     cat "$TMP/log"
 }
 
-T=glibc.malloc.mmap_threshold=1048576
+T=glibc.malloc.mmap_threshold=33554432
+R=glibc.malloc.trim_threshold=268435456:glibc.malloc.arena_max=1
+Q="identity drop-allocation=true ! queue max-size-buffers=4 max-size-bytes=0 max-size-time=0"
 got="$(run)"
 first="$(echo "$got" | head -1)"
 pipeline="$(echo "$got" | tail -1)"
-[ "$first" = "GLIBC_TUNABLES=$T" ] || fail "the threshold was not set: $first"
+[ "$first" = "GLIBC_TUNABLES=$T:$R" ] || fail "the threshold was not set: $first"
 case "$pipeline" in
-    *"gdpdepay ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! videoconvert n-threads=0 ! video/x-raw,format=NV12 ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! vah264enc"*) ;;
+    *"gdpdepay ! $Q ! vah264enc ref-frames=1 target-usage=3 rate-control=cqp qpi=16 qpp=18 ! h264parse ! mp4mux !"*) ;;
     *) fail "VA-API's pipeline is not as expected: $pipeline" ;;
 esac
 ls "$TMP/home/Videos/Screencasts/"*.mp4 >/dev/null 2>&1 || fail "no video was written"
 
+# The best mode the driver has, asked for whether or not the encoder was probed before.
+quality() { # modes, wanted settings
+    local got
+    for args in "" "--encoder vah264enc"; do
+        # shellcheck disable=SC2086 # two arguments or none
+        got="$(run MODES="$1" -- $args | tail -1)"
+        case "$got" in *"$Q ! vah264enc$2 ! h264parse"*) ;; *) fail "VA-API with the modes '$1' $args: $got" ;; esac
+    done
+}
+quality "cbr icq" " ref-frames=1 target-usage=3 rate-control=icq qpi=18"
+quality "cbr vbr qvbr" " ref-frames=1 target-usage=3 rate-control=qvbr qpi=18"
+quality "cbr vbr" " ref-frames=1 target-usage=3"
+quality "" " ref-frames=1 target-usage=3"
+
 got="$(run GLIBC_TUNABLES=glibc.malloc.tcache_count=0 | head -1)"
-[ "$got" = "GLIBC_TUNABLES=glibc.malloc.tcache_count=0:$T" ] \
+[ "$got" = "GLIBC_TUNABLES=glibc.malloc.tcache_count=0:$T:$R" ] \
     || fail "tunables already set were not kept in front ($got)"
 got="$(run GLIBC_TUNABLES=glibc.malloc.mmap_threshold=65536 | head -1)"
-[ "$got" = "GLIBC_TUNABLES=glibc.malloc.mmap_threshold=65536" ] \
+[ "$got" = "GLIBC_TUNABLES=glibc.malloc.mmap_threshold=65536:$R" ] \
     || fail "a threshold already set was replaced ($got)"
 
-# Other encoders, each with its own conversion.
+# Other encoders. x264 takes the frames as they are, the rest want them converted.
 pipeline="$(run WORKSPACE_RECORDER_ENCODER=x264enc | tail -1)"
 case "$pipeline" in
-    *"gdpdepay ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! videoconvert n-threads=0 ! video/x-raw,format=I420 ! x264enc"*"! mp4mux !"*) ;;
+    *"gdpdepay ! $Q ! x264enc "*" pass=qual quantizer=20 bitrate=50000 ! h264parse ! mp4mux !"*) ;;
     *) fail "x264's pipeline is not as expected: $pipeline" ;;
 esac
 pipeline="$(run WORKSPACE_RECORDER_ENCODER=vp9enc | tail -1)"
 case "$pipeline" in
-    *"! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! videoconvert ! video/x-raw,format=I420 ! vp9enc"*"! webmmux !"*) ;;
+    *"gdpdepay ! $Q ! videoconvert n-threads=2 ! video/x-raw,format=I420 ! vp9enc"*"! webmmux !"*) ;;
     *) fail "vp9's pipeline is not as expected: $pipeline" ;;
 esac
 
@@ -134,9 +152,10 @@ mv "$TMP/bin/pactl.off" "$TMP/bin/pactl"
 # Desktop audio: rec-pipeline.js gets the Core's start and the pipeline, with the
 # output's monitor and no microphone, encoded to AAC into the same MP4.
 got="$(run WORKSPACE_RECORDER_ENCODER=x264enc -- --audio desktop --start-ns 123456789)"
-case "$got" in "GJS_DISABLE_JIT=1 gjs -m "*"/rec-pipeline.js 123456789 "*) ;; *) fail "desktop audio did not go to rec-pipeline.js with GJS_DISABLE_JIT=1: $got" ;; esac
+case "$got" in "GJS_DISABLE_JIT=1 workspace-rec -m "*"/rec-pipeline.js 123456789 "*) ;; *) fail "desktop audio did not go to rec-pipeline.js under another name and with GJS_DISABLE_JIT=1: $got" ;; esac
+ls -d "$TMP/tmp/"workspace-recorder-* >/dev/null 2>&1 && fail "the link to gjs is still there"
 case "$got" in
-    *"gdpdepay name=video-in ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! videoconvert n-threads=0 ! video/x-raw,format=I420 ! x264enc"*"! queue max-size-buffers=0 max-size-bytes=8388608 max-size-time=1500000000 ! mux."*) ;;
+    *"gdpdepay name=video-in ! $Q ! x264enc"*"! queue max-size-buffers=0 max-size-bytes=8388608 max-size-time=1500000000 ! mux."*) ;;
     *) fail "desktop audio's video part: $got" ;;
 esac
 case "$got" in
@@ -169,13 +188,13 @@ grep -q "Recorded without the microphone: no microphone." "$TMP/notify" || fail 
 
 # No sound server: the plain gst-launch pipeline, and the notice says why.
 got="$(run PACTL=down WORKSPACE_RECORDER_ENCODER=x264enc -- --audio desktop --start-ns 5)"
-case "$got" in *"gdpdepay ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! videoconvert"*"! mp4mux ! filesink"*) ;; *) fail "no server should record without sound: $got" ;; esac
-case "$got" in *"gjs -m"* | *pulsesrc*) fail "no server still tried sound: $got" ;; esac
+case "$got" in *"gdpdepay ! $Q ! x264enc"*"! mp4mux ! filesink"*) ;; *) fail "no server should record without sound: $got" ;; esac
+case "$got" in *" -m "* | *pulsesrc*) fail "no server still tried sound: $got" ;; esac
 grep -q "Recorded without sound: no sound server is running." "$TMP/notify" || fail "no server notice: $(cat "$TMP/notify")"
 
 # The sound could not start (rec-pipeline.js exit 2): recorded again without it.
 got="$(run GJS_RC=2 WORKSPACE_RECORDER_ENCODER=x264enc -- --audio desktop --start-ns 5)"
-case "$got" in *"gdpdepay ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0"*"! mp4mux ! filesink"*) ;; *) fail "a sound that would not start did not fall back: $got" ;; esac
+case "$got" in *"gdpdepay ! $Q ! "*"! mp4mux ! filesink"*) ;; *) fail "a sound that would not start did not fall back: $got" ;; esac
 grep -q "Recorded without sound: it could not start." "$TMP/notify" || fail "no fallback notice: $(cat "$TMP/notify")"
 
 # The sound stopped part way: the file is kept and the notice says so.
@@ -184,11 +203,11 @@ grep -q "The sound stopped early: device unplugged." "$TMP/notify" || fail "no e
 
 # No start time, or an unknown choice: no sound rather than sound out of step.
 got="$(run WORKSPACE_RECORDER_ENCODER=x264enc -- --audio desktop)"
-case "$got" in *"gjs -m"*) fail "sound without a start time: $got" ;; esac
+case "$got" in *" -m "*) fail "sound without a start time: $got" ;; esac
 got="$(run WORKSPACE_RECORDER_ENCODER=x264enc -- --audio mic --start-ns 5)"
-case "$got" in *"gjs -m"* | *pulsesrc*) fail "an unknown choice recorded sound: $got" ;; esac
+case "$got" in *" -m "* | *pulsesrc*) fail "an unknown choice recorded sound: $got" ;; esac
 got="$(run WORKSPACE_RECORDER_ENCODER=x264enc -- --audio desktop --start-ns 12x)"
-case "$got" in *"gjs -m"*) fail "a bad start time was used: $got" ;; esac
+case "$got" in *" -m "*) fail "a bad start time was used: $got" ;; esac
 
 # WebM gets Opus; MP4 without an AAC encoder takes Opus too.
 got="$(run WORKSPACE_RECORDER_ENCODER=vp9enc -- --audio desktop --start-ns 5)"
@@ -236,7 +255,7 @@ count="$(wc -l <"$TMP/inspect-count" | tr -d ' ')"
 # Reusing a probed encoder skips the videotestsrc test encode, while an explicit
 # WORKSPACE_RECORDER_ENCODER override or a missing element falls back to probing.
 got="$(run FORBID_WORKS=1 -- --encoder vah264enc --audio desktop --start-ns 5)"
-case "$got" in *"! vah264enc ! h264parse"*) ;; *) fail "--encoder vah264enc did not skip works(): $got" ;; esac
+case "$got" in *"! vah264enc ref-frames=1 target-usage=3 rate-control=cqp qpi=16 qpp=18 ! h264parse"*) ;; *) fail "--encoder vah264enc did not skip works(): $got" ;; esac
 got="$(run WORKSPACE_RECORDER_ENCODER=vp9enc -- --encoder vah264enc --audio desktop --start-ns 5)"
 case "$got" in *"! vp9enc "* ) ;; *) fail "WORKSPACE_RECORDER_ENCODER did not override --encoder: $got" ;; esac
 got="$(run MISSING=vah264enc -- --encoder vah264enc --audio desktop --start-ns 5)"

@@ -54,17 +54,46 @@ have() {
 # installed (a VA-API element can exist without a device that takes the job).
 works() {
     timeout 10 gst-launch-1.0 -q -f videotestsrc num-buffers=2 \
-        ! "video/x-raw,format=RGBA,width=320,height=240,framerate=30/1" \
+        ! "video/x-raw,format=NV12,width=320,height=240,framerate=30/1" \
         ! $1 ! fakesink >/dev/null 2>&1
 }
 
+# Prints the settings that make vah264enc keep one quality, whatever happens on the
+# screen. Left alone it keeps one bit rate: it fills up still pictures with padding
+# (690 MB for 3 minutes of 1440p) and blurs quick movement. Not every driver has every
+# mode, and gst-launch refuses one that is missing, so ask first. Without any of them
+# it keeps its bit rate. Fails when there is no vah264enc.
+#
+# The numbers go from 0 to 51, and lower is better. The first one is for whole
+# pictures, which the ones after them build on. At 16 and 18 a page of small text that
+# slides by scores as well as with x264 at 20 below (VMAF 98.4 of 100), and a moving
+# desktop takes about half the space of before.
+#
+# The other two are for speed. A new picture must be done within 16.7 ms, and an AMD
+# card leaves its video engine at a third of its speed when one picture comes at a
+# time. Comparing with one earlier picture and target-usage 3 takes 10 ms there for
+# 1440p. The defaults take 40 ms, and the file is 2 percent smaller and looks the same.
+# (Mesa reads target-usage as bits, where 3 is "balanced" and the default 4 is slow. On
+# an Intel card it is a scale from 1 to 7.)
+va_quality() {
+    local modes fast=" ref-frames=1 target-usage=3"
+    modes="$(gst-inspect-1.0 --no-colors vah264enc 2>/dev/null)" || return 1
+    case "$modes" in
+        *"): cqp "*) echo "$fast rate-control=cqp qpi=16 qpp=18" ;;
+        *"): icq "*) echo "$fast rate-control=icq qpi=18" ;;
+        *"): qvbr "*) echo "$fast rate-control=qvbr qpi=18" ;;
+        *) echo "$fast" ;;
+    esac
+}
+
 # Sets ENC (the GStreamer chain after the depayloader), MUX and EXT.
-# The frames arrive as RGBA and every encoder wants YUV, so videoconvert comes
-# first. For VA-API it runs on the CPU too: vapostproc, which would convert on the
-# GPU, crashed on every buffer that came out of gdpdepay (GStreamer 1.26), even
-# with a videoconvert in front. The queue lets it convert the next frame while
-# vah264enc takes this one. In turn, the two are too slow for 1440p at 60 frames a
-# second. x264enc has threads of its own.
+# The frames arrive as NV12 in BT.709, which VA-API and x264 take as they are. The
+# others want the same colors in another order. x264enc has threads of its own.
+#
+# x264 keeps one quality too, but its "bitrate" (2 Mbit/s if not set) is a hard limit
+# on top, and it turned every movement into blocks. The same goes for VP9 and VP8,
+# which aim for even less. "ultrafast" at 20 looks better than "superfast" at 22 and
+# takes less time.
 pick() {
     if ! command -v gst-launch-1.0 >/dev/null 2>&1; then
         REASON="gst-launch-1.0 is not installed (GStreamer tools)"
@@ -79,19 +108,24 @@ pick() {
         return 1
     fi
     local skip="${WORKSPACE_RECORDER_ENCODER:-}"
+    local i420="videoconvert n-threads=2 ! video/x-raw,format=I420"
     local entries=(
-        "vah264enc|videoconvert n-threads=0 ! video/x-raw,format=NV12 ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! vah264enc ! h264parse|mp4mux|mp4"
-        "x264enc|videoconvert n-threads=0 ! video/x-raw,format=I420 ! x264enc threads=0 speed-preset=superfast tune=zerolatency pass=qual quantizer=22 ! h264parse|mp4mux|mp4"
-        "openh264enc|videoconvert ! video/x-raw,format=I420 ! openh264enc complexity=low bitrate=8000000 ! h264parse|mp4mux|mp4"
-        "vp9enc|videoconvert ! video/x-raw,format=I420 ! vp9enc deadline=1 cpu-used=8 row-mt=true|webmmux|webm"
-        "vp8enc|videoconvert ! video/x-raw,format=I420 ! vp8enc deadline=1 cpu-used=8|webmmux|webm"
+        "vah264enc|vah264enc|mp4mux|mp4"
+        "x264enc|x264enc threads=0 speed-preset=ultrafast tune=zerolatency pass=qual quantizer=20 bitrate=50000 ! h264parse|mp4mux|mp4"
+        "openh264enc|$i420 ! openh264enc complexity=low bitrate=8000000 ! h264parse|mp4mux|mp4"
+        "vp9enc|$i420 ! vp9enc deadline=1 cpu-used=8 row-mt=true end-usage=cq cq-level=24 target-bitrate=50000000|webmmux|webm"
+        "vp8enc|$i420 ! vp8enc deadline=1 cpu-used=8 end-usage=cq cq-level=12 target-bitrate=50000000|webmmux|webm"
     )
-    local name chain mux ext entry
+    local name chain mux ext entry va
     # Reuse the encoder workspace-shot already probed, skipping the start-up test encode.
     if [ -z "$skip" ] && [ -n "${PROBED_ENCODER:-}" ]; then
         for entry in "${entries[@]}"; do
             IFS='|' read -r name chain mux ext <<<"$entry"
             [ "$name" = "$PROBED_ENCODER" ] || continue
+            if [ "$name" = vah264enc ]; then
+                va="$(va_quality)" || break
+                chain="vah264enc$va ! h264parse"
+            fi
             have "$name" || break
             have "$mux" || break
             case "$mux" in mp4mux) have h264parse || break ;; esac
@@ -107,6 +141,10 @@ pick() {
         if [ -n "$skip" ] && [ "$name" != "$skip" ]; then continue; fi
         skip=""
         have "$name" || continue
+        if [ "$name" = vah264enc ]; then
+            va="$(va_quality)" || continue
+            chain="vah264enc$va ! h264parse"
+        fi
         have "$mux" || continue
         case "$mux" in mp4mux) have h264parse || continue ;; esac
         works "$chain" || continue
@@ -207,10 +245,7 @@ pipeline_for() {
     # 1.5 seconds or 8 MB of encoded data, so sound that comes a little later does not
     # stall the frame reads, without unbounded growth.
     local hold="queue max-size-buffers=0 max-size-bytes=8388608 max-size-time=1500000000"
-    # Hold at most one raw RGBA frame (8 to 10 MB at 1080p/1250p); the Core already
-    # pools frames and drops on backpressure.
-    local vqueue="queue max-size-buffers=1 max-size-bytes=0 max-size-time=0"
-    local video="fdsrc fd=0 blocksize=1048576 ! gdpdepay name=video-in ! $vqueue ! $ENC ! $hold ! mux."
+    local video="fdsrc fd=0 blocksize=1048576 ! gdpdepay name=video-in ! $FRAMES ! $ENC ! $hold ! mux."
     local fmt="${AENC_FMT:-S16LE}"
     local caps="audio/x-raw,format=$fmt,rate=48000,channels=2"
     local raw="audioconvert ! audioresample ! $caps"
@@ -323,16 +358,27 @@ until [ ! -e "$out" ] && (set -C && : >"$out.part") 2>/dev/null; do
 done
 part="$out.part"
 
-# Every frame is a block of several megabytes (8 MB at 1080p) that one thread
-# allocates and another frees. With glibc's dynamic mmap threshold such blocks soon
-# come from the heap and stay there, one set per thread: gst-launch grew to about
-# 200 MB recording 1080p, against about 100 MB with a fixed threshold, where each
-# block is a mapping of its own and goes back to the kernel when freed. Appended to
-# any tunables already set; a threshold that is already set wins.
-case ":${GLIBC_TUNABLES:-}:" in
-    *:glibc.malloc.mmap_threshold=*) ;;
-    *) export GLIBC_TUNABLES="${GLIBC_TUNABLES:+${GLIBC_TUNABLES}:}glibc.malloc.mmap_threshold=1048576" ;;
-esac
+# A few frames may wait for the encoder, so a moment in which other programs keep it
+# from its work costs no pictures. A frame is 3 MB at 1080p and 5.5 MB at 1440p. When
+# they are all full, the Core drops frames, never this.
+#
+# gdpdepay asks what comes after it for the memory to put a frame in. vah264enc
+# offers the graphics card's, where gdpdepay cannot write, and it crashes. identity
+# keeps the question from the encoder.
+FRAMES="identity drop-allocation=true ! queue max-size-buffers=4 max-size-bytes=0 max-size-time=0"
+
+# Every frame is a block of several megabytes that one thread allocates and another
+# frees. glibc gives blocks that large back to the kernel each time and gets new, empty
+# ones for the next frame, which cost more time than all the rest. Up to 32 MB (older
+# versions refuse a higher threshold) they now come from the heap and stay there. One
+# heap for all threads, or each one would keep a set of its own. A tunable that is
+# already set wins.
+for t in mmap_threshold=33554432 trim_threshold=268435456 arena_max=1; do
+    case ":${GLIBC_TUNABLES:-}:" in
+        *":glibc.malloc.${t%=*}="*) ;;
+        *) export GLIBC_TUNABLES="${GLIBC_TUNABLES:+${GLIBC_TUNABLES}:}glibc.malloc.$t" ;;
+    esac
+done
 
 # The sound the user picked, less what cannot work now (a microphone unplugged
 # since the tool opened). What was dropped goes into the final notification.
@@ -368,7 +414,15 @@ if [ "$AUDIO" != none ]; then
     # Exit 2: the sound could not start and nothing was read yet, so the same
     # stream is recorded without it below. Disable SpiderMonkey's JIT: this runner
     # has no hot JS loops, so JIT code pages only add RSS.
-    lost="$(GJS_DISABLE_JIT=1 gjs -m "$(dirname "$0")/rec-pipeline.js" "$START_NS" "$(pipeline_for "$part")")"
+    # Systems with ananicy, such as CachyOS, give every program named gjs a low priority
+    # because GNOME's helpers run in it. Here it encodes a video, so it starts through a
+    # link with another name.
+    gjs=gjs
+    if links="$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/workspace-recorder-XXXXXX")"; then
+        trap 'rm -f "$links/workspace-rec"; rmdir "$links"' EXIT
+        ln -s "$(command -v gjs)" "$links/workspace-rec" && gjs="$links/workspace-rec"
+    fi
+    lost="$(GJS_DISABLE_JIT=1 "$gjs" -m "$(dirname "$0")/rec-pipeline.js" "$START_NS" "$(pipeline_for "$part")")"
     rc=$?
     case "$lost" in
         sound-lost:*) sound_note=" The sound stopped early: ${lost#sound-lost: }." ;;
@@ -381,12 +435,9 @@ fi
 if [ "$AUDIO" = none ]; then
     # -f: no fault handler, which would otherwise spin forever after a crash.
     # fdsrc ends the stream when the Core closes the pipe; the muxer then writes its
-    # index and gst-launch exits 0. The queue lets the encoder fall behind briefly
-    # without stalling the reads; the Core drops frames, never this.
-    # shellcheck disable=SC2086 # ENC is a pipeline description, split on purpose
-    gst-launch-1.0 -q -f fdsrc fd=0 blocksize=1048576 ! gdpdepay \
-        ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 \
-        ! $ENC ! $MUX ! filesink "$(location "$part")"
+    # index and gst-launch exits 0.
+    # shellcheck disable=SC2086 # ENC and FRAMES are pipeline descriptions, split on purpose
+    gst-launch-1.0 -q -f fdsrc fd=0 blocksize=1048576 ! gdpdepay ! $FRAMES ! $ENC ! $MUX ! filesink "$(location "$part")"
     rc=$?
 fi
 if [ "$rc" -eq 0 ] && [ -s "$part" ] && mv -f "$part" "$out"; then
