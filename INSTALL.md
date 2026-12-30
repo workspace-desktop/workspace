@@ -24,7 +24,8 @@ sudo zypper addrepo https://workspacedesktop.org/packages/workspace-tumbleweed.r
 sudo zypper install workspace-desktop
 ```
 
-Ubuntu 26.04 and Linux Mint 27:
+Ubuntu 26.04 and Linux Mint 27, or Debian 13 with `workspace-debian.sources` in the first
+line:
 
 ```sh
 sudo wget -O /etc/apt/sources.list.d/workspace-desktop.sources https://workspacedesktop.org/packages/workspace-ubuntu.sources
@@ -47,14 +48,12 @@ dnf and zypper show the key that signs the packages and ask if you trust it. It 
 code and signs them. Each is tried in a virtual machine before a release. Arch is also in
 daily use.
 
-Ubuntu has no `xwayland-satellite`, which X11 apps need, and Leap has no `gtk4-layer-shell`,
-so their repositories have these too.
+Ubuntu and Debian have no `xwayland-satellite`, which X11 apps need, and Leap has no
+`gtk4-layer-shell`, so their repositories have these too.
 
-Linux Mint 27 uses the package for Ubuntu 26.04. Mint 22 is based on Ubuntu 24.04 and the
-Debian Edition on Debian 13. Both are too old for it.
-
-Debian 13 has Rust 1.85 and Workspace needs 1.92, so there is no package. With a newer
-Rust from [rustup.rs](https://rustup.rs) you can build it yourself.
+Linux Mint 27 uses the package for Ubuntu 26.04. The Debian Edition 7 of Mint is based on
+Debian 13 and can use its package, but we have not tried it. Ubuntu 24.04, Mint 22 and
+Debian 12 are too old for Workspace.
 
 The BSDs have no systemd and no logind, which start and watch the session.
 
@@ -141,20 +140,20 @@ out and choose your old desktop. To remove Workspace, remove its package:
 | Arch, CachyOS | `sudo pacman -Rs workspace-desktop` |
 | Fedora | `sudo dnf remove workspace-desktop` |
 | openSUSE | `sudo zypper remove workspace-desktop` |
-| Ubuntu, Linux Mint | `sudo apt remove workspace-desktop` |
+| Debian, Ubuntu, Linux Mint | `sudo apt remove workspace-desktop` |
 | NixOS | take the module out of your configuration, run `sudo nixos-rebuild switch`, then restart |
 
 Until that restart GDM, the login screen of GNOME, still lists Workspace on NixOS. Choosing it
 leads back to the login screen.
 
 On Arch, a package you made with `packaging/arch/git` is called `workspace-desktop-git`, and
-one from the archive of a release `workspace-desktop-bin`. On Ubuntu and Mint, `sudo apt
-remove xwayland-satellite` removes the bridge for X11 apps too. On Leap, the two extra
-packages are `libgtk4-layer-shell0` and `typelib-1_0-Gtk4LayerShell-1_0`.
+one from the archive of a release `workspace-desktop-bin`. On Debian, Ubuntu and
+Mint, `sudo apt remove xwayland-satellite` removes the bridge for X11 apps too. On Leap, the
+two extra packages are `libgtk4-layer-shell0` and `typelib-1_0-Gtk4LayerShell-1_0`.
 
 To take out the repository, delete `/etc/yum.repos.d/workspace-fedora.repo` on Fedora,
-`/etc/apt/sources.list.d/workspace-desktop.sources` on Ubuntu and Mint, or the lines of
-`[workspace-desktop]` in `/etc/pacman.conf` on Arch. On openSUSE, run
+`/etc/apt/sources.list.d/workspace-desktop.sources` on Debian, Ubuntu and Mint, or the lines
+of `[workspace-desktop]` in `/etc/pacman.conf` on Arch. On openSUSE, run
 `sudo zypper removerepo workspace-desktop`. On Arch, also take the key out again with
 `sudo pacman-key --delete 640851E3AA19FBF54DA4DFDF39A4B71B221B4E0B`.
 

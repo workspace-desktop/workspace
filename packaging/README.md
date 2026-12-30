@@ -6,7 +6,7 @@
 | Fedora | `fedora/workspace-desktop.spec` | Fedora 44 |
 | openSUSE Tumbleweed | the same RPM recipe | December 2026 |
 | openSUSE Leap | the same RPM recipe | Leap 16.1 |
-| Ubuntu, Mint, Debian | `debian/build-deb.sh` | Ubuntu 26.04, Linux Mint 27 |
+| Ubuntu, Mint, Debian | `debian/build-deb.sh` | Ubuntu 26.04, Linux Mint 27, Debian 13 |
 | NixOS | `../flake.nix` and `nix/` | NixOS 26.11 in a virtual machine |
 
 The openSUSE Build Service makes a repository of the packages for all but NixOS, see
@@ -145,8 +145,8 @@ session until the next login.
 
 ## For a build service
 
-The openSUSE Build Service compiles for Arch, Fedora, openSUSE and Ubuntu and signs a
-repository for each, so new versions come with the updates of the system. It has no
+The openSUSE Build Service compiles for Arch, Fedora, openSUSE, Debian and Ubuntu and
+signs a repository for each, so new versions come with the updates of the system. It has no
 network while it builds. This makes source packages that hold every crate:
 
 ```sh
@@ -154,20 +154,21 @@ packaging/obs/prepare.sh 1-alpha dist/obs
 ```
 
 `dist/obs` gets three folders, one for each package of the project there. The service
-takes the RPM recipe for Fedora and openSUSE, the `.dsc` for Ubuntu and the `PKGBUILD`
-for Arch. Build `xwayland-satellite` only for Ubuntu and `gtk4-layer-shell` only for Leap.
-Arch has two packages with cargo, so the project there needs `Prefer: rust` for Arch in its
-configuration.
+takes the RPM recipe for Fedora and openSUSE, the `.dsc` for Debian and Ubuntu and the
+`PKGBUILD` for Arch. Build `xwayland-satellite` only for Debian and Ubuntu, and
+`gtk4-layer-shell` only for Leap. Arch has two packages with cargo, so the project there needs
+`Prefer: rust` for Arch in its configuration. Debian 13 has Rust 1.85, but its packages
+`rustc-web` and `cargo-web` are new enough, and the service picks them by itself.
 
 Two files of one name with different contents break updates, because a mirror can still have
-the old one and `apt` then refuses the package. So the repositories for Ubuntu and Arch need
-`rebuild="local"` in the project, which stops the service from building the same version
-again when a library changes. When the recipe of the X11 bridge changes, raise the number at
-the end of `VERSION` in `debian/build-xwayland-satellite.sh`.
+the old one and `apt` then refuses the package. So the repositories for Debian, Ubuntu and
+Arch need `rebuild="local"` in the project, which stops the service from building the same
+version again when a library changes. When the recipe of the X11 bridge changes, raise the
+number at the end of `VERSION` in `debian/build-xwayland-satellite.sh`.
 
 `arch/source-package.sh` and `debian/source-package.sh` make the parts for one system.
 
 ## Not supported
 
 - The BSDs have no systemd and no logind, which start and watch the session.
-- Debian 13 ships Rust 1.85, which is too old to build Workspace.
+- Ubuntu 24.04, Linux Mint 22 and Debian 12 have a GTK that is too old. Workspace needs 4.18.

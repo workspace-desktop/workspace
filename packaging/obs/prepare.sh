@@ -38,7 +38,7 @@ cat > "$DESKTOP/_constraints" <<'CONSTRAINTS'
 </constraints>
 CONSTRAINTS
 
-# Ubuntu has no package of the bridge for X11 apps.
+# Debian and Ubuntu have no package of the bridge for X11 apps.
 "$HERE/debian/source-package.sh" xwayland-satellite "$OUT/xwayland-satellite"
 
 # Leap has no gtk4-layer-shell. The one of Tumbleweed builds there without changes.
