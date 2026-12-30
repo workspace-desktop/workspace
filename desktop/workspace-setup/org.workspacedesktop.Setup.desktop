@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Set up Workspace
+Comment=Choose the look and the layout of the Workspace desktop
+# Exec is rewritten by the installers to the absolute run-setup.sh path.
+Exec=run-setup.sh
+Icon=preferences-desktop
+Terminal=false
+# The first login opens it. This entry gives its window a name and an icon.
+NoDisplay=true
+Categories=Settings;DesktopSettings;
+StartupNotify=false

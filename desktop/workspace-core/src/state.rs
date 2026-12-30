@@ -1325,6 +1325,7 @@ impl WorkspaceCore {
                                 | DbusCmd::AgentsChanged
                                 | DbusCmd::AgentFrame
                                 | DbusCmd::IdleOwners(..)
+                                | DbusCmd::IconTheme(_)
                                 | DbusCmd::DialogCalled(_)
                                 | DbusCmd::DialogClasses(..)
                                 | DbusCmd::DialogGone(_)
@@ -1370,6 +1371,7 @@ impl WorkspaceCore {
                             let _ = reply.try_send(data.state.agent_open(&id, &output));
                         }
                         DbusCmd::IdleOwners(id, owners) => data.state.idle_owners(id, owners),
+                        DbusCmd::IconTheme(name) => data.state.set_icon_theme(name),
                         DbusCmd::DialogCalled(call) => data.state.dialog_called(call),
                         DbusCmd::DialogClasses(id, classes) => {
                             data.state.dialog_classes(id, classes)
@@ -4960,6 +4962,10 @@ impl WorkspaceCore {
         }
         let mut command = std::process::Command::new(&script);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
+        // A newer portal can start under an older Core, after an update. That Core would
+        // answer ICON_THEME with an error, and the portal would take it for the answer to
+        // its next question.
+        command.env("WORKSPACE_TAKES_ICON_THEME", "1");
         // The polkit agent relays passwords through this process.
         deny_core_dumps(&mut command);
         apply_gjs_glibc_tunables(&mut command);

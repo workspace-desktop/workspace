@@ -27,8 +27,8 @@ import {
     pickedIndicators,
     sizeDockButton,
 } from '../../indicators.js';
-import { appIcon, desktopAppInfo, onAppsChanged } from '../../appinfo.js';
-import { idKey, indicatorKey, makeRefresher, runningByApp as runningOf, sameRunning } from '../../winlist.js';
+import { desktopAppInfo, onAppsChanged, pinAppInfo, pinAppKey, pinIcon, windowKeys } from '../../appinfo.js';
+import { indicatorKey, makeRefresher, runningByApp as runningOf, sameRunning } from '../../winlist.js';
 import { touchedNames } from '../../filewatch.js';
 import { readThumbnail } from '../../thumbs.js';
 import { attachMagnify, dockIconSize, installMagnifyCss, magnifyFit, setMagnifyEdge } from '../../magnify.js';
@@ -99,7 +99,7 @@ export function enable(ctx) {
 
     const nameOf = (p) => {
         if (p.kind === 'app') {
-            const info = desktopAppInfo(p.app);
+            const info = pinAppInfo(p);
             return (info && info.get_display_name()) || p.app;
         }
         // Display form: a name that is not valid UTF-8 or holds a newline still
@@ -195,7 +195,7 @@ export function enable(ctx) {
                 else show(icon);
             });
     };
-    const iconOf = (p) => (p.kind === 'app' ? appIcon(p.app) : genericFileIcon(p));
+    const iconOf = (p) => (p.kind === 'app' ? pinIcon(p) : genericFileIcon(p));
 
     // --- launch feedback -----------------------------------------------------
     // Starting an app can take seconds with no cursor or progress anywhere (user
@@ -206,7 +206,7 @@ export function enable(ctx) {
     // is its own), so its spinner goes when any new window appears, or sooner.
     const FILE_LAUNCH_TIMEOUT_MS = 8000;
     const launching = new Map(); // pin key -> timer id
-    const pinKey = (p) => (p.kind === 'app' ? `app:${idKey(p.app)}` : `file:${p.path}`);
+    const pinKey = (p) => (p.kind === 'app' ? `app:${pinAppKey(p)}` : `file:${p.path}`);
     const markLaunching = (p) => {
         const key = pinKey(p);
         if (launching.has(key)) return;
@@ -219,6 +219,7 @@ export function enable(ctx) {
         launching.set(key, id);
         render();
     };
+    const opened = (key, running) => key.startsWith('app:') && running.has(key.slice(4));
     const clearLaunching = (key) => {
         const id = launching.get(key);
         if (id) GLib.source_remove(id);
@@ -379,8 +380,10 @@ export function enable(ctx) {
         }
     };
 
-    // app_id -> { count, focused } from org.workspacedesktop.Windows1. Fuzzy id match:
-    // window app_ids and .desktop ids differ in case/suffix across toolkits.
+    // app_id -> { count, focused } from org.workspacedesktop.Windows1, by windowKeys:
+    // window app_ids and .desktop ids differ in case and suffix across toolkits, and
+    // GTK 3 sends the name of the program.
+    let wins = [];
     let runningByApp = new Map();
     // Raw hover timers, cancelled on teardown so none fire into a disposed tree.
     const hoverTimers = new Set();
@@ -417,19 +420,19 @@ export function enable(ctx) {
                 try {
                     if (disposed) return;
                     const [v] = conn.call_finish(res).deepUnpack();
-                    const wins = v.deepUnpack().map((wv) => {
+                    wins = v.deepUnpack().map((wv) => {
                         const w = wv.deepUnpack?.() ?? wv;
                         const get = (k) => w[k]?.deepUnpack?.() ?? w[k];
-                        return { id: get('id'), app_id: get('app_id'), title: get('title'), focused: get('focused') === true };
+                        return { id: get('id'), app_id: get('app_id'), pid: get('pid'), title: get('title'), focused: get('focused') === true };
                     });
-                    const map = runningOf(wins);
+                    const map = runningOf(wins, windowKeys(pins));
                     // A window appeared for something we started: drop its spinner.
                     // A file pin's window can't be matched by app id, so any app
                     // that was not running before clears every file pin's spinner.
                     const newApp = [...map.keys()].some((k) => !runningByApp.has(k));
                     let cleared = false;
                     for (const key of [...launching.keys()]) {
-                        if ((key.startsWith('app:') && map.has(key.slice(4)))
+                        if (opened(key, map)
                             || (key.startsWith('file:') && newApp)) {
                             clearLaunching(key);
                             cleared = true;
@@ -485,6 +488,8 @@ export function enable(ctx) {
         if (magnify) setMagnifyEdge(box, ctx.barEdge, iconSide());
         indicators = [];
         rendered = settings.reverse ? [...pins].reverse() : pins;
+        // Which pin a window belongs to depends on the pins too.
+        runningByApp = runningOf(wins, windowKeys(pins));
         for (const p of rendered) {
             const btn = new Gtk.Button();
             btn.add_css_class('flat');
@@ -508,7 +513,7 @@ export function enable(ctx) {
                 spin.start();
                 overlay.add_overlay(spin);
             }
-            const appKey = p.kind === 'app' ? idKey(p.app) : null;
+            const appKey = p.kind === 'app' ? pinAppKey(p) : null;
             const indicator = makeIndicator({ Gtk, GLib }, () => {
                 const st = appKey ? runningByApp.get(appKey) : null;
                 const { position, focused, running } = marks();
@@ -807,8 +812,13 @@ export function enable(ctx) {
     ctx.onBarChanged(() => render());
 
     // An app installed, removed or edited: a pin's icon and name come from its
-    // .desktop entry, so rebuild the pins.
-    onAppsChanged(ctx, () => render());
+    // .desktop entry, so rebuild the pins. A window that opened before its app was
+    // known ends the spinner of its pin now.
+    onAppsChanged(ctx, () => {
+        const running = runningOf(wins, windowKeys(pins));
+        for (const key of [...launching.keys()]) if (opened(key, running)) clearLaunching(key);
+        render();
+    });
 
     // Flow toggle: normal follows the bar (top-down / left-to-right), reverse anchors
     // the other way (bottom-up / right-to-left) — Ubuntu-dock top-down is a left bar
@@ -835,7 +845,7 @@ export function enable(ctx) {
                         activate: () => launch(p),
                     },
                 ];
-                const st = p.kind === 'app' ? runningByApp.get(idKey(p.app)) : null;
+                const st = p.kind === 'app' ? runningByApp.get(pinAppKey(p)) : null;
                 if (st && st.ids.length) {
                     entries.push({
                         label: `Quit ${nameOf(p)}`,

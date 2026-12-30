@@ -27,7 +27,7 @@ const WINDOWS_IFACE = `
 </node>`;
 
 import { desktopAppIcon } from '../../../workspace-theme/accent-icons.js';
-import { desktopAppInfo, onAppsChanged } from '../../appinfo.js';
+import { desktopAppInfo, onAppsChanged, windowAppInfo } from '../../appinfo.js';
 import { fullScreenEntry, makeRefresher } from '../../winlist.js';
 
 const MAX_CHARS = 60;
@@ -66,7 +66,7 @@ export function enable(ctx) {
         if (appId === shownApp) return;
         shownApp = appId;
         // Best-effort icon from the app id (matches the taskbar's approach).
-        const gicon = appId && !appMode ? desktopAppIcon(desktopAppInfo(appId)) : null;
+        const gicon = appId && !appMode ? desktopAppIcon(windowAppInfo(appId)) : null;
         if (gicon) {
             icon.set_from_gicon(gicon);
             icon.set_visible(true);
@@ -103,7 +103,7 @@ export function enable(ctx) {
         closeStaleMenu(0);
         show('Workspace', '');
     };
-    const appName = (appId) => (appId && desktopAppInfo(appId)?.get_display_name?.()) || appId;
+    const appName = (appId) => (appId && windowAppInfo(appId)?.get_display_name?.()) || appId;
     const sync = () => {
         if (!proxy) return;
         try {

@@ -75,6 +75,8 @@ pub enum DbusCmd {
     ),
     Lock,
     IdleOwners(u64, crate::idle::PortalHolds),
+    /// workspace-portal read the icon theme from GNOME's settings. `None`: no theme.
+    IconTheme(Option<String>),
     /// A portal opens a window for a program.
     DialogCalled(crate::dialogs::Call),
     /// What the X11 windows of the program behind that call are called.

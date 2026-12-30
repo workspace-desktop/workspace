@@ -65,6 +65,10 @@ EXEC_T=$(printf '%s' "$DESKTOP/workspace-tour/run-tour.sh" | sed 's/\\/\\\\/g; s
 EXEC_LINE="Exec=\"$EXEC_T\"" ICON_LINE="Icon=$DESKTOP/workspace-tour/org.workspacedesktop.Tour.svg" \
     awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } /^Icon=/ { print ENVIRON["ICON_LINE"]; next } { print }' \
     "$DESKTOP/workspace-tour/org.workspacedesktop.Tour.desktop" > "$APPS_DIR/org.workspacedesktop.Tour.desktop"
+# The setup window has a name and an icon through it.
+EXEC_U=$(printf '%s' "$DESKTOP/workspace-setup/run-setup.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
+EXEC_LINE="Exec=\"$EXEC_U\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
+    "$DESKTOP/workspace-setup/org.workspacedesktop.Setup.desktop" > "$APPS_DIR/org.workspacedesktop.Setup.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 
 echo "Installed: /usr/local/bin/workspace-checkout-session (WORKSPACE_HOME=$DESKTOP)"

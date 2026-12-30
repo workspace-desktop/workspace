@@ -58,7 +58,7 @@ function initControl() {
 }
 
 // Only requests that expect a reply share the queue. Core keeps reading
-// IDLE and CANCEL_AUTH while a prompt is open.
+// IDLE, ICON_THEME and CANCEL_AUTH while a prompt is open.
 let controlChain = Promise.resolve();
 function readLine() {
     return new Promise((resolve, reject) => {
@@ -395,16 +395,37 @@ function refreshServed(obj) {
     served = next;
 }
 
+// Core draws the icons of the overview and the tab bars and cannot read GNOME's
+// settings. Any app of the user can write them, so the name goes as base64: a line
+// break in it must not start a line of its own on this channel. No name at all tells
+// Core to look in GTK's settings.ini.
+let iconThemeTold = null;
+function tellIconTheme() {
+    if (GLib.getenv('WORKSPACE_TAKES_ICON_THEME') !== '1') return; // Core is older than this file
+    const name = gnomeString(IFACE_SCHEMA, 'icon-theme') ?? '';
+    // Core takes the name of a folder, which has at most 255 bytes.
+    const line = `ICON_THEME ${utf8Encoder.encode(name).length <= 255 ? b64(name) : ''}`.trim();
+    if (line === iconThemeTold) return;
+    try {
+        writeControl(line);
+        iconThemeTold = line;
+    } catch (e) {
+        logError(e, 'workspace-portal: could not tell Core the icon theme');
+    }
+}
+
 // Follow config.json and the GNOME schemas, from when the portal name is ours.
 // A copy that could not own the name (a second Core on the same bus) never gets
 // here, so it never writes GNOME settings.
 let appearanceWatches = [];
 function startAppearance(obj) {
+    tellIconTheme();
     syncGnomeSettings();
     refreshServed(obj);
     runStyles();
     for (const { settings } of loadGnomeSchemas().values()) {
         appearanceWatches.push(settings.connect('changed', (_s, key) => {
+            if (key === 'icon-theme') tellIconTheme();
             if (STYLE_KEYS.includes(key)) runStyles();
             refreshServed(obj);
         }));

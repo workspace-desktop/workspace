@@ -30,7 +30,7 @@ XML = """
 
 
 class AgentTest(unittest.TestCase):
-    def start_portal(self, session_id=None, register_delay_ms=0):
+    def start_portal(self, session_id=None, register_delay_ms=0, env=None):
         bus = Gio.TestDBus.new(Gio.TestDBusFlags.NONE)
         bus.up()
         self.addCleanup(bus.down)
@@ -87,7 +87,7 @@ class AgentTest(unittest.TestCase):
             env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=address, DBUS_SESSION_BUS_ADDRESS=address,
                        WORKSPACE_CONTROL_FD=str(child.fileno()), XDG_CURRENT_DESKTOP='Workspace',
                        XDG_CONFIG_HOME=home.name, XDG_STATE_HOME=home.name,
-                       XDG_DATA_HOME=home.name, GSETTINGS_BACKEND='memory', GIO_USE_VFS='local')
+                       XDG_DATA_HOME=home.name, GSETTINGS_BACKEND='memory', GIO_USE_VFS='local') | (env or {})
             if session_id:
                 env['XDG_SESSION_ID'] = session_id
             else:
@@ -307,6 +307,39 @@ class AgentTest(unittest.TestCase):
                 finally:
                     portal.terminate()
                     portal.wait(timeout=4)
+
+    @unittest.skipUnless('icon-theme' in GNOME_KEYS, 'needs the GNOME desktop schemas')
+    def test_core_hears_the_icon_theme(self):
+        def told(name):
+            line = self.reader.readline()
+            self.assertTrue(line.startswith(b'ICON_THEME'), line)
+            self.assertEqual(base64.b64decode(line[len('ICON_THEME'):]).decode(), name)
+
+        with tempfile.TemporaryDirectory() as home:
+            saved = Path(home, 'glib-2.0/settings/keyfile')
+            saved.parent.mkdir(parents=True)
+
+            def choose(name):
+                new = saved.with_name('new')
+                new.write_text(f"[org/gnome/desktop/interface]\nicon-theme='{name}'\n")
+                new.rename(saved)
+
+            choose('Mint-Y-Sand')
+            settings = {'GSETTINGS_BACKEND': 'keyfile', 'XDG_CONFIG_HOME': home}
+            self.start_portal(env={**settings, 'WORKSPACE_TAKES_ICON_THEME': '1'})
+            told('Mint-Y-Sand')
+            choose('breeze')
+            told('breeze')
+            # Every app can write this setting. It must stay one line of this kind.
+            choose(r'a\nFULL Zm9v')
+            told('a\nFULL Zm9v')
+            choose('a' * 300)
+            told('')
+            # A Core from before an update answers what it does not know, and would
+            # take that answer for the next question's.
+            self.stop_portal()
+            self.start_portal(env=settings)
+            self.assertEqual(select.select([self.control], [], [], 0.5)[0], [], 'a line for an older Core')
 
     def test_one_screenshot_question_at_a_time(self):
         self.start_portal()

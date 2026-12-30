@@ -461,6 +461,10 @@ EXEC_T=$(printf '%s' "$PREFIX/workspace-tour/run-tour.sh" | sed 's/\\/\\\\/g; s/
 EXEC_LINE="Exec=\"$EXEC_T\"" ICON_LINE="Icon=$PREFIX/workspace-tour/org.workspacedesktop.Tour.svg" \
     awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } /^Icon=/ { print ENVIRON["ICON_LINE"]; next } { print }' \
     "$HERE/workspace-tour/org.workspacedesktop.Tour.desktop" > "$APPS_DIR/org.workspacedesktop.Tour.desktop"
+# The setup window has a name and an icon through it.
+EXEC_U=$(printf '%s' "$PREFIX/workspace-setup/run-setup.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
+EXEC_LINE="Exec=\"$EXEC_U\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
+    "$HERE/workspace-setup/org.workspacedesktop.Setup.desktop" > "$APPS_DIR/org.workspacedesktop.Setup.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 
 echo "==> Installing systemd user units to $UNIT_DIR"

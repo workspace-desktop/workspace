@@ -85,6 +85,9 @@ pub struct IconKey {
     pub tint: Option<[u8; 3]>,
     /// Active GNOME accent name for apps that set `X-Workspace-AccentIcons=true`.
     pub accent: Option<&'static str>,
+    /// The icon theme it is drawn from ([`crate::icons::theme_round`]). After a
+    /// change no key matches an old icon, here or in the tab bars.
+    round: u64,
 }
 
 impl IconKey {
@@ -104,6 +107,7 @@ impl IconKey {
             resolve_desktop: false,
             tint: None,
             accent: None,
+            round: crate::icons::theme_round(),
         }
     }
 
@@ -159,13 +163,31 @@ impl IconKey {
     }
 }
 
+/// The display names from the `.desktop` entry of a window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppName {
+    /// The one to show ([`crate::appsearch::lookup_window_look`]).
+    shown: Option<String>,
+    /// The one to decide by ([`crate::appsearch::lookup_window_app`]).
+    known: Option<String>,
+}
+
+impl From<&str> for AppName {
+    fn from(text: &str) -> Self {
+        Self {
+            shown: Some(text.into()),
+            known: Some(text.into()),
+        }
+    }
+}
+
 /// The worker sends back the key, the premultiplied RGBA pixels, an optional
 /// localized app display name from a `.desktop` entry, and whether a transient
 /// helper failure occurred.
 pub struct IconReply {
     pub key: IconKey,
     pub pixels: Option<Vec<u8>>,
-    pub app_name: Option<String>,
+    pub app_name: Option<AppName>,
     /// The helper could not answer for an icon file this time, so `pixels` may
     /// be the fallback or nothing where the file would have drawn. The cache
     /// asks again later instead of keeping it.
@@ -187,11 +209,11 @@ pub enum IconLookup<'a> {
 /// Rasterised icons, bounded to `cap` entries. When full, the entry used least
 /// recently goes.
 pub struct IconCache {
-    entries: HashMap<IconKey, (u64, Option<MemoryRenderBuffer>, Option<String>)>,
+    entries: HashMap<IconKey, (u64, Option<MemoryRenderBuffer>, Option<AppName>)>,
     /// Bounded cache of `.desktop` display names keyed by `app_id`, retained
     /// separately from raster readiness so transient icon retries and overflow
     /// windows past the raster cap still show localized app names.
-    app_names: HashMap<String, (u64, Option<String>)>,
+    app_names: HashMap<String, (u64, Option<AppName>)>,
     /// Keys queued to the worker and not answered yet, so a key is asked once.
     pending: HashSet<IconKey>,
     /// Keys whose last answer was transient: the tries so far and when the
@@ -229,20 +251,26 @@ impl IconCache {
         }
     }
 
-    /// Return the `.desktop` display name cached for `key`, if one was found.
+    /// The `.desktop` display name to show for `key`, if one was found.
     pub fn app_name(&self, key: &IconKey) -> Option<&str> {
-        self.app_name_for(&key.name).or_else(|| {
-            self.entries
-                .get(key)
-                .and_then(|(_, _, name)| name.as_deref())
-        })
+        let known = self.app_names.get(&key.name);
+        known
+            .and_then(|(_, name)| name.as_ref())
+            .or_else(|| self.entries.get(key).and_then(|(_, _, name)| name.as_ref()))
+            .and_then(|name| name.shown.as_deref())
     }
 
-    /// Return the `.desktop` display name cached for `app_id`, if resolved.
+    /// Return the `.desktop` display name cached for `app_id`, if resolved. Never a
+    /// guessed one: Voice decides by it which app a window belongs to.
     pub fn app_name_for(&self, app_id: &str) -> Option<&str> {
-        self.app_names
-            .get(app_id)
-            .and_then(|(_, name)| name.as_deref())
+        let (_, name) = self.app_names.get(app_id)?;
+        name.as_ref()?.known.as_deref()
+    }
+
+    /// Give up the icons of the old theme. Their keys no longer match.
+    fn forget_icons(&mut self) {
+        self.entries.clear();
+        self.retries.clear();
     }
 
     /// True once `app_id` has a cached desktop metadata result.
@@ -250,14 +278,14 @@ impl IconCache {
         self.app_names.contains_key(app_id)
     }
 
-    fn record_app_name(&mut self, app_id: &str, name: Option<String>) -> bool {
+    fn record_app_name(&mut self, app_id: &str, name: Option<AppName>) -> bool {
         if app_id.is_empty() {
             return false;
         }
         let changed = self
             .app_names
             .get(app_id)
-            .map(|(_, prev)| prev.as_deref() != name.as_deref())
+            .map(|(_, prev)| *prev != name)
             .unwrap_or(name.is_some());
         self.clock += 1;
         self.app_names
@@ -366,7 +394,7 @@ impl IconCache {
         &mut self,
         key: IconKey,
         buf: Option<MemoryRenderBuffer>,
-        app_name: Option<String>,
+        app_name: Option<AppName>,
     ) {
         self.pending.remove(&key);
         self.retries.remove(&key);
@@ -484,8 +512,9 @@ fn rasterise(key: &IconKey, fallbacks: &mut FallbackRasters) -> IconReply {
             let mut app_name = None;
             let mut transient = false;
             if key.resolve_desktop && !key.name.is_empty() {
-                let desktop = crate::appsearch::lookup_window_app(&key.name);
-                app_name = desktop.as_ref().map(|d| d.name.clone());
+                let (desktop, known) = crate::appsearch::lookup_window_look(&key.name);
+                let shown = desktop.as_ref().map(|d| d.name.clone());
+                app_name = (shown.is_some() || known.is_some()).then_some(AppName { shown, known });
                 if size == 0 {
                     return (None, app_name, false);
                 }
@@ -719,6 +748,15 @@ impl crate::state::WorkspaceCore {
             calloop::timer::TimeoutAction::Drop
         });
     }
+
+    /// GNOME's settings name another icon theme (`None`: no theme). What is on screen
+    /// asks for its icons again.
+    pub(crate) fn set_icon_theme(&mut self, name: Option<String>) {
+        if crate::icons::set_session_theme(name) {
+            self.icons.forget_icons();
+            self.queue_redraw();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -863,6 +901,47 @@ mod tests {
             pixels,
             app_name: None,
             transient: true,
+        }
+    }
+
+    #[test]
+    fn an_icon_of_another_theme_is_never_the_answer() {
+        let mut cache = IconCache::new(4);
+        let old = IconKey::new("a", 1, 1.0);
+        let new = IconKey {
+            round: old.round + 1,
+            ..old.clone()
+        };
+        cache.insert(old.clone(), Some(buf()));
+        assert!(matches!(cache.lookup(&new), IconLookup::Unknown));
+        cache.forget_icons();
+        assert_eq!(cache.len(), 0);
+        // An answer that was on its way during the change.
+        cache.insert(old, Some(buf()));
+        assert!(matches!(cache.lookup(&new), IconLookup::Unknown));
+    }
+
+    #[test]
+    fn a_guessed_name_is_only_for_show() {
+        let mut cache = IconCache::new(4);
+        let key = IconKey::for_app_id("xed", 1, 1.0);
+        // A guess has no name to decide by, and a class of two apps none to show.
+        let name = || Some("Text Editor".to_string());
+        for (shown, known) in [(name(), None), (None, name()), (name(), name())] {
+            cache.answer(
+                IconReply {
+                    key: key.clone(),
+                    pixels: Some(vec![255; 4]),
+                    app_name: Some(AppName {
+                        shown: shown.clone(),
+                        known: known.clone(),
+                    }),
+                    transient: false,
+                },
+                Instant::now(),
+            );
+            assert_eq!(cache.app_name(&key), shown.as_deref());
+            assert_eq!(cache.app_name_for("xed"), known.as_deref());
         }
     }
 

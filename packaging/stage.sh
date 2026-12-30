@@ -111,6 +111,7 @@ app org.workspacedesktop.Settings workspace-settings run-settings.sh
 app org.workspacedesktop.Monitor tools/workspace-monitor run-monitor.sh
 app org.workspacedesktop.Check tools/workspace-check run-check.sh
 app org.workspacedesktop.Tour workspace-tour run-tour.sh org.workspacedesktop.Tour.svg
+app org.workspacedesktop.Setup workspace-setup run-setup.sh
 
 put 644 "$ROOT/packaging/workspace.desktop" "$PREFIX/share/wayland-sessions/workspace.desktop"
 put 644 "$DESKTOP/workspace-portal/workspace.portal" "$PREFIX/share/xdg-desktop-portal/portals/workspace.portal"

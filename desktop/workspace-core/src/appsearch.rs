@@ -1053,6 +1053,8 @@ struct WindowDesktopEntry {
     stem: String,
     renamed_from: Vec<String>,
     wm_class: Option<String>,
+    /// The file name of the program a visible entry starts, in lower case.
+    program: Option<String>,
     no_display: bool,
     info: WindowAppInfo,
 }
@@ -1064,6 +1066,7 @@ impl WindowDesktopEntry {
             + self.info.name.len()
             + self.info.icon.as_ref().map_or(0, String::len)
             + self.wm_class.as_ref().map_or(0, String::len)
+            + self.program.as_ref().map_or(0, String::len)
             + self.renamed_from.iter().map(String::len).sum::<usize>()
     }
 }
@@ -1104,6 +1107,12 @@ impl WindowAppIndex {
     }
 
     fn lookup(&self, app_id: &str) -> Option<WindowAppInfo> {
+        self.find(app_id, false)
+    }
+
+    /// [`Self::lookup`], or with `sole_class` no answer from a `StartupWMClass` that
+    /// several visible entries have (or several hidden ones, if no visible one has it).
+    fn find(&self, app_id: &str, sole_class: bool) -> Option<WindowAppInfo> {
         let trimmed = app_id.trim();
         if trimmed.is_empty() || trimmed.len() > MAX_APP_ID_LEN {
             return None;
@@ -1149,19 +1158,21 @@ impl WindowAppIndex {
 
         // Next, match StartupWMClass against the unstripped case-folded input
         // first so values ending in `.desktop` still match, preferring visible entries.
-        let mut hidden_wm: Option<&WindowAppInfo> = None;
-        for entry in &self.entries {
-            let wm_match = entry.wm_class.as_deref() == Some(lower.as_str())
-                || (needle != lower.as_str() && entry.wm_class.as_deref() == Some(needle));
-            if wm_match {
-                if !entry.no_display {
-                    return Some(entry.info.clone());
-                }
-                hidden_wm.get_or_insert(&entry.info);
+        let with_class = |no_display: bool| {
+            let (lower, needle) = (lower.as_str(), needle);
+            self.entries.iter().filter(move |e| {
+                let class = e.wm_class.as_deref();
+                e.no_display == no_display && (class == Some(lower) || class == Some(needle))
+            })
+        };
+        let mut found = with_class(false).chain(with_class(true));
+        if let Some(entry) = found.next() {
+            let shared = found
+                .next()
+                .is_some_and(|e| e.no_display == entry.no_display);
+            if !(sole_class && shared) {
+                return Some(entry.info.clone());
             }
-        }
-        if let Some(info) = hidden_wm {
-            return Some(info.clone());
         }
 
         // Finally, match the last reverse-DNS segment, preferring visible entries.
@@ -1176,6 +1187,66 @@ impl WindowAppIndex {
         }
         hidden_suffix.cloned()
     }
+
+    /// See [`lookup_window_look`].
+    fn look(&self, app_id: &str) -> (Option<WindowAppInfo>, Option<String>) {
+        let shown = self
+            .find(app_id, true)
+            .or_else(|| self.lookup_program(app_id));
+        (shown, self.lookup(app_id).map(|info| info.name))
+    }
+
+    /// The visible entry whose `Exec` starts the program `app_id`, for a window
+    /// that [`Self::lookup`] does not know: GTK 3 apps on Wayland send the name of
+    /// their program. Only if there is one such entry, or one of several that has the
+    /// program's name as its icon or id. The bar's findApp (winlist.js) does the same.
+    fn lookup_program(&self, app_id: &str) -> Option<WindowAppInfo> {
+        let lower = app_id.trim().to_lowercase();
+        let needle = lower.strip_suffix(".desktop").unwrap_or(&lower);
+        if !names_program(needle) {
+            return None;
+        }
+        let starts = |e: &&WindowDesktopEntry| e.program.as_deref() == Some(needle);
+        let named = |e: &&WindowDesktopEntry| {
+            let icon = e.info.icon.as_deref();
+            e.stem == needle || icon.is_some_and(|i| i.eq_ignore_ascii_case(needle))
+        };
+        let only = |mut found: Box<dyn Iterator<Item = &WindowDesktopEntry> + '_>| {
+            let first = found.next()?;
+            found.next().is_none().then(|| first.info.clone())
+        };
+        only(Box::new(self.entries.iter().filter(starts)))
+            .or_else(|| only(Box::new(self.entries.iter().filter(starts).filter(named))))
+    }
+}
+
+/// Programs that start another program. Their name says nothing about the app. The
+/// bar has the same list (RUNNERS in winlist.js).
+const RUNNERS: &str = "appimage-run bash bun busctl bwrap chrt dash dbus-launch \
+    dbus-run-session dbus-send deno dex distrobox distrobox-enter doas docker dotnet electron \
+    env exo-open firejail fish flatpak flatpak-spawn gamemoderun gamescope gapplication gdbus \
+    gio gjs gjs-console gksu gksudo gtk-launch gtk4-launch guile ionice java kcmshell kde-open \
+    kdesu kdesudo kioclient ksh lua luajit mangohud mono nice node nodejs nohup npm npx optirun \
+    perl php pkexec podman prime-run primusrun python qml qmlscene ruby run0 runuser setpriv \
+    setsid sh snap stdbuf su sudo switcherooctl systemd-run tclsh timeout toolbox uwsm waydroid \
+    wine wish xdg-open zsh";
+
+/// Whether the lower case `app_id` can be the name of a program, as GTK 3 sends it:
+/// "xed" for org.x.editor.desktop. Not a reverse name such as "org.gnome.maps", which
+/// is meant as an id ("gimp-3.0" only ends in a version), and none of [`RUNNERS`],
+/// also with a version ("python3.12").
+fn names_program(app_id: &str) -> bool {
+    let digit = |c: char| c.is_ascii_digit();
+    let reverse = app_id
+        .split('.')
+        .skip(1)
+        .any(|part| !part.chars().all(digit));
+    let plain = app_id.trim_end_matches(|c| digit(c) || c == '.' || c == '-');
+    !app_id.is_empty()
+        && !reverse
+        && !RUNNERS
+            .split_whitespace()
+            .any(|r| r == app_id || r == plain)
 }
 
 /// Read a regular UTF-8 `.desktop` file up to `MAX_DESKTOP_BYTES`.
@@ -1217,13 +1288,20 @@ fn cap_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
+/// What [`parse_window_entry`] reads: the name and icon, the ids it had before, its
+/// `StartupWMClass`, the program it starts, and `NoDisplay`.
+type WindowEntry = (
+    WindowAppInfo,
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+);
+
 /// Parse display name, icon, and StartupWMClass from `[Desktop Entry]` for running
 /// window attribution. Unlike `parse_entry`, this keeps `NoDisplay=true` and
 /// `Terminal=true` entries because running windows can belong to them.
-fn parse_window_entry(
-    path: &Path,
-    locales: &[String],
-) -> Option<(WindowAppInfo, Vec<String>, Option<String>, bool)> {
+fn parse_window_entry(path: &Path, locales: &[String]) -> Option<WindowEntry> {
     let text = read_desktop_capped(path)?;
     let mut in_main = false;
     let mut name = None::<String>;
@@ -1231,6 +1309,7 @@ fn parse_window_entry(
     let mut icon = None::<String>;
     let mut renamed_from = Vec::new();
     let mut wm_class = None::<String>;
+    let mut exec = None::<&str>;
     let mut app_type = None::<String>;
     let mut game = false;
     let mut accent_icons = false;
@@ -1274,6 +1353,7 @@ fn parse_window_entry(
                     wm_class = Some(val);
                 }
             }
+            "Exec" => exec = Some(v),
             "Type" => app_type = Some(v.to_string()),
             "Categories" => game = v.split(';').any(|c| c.trim() == "Game"),
             "X-Workspace-AccentIcons" => accent_icons = v == "true",
@@ -1314,8 +1394,16 @@ fn parse_window_entry(
         },
         renamed_from,
         wm_class,
+        exec.filter(|_| !no_display).and_then(program_name),
         no_display,
     ))
+}
+
+/// The file name of the program an `Exec` value starts, in lower case.
+fn program_name(exec: &str) -> Option<String> {
+    let argv = exec_argv(exec, &FieldValues::default()).ok()?;
+    let name = argv.first()?.rsplit('/').next()?.to_lowercase();
+    (!name.is_empty() && name.len() <= MAX_APP_ID_LEN).then_some(name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1389,7 +1477,7 @@ fn collect_window_entries(
                 continue;
             }
             let stem = exact_stem.to_lowercase();
-            if let Some((info, renamed_from, wm_class, no_display)) =
+            if let Some((info, renamed_from, wm_class, program, no_display)) =
                 parse_window_entry(&path, locales)
             {
                 let entry = WindowDesktopEntry {
@@ -1397,6 +1485,7 @@ fn collect_window_entries(
                     stem,
                     renamed_from,
                     wm_class,
+                    program,
                     no_display,
                     info,
                 };
@@ -1452,6 +1541,18 @@ pub fn lookup_window_app(app_id: &str) -> Option<WindowAppInfo> {
         return None;
     }
     window_app_index().lookup(app_id)
+}
+
+/// The name and icon to show for a window, and the name [`lookup_window_app`] has.
+/// They can be a guess from the program its app id names. An app picks its id freely,
+/// so nothing may be decided by a guess: the second name is never one. It is also the
+/// first of several apps with one `StartupWMClass`, which are shown as neither, as in
+/// the bar.
+pub(crate) fn lookup_window_look(app_id: &str) -> (Option<WindowAppInfo>, Option<String>) {
+    if app_id.trim().is_empty() || app_id.len() > MAX_APP_ID_LEN {
+        return (None, None);
+    }
+    window_app_index().look(app_id)
 }
 
 /// [`lookup_window_app`] for the compositor's thread: it never touches the filesystem.
@@ -3266,6 +3367,136 @@ mod tests {
         assert!(budget_idx.lookup(&format!("app-{:04}", indexed)).is_none());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_program_name_finds_the_one_app_it_starts() {
+        let base = std::env::temp_dir().join(format!("appsearch-program-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let write = |id: &str, exec: &str, icon: &str, more: &str| {
+            let text = format!(
+                "[Desktop Entry]\nType=Application\nName={id}\nExec={exec}\nIcon={icon}\n{more}\n"
+            );
+            std::fs::write(base.join(format!("{id}.desktop")), text).unwrap();
+        };
+        write("org.x.editor", "xed %U", "accessories-text-editor", "");
+        write("org.gnome.DiskUtility", "\"/usr/bin/gnome-disks\"", "d", "");
+        write("org.gnome.Rhythmbox3", "rhythmbox %U", "r", "");
+        // A hidden entry, such as one for a link, is no second app.
+        write(
+            "rhythmbox-device",
+            "rhythmbox --device",
+            "r",
+            "NoDisplay=true",
+        );
+        write("gimp", "gimp-3.0 %U", "gimp", "");
+        // Several that start the same program.
+        write("cinnamon-display", "cinnamon-settings display", "a", "");
+        write("cinnamon-sound", "cinnamon-settings sound", "b", "");
+        // One of them is the program's own.
+        write("office-start", "office %U", "office", "");
+        write("office-draw", "office --draw", "office-draw", "");
+        write("tool-one", "/opt/tool/run-tool", "run-tool", "");
+        write("tool-two", "/opt/tool/run-tool --two", "run-tool", "");
+        // Programs that start others.
+        write("wrapped", "env GDK_BACKEND=x11 wrapped-app", "w", "");
+        write("script", "python3 /opt/script.py", "s", "");
+        write("web", "electron33 /opt/web", "e", "");
+        write("as-root", "pkexec partitions", "p", "");
+        write("bad", "\"unclosed", "u", "");
+
+        let index = WindowAppIndex::from_dirs(std::slice::from_ref(&base), &[]);
+        let find = |id: &str| index.lookup_program(id).map(|i| i.name);
+        for (id, app) in [
+            ("xed", "org.x.editor"),
+            ("Xed", "org.x.editor"),
+            ("gnome-disks", "org.gnome.DiskUtility"),
+            ("rhythmbox", "org.gnome.Rhythmbox3"),
+            ("gimp-3.0", "gimp"),
+            ("office", "office-start"),
+        ] {
+            assert_eq!(find(id).as_deref(), Some(app), "{id}");
+            // What decides about an app never sees a guess.
+            assert_eq!(index.look(id).1, None, "{id}");
+        }
+        for id in [
+            "cinnamon-settings",
+            "run-tool",
+            "env",
+            "wrapped-app",
+            "python3",
+            "electron33",
+            "pkexec",
+            "partitions",
+            "org.evil.xed",
+            "/usr/bin/xed",
+            "xe",
+            "",
+        ] {
+            assert_eq!(find(id), None, "{id}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_class_of_two_apps_shows_neither() {
+        let base = std::env::temp_dir().join(format!("appsearch-class-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Two folders, because the first one is read first.
+        for (n, (first, second, shown)) in [
+            ("", "", None),
+            ("NoDisplay=true", "", Some("app-b")),
+            ("", "NoDisplay=true", Some("app-a")),
+            ("NoDisplay=true", "NoDisplay=true", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dirs = [base.join(format!("{n}-1")), base.join(format!("{n}-2"))];
+            for (dir, id, more) in [(&dirs[0], "app-a", first), (&dirs[1], "app-b", second)] {
+                std::fs::create_dir_all(dir).unwrap();
+                let text = format!(
+                    "[Desktop Entry]\nType=Application\nName={id}\nStartupWMClass=Twin\n{more}\n"
+                );
+                std::fs::write(dir.join(format!("{id}.desktop")), text).unwrap();
+            }
+            for reverse in [false, true] {
+                let mut dirs = dirs.clone();
+                if reverse {
+                    dirs.reverse();
+                }
+                let index = WindowAppIndex::from_dirs(&dirs, &[]);
+                let (found, known) = index.look("Twin");
+                assert_eq!(found.map(|i| i.name).as_deref(), shown, "{n} {reverse}");
+                // What decides about an app has the first one, as before.
+                let first = if reverse { "app-b" } else { "app-a" };
+                assert_eq!(known.as_deref(), shown.or(Some(first)), "{n} {reverse}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_bar_knows_the_same_programs_that_start_others() {
+        let bar = include_str!("../../workspace-bar/winlist.js");
+        let list = bar.split_once("RUNNERS = new Set(`").unwrap().1;
+        let list = list.split_once('`').unwrap().0;
+        let words = |s: &'static str| s.split_whitespace().collect::<Vec<_>>();
+        assert_eq!(words(list), words(RUNNERS));
+        for (id, is) in [
+            ("xed", true),
+            ("gimp-3.0", true),
+            ("7zfm", true),
+            ("python3", false),
+            ("python3.12", false),
+            ("org.gnome.maps", false),
+            ("com.7zip", false),
+            ("soffice.bin", false),
+            ("", false),
+        ] {
+            assert_eq!(names_program(id), is, "{id}");
+        }
     }
 
     #[test]
