@@ -571,7 +571,7 @@ fn a_portal_window_without_a_parent_finds_the_program_that_asked() {
         let mut desk = Desk::new();
         let kind = LayoutKind::from_mode(mode).unwrap();
         desk.data.state.set_workspace_layout(0, kind);
-        let mut chat = desk.app_as(of("chat.scope"));
+        let mut chat = desk.connect(of("chat.scope"));
         let (_, first) = desk.window(&mut chat);
         let (_, second) = desk.window(&mut chat);
         let mut editor = desk.app();
@@ -601,7 +601,7 @@ fn a_portal_window_without_a_parent_finds_the_program_that_asked() {
 #[test]
 fn a_portal_window_is_never_tied_to_another_program() {
     let mut desk = Desk::new();
-    let mut editor = desk.app_as(of("editor.scope"));
+    let mut editor = desk.connect(of("editor.scope"));
     let (_, writing) = desk.window(&mut editor);
     let mut picker = desk.app();
     // The program that asked has no window.
@@ -620,7 +620,7 @@ fn a_portal_window_is_never_tied_to_another_program() {
     let (_, dialog) = desk.window(&mut picker);
     assert_eq!(parent(&desk, dialog), None);
     // One that does not wait.
-    let mut chat = desk.app_as(of("chat.scope"));
+    let mut chat = desk.connect(of("chat.scope"));
     let (_, main) = desk.window(&mut chat);
     desk.data.state.dialog_called(call("chat.scope", false));
     let (_, dialog) = desk.window(&mut picker);
@@ -645,7 +645,7 @@ fn a_portal_window_is_never_tied_to_another_program() {
 #[test]
 fn a_portal_window_keeps_the_parent_it_names() {
     let mut desk = Desk::new();
-    let mut chat = desk.app_as(of("chat.scope"));
+    let mut chat = desk.connect(of("chat.scope"));
     let (named, first) = desk.window(&mut chat);
     let q = chat.queue.handle();
     let exporter = chat.app.exporter.clone().unwrap();
@@ -653,7 +653,7 @@ fn a_portal_window_keeps_the_parent_it_names() {
     desk.pump(&mut chat);
     let handle = chat.app.token.take().unwrap();
     let (_, second) = desk.window(&mut chat);
-    let mut editor = desk.app_as(of("editor.scope"));
+    let mut editor = desk.connect(of("editor.scope"));
     desk.window(&mut editor);
     desk.data.state.focus_window_by_id(second);
     // A call of the editor waits too. The window is not for that.
