@@ -481,23 +481,22 @@ class FileChooserTest(unittest.TestCase):
         top = self.tree()
         files = [f'{top}/a/b%20c.txt', f'{top}/a/d', f'{top}/e/f/']
         folders = [f'{top}/a/', f'{top}/e/']
-        for manager in ('filespace.desktop', 'cockpit.desktop', 'pcmanfm.desktop'):
+        self.show('pcmanfm.desktop', files)
+        self.assertEqual(self.told(), ['launch', 'pcmanfm.desktop', folders, 'token'])
+        for manager in ('filespace.desktop', 'org.kde.dolphin.desktop'):
             self.show(manager, files)
-            self.assertEqual(self.told(), ['launch', manager, folders, 'token'])
-        self.show('org.kde.dolphin.desktop', files)
-        self.assertEqual(self.told(), ['run', 'org.kde.dolphin.desktop',
-                                       ['org.kde.dolphin.desktop', '--select', *files], 'token'])
+            self.assertEqual(self.told(), ['run', manager, [manager, '--select', *files], 'token'])
         (self.folder / 'flatpak').touch()
         self.show('org.kde.dolphin.desktop', files)
         self.assertEqual(self.told(), ['launch', 'org.kde.dolphin.desktop', folders, 'token'])
         self.show(None, files)
         self.assertEqual(self.told(), ['view', files[0], True])
-        self.show('filespace.desktop', ['-x', files[0].replace('file://', 'file://localhost')])
+        self.show('pcmanfm.desktop', ['-x', files[0].replace('file://', 'file://localhost')])
         self.assertEqual(self.told()[2], folders[:1], 'the bad ones are left out')
-        self.show('filespace.desktop', ['file:///'])
+        self.show('pcmanfm.desktop', ['file:///'])
         self.assertEqual(self.told()[2], ['file:///'])
         # A name that is not UTF-8.
-        self.show('filespace.desktop', [f'{top}/a/caf%E9.txt'])
+        self.show('pcmanfm.desktop', [f'{top}/a/caf%E9.txt'])
         self.assertEqual(self.told()[2], folders[:1])
 
     def test_only_files_of_this_computer(self):
@@ -518,7 +517,7 @@ class FileChooserTest(unittest.TestCase):
             self.show(None, [uri], 'ShowFolders')
             self.assertEqual(self.told(), ['view', shown, False])
         # What is said to be in a file must not open that file either.
-        self.show('filespace.desktop', [f'{top}/run.desktop/x'])
+        self.show('pcmanfm.desktop', [f'{top}/run.desktop/x'])
         self.assertEqual(self.told()[2], [f'{top}/'])
         self.show('org.kde.dolphin.desktop', [f'{top}/a', f'{top}/run.desktop', f'{top}/gone'], 'ShowFolders')
         self.assertEqual(self.told(), ['launch', 'org.kde.dolphin.desktop', [f'{top}/a', f'{top}/'], 'token'])

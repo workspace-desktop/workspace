@@ -52,7 +52,7 @@ change, watch the folder and not the file.
 ## Filespace
 
 Until Filespace uses this file, its own stars are in `starred` in
-`$XDG_CONFIG_HOME/cockpit/userdata.json`, a list of paths. The picker shows them together with the
+`$XDG_CONFIG_HOME/filespace/userdata.json`, a list of paths. The picker shows them together with the
 others and does not change them. After Filespace has moved to the file above, it should remove
 `starred` from its own, or stars that somebody takes away would come back in the picker.
 

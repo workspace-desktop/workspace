@@ -143,7 +143,7 @@ delegate_noop!(Nothing: ignore XdgDialogV1);
 
 /// Tie the window to that of the app, so that it opens over it and stays in front. winit has no
 /// way to do this. How to reach the window behind winit is from Filespace
-/// (https://github.com/SilasVogt/Cockpit, Apache-2.0).
+/// (https://github.com/workspace-desktop/filespace, Apache-2.0).
 ///
 /// `ask.parent` is what the app gave the portal. Without a parent, or one that this desktop does
 /// not know, the desktop looks for the window itself. `ask.modal` tells it that the app waits.

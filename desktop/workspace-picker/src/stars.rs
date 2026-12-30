@@ -17,7 +17,7 @@ pub struct Stars {
 impl Stars {
     pub fn load() -> Self {
         let mut stars = Self::at(folders::data().join("workspace/stars"));
-        let filespace = fs::read(folders::config().join("cockpit/userdata.json"));
+        let filespace = fs::read(folders::config().join("filespace/userdata.json"));
         stars.filespace = filespace
             .map(|json| in_filespace(&json))
             .unwrap_or_default();

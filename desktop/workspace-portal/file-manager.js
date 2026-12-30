@@ -34,6 +34,7 @@ const SELECT = {
     nemo: { bus: 'org.Nemo' },
     thunar: { bus: 'org.xfce.Thunar' },
     'thunar-file-manager': { bus: 'org.xfce.Thunar' },
+    filespace: { flag: '--select' },
     'org.kde.dolphin': { flag: '--select' },
     caja: { flag: '--select' },
     'caja-folder-handler': { flag: '--select' },
