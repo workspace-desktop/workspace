@@ -1136,7 +1136,8 @@ fn a_dialog_is_outlined_and_then_not() {
             }
             let between = contrast(&mut desk, ground, 290);
             assert_eq!(calm, between > 90, "{case}: {between}");
-            assert!(desk.data.state.flash_running());
+            let half = began + Duration::from_millis(290);
+            assert!(desk.data.state.flash_running_at(half));
             let over = if calm { 910 } else { 610 };
             assert_eq!(contrast(&mut desk, ground, over), 0, "{case}");
             assert!(!desk.data.state.flash_running(), "{case}");
@@ -1145,9 +1146,27 @@ fn a_dialog_is_outlined_and_then_not() {
     }
     // One that is not to be seen waits, but not for ever.
     desk.data.state.flash(&window);
-    assert!(desk.data.state.flash_running());
-    std::thread::sleep(Duration::from_millis(2100));
-    assert!(!desk.data.state.flash_running());
+    let now = std::time::Instant::now();
+    assert!(desk.data.state.flash_running_at(now));
+    let late = now + Duration::from_millis(2100);
+    assert!(!desk.data.state.flash_running_at(late));
+    // Its window goes out of sight while it runs. It ends all the same, with one more picture
+    // that has no outline, and the next one can come.
+    for calm in [false, true] {
+        desk.data.state.reduced_animations = calm;
+        desk.data.state.flash_rested();
+        desk.data.state.flash(&window);
+        contrast(&mut desk, 0.0, 100);
+        assert!(desk.data.state.minimize_window(&window));
+        let after = |ran| began + Duration::from_millis(ran);
+        assert_eq!(contrast(&mut desk, 0.0, 300), 0);
+        assert!(desk.data.state.flash_running_at(after(300)));
+        assert!(desk.data.state.flash_running_at(after(1010)));
+        assert!(!desk.data.state.flash_running_at(after(1010)));
+        let id = crate::layout::window_state(&window).unwrap().id;
+        assert!(desk.data.state.restore_window_by_id(id as u32));
+        assert_eq!(contrast(&mut desk, 0.0, 1020), 0);
+    }
 }
 
 /// Force close marks the window under the pointer, takes the click away from it

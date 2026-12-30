@@ -495,12 +495,33 @@ impl WorkspaceCore {
         self.queue_redraw();
     }
 
-    /// Whether another frame has to follow for the flash. One that waits for the overview to
-    /// close draws nothing, so this is where it ends if that takes too long.
+    /// Whether another frame has to follow for the flash.
     pub(crate) fn flash_running(&mut self) -> bool {
-        let late = |f: &mut Flash| f.started.is_none() && f.asked.elapsed() > FLASH_WAITS;
-        self.dialogs.flash.take_if(late);
-        self.dialogs.flash.is_some()
+        self.flash_running_at(Instant::now())
+    }
+
+    /// A flash ends by its time alone: the window can go out of sight while it runs, and one
+    /// that waits for the overview to close draws nothing.
+    pub(crate) fn flash_running_at(&mut self, now: Instant) -> bool {
+        let Some(flash) = &self.dialogs.flash else {
+            return false;
+        };
+        if !self.flash_over(flash, now) {
+            return true;
+        }
+        // The last frame can show the outline, so one more draws without it.
+        let drawn = flash.started.is_some();
+        self.dialogs.flash = None;
+        drawn
+    }
+
+    fn flash_over(&self, flash: &Flash, now: Instant) -> bool {
+        let ran = |since| now.saturating_duration_since(since);
+        match flash.started {
+            Some(started) if self.window_animations() => ran(started) >= FLASH,
+            Some(started) => ran(started) >= CALM,
+            None => ran(flash.asked) > FLASH_WAITS,
+        }
     }
 }
 
@@ -564,7 +585,7 @@ pub(crate) fn elements_at(
         return Vec::new();
     };
     let window = flash.window.clone();
-    if !window.alive() {
+    if !window.alive() || state.flash_over(flash, now) {
         state.dialogs.flash = None;
         return Vec::new();
     }
@@ -577,17 +598,12 @@ pub(crate) fn elements_at(
         flash.started = Some(started);
     }
     state.dialogs.last_flash = Some(started);
-    let ran = now.saturating_duration_since(started);
     let alpha = if state.window_animations() {
-        (ran < FLASH).then(|| strength(ran.as_secs_f64() / FLASH.as_secs_f64()))
+        let ran = now.saturating_duration_since(started);
+        strength(ran.as_secs_f64() / FLASH.as_secs_f64()) as f32
     } else {
-        (ran < CALM).then_some(1.0)
+        1.0
     };
-    let Some(alpha) = alpha else {
-        state.dialogs.flash = None;
-        return Vec::new();
-    };
-    let alpha = alpha as f32;
     let accent = crate::accent::rgb();
     let line = if crate::accent::wants_dark_text(accent) {
         [0.0, 0.0, 0.0, 0.75 * alpha]

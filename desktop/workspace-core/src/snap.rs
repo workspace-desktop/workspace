@@ -2513,9 +2513,7 @@ impl WorkspaceCore {
     /// frame, which draws without it.
     pub fn snap_anim_active(&mut self) -> bool {
         let now = self.snap.sampled.take().unwrap_or_else(Instant::now);
-        if self.flash_running() {
-            return true;
-        }
+        let flash = self.flash_running();
         if let Some(a) = self.snap.preview {
             let (more, done) = a.after_frame(now);
             if done {
@@ -2525,11 +2523,12 @@ impl WorkspaceCore {
                 return true;
             }
         }
-        self.snap.assist.as_ref().is_some_and(|a| {
-            !self.reduced_animations
-                && now.saturating_duration_since(a.since).as_secs_f64() * 1000.0
-                    < ASSIST_FADE_MS as f64 * crate::scene::time_scale()
-        })
+        flash
+            || self.snap.assist.as_ref().is_some_and(|a| {
+                !self.reduced_animations
+                    && now.saturating_duration_since(a.since).as_secs_f64() * 1000.0
+                        < ASSIST_FADE_MS as f64 * crate::scene::time_scale()
+            })
     }
 }
 
