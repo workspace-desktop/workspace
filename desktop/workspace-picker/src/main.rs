@@ -66,6 +66,9 @@ fn main() -> std::process::ExitCode {
             .with_title(title)
             .with_inner_size(size)
             .with_min_inner_size([560.0, 400.0])
+            // It takes a scale of 125% for 200%, and the screen for half as big. Workspace
+            // tells the window how much room there is.
+            .with_clamp_size_to_monitor_size(false)
             .with_decorations(false)
             .with_transparent(true),
         ..Default::default()
