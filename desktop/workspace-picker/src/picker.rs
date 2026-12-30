@@ -934,9 +934,11 @@ impl Picker {
     }
 
     pub fn type_path(&mut self, ctx: &Context, start: Option<&str>) {
-        let start = start.map(str::to_owned);
-        let text = start.or_else(|| self.shown_path()).unwrap_or_default();
-        place_cursor(ctx, Field::Path, text.chars().count(), text.chars().count());
+        let text = start.map(str::to_owned).or_else(|| self.shown_path());
+        let text = text.unwrap_or_default();
+        let end = text.chars().count();
+        // The folder that is shown is marked, so that a path typed or pasted now replaces it.
+        place_cursor(ctx, Field::Path, start.map_or(0, |_| end), end);
         self.path = Some(text);
         focus(ctx, Field::Path);
     }
@@ -1793,6 +1795,16 @@ mod tests {
         desk.picker.path = Some(path.to_string_lossy().into_owned());
         desk.press(Key::Enter);
         assert_eq!(desk.answer().unwrap(), ["sub/x.txt"]);
+        // The folder that is shown gives way to a whole path, and one key keeps it.
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.type_in(&path.to_string_lossy());
+        assert_eq!(desk.picker.path.as_deref(), path.to_str());
+        desk.press(Key::Enter);
+        assert_eq!(desk.answer().unwrap(), ["sub/x.txt"]);
+        desk.key(Key::L, Modifiers::COMMAND);
+        desk.press(Key::End);
+        desk.type_in("sub/x.txt");
+        assert_eq!(desk.picker.path.as_deref(), path.to_str());
         desk.key(Key::L, Modifiers::COMMAND);
         desk.picker.path = Some("/there/is/nothing".into());
         desk.press(Key::Enter);
