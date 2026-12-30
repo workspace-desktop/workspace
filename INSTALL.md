@@ -73,7 +73,7 @@ with the name of your computer for `mycomputer`:
 ```nix
 {
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
-  inputs.workspace.url = "github:workspace-desktop/workspace";
+  inputs.workspace.url = "github:workspace-desktop/workspace/main";
 
   outputs = { nixpkgs, workspace, ... }: {
     nixosConfigurations.mycomputer = nixpkgs.lib.nixosSystem {

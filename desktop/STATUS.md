@@ -13,7 +13,7 @@ that every feature has passed a fresh hardware or distribution test.
 | Wallpaper | Per-output images, slideshow, scaling, desktop icons and menus | No wallpaper images ship in the current tree |
 | Appearance | Themes, accent color, fonts, system sounds; optional styles for GTK and Qt apps | Styles for other apps are off by default, and an app may look wrong with them |
 | Notifications | Notification daemon, toasts, history UI, Do Not Disturb | Not every desktop notification convention is implemented |
-| Settings | Display, input, appearance, profiles, networking, storage, and other pages; a short setup at the first start | A visible page does not mean every control is implemented; planned controls are labeled |
+| Settings | Display, input, appearance, profiles, networking, storage, and other pages; a short setup at the first start | Keyboard layouts come from the system. Settings cannot add one or switch between them yet |
 | Capture and prompts | Screenshots, screen recording, portal integration, private prompt control | Host portal tools and services must be installed |
 | X11 applications | Optional xwayland-satellite service | Requires xwayland-satellite and Xwayland; see the dated compatibility sweep |
 | DNS | Optional resolver and polkit-gated helper | Requires explicit activation in Settings; system DNS changes need root |

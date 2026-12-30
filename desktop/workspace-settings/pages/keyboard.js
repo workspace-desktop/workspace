@@ -98,7 +98,7 @@ function build(ctx) {
             (c) => cancels.push(c), (v) => saveRepeat('repeatRate', v)),
     ]));
 
-    box.append(dim('Per-session layout switching and input methods are not wired up yet.'));
+    box.append(dim('The layout comes from the system. You cannot add another one or switch between them here yet.'));
     return widget;
 }
 
