@@ -103,6 +103,9 @@ struct Waiting {
     /// What the X11 windows of the program are called. The bridge has one connection for all
     /// X11 programs, so the process does not tell them apart. None while they are looked up.
     classes: Option<HashSet<String>>,
+    /// The X11 windows at the time, with their class. One that opens later can be of another
+    /// program with the same class.
+    x11: Vec<(WinId, String)>,
     /// Its window, which opened before `classes` were known.
     opened: Option<Window>,
     /// The window that had the keyboard at the time.
@@ -368,7 +371,7 @@ impl WorkspaceCore {
             let look = std::thread::Builder::new().name("dialog-x11".into());
             look.spawn(move || {
                 let classes = crate::memory::x11_classes(|pid| {
-                    pid == asker.pid
+                    asker.is(pid)
                         || scope.is_some() && crate::authz::process_flatpak_scope(pid) == scope
                 });
                 let _ = tx.send(DbusCmd::DialogClasses(id, classes));
@@ -380,9 +383,13 @@ impl WorkspaceCore {
 
     /// Remember `call` until its window opens. `looks`: its X11 windows are looked up.
     pub(crate) fn await_dialog(&mut self, call: Call, looks: bool) {
+        let named = |w: &Window| Some((win_id(w)?, crate::layout::app_id_of(w)?));
+        let x11 = self.every_window().filter(|w| looks && is_x11(w));
+        let x11 = x11.filter_map(named).collect();
         self.dialogs.calls.push(Waiting {
             call,
             classes: (!looks).then(HashSet::new),
+            x11,
             opened: None,
             front: self.focused_window_id(),
             since: Instant::now(),
@@ -443,8 +450,14 @@ impl WorkspaceCore {
     fn asked(&self, waiting: &Waiting, window: &Window) -> bool {
         self.is_of(&waiting.call, window)
             || waiting.classes.as_ref().is_some_and(|classes| {
-                is_x11(window)
-                    && crate::layout::app_id_of(window).is_some_and(|id| classes.contains(&id))
+                let was = waiting
+                    .x11
+                    .iter()
+                    .find(|(id, _)| win_id(window) == Some(*id));
+                was.is_some_and(|(_, class)| {
+                    classes.contains(class)
+                        && crate::layout::app_id_of(window).as_ref() == Some(class)
+                })
             })
     }
 
@@ -455,6 +468,7 @@ impl WorkspaceCore {
     ///
     /// One process can open windows for several programs. If more than one call fits and they
     /// do not say the same, nobody knows whose window this is, and it stays one like any other.
+    /// If they know no window at all, they stay: which of them is done is not known.
     pub(crate) fn tie_dialog(&mut self, window: &Window) {
         let Some(toplevel) = window.toplevel().cloned() else {
             return;
@@ -515,6 +529,9 @@ impl WorkspaceCore {
             for at in fits.into_iter().rev() {
                 self.dialogs.calls.remove(at);
             }
+            return;
+        }
+        if fits.len() > 1 && parent.is_none() && found.is_none() {
             return;
         }
         self.dialogs.calls.remove(first);
