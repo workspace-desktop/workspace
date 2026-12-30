@@ -78,6 +78,8 @@ async function run() {
     // Calls at the same time, and another program that writes in between.
     await Promise.all([1, 2, 3].map((n) => rememberFiles([`file:///same-time-${n}`], 'app')));
     same(newest().slice(0, 3), [3, 2, 1].map((n) => `file:///same-time-${n}`), 'at the same time');
+    // A file's time only changes every few milliseconds on older kernels, and that is its mark.
+    Gio.File.new_for_path(path).set_attribute_uint64('time::modified', 1e9, 0, null);
     const writes = await meanwhile('replace_contents_bytes_async', () => theyAdd('file:///in-between', load()),
         () => rememberFiles(['file:///ours'], 'app'));
     same([newest().slice(0, 2), writes], [['file:///ours', 'file:///in-between'], 2], 'nobody loses a file');
