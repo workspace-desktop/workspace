@@ -273,6 +273,13 @@ function withDeadline(promise, ms) {
         const many = await withDeadline(scanWallpaperDirsAsync([user], [sys], null, 2), 5000);
         check('user pictures alone may fill the limit',
             Array.isArray(many) && many.length === 2 && many.every((p) => p.startsWith(user)));
+        for (const [file, w, h] of [[`${sys}/s0.png`, 256, 256], [`${sys}/s1.png`, 1280, 720], [`${user}/mine-a.jpg`, 64, 64]]) {
+            GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, false, 8, w, h).savev(file, 'png', [], []);
+        }
+        const large = await withDeadline(scanWallpaperDirsAsync([user], [sys]), 5000);
+        check('a small pattern of the system is no wallpaper', Array.isArray(large) && !large.includes(`${sys}/s0.png`)
+            && large.includes(`${sys}/s1.png`));
+        check('a small picture of the user stays', Array.isArray(large) && large.includes(`${user}/mine-a.jpg`));
     } finally {
         GLib.spawn_sync(null, ['/bin/rm', '-rf', '--', sys, user], null, 0, null);
     }

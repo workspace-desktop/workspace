@@ -55,6 +55,12 @@ test('a broken or missing config gets a new one', () => {
     assert.equal(compose({ wallpaper: 'x', shell: 3 }, null, { theme: 'dark', accent: '#9141ac' }).shell.accent, '#9141ac');
 });
 
+test('no picture', () => {
+    const none = compose(normal, null, { wallpaper: { light: null, dark: null } }).wallpaper;
+    assert.equal(none.source, 'image');
+    assert.equal('default' in none, false);
+});
+
 test('a wallpaper fixed to one mode follows the style again', () => {
     const fixed = { ...normal, wallpaper: { theme: 'light', default: '/a.jpg' } };
     assert.equal(compose(fixed, null, { accent: '#9141ac' }).wallpaper.theme, 'light');

@@ -132,17 +132,32 @@ export const THEME_CSS = GLib.getenv('WORKSPACE_THEME')
 export const themePaintsDesktop = (css = readText(THEME_CSS)) => /\.wp-(dark|light|none)(?![\w-])/
     .test(css.replace(/\/\*[^]*?(\*\/|$)/g, ''));
 
+/** What the desktop shows without a picture: the accent color, darker towards the bottom. */
+export const PLAIN_CSS = '.wp-none { background-image: linear-gradient(to bottom, @workspace_accent, mix(@workspace_accent, black, 0.6)); }';
+
+// Whether an entry of the wallpaper config names a file.
+const named = (v) => (isObject(v) ? Object.values(v).some(named) : typeof v === 'string' && v !== '');
+const defaultFolders = () => ['light', 'dark'].map(defaultFolder);
+
 /**
  * What both modes show while the wallpaper config `wp` names no picture, as { light, dark }.
  * Null when it names one, when a folder of the user has some, or when the theme paints
  * the desktop.
  */
 export function unpickedPictures(wp, packs = wallpaperPacks(), painted = themePaintsDesktop(),
-    folders = ['light', 'dark'].map(defaultFolder)) {
+    folders = defaultFolders()) {
     const w = isObject(wp) ? wp : {};
-    const named = (v) => (isObject(v) ? Object.values(v).some(named) : typeof v === 'string' && v !== '');
     if (['image', 'folder'].includes(w.source) || named(w.default) || named(w.outputs)
         || named({ light: w.folder?.light, dark: w.folder?.dark })) return null;
     if (painted || folders.some((folder) => listImages(folder).length > 0)) return null;
     return packDefault(packs);
+}
+
+/** Whether a screen without a picture of its own shows none, as workspace-wallpaper decides it. */
+export function showsPlain(wp, packs = wallpaperPacks(), painted = themePaintsDesktop(), folders = defaultFolders()) {
+    const w = isObject(wp) ? wp : {};
+    if (w.source === 'image') return !named(w.default);
+    if (w.source === 'folder' || named(w.default) || named(w.folder)) return false;
+    return named(w.outputs) || (!unpickedPictures(w, packs, painted, folders)
+        && folders.every((folder) => listImages(folder).length === 0));
 }

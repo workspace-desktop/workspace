@@ -11,7 +11,7 @@ GLib.setenv('HOME', top, true);
 GLib.setenv('XDG_CONFIG_HOME', `${top}/config`, true);
 GLib.setenv('XDG_DATA_HOME', `${top}/data`, true);
 GLib.unsetenv('WORKSPACE_THEME');
-const { packLabels, themePaintsDesktop, unpickedPictures, wallpaperPacks } = await import('../wallpapers.js');
+const { packLabels, showsPlain, themePaintsDesktop, unpickedPictures, wallpaperPacks } = await import('../wallpapers.js');
 
 let failed = 0;
 const check = (name, ok) => { print(`${ok ? 'ok' : 'NOT OK'} - ${name}`); if (!ok) failed += 1; };
@@ -49,6 +49,16 @@ check('only pictures that are there', rest.length === 0 && a.path.endsWith('/a.j
 check('all it says about a picture', a.by === 'Somebody' && a.url === 'https://example.org' && a.color === '#1b3a1f');
 check('no other kind of address or color', [b, c].every((w) => w.url === null && w.color === null));
 check('names', same([...packLabels(packs).values()], ['Leaves by Somebody', 'b.jpg', 'c.jpg']));
+
+// When the tile without a picture is the current one.
+const plain = (wp, { pack = packs, painted = false, folders = [] } = {}) => showsPlain(wp, pack, painted, folders);
+check('a package has a picture', !plain({}) && !plain(null));
+check('no package, or a theme that paints the desktop', plain({}, { pack: [] }) && plain({}, { painted: true }));
+check('no picture chosen', plain({ source: 'image' }) && plain({ source: 'image', outputs: { 'DP-1': '/a.jpg' } })
+    && plain({ outputs: { 'DP-1': '/a.jpg' } }));
+check('a picture or a folder chosen', !plain({ source: 'image', default: '/a.jpg' }) && !plain({ default: { dark: '/a.jpg' } })
+    && !plain({ source: 'folder' }) && !plain({ folder: { light: '/pictures' } }, { pack: [] }));
+check('pictures in the folder of the user', !plain({}, { pack: [], folders: [`${top}/packs/one`] }));
 
 // What the desktop, Settings and the setup ask, with the folders of this user.
 write(`${top}/data/workspace/wallpapers/one/wallpapers.json`, { version: 1, light: 'a.jpg' });

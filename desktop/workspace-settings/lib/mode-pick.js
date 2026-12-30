@@ -1,7 +1,8 @@
-// The sun and the moon on a wallpaper: one picture for light mode, one for dark.
-// Settings > Appearance and the first setup both use them.
+// The sun and the moon on a wallpaper: one picture for light mode, one for dark. And
+// the desktop without a picture. Settings > Appearance and the first setup use both.
 
 import Gtk from 'gi://Gtk?version=4.0';
+import { PLAIN_CSS } from '../../workspace-theme/wallpapers.js';
 
 export const MODES = [
     { id: 'light', name: 'light mode', icon: 'weather-clear-symbolic' },
@@ -24,6 +25,10 @@ function styleOnce(display) {
     display._workspaceModePick = new Gtk.CssProvider();
     display._workspaceModePick.load_from_string(CSS);
     Gtk.StyleContext.add_provider_for_display(display, display._workspaceModePick, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1);
+    // Below theme.css, as on the desktop: a theme can paint that itself.
+    const plain = new Gtk.CssProvider();
+    plain.load_from_string(PLAIN_CSS);
+    Gtk.StyleContext.add_provider_for_display(display, plain, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
 }
 
 /**
@@ -84,4 +89,15 @@ export function modeTag(id) {
     tag.append(new Gtk.Image({ icon_name: mode.icon, pixel_size: 14 }));
     tag.append(new Gtk.Label({ label: mode.name.replace(/^./, (c) => c.toUpperCase()) }));
     return tag;
+}
+
+/** The desktop without a picture, in small: the accent color, or what the theme paints. */
+export function plainDesktop() {
+    const desktop = new Gtk.Box({ hexpand: true, vexpand: true, css_classes: ['wp-dark', 'wp-light', 'wp-none'] });
+    const label = new Gtk.Label({ label: 'No picture', halign: Gtk.Align.START, valign: Gtk.Align.END, margin_start: 6, margin_bottom: 6 });
+    label.add_css_class('mode-tag');
+    styleOnce(desktop.get_display());
+    const over = new Gtk.Overlay({ child: desktop });
+    over.add_overlay(label);
+    return over;
 }

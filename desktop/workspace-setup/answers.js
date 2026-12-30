@@ -56,7 +56,9 @@ export function composeAnswers(baseline, preset, choice, touched) {
     if ((touched.theme || perMode) && ['light', 'dark'].includes(cfg.wallpaper?.theme)) cfg.wallpaper.theme = 'auto';
     if (touched.wallpaper && choice.wallpaper) {
         const wp = sub('wallpaper');
-        wp.default = choice.wallpaper;
+        // Neither a light nor a dark one: no picture, only the accent color.
+        if (choice.wallpaper.light) wp.default = choice.wallpaper;
+        else delete wp.default;
         wp.source = 'image';
         // The user picked this image here, so a later profile must not replace it.
         delete wp.from_profile;

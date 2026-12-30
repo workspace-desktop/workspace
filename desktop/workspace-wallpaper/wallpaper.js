@@ -17,7 +17,7 @@ import { fadeWallpaper } from '../workspace-theme/style-switch.js';
 import { installUserTheme, readReducedAnimations } from '../workspace-theme/theme.js';
 import { swapTogether, windowSwap } from './swap.js';
 import { resolveConfigPath, userConfigPath, watchConfig, watchPaths, writeSettings } from '../workspace-theme/config-path.js';
-import { THEME_CSS, defaultFolder, listImages, themePaintsDesktop, unpickedPictures, wallpaperPacks } from '../workspace-theme/wallpapers.js';
+import { PLAIN_CSS, THEME_CSS, defaultFolder, listImages, themePaintsDesktop, unpickedPictures, wallpaperPacks } from '../workspace-theme/wallpapers.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
 let _colorScheme = null; // GSettings handle for the system light/dark preference
@@ -577,7 +577,7 @@ function installFallbackCss() {
     const css = new Gtk.CssProvider();
     css.load_from_data(
         '.wp-dark { background-color: #1b1d22; } .wp-light { background-color: #d7dade; }' +
-        '.wp-none { background-image: linear-gradient(to bottom, @workspace_accent, mix(@workspace_accent, black, 0.6)); }' +
+        PLAIN_CSS +
         // The edit-mode HUD: a floating dark card matching the shell's menus. The
         // panel colours follow shell.transparency, and workspace-core blurs behind the
         // HUD's namespace like the other shell surfaces (blur.rs).
