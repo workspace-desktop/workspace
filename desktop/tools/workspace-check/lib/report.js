@@ -81,7 +81,7 @@ const SYSTEM = {
 };
 
 // The names a maker gave the computer, the board and the BIOS. Not what looks like a serial number or an address.
-const PRIVATE = /\d{7}|[0-9a-f]{12}|([0-9a-f]{2}[-. ]){5}[0-9a-f]{2}|\bs\/n|\bsn(?![a-z])|serial|\b(10|100|127|169|172|192)(\.\d{1,3}){3}\b/i;
+const PRIVATE = /\d{7}|[0-9a-f]{12}|([0-9a-f]{2}[-. ]){5}[0-9a-f]{2}|\bs[/.] ?n|\bsn(?![a-z])|sn[-_. ]?\d{3}|\bser[-_. ]{0,2}n[or]|serial|\b(10|100|127|169|172|192)(\.\d{1,3}){3}\b/i;
 const named = (v) => (typeof v === 'string' && /^[A-Za-z0-9][\w +.,()/&-]{0,59}$/.test(v) && !PRIVATE.test(v) ? v : null);
 const WRITTEN = ['model', 'board', 'bios'];
 const maker = oneOf(MAKER_NAMES);
