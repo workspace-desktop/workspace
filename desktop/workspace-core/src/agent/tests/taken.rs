@@ -458,8 +458,6 @@ fn follows() {
     }
 
     // The window keeps the keyboard while the user works in Watch.
-    // Its keyboard focus must arrive before the run gives the user control.
-    desk.settle(&mut client);
     desk.data.state.agent_open(&id, "DP-3").unwrap();
     desk.data.state.agent_take();
     desk.key(38);
@@ -469,6 +467,23 @@ fn follows() {
     desk.data.state.agent_cancel();
     for c in [&mut client, &mut hidden] {
         assert_eq!(open(&mut desk, c), 1, "the user only closed Watch");
+    }
+
+    // A worker that was busy hears of the focus only after the user went to Watch.
+    manager.take(&id, Keys::default()).unwrap();
+    focus(&mut desk, &mut client, false);
+    focus(&mut desk, &mut client, true);
+    for c in [&mut client, &mut hidden] {
+        assert_eq!(open(&mut desk, c), 1, "the focus came late");
+    }
+    manager.give();
+    desk.settle(&mut client);
+    client.app.keys.clear();
+    desk.key(38);
+    desk.settle(&mut client);
+    assert_eq!(client.app.keys, [(30, true), (30, false)]);
+    for c in [&mut client, &mut hidden] {
+        assert_eq!(open(&mut desk, c), 2, "the user is back in the window");
     }
 
     // An app that runs already opens a window for what the agent starts.

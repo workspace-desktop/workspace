@@ -918,6 +918,10 @@ impl Scene {
             return;
         }
         desk.focus = Some(key);
+        // The user went to Watch before this came. `Act::Give` brings the keyboard here.
+        if self.user.hand == Some(Hand::Screen) {
+            return;
+        }
         let keys = desk.link.host.keys.clone();
         let came = self.user.hand != Some(Hand::Window);
         if came {
