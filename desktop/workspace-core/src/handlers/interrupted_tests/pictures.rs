@@ -170,3 +170,58 @@ fn a_window_that_got_another_size_out_of_sight_has_it_at_once() {
         assert_eq!(shown(&window).0, before);
     }
 }
+
+/// The same for one that was minimized meanwhile.
+#[test]
+fn a_minimized_window_that_got_another_size_has_it_at_once() {
+    let mut desk = Desk::new("floating");
+    let (_other, _) = desk.open();
+    let (big, window) = desk.open();
+    desk.draw_as(big, BIG);
+    assert!(desk.state().minimize_window(&window));
+    desk.state().activate_workspace(1);
+    let new = (1410, 800);
+    desk.draw_as(big, new);
+    desk.draw_as(big, new);
+    assert!(desk.state().waiting_pictures.is_empty());
+}
+
+/// A part of a window that shows its pictures together with it. If it closes while they wait,
+/// nobody would give the app its picture back.
+#[test]
+fn a_window_with_such_a_part_does_not_wait() {
+    // Whether the window waits already when the part comes, and how many pictures there are.
+    for (waits, pictures) in [(false, 3), (true, 4)] {
+        let mut desk = Desk::new("floating");
+        let (_other, _) = desk.open();
+        let (big, window) = desk.open();
+        desk.draw_as(big, BIG);
+        desk.state().activate_workspace(1);
+        let (shown_before, before) = (shown(&window).0, desk.app.buffers);
+        if waits {
+            desk.draw_as(big, BIG);
+            assert_eq!(desk.state().waiting_pictures.len(), 1);
+        }
+
+        let q = desk.queue.handle();
+        let surface = desk.app.compositor.as_ref().unwrap().create_surface(&q, ());
+        let parts = desk.app.parts.as_ref().unwrap();
+        let part = parts.get_subsurface(&surface, &desk.windows[big].0, &q, ());
+        let format = wl_shm::Format::Xrgb8888;
+        let buffer = desk.pool.create_buffer(0, 100, 100, 400, format, &q, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        desk.draw_as(big, BIG);
+        assert!(desk.state().ws_slide.is_some());
+        let now = shown_before + 1 + usize::from(waits);
+        assert_eq!(shown(&window).0, now);
+
+        part.destroy();
+        surface.destroy();
+        desk.windows[big].0.destroy();
+        desk.pump();
+        wait(&mut desk, 40);
+        assert_eq!(desk.app.buffers, before + pictures);
+        assert!(desk.state().waiting_pictures.is_empty());
+    }
+}

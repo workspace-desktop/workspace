@@ -12,14 +12,15 @@ use std::time::{Duration, Instant};
 use smithay::backend::renderer::buffer_dimensions;
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::utils::bbox_from_surface_tree;
+use smithay::desktop::Window;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::{Buffer, Rectangle, Size};
 use smithay::wayland::compositor::{
-    add_blocker, get_parent, with_states, Barrier, BufferAssignment, CompositorHandler, Damage,
-    SurfaceAttributes,
+    add_blocker, get_children, get_parent, is_sync_subsurface, with_states, Barrier,
+    BufferAssignment, CompositorHandler, Damage, SurfaceAttributes,
 };
 use smithay::wayland::shm::with_buffer_contents;
 use smithay::wayland::viewporter::ViewportCachedState;
@@ -50,6 +51,24 @@ pub(crate) struct Waiting {
     /// The pictures behind the closed barrier. If the window closes, nobody else gives them back.
     buffers: Vec<WlBuffer>,
     since: Instant,
+}
+
+impl Waiting {
+    /// For a commit of the same window: smithay takes all of them with it, and gives them back
+    /// later on.
+    fn let_go(&mut self) {
+        self.barrier.signal();
+        self.buffers.clear();
+    }
+}
+
+/// The surface of the window that `surface` is in.
+fn window_of(surface: &WlSurface) -> WlSurface {
+    let mut window = surface.clone();
+    while let Some(parent) = get_parent(&window) {
+        window = parent;
+    }
+    window
 }
 
 /// The size of the new picture, if it is in shared memory and much of it is new.
@@ -117,6 +136,19 @@ pub(crate) fn cut_into_strips(surface: &WlSurface) {
 impl WorkspaceCore {
     /// Lets a big new picture wait while the workspaces move. Runs before each commit.
     pub(crate) fn hold_big_picture(&mut self, surface: &WlSurface) {
+        // What is in a window and shows its pictures together with it. If such a part closes
+        // while they wait, smithay forgets the picture of the part, and the app never gets it
+        // back. So such a window does not wait.
+        let together = is_sync_subsurface(surface);
+        if !together && get_children(surface).iter().any(is_sync_subsurface) {
+            let window = window_of(surface);
+            for waiting in &mut self.waiting_pictures {
+                if window_of(&waiting.surface) == window {
+                    waiting.let_go();
+                }
+            }
+            return;
+        }
         let waits = |w: &Waiting| w.surface == *surface && !w.barrier.is_signaled();
         let waits = self.waiting_pictures.iter().position(waits);
         if waits.is_none() && (!self.workspaces_move() || self.locked()) {
@@ -143,15 +175,14 @@ impl WorkspaceCore {
         if let Some(waiting) = waits.and_then(|at| self.waiting_pictures.get_mut(at)) {
             let buffer = buffer.filter(|buffer| !waiting.buffers.contains(buffer));
             waiting.buffers.extend(buffer);
-            if !same_size {
-                // smithay takes all of them with this commit, and gives them back later on.
-                waiting.barrier.signal();
-                waiting.buffers.clear();
+            // The commit of a part takes nothing yet. That of its window does.
+            if !same_size && !together {
+                waiting.let_go();
             }
             return;
         }
         // A first picture, or one of a new size, is what the motion shows.
-        let Some(client) = surface.client().filter(|_| big && same_size) else {
+        let Some(client) = surface.client().filter(|_| big && same_size && !together) else {
             return;
         };
         if !self.counts_as_shown(surface) {
@@ -185,14 +216,14 @@ impl WorkspaceCore {
     /// sight counts as large as before until its first picture in sight: see
     /// `committed_out_of_sight`.
     fn counts_as_shown(&self, surface: &WlSurface) -> bool {
-        let mut root = surface.clone();
-        while let Some(parent) = get_parent(&root) {
-            root = parent;
-        }
+        let root = window_of(surface);
         // The one that just left the screen is not in the space any more.
+        let is = |w: &Window| w.toplevel().is_some_and(|t| *t.wl_surface() == root);
+        let minimized = || self.minimized.iter().find(|m| is(&m.window));
         let window = self
             .window_for_surface(&root)
-            .or_else(|| Some(self.stashed_entry(&root)?.0));
+            .or_else(|| Some(self.stashed_entry(&root)?.0))
+            .or_else(|| Some(minimized()?.window.clone()));
         window.is_none_or(|w| w.bbox() == bbox_from_surface_tree(&root, (0, 0)))
     }
 
