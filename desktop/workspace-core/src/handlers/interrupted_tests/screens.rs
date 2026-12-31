@@ -1989,3 +1989,42 @@ fn a_window_that_opens_out_of_sight_beside_a_new_one_is_asked_to_fit() {
         assert!(rect(0, 0, 1280, 800).contains_rect(now), "{now:?}");
     }
 }
+
+/// Its app draws it twice while nobody sees it. Only the last size counts.
+#[test]
+fn a_window_that_opens_out_of_sight_gets_a_place_for_its_last_size() {
+    for mode in ["chill", "floating"] {
+        let mut desk = Desk::new(mode);
+        let (slot, window) = desk.create();
+        desk.state().activate_workspace(1);
+        desk.draw_as(slot, (1200, 900));
+        desk.draw_as(slot, (600, 500));
+        desk.state().activate_workspace(0);
+        desk.pump();
+        desk.glide();
+        let asked = desk.app.sizes.get(&slot).copied().unwrap_or_default();
+        assert_eq!(asked, (0, 0), "{mode}");
+        let now = desk.data.state.space.element_geometry(&window).unwrap();
+        assert_eq!(now, rect(340, 150, 600, 500), "{mode}");
+    }
+}
+
+/// It is so wide that its middle is on the next screen. Only the one where it opens asks.
+#[test]
+fn a_very_wide_window_that_opens_on_another_workspace_fits_its_own_screen() {
+    for least in [(0, 0), (1270, 100)] {
+        let mut desk = Desk::new("chill");
+        let (slot, window) = desk.create();
+        desk.windows[slot].2.set_min_size(least.0, least.1);
+        desk.state().move_window_to_workspace(&window, 1);
+        desk.draw_as(slot, (2600, 900));
+        desk.state().activate_workspace(1);
+        desk.pump();
+        desk.glide();
+        assert_eq!(desk.app.sizes[&slot], (least.0.max(1264), 784));
+        desk.draw(slot);
+        desk.glide();
+        let now = desk.data.state.space.element_geometry(&window).unwrap();
+        assert!(rect(0, 0, 1280, 800).contains_rect(now), "{now:?}");
+    }
+}

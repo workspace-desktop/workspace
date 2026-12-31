@@ -633,12 +633,7 @@ impl Chill {
         for (id, w) in found {
             self.joining.remove(&id);
             self.awaiting.remove(&id);
-            let opens = self.opening.remove(&id);
-            if is_dialog(&w) {
-                // One first drawn while hidden still has to get its place over its parent.
-                self.inner.settle_recenter(space, area, &w);
-                continue;
-            }
+            self.opening.remove(&id);
             let Some(loc) = space.element_location(&w) else {
                 continue;
             };
@@ -647,24 +642,22 @@ impl Chill {
             let size = size_in_group(&w)
                 .or_else(|| super::asked_size(&w))
                 .unwrap_or_else(|| w.geometry().size);
-            if !opens && !screen.contains(centre(Rectangle::new(loc, size))) {
+            if is_dialog(&w) || !screen.contains(centre(Rectangle::new(loc, size))) {
                 continue;
             }
             if Mixed::has_size(&w) && !is_fullscreen_or_maximized(&w) {
                 // The group gives it its place, not the floating layout.
                 self.inner.cancel_recenter(id);
-                let fitted = if opens {
-                    super::fit_opened(&w, size, room(area).size)
-                } else {
-                    super::fit_within(size, area.rect.size)
-                };
                 // Too big for this screen: shrunk to fit it, as adopt does.
-                if let Some(t) = w.toplevel().filter(|_| !opens && fitted != size) {
-                    t.with_pending_state(|state| {
-                        super::set_tiled_states(state, false);
-                        state.size = Some(fitted);
-                    });
-                    t.send_pending_configure();
+                let fitted = super::fit_within(size, area.rect.size);
+                if fitted != size {
+                    if let Some(t) = w.toplevel() {
+                        t.with_pending_state(|state| {
+                            super::set_tiled_states(state, false);
+                            state.size = Some(fitted);
+                        });
+                        t.send_pending_configure();
+                    }
                 }
                 self.place(space, area, &w, fitted, Some(loc));
             } else {

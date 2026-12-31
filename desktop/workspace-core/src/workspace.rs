@@ -874,7 +874,11 @@ impl WorkspaceCore {
             let waiting = ws.layout(&on).map_or(Vec::new(), |l| l.incoming());
             let area = self.work_area_for(&on);
             let mut layout = layout::build(kind, LayoutSnapshot { items }, area);
-            waiting.into_iter().for_each(|id| layout.note_incoming(id));
+            for id in waiting {
+                if !layout.awaits_placement(id) {
+                    layout.note_incoming(id);
+                }
+            }
             self.workspaces[idx].install_layout(&on, kind, layout);
             true
         } else {
@@ -2826,7 +2830,12 @@ impl WorkspaceCore {
     }
 
     fn note_incoming_id(&mut self, target: usize, id: layout::WinId) {
-        for l in self.workspaces[target].layouts.values_mut() {
+        let layouts = &mut self.workspaces[target].layouts;
+        // One that has not drawn yet opens there: the layout of its screen waits for it already.
+        if layouts.values().any(|l| l.awaits_placement(id)) {
+            return;
+        }
+        for l in layouts.values_mut() {
             l.note_incoming(id);
         }
     }

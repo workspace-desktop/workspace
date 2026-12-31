@@ -1494,7 +1494,7 @@ working in Rio mode.
 `"newWorkspaces": "chill"`, also per workspace through `Workspaces1.SetLayout`, the
 Multitasking page and the Quick Settings tiling menu. Chill does not resize windows:
 each one keeps the size its app or you gave it, and the layout only moves windows.
-The one exception is a window too big for the screen it moves to (see below).
+The one exception is a window too big for its screen (see below).
 
 - A screen's windows form one group, laid out in rows and centred on the screen.
   Every window keeps `edgeMargin` pixels from the screen edges and the bars, also a
