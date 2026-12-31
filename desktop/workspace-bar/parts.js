@@ -7,14 +7,12 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
 import { desktopAppIcon } from '../workspace-theme/accent-icons.js';
+import { FIRST_PINS, firstApps } from './first-apps.js';
 import { pinsPath, readPins } from './pins.js';
 
 export const SPACER = 'spacer';
 const APPS = 5;
 const APP_SIZE = 27;
-// What a dock without any pins starts with, as far as it is installed.
-const FIRST_PINS = ['firefox', 'firefox_firefox', 'org.mozilla.firefox', 'org.gnome.Nautilus', 'org.gnome.Console',
-    'org.gnome.Calculator', 'org.gnome.TextEditor'];
 
 const icon = (name, size = 30) => new Gtk.Image({ icon_name: name, pixel_size: size });
 const dot = (cls) => {
@@ -45,7 +43,8 @@ const appEntry = (id) => {
 
 function pinnedEntries() {
     const pins = readPins(pinsPath()).filter((p) => p.kind === 'app').map((p) => p.app);
-    return (pins.length ? pins : FIRST_PINS).map(appEntry).filter(Boolean).slice(0, APPS);
+    const ids = pins.length ? pins : firstApps(FIRST_PINS, (id) => appEntry(id)?.info.get_display_name());
+    return ids.map(appEntry).filter(Boolean).slice(0, APPS);
 }
 
 /**
