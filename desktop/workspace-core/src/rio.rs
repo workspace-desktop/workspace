@@ -761,6 +761,7 @@ impl WorkspaceCore {
         let mut command = std::process::Command::new(&script);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         crate::state::apply_gjs_glibc_tunables(&mut command);
+        crate::state::usual_memory_score(&mut command);
         if let Some(l) = launch {
             command.arg("--launch").arg(l);
         }

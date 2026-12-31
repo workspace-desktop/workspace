@@ -83,7 +83,7 @@ put 755 "$DESKTOP/session/workspace-systemd-session.sh" "$PREFIX/bin/workspace-s
 
 # The units name the home install. These five components also look for the shell
 # tree in WORKSPACE_ROOT, which the home installer sets with drop-ins.
-for unit in "$DESKTOP"/session/systemd/*; do
+for unit in "$DESKTOP"/session/systemd/workspace-*; do
     name="$(basename "$unit")"
     mkdir -p "$DEST$PREFIX/lib/systemd/user"
     edit=(-e "s|%h/.local/lib/workspace|$LIB|g" -e "s|%h/.local/share/workspace|$DOC|g")
@@ -99,6 +99,13 @@ if grep -rn '%h/\.local' "$DEST$PREFIX/lib/systemd/user" >&2; then
     echo "stage: a packaged unit still points into the home folder" >&2
     exit 1
 fi
+
+# Keeps the desktop in memory when another program fills it.
+for dropin in session.slice.d system/user@.service.d system/user.slice.d system/user-.slice.d; do
+    case "$dropin" in system/*) to="$dropin" ;; *) to="user/$dropin" ;; esac
+    put 644 "$DESKTOP/session/systemd/$dropin/60-workspace-desktop.conf" \
+        "$PREFIX/lib/systemd/$to/60-workspace-desktop.conf"
+done
 
 # The apps, with the full path of their start script. An icon of our own goes into the icon
 # theme, because the overview does not open one from another folder.

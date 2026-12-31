@@ -1247,6 +1247,7 @@ fn run_sheet(
             Ok(())
         });
     }
+    crate::state::usual_memory_score(&mut command);
     command
         .process_group(0)
         .env("WORKSPACE_MAGIC_DIR", &dir)

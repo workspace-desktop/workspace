@@ -175,6 +175,7 @@ impl Display {
         if !gpu {
             command.env("LIBGL_ALWAYS_SOFTWARE", "1");
         }
+        crate::state::usual_memory_score(&mut command);
         // Free the numbers 3 and 4 first: one of the copies may have them.
         let fds = self.listeners.each_ref().map(|l| l.as_raw_fd());
         // SAFETY: the child only calls prctl, getppid, fcntl and dup2.
