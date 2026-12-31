@@ -140,12 +140,12 @@ impl Layout {
             // Smaller where the last row and the button would not fit, as on a
             // 1366x768 laptop at 200 %.
             .min(f64::from(size.w) / 692.)
-            .min(f64::from(size.h) / 520.);
+            .min(f64::from(size.h) / 560.);
         let px = |n: i32| (f64::from(n) * factor).round() as i32;
         let width = px(660).min(size.w - 32).max(1);
         let (head, bar, foot, gap) = (px(72), px(78), px(48), px(20));
         let room = size.h - 32 - head - bar - foot - 3 * gap;
-        let row = (room / ROWS as i32).clamp(px(38), px(58));
+        let row = (room / ROWS as i32).clamp(px(46), px(58));
         let height = head + bar + foot + 3 * gap + row * ROWS as i32;
         let x = (size.w - width) / 2;
         let mut y = ((size.h - height) / 2).max(0);
@@ -1138,6 +1138,8 @@ mod tests {
             }
             for i in 0..ROWS {
                 assert!(layout.parts[i].contains_rect(layout.button(i)));
+                // Room for two lines of text and the line below them.
+                assert!(layout.parts[i].size.h >= layout.px(44), "{w}x{h}");
             }
             assert!(layout.parts[ANSWER].contains_rect(layout.go));
             assert!(layout.parts[ANSWER].contains_rect(layout.back));
