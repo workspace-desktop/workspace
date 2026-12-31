@@ -120,11 +120,34 @@ with subtest("the login screen starts the session"):
     machine.send_key("esc")
     wait_window("Set up Workspace", there=False)
 
+with subtest("a full memory does not end the desktop first"):
+    uid = machine.succeed("id -u alice").strip()
+    score = machine.succeed("cat /proc/$(pgrep -u alice -x workspace-core | head -n 1)/oom_score_adj")
+    assert score.strip() == "-100", score
+    # The protection only counts when every group above the compositor has it.
+    group = "/sys/fs/cgroup"
+    for part in ("user.slice", f"user-{uid}.slice", f"user@{uid}.service", "session.slice"):
+        group += f"/{part}"
+        kept = machine.succeed(f"cat {group}/memory.min").strip()
+        assert kept == str(512 * 1024 * 1024), f"{group}: {kept}"
+
 with subtest("the launcher starts a terminal and an X11 app"):
     launch("foot", "foot")
     machine.succeed("pgrep -x foot")
     launch("xterm", "XTerm")
     machine.succeed("pgrep -x Xwayland")
+    # An app must not inherit the low score of the compositor, or Linux closes the rest of
+    # the desktop first. A tool that plays a sound can have it for a moment.
+    low = (
+        "grep -l '^-' $(pgrep -u alice | sed 's|.*|/proc/&/oom_score_adj|') 2>/dev/null"
+        " | sed 's|oom_score_adj|comm|' | xargs cat 2>/dev/null"
+        " | grep -vxE 'workspace-core|systemd|[(]sd-pam[)]'"
+    )
+    machine.wait_until_succeeds(
+        f'names=$({low} || true); echo "$names" >&2; test -z "$names"', timeout=30
+    )
+    score = machine.succeed("cat /proc/$(pgrep -x foot | head -n 1)/oom_score_adj")
+    assert score.strip() == "0", score
     machine.screenshot("02-terminal-and-x11")
     machine.send_key("meta_l")
     pause(3)

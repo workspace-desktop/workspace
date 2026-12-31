@@ -4111,6 +4111,7 @@ impl WorkspaceCore {
         let mut command = std::process::Command::new(&script);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         apply_gjs_glibc_tunables(&mut command);
+        usual_memory_score(&mut command);
         match command.spawn() {
             Ok(child) => {
                 let pid = child.id();
@@ -4236,6 +4237,7 @@ impl WorkspaceCore {
         let mut command = std::process::Command::new(&script);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         apply_gjs_glibc_tunables(&mut command);
+        usual_memory_score(&mut command);
         command.arg(arg);
         match command.spawn() {
             Ok(child) => {
@@ -4637,6 +4639,7 @@ impl WorkspaceCore {
         deny_core_dumps(&mut command);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         apply_gjs_glibc_tunables(&mut command);
+        usual_memory_score(&mut command);
         command.env("WORKSPACE_PROMPT_TITLE", title);
         command.env("WORKSPACE_PROMPT_BODY", body);
         // Set the mode explicitly — never inherit it from the compositor's ambient env.
@@ -4833,6 +4836,7 @@ impl WorkspaceCore {
         let mut command = std::process::Command::new(&script);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         apply_gjs_glibc_tunables(&mut command);
+        usual_memory_score(&mut command);
         // A PRIVATE control socket on fd 3: the screenshot methods live only here (not
         // the session bus), so possession of the fd is the capability. A random app
         // never gets it, so it can never reach the captures.
@@ -4897,6 +4901,7 @@ impl WorkspaceCore {
         let mut command = std::process::Command::new(&script);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         apply_gjs_glibc_tunables(&mut command);
+        usual_memory_score(&mut command);
         let (core_end, child_end) = self.attach_control_fd(&mut command)?;
         let child = match command.spawn() {
             Ok(child) => child,
@@ -4953,6 +4958,7 @@ impl WorkspaceCore {
         // The polkit agent relays passwords through this process.
         deny_core_dumps(&mut command);
         apply_gjs_glibc_tunables(&mut command);
+        usual_memory_score(&mut command);
         let Some(control_pair) = self.attach_control_fd(&mut command) else {
             tracing::warn!("control fd unavailable; not spawning workspace-portal");
             return;
@@ -6471,6 +6477,42 @@ pub(crate) fn deny_core_dumps(command: &mut std::process::Command) {
     }
 }
 
+/// Start `command`'s child with the usual memory score of 0. The Core has -100, so Linux
+/// closes it late when the memory is full. A child inherits that, and so does every app that
+/// it opens. The child writes its own score before exec, so it can't start anything with the
+/// old one. An error only leaves the score as it is.
+///
+/// The lock screen keeps the low score, because the session needs it and it opens nothing. So
+/// do tools that end at once, like the one that plays a sound. The test
+/// `every_start_sets_the_memory_score` has the whole list.
+pub(crate) fn usual_memory_score(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `raise_low_score` makes only async-signal-safe calls.
+    unsafe {
+        command.pre_exec(|| {
+            raise_low_score(c"/proc/self/oom_score_adj");
+            Ok(())
+        });
+    }
+}
+
+/// Write 0 into a score file that has a number below 0. Runs between fork and exec: open,
+/// pread, pwrite and close only.
+fn raise_low_score(file: &std::ffi::CStr) {
+    let mut sign = 0u8;
+    // SAFETY: `file` ends in a zero byte, and `sign` has room for the one byte read.
+    unsafe {
+        let fd = libc::open(file.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        if fd < 0 {
+            return;
+        }
+        if libc::pread(fd, (&raw mut sign).cast(), 1, 0) == 1 && sign == b'-' {
+            libc::pwrite(fd, c"0".as_ptr().cast(), 1, 0);
+        }
+        libc::close(fd);
+    }
+}
+
 /// A per-spawn, unguessable namespace for workspace-prompt's modal layer surface. The security
 /// of the modal role rests on this being secret: 128 bits from getrandom(2), hex-encoded
 /// onto a `workspace-prompt-` prefix (kept for log/debug legibility). A local attacker who
@@ -7395,6 +7437,134 @@ mod helper_spawn_tests {
         let mut cmd = std::process::Command::new("true");
         apply_gjs_glibc_tunables_with(&mut cmd, existing.map(OsStr::new));
         cmd
+    }
+
+    #[test]
+    fn only_a_low_memory_score_is_raised() {
+        use std::os::unix::ffi::OsStrExt;
+        let file = std::env::temp_dir().join(format!("ws-score-{}", std::process::id()));
+        let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        // Linux takes the one byte as the whole number. A normal file keeps the rest.
+        for (before, after) in [("-100\n", "0100\n"), ("0\n", "0\n"), ("200\n", "200\n")] {
+            std::fs::write(&file, before).unwrap();
+            super::raise_low_score(&name);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
+        }
+        std::fs::remove_file(&file).unwrap();
+        super::raise_low_score(&name);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_started_program_never_has_a_low_memory_score() {
+        use std::os::unix::process::CommandExt;
+        let score = |first: &'static str| {
+            let mut command = std::process::Command::new("cat");
+            command.arg("/proc/self/oom_score_adj");
+            // SAFETY: a test. The child writes a short string to a file.
+            unsafe {
+                command
+                    .pre_exec(move || std::fs::write("/proc/self/oom_score_adj", first).or(Ok(())));
+            }
+            super::usual_memory_score(&mut command);
+            let out = command.output().unwrap().stdout;
+            String::from_utf8(out)
+                .unwrap()
+                .trim()
+                .parse::<i32>()
+                .unwrap()
+        };
+        // Everyone may raise a score, and only root may lower it. For others this checks
+        // that the program starts and keeps what it had.
+        assert!(score("-100") >= 0);
+        assert_eq!(score("900"), 900);
+    }
+
+    /// A forgotten start gives the low score to a program and to everything it opens. So each
+    /// function that starts one calls `usual_memory_score`, or stands here with the reason.
+    #[test]
+    fn every_start_sets_the_memory_score() {
+        // The file, and the rest of the line after `Command::new(`.
+        const OTHERS: &[(&str, &str)] = &[
+            // The lock screen, which the session needs.
+            ("session_lock.rs", "path);"),
+            // They raise their own score.
+            ("agent/live.rs", "\"/usr/bin/systemd-run\");"),
+            ("iconhelper.rs", "exe);"),
+            ("live/launch.rs", "\"/usr/bin/bwrap\");"),
+            // It asks for the password while memory is full, so it has to stay.
+            ("memory/apps.rs", "\"/usr/bin/pkexec\")"),
+            // The function that gets the command sets it.
+            ("magic/mod.rs", "crate::state::component_script("),
+            ("search_panel.rs", "\"gjs\");"),
+            ("search_panel.rs", "GSETTINGS);"),
+            ("voice/card.rs", "\"/usr/bin/gsettings\");"),
+            // The program that starts this helper sets it.
+            (
+                "main.rs",
+                "args.next().ok_or(io::ErrorKind::InvalidInput)?);",
+            ),
+            // They end at once and open nothing.
+            ("agent/x11.rs", "\"timeout\")"),
+            ("appsearch.rs", "\"systemd-run\")"),
+            ("live/controls/bus/guard.rs", "\"/usr/bin/gsettings\")"),
+            ("sounds.rs", "\"pw-play\")"),
+            ("sounds.rs", "\"paplay\")"),
+            ("state.rs", "\"timeout\")"),
+            ("usage.rs", "program)"),
+            ("voice/tools.rs", "\"/usr/bin/wpctl\");"),
+        ];
+        fn files(dir: &std::path::Path, all: &mut Vec<std::path::PathBuf>) {
+            for path in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+                let name = path.file_name().unwrap().to_string_lossy();
+                let tests = name.contains("test") || name == "regression" || name == "bin";
+                if path.is_dir() && !tests {
+                    files(&path, all);
+                } else if name.ends_with(".rs") && !tests {
+                    all.push(path);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all = Vec::new();
+        files(&src, &mut all);
+        let depth = |line: &str| line.len() - line.trim_start().len();
+        let function = |line: &str| {
+            let line = line.trim_start();
+            line.starts_with("fn ") || line.starts_with("pub") && line.contains(" fn ")
+        };
+        let mut found = 0;
+        let mut forgotten = Vec::new();
+        for path in all {
+            let code = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = code.lines().collect();
+            let file = path.strip_prefix(&src).unwrap().to_str().unwrap();
+            for (i, line) in lines.iter().enumerate() {
+                let Some((_, program)) = line.split_once("Command::new(") else {
+                    continue;
+                };
+                let around = |n: &usize| function(lines[*n]) && depth(lines[*n]) < depth(line);
+                let Some(first) = (0..i).rev().find(around) else {
+                    continue;
+                };
+                // Code of a module inside a file is a test, like a function marked as one.
+                let mut above = lines[..=first].iter().rev();
+                let outer = above.find(|l| l.starts_with(char::is_alphabetic));
+                let module = outer.is_some_and(|l| l.starts_with("mod ") || l.contains(" mod "));
+                if module || first > 0 && lines[first - 1].trim() == "#[test]" {
+                    continue;
+                }
+                found += 1;
+                let end = " ".repeat(depth(lines[first])) + "}";
+                let mut body = lines[i..].iter().take_while(|l| **l != end);
+                let sets = body.any(|l| l.contains("usual_memory_score("));
+                if !sets && !OTHERS.contains(&(file, program)) {
+                    forgotten.push(format!("{file}:{}: {}", i + 1, line.trim()));
+                }
+            }
+        }
+        assert!(found > 30, "only {found} starts found");
+        assert!(forgotten.is_empty(), "{forgotten:#?}");
     }
 
     #[test]

@@ -34,6 +34,7 @@ impl Bus {
             .env_clear()
             .stdin(Stdio::null())
             .stdout(OwnedFd::from(writer));
+        crate::state::usual_memory_score(&mut command);
         // SAFETY: The child only calls prctl, getppid and fcntl. Let it inherit
         // the sealed config without changing the parent's descriptor flags.
         unsafe {

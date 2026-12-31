@@ -265,7 +265,9 @@ impl Desktop {
             .name("live-access".into())
             .spawn(move || {
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = Command::new(exe.with_file_name("workspace-agent"))
+                    let mut command = Command::new(exe.with_file_name("workspace-agent"));
+                    crate::state::usual_memory_score(&mut command);
+                    let _ = command
                         .arg("--live-access")
                         .stdin(OwnedFd::from(stdin))
                         .stdout(OwnedFd::from(child))

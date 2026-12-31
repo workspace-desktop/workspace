@@ -103,6 +103,13 @@ packaging/stage.sh %{buildroot} --pam fedora
 %{_prefix}/lib/workspace
 %{_prefix}/lib/systemd/system/workspace-resolver.service
 %{_prefix}/lib/systemd/user/workspace-*
+%{_prefix}/lib/systemd/system/user@.service.d/60-workspace-desktop.conf
+%{_prefix}/lib/systemd/system/user-.slice.d/60-workspace-desktop.conf
+# No other package owns these two folders.
+%dir %{_prefix}/lib/systemd/system/user.slice.d
+%{_prefix}/lib/systemd/system/user.slice.d/60-workspace-desktop.conf
+%dir %{_prefix}/lib/systemd/user/session.slice.d
+%{_prefix}/lib/systemd/user/session.slice.d/60-workspace-desktop.conf
 %{_datadir}/applications/org.workspacedesktop.*.desktop
 %{_datadir}/icons/hicolor/scalable/apps/org.workspacedesktop.*.svg
 %{_datadir}/wayland-sessions/workspace.desktop
@@ -116,6 +123,8 @@ packaging/stage.sh %{buildroot} --pam fedora
 %config(noreplace) %{_sysconfdir}/xdg/xdg-desktop-portal-wlr/Workspace
 %if 0%{?suse_version}
 # openSUSE refuses a package with a folder that no installed package owns.
+%dir %{_prefix}/lib/systemd/system/user@.service.d
+%dir %{_prefix}/lib/systemd/system/user-.slice.d
 %dir %{_datadir}/wayland-sessions
 %dir %{_datadir}/xdg-desktop-portal
 %dir %{_datadir}/xdg-desktop-portal/portals

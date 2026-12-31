@@ -478,6 +478,16 @@ for u in workspace-wayland.socket workspace-compositor.service \
          workspace-session.target; do
     install -m644 "$HERE/session/systemd/$u" "$UNIT_DIR/$u"
 done
+# Keeps the desktop in memory when another program fills it. The files for the system
+# manager that belong to it are in ROOT_FILES.
+MEMORY_CONF=60-workspace-desktop.conf
+# Whether someone switched the systemd file $1 off with a link to /dev/null. Then it stays off.
+switched_off() {
+    [ "$(stat -L -c %t:%T "$1" 2>/dev/null)" = 1:3 ] || return 1
+    echo "    $1 is switched off with a link to /dev/null, so it stays off"
+}
+switched_off "$UNIT_DIR/session.slice.d/$MEMORY_CONF" \
+    || install -D -m644 "$HERE/session/systemd/session.slice.d/$MEMORY_CONF" "$UNIT_DIR/session.slice.d/$MEMORY_CONF"
 # WORKSPACE_ROOT for the component units (so extensions/config resolve).
 mkdir -p "$UNIT_DIR/workspace-compositor.service.d" \
          "$UNIT_DIR/workspace-bar.service.d" \
@@ -524,6 +534,9 @@ ROOT_FILES=(
     "$HERE/workspace-portal/workspace.portal|/usr/share/xdg-desktop-portal/portals/workspace.portal|644"
     "$HERE/workspace-portal/workspace-portals.conf|/usr/share/xdg-desktop-portal/workspace-portals.conf|644"
 )
+for d in user@.service.d user.slice.d user-.slice.d; do
+    ROOT_FILES+=("$HERE/session/systemd/system/$d/$MEMORY_CONF|/etc/systemd/system/$d/$MEMORY_CONF|644")
+done
 # The resolver is installed but never enabled here. Settings → DNS owns activation.
 if [ -x "$RESOLVER_TARGET/release/workspace-resolver" ] && [ -x "$RESOLVER_TARGET/release/workspace-resolver-ctl" ]; then
     ROOT_FILES+=(
@@ -544,6 +557,7 @@ if [ -x "$STORAGE_TARGET/release/workspace-tmp" ]; then
 fi
 ROOT_RELOAD=0
 RESOLVER_CHANGED=0
+MEMORY_CHANGED=0
 PENDING="$DATA_DIR/pending-root-step.sh"
 # Every such script has a folder of its own with its files. Remove all but the folder $1.
 drop_pending_files() {
@@ -556,12 +570,16 @@ root_todo=()   # the specs that differ
 root_after=()  # the commands that follow them, for $PENDING
 for spec in "${ROOT_FILES[@]}"; do
     src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
+    if [[ "$dest" = /etc/systemd/* ]] && switched_off "$dest"; then continue; fi
     # Content AND mode: a session script that lost its x bit is as broken as a stale one.
     if ! cmp -s "$src" "$dest" || [ "$(stat -c %a "$dest" 2>/dev/null)" != "$mode" ] \
        || [ "$(stat -c %u:%g "$dest" 2>/dev/null)" != "0:0" ]; then
         root_todo+=("$spec")
-        [ "$dest" = /etc/systemd/system/workspace-resolver.service ] && ROOT_RELOAD=1
-        case "$dest" in /usr/lib/workspace/workspace-resolver*) RESOLVER_CHANGED=1 ;; esac
+        case "$dest" in /etc/systemd/system/*) ROOT_RELOAD=1 ;; esac
+        case "$dest" in
+            /usr/lib/workspace/workspace-resolver*) RESOLVER_CHANGED=1 ;;
+            */"$MEMORY_CONF") MEMORY_CHANGED=1 ;;
+        esac
     fi
 done
 if [ "$ROOT_RELOAD" = 1 ]; then
@@ -569,6 +587,11 @@ if [ "$ROOT_RELOAD" = 1 ]; then
 fi
 if [ "$RESOLVER_CHANGED" = 1 ]; then
     root_after+=("echo 'Resolver binaries updated. If DNS uses Workspace, run sudo systemctl restart workspace-resolver to load them.'")
+fi
+# Never restart the user manager for it: that ends every program of the user.
+MEMORY_NOTE='The protection for a full memory starts when you restart the computer.'
+if [ "$MEMORY_CHANGED" = 1 ]; then
+    root_after+=("echo '$MEMORY_NOTE'")
 fi
 if [ "${#root_todo[@]}" = 0 ]; then
     echo "    up to date; no sudo needed"
@@ -585,6 +608,9 @@ elif command -v sudo >/dev/null 2>&1 \
     fi
     if [ "$RESOLVER_CHANGED" = 1 ]; then
         echo "    Resolver binaries updated. If DNS uses Workspace, run sudo systemctl restart workspace-resolver to load them."
+    fi
+    if [ "$MEMORY_CHANGED" = 1 ]; then
+        echo "    $MEMORY_NOTE"
     fi
     rm -rf "$PENDING"; drop_pending_files
 else
@@ -609,8 +635,14 @@ else
     root_cmds=()
     for spec in "${root_todo[@]}"; do
         src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
-        cp -- "$src" "$pending_files/${dest##*/}"
-        root_cmds+=("sudo install -D -o root -g root -m $mode $(printf '%q' "$pending_files/${dest##*/}") $(printf '%q' "$dest")")
+        # The whole path as the name, because several files are called $MEMORY_CONF.
+        copy="${dest#/}"
+        copy="$pending_files/${copy//\//-}"
+        cp -- "$src" "$copy"
+        # The script can run much later, and the file can be switched off by then.
+        off=
+        [[ "$dest" != /etc/systemd/* ]] || off="[ \"\$(stat -L -c %t:%T $(printf '%q' "$dest") 2>/dev/null)\" = 1:3 ] || "
+        root_cmds+=("${off}sudo install -D -o root -g root -m $mode $(printf '%q' "$copy") $(printf '%q' "$dest")")
     done
     root_cmds+=("${root_after[@]}")
     # A new private file renamed over the old one, never a write into it. Whatever is

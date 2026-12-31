@@ -893,6 +893,7 @@ impl WorkspaceCore {
         let started = Instant::now();
         let start_ns = monotonic_ns();
         let mut command = std::process::Command::new(&script);
+        crate::state::usual_memory_score(&mut command);
         if let Some(ended) = &ended {
             command.env("WORKSPACE_STOP_FD", "3");
             crate::state::inherit_control_fd(&mut command, ended.as_raw_fd());

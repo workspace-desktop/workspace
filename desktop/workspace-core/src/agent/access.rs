@@ -118,6 +118,7 @@ pub(super) fn start(id: &str, dir: &Path) -> io::Result<UnixStream> {
         .stdin(Stdio::null())
         .stdout(OwnedFd::from(control))
         .stderr(Stdio::null());
+    crate::state::usual_memory_score(&mut command);
     std::thread::Builder::new()
         .name("live-a11y".into())
         .spawn(move || {

@@ -2142,6 +2142,7 @@ pub(crate) fn spawn(
         None => Stdio::null(),
     };
     cmd.stdin(Stdio::null()).stdout(out()).stderr(out());
+    crate::state::usual_memory_score(&mut cmd);
     let log_name = log
         .as_ref()
         .map_or("", |(_, name)| name.as_str())

@@ -98,6 +98,8 @@ in
       inter
     ];
 
+    # Also brings the files that keep the desktop in memory when it is full: drop-ins for
+    # user@.service and three slices. NixOS never restarts user@.service on a switch.
     systemd.packages = [ cfg.package ];
     systemd.user.services = lib.mkMerge [
       (lib.genAttrs (unitNames ".service" ++ [ "xdg-desktop-portal-wlr" ]) (_: {

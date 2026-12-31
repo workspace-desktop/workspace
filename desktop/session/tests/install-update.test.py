@@ -41,6 +41,7 @@ if name == 'sudo':
             owners[args[-1]] = '0:0'
             owners_path.write_text(json.dumps(owners))
         sys.exit(result)
+    if args[0] in ('rm', 'rmdir'): sys.exit(real(args[0], [mapped(a) for a in args[1:]]))
     if args[:2] == ['systemctl', 'daemon-reload']:
         sys.exit(1 if os.environ.get('FAIL_RELOAD') == '1' else 0)
     sys.exit(98)
@@ -281,6 +282,98 @@ class InstallUpdateTests(unittest.TestCase):
         self.env.pop('DENY_SUDO')
         result = subprocess.run(['bash', str(pending)], env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    MEMORY_CONF = '60-workspace-desktop.conf'
+
+    def memory_files(self):
+        """Where the installer puts the files for a full memory, and what they have to say."""
+        system = self.root / 'system/etc/systemd/system'
+        kept = ['[Slice]', 'MemoryMin=512M']
+        return {
+            system / 'user@.service.d' / self.MEMORY_CONF: ['[Service]', 'OOMScoreAdjust=-100', 'MemoryMin=512M'],
+            system / 'user.slice.d' / self.MEMORY_CONF: kept,
+            system / 'user-.slice.d' / self.MEMORY_CONF: kept,
+            self.home / '.config/systemd/user/session.slice.d' / self.MEMORY_CONF: kept,
+        }
+
+    def assert_memory_files(self):
+        for path, want in self.memory_files().items():
+            self.assertTrue(path.is_file(), path)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644, path)
+            self.assertEqual([l for l in path.read_text().splitlines() if l and l[0] != '#'], want, path)
+
+    def test_memory_protection_is_installed_and_repaired(self):
+        result = self.run_script('install-systemd-session.sh')
+        self.assert_memory_files()
+        self.assertIn('when you restart the computer', result.stdout)
+        # The user manager can't give the compositor a lower score than its own.
+        compositor = self.home / '.config/systemd/user/workspace-compositor.service'
+        self.assertIn('\nOOMScoreAdjust=-100\n', compositor.read_text())
+        self.assertNotIn('restart user', self.calls())
+        # Without a change there is no password and no note. A changed file comes back.
+        self.clear_calls()
+        result = self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertNotIn('sudo ', self.calls())
+        self.assertNotIn('when you restart the computer', result.stdout)
+        for path in self.memory_files(): path.write_text('[Slice]\n')
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.assert_memory_files()
+        self.assertIn('sudo systemctl daemon-reload', self.calls())
+
+    def test_deferred_root_step_keeps_the_memory_files_apart(self):
+        # All of them have the same name, and wait in one folder.
+        self.env['DENY_SUDO'] = '1'
+        self.run_script('install-systemd-session.sh')
+        self.env.pop('DENY_SUDO')
+        pending = self.home / '.local/share/workspace/pending-root-step.sh'
+        result = subprocess.run(['bash', str(pending)], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_memory_files()
+        self.assertIn('when you restart the computer', result.stdout)
+
+    def test_deferred_root_step_leaves_a_file_off_that_was_switched_off_since(self):
+        self.env['DENY_SUDO'] = '1'
+        self.run_script('install-systemd-session.sh')
+        self.env.pop('DENY_SUDO')
+        [off, *others] = self.memory_files()
+        off.parent.mkdir(parents=True)
+        off.symlink_to('/dev/null')
+        pending = self.home / '.local/share/workspace/pending-root-step.sh'
+        result = subprocess.run(['bash', str(pending)], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(off.is_symlink())
+        for path in others: self.assertTrue(path.is_file(), path)
+
+    def test_a_switched_off_memory_file_stays_off(self):
+        # One of the system and the one of the user.
+        [first, *between, last] = self.memory_files()
+        for off in (first, last):
+            off.parent.mkdir(parents=True)
+            off.symlink_to('/dev/null')
+        result = self.run_script('install-systemd-session.sh')
+        for off in (first, last):
+            self.assertTrue(off.is_symlink(), off)
+        self.assertEqual(result.stdout.count('is switched off with a link to /dev/null'), 2)
+        for path in between: self.assertTrue(path.is_file(), path)
+        # Nothing is left to do, so the next run asks for no password.
+        self.clear_calls()
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertNotIn('sudo ', self.calls())
+
+    def test_documented_removal_takes_the_memory_files_away(self):
+        guide = (REPO / 'desktop/RUNNING-AS-A-SESSION.md').read_text().split('## Removal', 1)[1]
+        [commands] = [b.split('```')[0] for b in guide.split('```sh\n')[1:] if self.MEMORY_CONF in b.split('```')[0]]
+        self.run_script('install-systemd-session.sh')
+        # Someone else's file keeps its folder.
+        files = list(self.memory_files())
+        other = files[0].with_name('10-other.conf')
+        other.write_text('[Service]\n')
+        result = subprocess.run(['bash', '-e', '-c', commands], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path in files: self.assertFalse(path.exists(), path)
+        self.assertTrue(other.exists())
+        for path in files[1:]: self.assertFalse(path.parent.exists(), path.parent)
+        self.assertTrue((self.home / '.config/systemd/user/workspace-session.target').exists())
 
     def test_installs_the_extension_tool_by_name(self):
         self.run_script('install-systemd-session.sh')
