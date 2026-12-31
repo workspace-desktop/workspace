@@ -24,6 +24,8 @@ Environment=WAYLAND_DISPLAY=wayland-0
 Environment=GDK_BACKEND=wayland
 # Apps a widget opens launch into app.slice, so they outlive this process.
 Environment=WORKSPACE_APP_SLICE=1
+# For the apps started from here, see workspace-bar.service.
+MemoryPressureWatch=skip
 # Widget code and pictures run in short closed-off processes below this one, each
 # with its own limits. These are for everything together. The worst case is about
 # 612 MB: two runs of 140 MB with their web.js, one picture of 172 MB and the host

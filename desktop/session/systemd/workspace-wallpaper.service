@@ -23,6 +23,8 @@ Environment=GDK_BACKEND=wayland
 # Apps opened from this component (e.g. desktop icons, pinned apps) launch
 # into app.slice so they survive a compositor crash instead of dying with us.
 Environment=WORKSPACE_APP_SLICE=1
+# For the apps started from here, see workspace-bar.service.
+MemoryPressureWatch=skip
 # gtk4-layer-shell must be preloaded before libwayland (the bar/wallpaper/notifs
 # are layer-shell clients); the wrapper resolves the soname per-distro.
 ExecStart=%h/.local/lib/workspace/run-gjs.sh %h/.local/lib/workspace/workspace-wallpaper/wallpaper.js
