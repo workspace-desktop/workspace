@@ -69,11 +69,16 @@ The promotion PR merges whatever is on `preview` at that moment. Merge it with
 `gh pr merge --merge --match-head-commit <approved commit>`, which refuses any other commit.
 If `preview` has moved on, ask for a new approval.
 
-Agents file ordinary work into `develop`. Release promotion PRs and release tags are
-maintainer actions, with two exceptions. An agent may open the PRs into `preview` when the
-maintainer asks for the release, and may do step 4 when it is approved. Merging a PR into
-`preview` still needs the maintainer's explicit request. No workflow automatically merges a
-PR. The `PR target` check accepts ordinary PRs into `develop`, same-repository `release/*`
+Agents file ordinary work into `develop`. They can also test a release and write its post. For
+the pull requests and the tag of a release, these rules count:
+
+- When Silas asks for a release, an agent may open the PRs into `preview`. It merges them only
+  if Silas asks for that too.
+- When Silas has merged the post for the news site, an agent may open the PR from `preview`
+  into `main`, merge the approved commit and push the version tag. That is step 4 above.
+
+Every other merge or tag of a release is up to the maintainer. No workflow automatically merges
+a PR. The `PR target` check accepts ordinary PRs into `develop`, same-repository `release/*`
 PRs into `preview`, and same-repository `preview` PRs into `main`.
 
 ## Builds and retries
