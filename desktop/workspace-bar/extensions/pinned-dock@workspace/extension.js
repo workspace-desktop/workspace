@@ -30,6 +30,7 @@ import {
 import { desktopAppInfo, onAppsChanged, pinAppInfo, pinAppKey, pinIcon, windowKeys } from '../../appinfo.js';
 import { indicatorKey, makeRefresher, runningByApp as runningOf, sameRunning } from '../../winlist.js';
 import { touchedNames } from '../../filewatch.js';
+import { firstApps } from '../../first-apps.js';
 import { readThumbnail } from '../../thumbs.js';
 import { attachMagnify, dockIconSize, installMagnifyCss, magnifyFit, setMagnifyEdge } from '../../magnify.js';
 import {
@@ -666,26 +667,14 @@ export function enable(ctx) {
     // instead of re-seeding, and the seed's own write can't loop the
     // monitor): seed from the placement's `settings.defaults` (desktop ids).
     // Presets ship a sensible dock; the user's pin edits win forever after.
-    // Aliases of the same app (distro/snap/flatpak ids) dedupe by display
-    // name so one Firefox never becomes three pins.
     if (!GLib.file_test(pinsPath, GLib.FileTest.EXISTS)
         && Array.isArray(ctx.settings?.defaults)) {
-        const seeded = [];
-        const seenIds = new Set();
-        const seenNames = new Set();
-        for (const raw of ctx.settings.defaults) {
-            if (typeof raw !== 'string') continue;
-            const id = raw.endsWith('.desktop') ? raw.slice(0, -8) : raw;
-            if (!id || id.includes('/') || seenIds.has(id)) continue;
-            seenIds.add(id);
+        const nameOf = (id) => {
             // DesktopAppInfo.new returns null for missing ids (no throw).
             const info = Gio.DesktopAppInfo.new(`${id}.desktop`);
-            if (!info) continue;
-            const name = info.get_display_name() || id;
-            if (seenNames.has(name)) continue;
-            seenNames.add(name);
-            seeded.push({ kind: 'app', app: id });
-        }
+            return info ? info.get_display_name() || id : null;
+        };
+        const seeded = firstApps(ctx.settings.defaults, nameOf).map((app) => ({ kind: 'app', app }));
         if (seeded.length) {
             pins = seeded;
             if (!writePins()) {

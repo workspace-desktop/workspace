@@ -1,3 +1,4 @@
+import { FIRST_FAVORITES } from '../../first-apps.js';
 import { MENU_GAP, barPopover, positionAway } from '../../popover.js';
 import { powerMenu } from '../../power-menu.js';
 import { isClosedError } from '../../subprocess.js';
@@ -54,13 +55,6 @@ const CATEGORIES = [
     ['Settings', 'preferences-system-symbolic', ['Settings']],
     ['System', 'computer-symbolic', ['System']],
     ['Utilities', 'applications-utilities-symbolic', ['Utility']],
-];
-
-const DEFAULT_FAVORITE_IDS = [
-    'firefox', 'org.mozilla.firefox', 'chromium', 'google-chrome',
-    'org.gnome.Nautilus', 'org.kde.dolphin', 'thunar',
-    'org.gnome.Console', 'org.gnome.Terminal', 'org.kde.konsole', 'kitty', 'alacritty', 'foot',
-    'org.gnome.TextEditor', 'org.kde.kate', 'code', 'codium',
 ];
 
 const STYLES = ['kickoff', 'tiles', 'centered', 'columns'];
@@ -272,7 +266,7 @@ export function enable(ctx) {
 
     const favoriteIds = () => {
         const conf = Array.isArray(ctx.settings?.favorites) ? ctx.settings.favorites : null;
-        const ids = (conf && conf.length ? conf : DEFAULT_FAVORITE_IDS).map((s) => `${s}`);
+        const ids = (conf && conf.length ? conf : FIRST_FAVORITES).map((s) => `${s}`);
         const have = new Set();
         const out = [];
         for (const id of ids) {
