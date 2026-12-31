@@ -165,6 +165,12 @@ impl Mixed {
         if size.w <= 0 || size.h <= 0 {
             return false;
         }
+        let drawn = real.w > 0 && real.h > 0;
+        let size = if drawn {
+            super::fit_opened(window, size, area.rect.size)
+        } else {
+            size
+        };
         let over = match Self::parent_window(space, window) {
             Some(p) => Rectangle::new(
                 space.element_location(p).unwrap_or(area.rect.loc),
@@ -173,7 +179,7 @@ impl Mixed {
             None => area.rect,
         };
         space.map_element(window.clone(), centred_in(over, size, area.rect), false);
-        real.w > 0 && real.h > 0
+        drawn
     }
 
     /// Whether `window` is fullscreen or maximised, in its current or its pending

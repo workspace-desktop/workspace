@@ -829,6 +829,11 @@ impl Layout for Chill {
         let was = space.element_location(&window);
         self.inner.map_new(space, area, window.clone());
         if fresh {
+            // The margin is not room for the window, so its app should not count on it.
+            let room = room(area).size;
+            if let Some(toplevel) = window.toplevel().filter(|_| room.w > 0 && room.h > 0) {
+                toplevel.with_pending_state(|state| state.bounds = Some(room));
+            }
             // Placed on its first sized commit, see settle_recenter.
             if let Some(id) = id {
                 self.awaiting.insert(id);
@@ -1031,7 +1036,7 @@ impl Layout for Chill {
         // pointer again. A placement the spent burst skipped reports
         // none, so a burst of first commits does not hit-test once each.
         // Its app can have taken note of the end of a maximise long before it draws that.
-        let size = size_ahead(window);
+        let size = super::fit_opened(window, size_ahead(window), room(area).size);
         self.place(space, area, window, size, was)
     }
 

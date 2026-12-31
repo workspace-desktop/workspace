@@ -1714,3 +1714,47 @@ fn a_new_layout_on_one_screen_leaves_the_notes_of_another() {
         assert_eq!(desk.rect(&it), before);
     });
 }
+
+/// An app often picks its first size without a look at the screen. On a small one the
+/// lower end of its window, or the buttons of its dialog, would be out of reach.
+#[test]
+fn a_window_that_opens_too_large_is_asked_to_fit() {
+    // Chill keeps a margin of 8 all round.
+    for (mode, room) in [
+        ("chill", rect(8, 48, 1264, 744)),
+        ("floating", rect(0, 40, 1280, 760)),
+    ] {
+        let mut desk = Desk::new(mode);
+        desk.bar(40);
+        let screen = rect(0, 40, 1280, 760);
+        let inside = |desk: &Desk, window: &Window, room: Rectangle<i32, Logical>| {
+            let now = desk.data.state.space.element_geometry(window).unwrap();
+            assert!(room.contains_rect(now), "{mode}: {now:?}");
+        };
+        let (main, window) = desk.create();
+        desk.draw_as(main, (1200, 900));
+        assert_eq!(desk.app.sizes[&main], (1200, room.size.h), "{mode}");
+        desk.draw(main);
+        desk.glide();
+        inside(&desk, &window, room);
+
+        let (slot, dialog) = desk.create_over(Some(main));
+        desk.draw_as(slot, (500, 900));
+        assert_eq!(desk.app.sizes[&slot], (500, 760), "{mode}");
+        desk.draw(slot);
+        desk.glide();
+        inside(&desk, &dialog, screen);
+
+        // One that fits, and one that cannot be any smaller, keep their size.
+        let (slot, window) = desk.create();
+        desk.draw_as(slot, (400, 300));
+        let (fixed, large) = desk.create();
+        desk.windows[fixed].2.set_min_size(1000, 900);
+        desk.draw_as(fixed, (1000, 900));
+        for (slot, window, size) in [(slot, window, (400, 300)), (fixed, large, (1000, 900))] {
+            let asked = desk.app.sizes.get(&slot).copied().unwrap_or_default();
+            assert!(asked == (0, 0) || asked == size, "{mode}: {asked:?}");
+            assert_eq!(window.geometry().size, size.into(), "{mode}");
+        }
+    }
+}

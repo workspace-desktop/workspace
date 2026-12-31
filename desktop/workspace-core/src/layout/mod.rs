@@ -2139,6 +2139,42 @@ pub fn fit_within(size: Size<i32, Logical>, area: Size<i32, Logical>) -> Size<i3
     Size::from((size.w.min(area.w), size.h.min(area.h)))
 }
 
+/// The size a window that opens with `size` gets on a screen with this `room`, and never less
+/// than `least`, the smallest one its app draws. Pure.
+fn opening_size(
+    size: Size<i32, Logical>,
+    least: Size<i32, Logical>,
+    room: Size<i32, Logical>,
+) -> Size<i32, Logical> {
+    let fitted = fit_within(size, room);
+    Size::from((
+        fitted.w.max(least.w).min(size.w),
+        fitted.h.max(least.h).min(size.h),
+    ))
+}
+
+/// Ask `window`, which just opened with `size`, to fit into `room`, and return the size it is
+/// about to have. Many apps pick their first size without looking at the screen, and on a small
+/// one the lower end of the window would be out of reach.
+pub(crate) fn fit_opened(
+    window: &Window,
+    size: Size<i32, Logical>,
+    room: Size<i32, Logical>,
+) -> Size<i32, Logical> {
+    let fitted = opening_size(size, crate::snap::min_size_of(window), room);
+    if fitted == size || fitted.w <= 0 || fitted.h <= 0 {
+        return size;
+    }
+    if let Some(toplevel) = window.toplevel() {
+        toplevel.with_pending_state(|state| {
+            set_tiled_states(state, false); // a float owns its size
+            state.size = Some(fitted);
+        });
+        toplevel.send_pending_configure();
+    }
+    fitted
+}
+
 /// `loc` moved the shortest way so that a window of `size` at it lies inside `area`
 /// (aligned to the area's origin on an axis where it does not fit). Pure.
 pub fn clamp_into(
@@ -2310,6 +2346,27 @@ mod partition_tests {
         let dp3 = Size::<i32, Logical>::from((DP3.2, DP3.3));
         let small = Size::<i32, Logical>::from((800, 600));
         assert_eq!(fit_within(small, dp3), small);
+    }
+
+    #[test]
+    fn a_new_window_opens_no_larger_than_its_screen_or_its_app_allows() {
+        let size = |w, h| Size::<i32, Logical>::from((w, h));
+        let laptop = size(1366, 716);
+        let none = size(0, 0);
+        assert_eq!(opening_size(size(1200, 760), none, laptop), size(1200, 716));
+        assert_eq!(
+            opening_size(size(1200, 760), size(400, 740), laptop),
+            size(1200, 740),
+            "its app cannot draw it any smaller"
+        );
+        let fixed = size(900, 900);
+        assert_eq!(opening_size(fixed, fixed, laptop), fixed);
+        assert_eq!(opening_size(size(640, 480), none, laptop), size(640, 480));
+        assert_eq!(
+            opening_size(size(640, 480), size(800, 600), laptop),
+            size(640, 480),
+            "it is never made larger"
+        );
     }
 
     #[test]
