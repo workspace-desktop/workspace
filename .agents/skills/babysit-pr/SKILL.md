@@ -14,11 +14,19 @@ These are the rules of this repository. If you also have a general skill for pul
 
 The PR is ready when
 
-- all checks and bots are done,
+- all checks are done, and all bots that review for free,
 - no comment is without a fix or an answer,
 - Greptile gives 5/5, if it reviewed the PR.
 
 The maintainer probably does not look at a PR before that.
+
+## Never pay for a review
+
+You are not allowed to start, accept or approve a paid review, in any form. Do not click or answer an offer to pay, buy credits, start a trial or change the plan, and do not write a comment that makes a bot start a paid review.
+
+- **The bot reached its rate limit.** Wait until it is free again.
+- **The PR is too large for the free plan.** Split it into smaller PRs if that makes sense.
+- **Neither helps.** Go on without this bot and say in the PR which review is missing.
 
 ## Limits
 

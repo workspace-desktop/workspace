@@ -21,6 +21,7 @@ The hardware being aimed at minimum is a 4 core cpu from 2017 or newer with 8gb 
   - Name PRs `<type>: <short description>`. Use `feat`, `fix`, `docs`, `refactor`, `test`, `ci`, or `build`. Write the description as an instruction, such as "add", "fix", or "remove". Aim for under 72 characters. Describe the actual change; avoid vague titles like "improve code", agent names, and claims like "comprehensive" or "production-ready".
   - Put work on its own branch named feature/..., fix/... and so on. If your user is wanting to add new unrelated changes into the same branch, don't do that. If you are confident you can work on multiple things, you may offer to open another branch and work on it there. Branches need to be small and consist of logically grouped changes.
   - Do not reset or force push shared branches. Protect unrelated edits. 
+- Never start, accept or approve a paid review of a PR, also not when a review bot offers it because of a rate limit or a large PR. No agent may agree to costs for a review bot.
 - After filing a PR, babysit it with the skill in [.agents/skills/babysit-pr/SKILL.md](.agents/skills/babysit-pr/SKILL.md). Never merge it yourself, unless the maintainer explicitly asks for it and the babysitting is done.
 
 ## Releases
