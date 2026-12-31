@@ -69,7 +69,9 @@ impl Identity {
             install
                 .as_ref()
                 .is_some_and(|dir| std::path::Path::new(p).parent() == Some(dir))
-                || (matches!(p, "/usr/bin/gjs" | "/usr/bin/gjs-console")
+                || ((matches!(p, "/usr/bin/gjs" | "/usr/bin/gjs-console")
+                    // The package for Ubuntu 24.04 brings its own.
+                    || install.as_ref().is_some_and(|dir| std::path::Path::new(p).starts_with(dir.join("gjs"))))
                     && crate::authz::pid_allowed(pid))
         });
         let exe =

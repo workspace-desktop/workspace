@@ -40,6 +40,8 @@ CONSTRAINTS
 
 # Debian and Ubuntu have no package of the bridge for X11 apps.
 "$HERE/debian/source-package.sh" xwayland-satellite "$OUT/xwayland-satellite"
+# Only for Ubuntu 24.04.
+"$HERE/debian/source-package.sh" workspace-noble "$OUT/workspace-noble"
 
 # Leap has no gtk4-layer-shell. The one of Tumbleweed builds there without changes.
 mkdir "$OUT/gtk4-layer-shell"

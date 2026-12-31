@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds a .deb from release binaries that were built on the oldest Debian or Ubuntu
 # it should run on. The C library and PipeWire versions come from dpkg-shlibdeps.
+# On Ubuntu 24.04 it uses the gjs from build-noble.sh.
 #
 #   packaging/debian/build-deb.sh VERSION OUT_DIR [--bin DIR]...
 set -euo pipefail
@@ -19,6 +20,23 @@ rm -r "$PKG/usr/share/licenses"
 find "$PKG/usr/lib/workspace" -maxdepth 1 -type f -exec sh -c \
     'head -c4 "$1" | grep -q ELF && strip --strip-unneeded "$1"' _ {} \;
 
+GJS=gjs
+if [ "$(. /etc/os-release && echo "${UBUNTU_CODENAME:-}")" = noble ]; then
+    # Its gjs stops timers and loses answers while it cleans up memory. The desktop takes the one
+    # from build-noble.sh instead. All its programs start with one of these scripts or units, and
+    # what they start in turn finds gjs in the same PATH.
+    GJS=workspace-gjs
+    OWN=/usr/lib/workspace/gjs/bin
+    mapfile -t SCRIPTS < <(grep -rlE '^ *exec gjs ' "$PKG/usr/lib/workspace")
+    sed -i "1a export PATH=\"$OWN:\$PATH\"" "${SCRIPTS[@]}"
+    UNITS="$PKG/usr/lib/systemd/user"
+    sed -i "s|^ExecStart=gjs |ExecStart=$OWN/gjs |" "$UNITS/workspace-trash-cleanup.service"
+    sed -i "s|^ExecStart=\(.*/workspace-core\) |ExecStart=/usr/bin/env PATH=$OWN:\${PATH} \1 |" "$UNITS/workspace-compositor.service"
+    grep -q "^ExecStart=$OWN/gjs " "$UNITS/workspace-trash-cleanup.service" &&
+        grep -q "^ExecStart=.*PATH=$OWN:.*/workspace-core " "$UNITS/workspace-compositor.service" || {
+        echo 'build-deb: a unit starts gjs or the compositor in a way this script does not know' >&2; exit 1; }
+fi
+
 mkdir -p "$WORK/debian" "$PKG/DEBIAN"
 printf 'Source: workspace-desktop\n\nPackage: workspace-desktop\nArchitecture: any\n' > "$WORK/debian/control"
 LIBS="$(cd "$WORK" && find "$PKG/usr/lib/workspace" -maxdepth 1 -type f -exec sh -c \
@@ -35,7 +53,7 @@ Section: x11
 Priority: optional
 Homepage: https://github.com/workspace-desktop/workspace
 Installed-Size: $(du -ks "$PKG" | cut -f1)
-Depends: $LIBS, curl, dbus-user-session, gir1.2-gtk-4.0, gir1.2-gtk4layershell-1.0, gir1.2-polkit-1.0, gir1.2-rsvg-2.0, gir1.2-secret-1, gir1.2-soup-3.0, gjs, libegl1, libgles2, libgtk4-layer-shell0, libpam-systemd, librsvg2-common, procps, systemd, xdg-desktop-portal, xdg-desktop-portal-gtk, xdg-utils, xkb-data
+Depends: $LIBS, curl, dbus-user-session, gir1.2-gtk-4.0, gir1.2-gtk4layershell-1.0, gir1.2-polkit-1.0, gir1.2-rsvg-2.0, gir1.2-secret-1, gir1.2-soup-3.0, $GJS, libegl1, libgles2, libgtk4-layer-shell0, libpam-systemd, librsvg2-common, procps, systemd, xdg-desktop-portal, xdg-desktop-portal-gtk, xdg-utils, xkb-data
 Recommends: adwaita-icon-theme, adwaita-icon-theme-legacy, bluez, bubblewrap, fonts-inter, gir1.2-gstreamer-1.0, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-pulseaudio, gstreamer1.0-tools, libarchive-tools | unzip, mesa-utils, network-manager, openssl, pipewire, pipewire-bin, pipewire-pulse, pkexec, pulseaudio-utils, python3, wireplumber, workspace-wallpapers, xdg-desktop-portal-wlr, xwayland-satellite
 Suggests: ddcutil
 Description: Wayland desktop with a Rust compositor and a GTK shell

@@ -6,7 +6,7 @@
 | Fedora | `fedora/workspace-desktop.spec` | Fedora 44 |
 | openSUSE Tumbleweed | the same RPM recipe | December 2026 |
 | openSUSE Leap | the same RPM recipe | Leap 16.1 |
-| Ubuntu, Mint, Debian | `debian/build-deb.sh` | Ubuntu 26.04, Linux Mint 27, Debian 13 |
+| Ubuntu, Mint, Debian | `debian/build-deb.sh` | Ubuntu 26.04, Linux Mint 27 and 22.3, Debian 13 |
 | NixOS | `../flake.nix` and `nix/` | NixOS 26.11 in a virtual machine |
 
 The openSUSE Build Service makes a repository of the packages for all but NixOS, see
@@ -50,7 +50,8 @@ pacman hook runs it, because pacman ignores a failed `pre_remove()`.
 ## Build
 
 Build the seven crates in release mode, with Rust 1.92 or newer. On Debian 13 that is in the
-packages `rustc-web` and `cargo-web`:
+packages `rustc-web` and `cargo-web`, and on Ubuntu 24.04 in `rustc-1.97` and `cargo-1.97`,
+whose programs are in `/usr/lib/rust-1.97/bin`:
 
 ```sh
 export CARGO_TARGET_DIR=$PWD/target
@@ -76,6 +77,17 @@ makes its package and names what it needs. Add it to the same release or reposit
 
 ```sh
 packaging/debian/build-xwayland-satellite.sh dist
+```
+
+Ubuntu 24.04 and Linux Mint 22 lack more. `build-noble.sh` makes three packages for them:
+
+- `workspace-gjs`. The gjs 1.80 of Ubuntu 24.04 stops timers and loses answers while it cleans
+  up memory, so the bar freezes after a while. This is the same version with that bug fixed,
+  in `/usr/lib/workspace/gjs`. Only Workspace uses it. The fixes are in `gjs-1.80.patch`.
+- `libgtk4-layer-shell0` and `gir1.2-gtk4layershell-1.0`, which place the bar and the dock.
+
+```sh
+packaging/debian/build-noble.sh dist
 ```
 
 Fedora or openSUSE. The first command makes a source archive that holds every
@@ -154,10 +166,11 @@ network while it builds. This makes source packages that hold every crate:
 packaging/obs/prepare.sh 1-alpha dist/obs
 ```
 
-`dist/obs` gets three folders, one for each package of the project there. The service
+`dist/obs` gets four folders, one for each package of the project there. The service
 takes the RPM recipe for Fedora and openSUSE, the `.dsc` for Debian and Ubuntu and the
-`PKGBUILD` for Arch. Build `xwayland-satellite` only for Debian and Ubuntu, and
-`gtk4-layer-shell` only for Leap. Arch has two packages with cargo, so the project there needs
+`PKGBUILD` for Arch. For the repository `xUbuntu_24.04` it takes the `.dsc` with that name.
+Build `xwayland-satellite` only for Debian and Ubuntu, `workspace-noble` only for Ubuntu 24.04,
+and `gtk4-layer-shell` only for Leap. Arch has two packages with cargo, so the project there needs
 `Prefer: rust` for Arch in its configuration. Debian 13 has Rust 1.85, but its packages
 `rustc-web` and `cargo-web` are new enough, and the service picks them by itself.
 
@@ -172,4 +185,4 @@ number at the end of `VERSION` in `debian/build-xwayland-satellite.sh`.
 ## Not supported
 
 - The BSDs have no systemd and no logind, which start and watch the session.
-- Ubuntu 24.04, Linux Mint 22 and Debian 12 have a GTK that is too old. Workspace needs 4.18.
+- Debian 12 has a GTK that is too old. Workspace needs 4.14.
