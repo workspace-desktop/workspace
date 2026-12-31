@@ -633,7 +633,12 @@ impl Chill {
         for (id, w) in found {
             self.joining.remove(&id);
             self.awaiting.remove(&id);
-            self.opening.remove(&id);
+            let opens = self.opening.remove(&id);
+            if is_dialog(&w) {
+                // One first drawn while hidden still has to get its place over its parent.
+                self.inner.settle_recenter(space, area, &w);
+                continue;
+            }
             let Some(loc) = space.element_location(&w) else {
                 continue;
             };
@@ -642,22 +647,24 @@ impl Chill {
             let size = size_in_group(&w)
                 .or_else(|| super::asked_size(&w))
                 .unwrap_or_else(|| w.geometry().size);
-            if is_dialog(&w) || !screen.contains(centre(Rectangle::new(loc, size))) {
+            if !opens && !screen.contains(centre(Rectangle::new(loc, size))) {
                 continue;
             }
             if Mixed::has_size(&w) && !is_fullscreen_or_maximized(&w) {
                 // The group gives it its place, not the floating layout.
                 self.inner.cancel_recenter(id);
+                let fitted = if opens {
+                    super::fit_opened(&w, size, room(area).size)
+                } else {
+                    super::fit_within(size, area.rect.size)
+                };
                 // Too big for this screen: shrunk to fit it, as adopt does.
-                let fitted = super::fit_within(size, area.rect.size);
-                if fitted != size {
-                    if let Some(t) = w.toplevel() {
-                        t.with_pending_state(|state| {
-                            super::set_tiled_states(state, false);
-                            state.size = Some(fitted);
-                        });
-                        t.send_pending_configure();
-                    }
+                if let Some(t) = w.toplevel().filter(|_| !opens && fitted != size) {
+                    t.with_pending_state(|state| {
+                        super::set_tiled_states(state, false);
+                        state.size = Some(fitted);
+                    });
+                    t.send_pending_configure();
                 }
                 self.place(space, area, &w, fitted, Some(loc));
             } else {
@@ -733,8 +740,8 @@ impl Chill {
     }
 
     /// Place the new windows that have a size but were not placed on their
-    /// first sized commit, because a move or resize grab held it back and the
-    /// client has not committed since.
+    /// first sized commit, because a move or resize grab held it back or their
+    /// workspace was hidden, and the client has not committed since.
     fn place_waiting(&mut self, space: &mut Space<Window>, area: LayoutArea) {
         let ready: Vec<(WinId, Window)> = space
             .elements()
@@ -742,12 +749,15 @@ impl Chill {
                 let id = window_state(w)?.id;
                 let ready = self.awaiting.contains(&id)
                     && Mixed::has_size(w)
-                    && !is_dialog(w)
                     && !is_fullscreen_or_maximized(w);
                 ready.then(|| (id, w.clone()))
             })
             .collect();
         for (id, w) in ready {
+            if is_dialog(&w) {
+                self.settle_recenter(space, area, &w);
+                continue;
+            }
             self.awaiting.remove(&id);
             self.inner.cancel_recenter(id);
             let (was, size) = self
@@ -1047,6 +1057,7 @@ impl Layout for Chill {
             if is_dialog && Mixed::has_size(window) {
                 self.awaiting.remove(&id);
                 self.opening.remove(&id);
+                self.deferred.remove(&id);
             }
             // A dialog centres over its parent, as in the floating layout.
             return self.inner.settle_recenter(space, area, window);
@@ -1501,7 +1512,8 @@ pub fn has_old_size(window: &Window) -> bool {
     drawn.is_some_and(|d| d.0.borrow().is_some())
 }
 
-/// Whether the app of `window` has ever drawn it filling the screen.
+/// Whether the app of `window` has ever drawn it at a size that was not the window's own:
+/// filling the screen, or from before a change of its screen. It is no new window then.
 pub fn has_filled(window: &Window) -> bool {
     window.user_data().get::<DrawnFilling>().is_some()
 }

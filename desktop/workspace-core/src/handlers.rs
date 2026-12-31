@@ -3018,6 +3018,8 @@ impl WorkspaceCore {
         let waits = held.is_some_and(|held| held.old_picture || !minimized);
         if first || waits || crate::layout::chill::has_old_size(window) {
             crate::layout::chill::on_commit(window);
+        } else {
+            crate::layout::forget_opening_size(window);
         }
         if held.is_some_and(|held| held.ends(window)) {
             self.reconcile_exempt.remove(&id);

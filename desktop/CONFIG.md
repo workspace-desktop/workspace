@@ -1554,8 +1554,9 @@ The one exception is a window too big for the screen it moves to (see below).
 - A window pushed against the screen edge goes along the other axis, and failing
   that slides as far as the edge allows. It never jumps across the window that
   pushed it, and it stays put rather than end up hidden behind another window.
-- A window larger than the screen it comes back to or moves onto is shrunk to
-  fit that screen. This is the only time Chill changes a size.
+- A window larger than the screen it opens on, comes back to or moves onto is
+  asked to fit that screen. One that opens is never asked to be smaller than its
+  app allows. These are the only times Chill changes a size.
 - Switching a workspace to Chill moves nobody. The first open or close there
   centres the group. A new screen size, or a bar or dock that comes or goes,
   centres it again in the new area.

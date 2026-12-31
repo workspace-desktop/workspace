@@ -2162,10 +2162,10 @@ pub(crate) fn fit_opened(
     size: Size<i32, Logical>,
     room: Size<i32, Logical>,
 ) -> Size<i32, Logical> {
-    let first = window.user_data().insert_if_missing(OpeningSize::default);
     let fitted = opening_size(size, crate::snap::min_size_of(window), room);
     let nothing = fitted == size || fitted.w <= 0 || fitted.h <= 0;
-    if !first || nothing || chill::has_filled(window) {
+    let asked = window.user_data().get::<OpeningSize>().is_some();
+    if nothing || asked || chill::has_filled(window) {
         return size;
     }
     let Some(toplevel) = window.toplevel() else {
@@ -2176,33 +2176,60 @@ pub(crate) fn fit_opened(
         state.size = Some(fitted);
     });
     toplevel.send_pending_configure();
-    if let Some(asked) = window.user_data().get::<OpeningSize>() {
-        asked.0.set(Some(fitted));
-    }
+    let asked = || OpeningSize(std::cell::Cell::new(Some(fitted)));
+    window.user_data().insert_if_missing(asked);
     fitted
 }
 
 /// The size that [`fit_opened`] asked the app of a window for, while that holds.
-#[derive(Default)]
 struct OpeningSize(std::cell::Cell<Option<Size<i32, Logical>>>);
 
-/// The app of `window` has committed. Once it draws another size than [`fit_opened`] asked for,
-/// that is its own choice, as in any other window: the next configure does not take it back.
+/// The app of `window` has committed, in sight or not. Once it draws another size than
+/// [`fit_opened`] asked for, that is its own choice, as in any other window: the next configure
+/// does not take it back. A tile, a snap or a maximise can ask for the very same size. That one
+/// stays.
 pub(crate) fn forget_opening_size(window: &Window) {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
     let Some(asked) = window.user_data().get::<OpeningSize>() else {
         return;
     };
     let (Some(size), Some(toplevel)) = (asked.0.get(), window.toplevel()) else {
         return;
     };
-    if asked_size(window) == Some(size) {
+    let given = [
+        State::Maximized,
+        State::Fullscreen,
+        State::Resizing,
+        State::TiledLeft,
+        State::TiledRight,
+        State::TiledTop,
+        State::TiledBottom,
+    ];
+    let ours = toplevel.with_pending_state(|state| {
+        state.size == Some(size) && !given.iter().any(|given| state.states.contains(*given))
+    });
+    if ours {
         let answered = toplevel.current_state().size == Some(size);
-        if !answered || window.geometry().size == size {
+        if !answered || drawn_size(toplevel) == size {
             return;
         }
         toplevel.with_pending_state(|state| state.size = None);
     }
     asked.0.set(None);
+}
+
+/// The size of the last picture of `toplevel`. Its window can still count as large as before
+/// that, see `committed_out_of_sight`.
+fn drawn_size(toplevel: &smithay::wayland::shell::xdg::ToplevelSurface) -> Size<i32, Logical> {
+    use smithay::wayland::shell::xdg::SurfaceCachedState;
+    let surface = toplevel.wl_surface();
+    let whole = smithay::desktop::utils::bbox_from_surface_tree(surface, (0, 0));
+    let inside = with_states(surface, |states| {
+        let mut cached = states.cached_state.get::<SurfaceCachedState>();
+        cached.current().geometry
+    });
+    let inside = inside.and_then(|inside| inside.intersection(whole));
+    inside.unwrap_or(whole).size
 }
 
 /// `loc` moved the shortest way so that a window of `size` at it lies inside `area`
