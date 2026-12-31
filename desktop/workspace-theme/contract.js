@@ -366,9 +366,13 @@ function inlineOwn(value, own, warn) {
     return out;
 }
 
+// The declarations of a rule with the theme's own custom properties written in, for a GTK
+// that has none. GTK reports what is left of them.
+const writtenIn = (body, own) => splitOutside(body, ';').map((d) => inlineOwn(d, own, () => {})).join(';');
+
 // `:root { --workspace-x: v; }` becomes `@define-color workspace_x v;`. Custom
 // properties that are not tokens stay in a `:root` rule for the toolkit.
-function translateRoot(body, warn, own) {
+function translateRoot(body, warn, own, variables) {
     const defines = [];
     const rest = [];
     for (const raw of splitOutside(stripComments(body), ';')) {
@@ -385,7 +389,7 @@ function translateRoot(body, warn, own) {
         defines.push(`@define-color ${tokenColor(m[1])} ${translateVars(inlineOwn(m[2].trim(), own, warn))};`);
     }
     let out = defines.join(' ');
-    if (rest.length) out += `${out ? ' ' : ''}:root { ${translateVars(rest.join('; '))}; }`;
+    if (rest.length && variables) out += `${out ? ' ' : ''}:root { ${translateVars(rest.join('; '))}; }`;
     return out;
 }
 
@@ -474,8 +478,11 @@ function schemeColors(text, dark) {
  * Returns `{ css, warnings }`. `warnings` lists what the theme uses outside the
  * contract as `{ line, message }`, each message once, at most 20. A theme with
  * warnings still loads: those parts pass through unchanged.
+ *
+ * `variables` says whether the toolkit has custom properties, as GTK does from 4.16 on. For an
+ * older one the values of the theme's own properties are written into its rules.
  */
-export function translateTheme(text, dark = false) {
+export function translateTheme(text, dark = false, variables = true) {
     const source = typeof text === 'string' ? schemeColors(text, dark) : '';
     const warnings = [];
     const seen = new Set();
@@ -522,11 +529,12 @@ export function translateTheme(text, dark = false) {
         const body = source.slice(stop + 1, close);
         const segment = source.slice(i, Math.min(source.length, close + 1));
         if (stripComments(prelude).trim() === ':root') {
-            out += keepLines(segment, translateRoot(body, warn, own));
+            out += keepLines(segment, translateRoot(body, warn, own, variables));
         } else {
             const selectors = splitOutside(prelude, ',').map((s) => translateSelector(s, warn));
             checkDeclarations(body, warn);
-            out += `${selectors.join(',')}{${translateVars(body)}${close < source.length ? '}' : ''}`;
+            const values = variables ? body : writtenIn(body, own);
+            out += `${selectors.join(',')}{${translateVars(values)}${close < source.length ? '}' : ''}`;
         }
         i += segment.length;
     }

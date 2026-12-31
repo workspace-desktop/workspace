@@ -173,7 +173,8 @@ functions, `var()`, and the following color functions:
 | `mix(a, b, f)` | `a` moved toward `b` by `f`, from 0 to 1, alpha included |
 
 A theme may define its own custom properties in `:root` and read them with
-`var()`. In a token this works everywhere, in any other rule it needs GTK 4.16.
+`var()`. GTK before 4.16 has no custom properties, so the shell writes the values
+into the rules there.
 
 ## Transparency and the tokens
 

@@ -55,6 +55,18 @@ const messages = (text) => translateTheme(text).warnings.map((w) => w.message);
     assert.ok(performance.now() - start < 1000);
 }
 {
+    // a toolkit without custom properties gets the values of the theme's own ones
+    const theme = ':root { --mine: #f00; --edge: 1px solid var(--mine); --workspace-accent: var(--mine); }\n.x { border: var(--edge); color: var( --mine ); background: var(--workspace-accent); }';
+    const { css, warnings } = translateTheme(theme, false, false);
+    assert.equal(squash(css), '@define-color workspace_accent #f00; .x { border: 1px solid #f00; color: #f00; background: @workspace_accent; }');
+    assert.deepEqual(warnings, []);
+    // no bundled theme needs them
+    const dir = join(dirname(fileURLToPath(import.meta.url)), '../../config/themes');
+    for (const file of readdirSync(dir).filter((f) => f.endsWith('.css')))
+        for (const dark of [false, true])
+            assert.doesNotMatch(translateTheme(readFileSync(join(dir, file), 'utf8'), dark, false).css.replace(/\/\*[^]*?\*\//g, ''), /var\(|:root/, file);
+}
+{
     // rules inside @media are translated too; a token cannot be set there
     const { css, warnings } = translateTheme('@media (prefers-color-scheme: dark) {\n  .workspace-menu { color: var(--workspace-panel-fg); }\n  .x:not(.workspace-menu) { color: red; }\n}\n.y { color: blue; }');
     assert.equal(squash(css), '@media (prefers-color-scheme: dark) { .workspace-menu > contents { color: @workspace_panel_fg; } .x:not(.workspace-menu) { color: red; } } .y { color: blue; }');

@@ -470,7 +470,7 @@ export function checkWindow(app, services = {}) {
                     : list(workspace ?? 'Version not known', top.build?.day && `built on ${long(top.build.day)}`)),
             ])]);
         };
-        const views = new Gtk.Stack({ vhomogeneous: false, vexpand: false, transition_type: CROSSFADE });
+        const views = new Gtk.Stack({ hhomogeneous: false, vhomogeneous: false, vexpand: false, transition_type: CROSSFADE });
         views.add_named(inWords(), 'words');
         views.add_named(box([new Gtk.ScrolledWindow({ child: exact, hscrollbar_policy: Gtk.PolicyType.NEVER, min_content_height: 280, vexpand: true, css_classes: ['check-page'] })], { css_classes: ['settings-card'], overflow: Gtk.Overflow.HIDDEN }), 'exact');
         const update = () => { exact.set_label(text()); };

@@ -228,7 +228,7 @@ try {
                 if (Gtk.check_version(4, 20, 0) && error.message === 'Unknown @ rule') return;
                 errors.push(`${section.to_string()} ${error.message}`);
             });
-            css.load_from_string(translateTheme(new TextDecoder().decode(bytes), dark).css);
+            css.load_from_string(translateTheme(new TextDecoder().decode(bytes), dark, Gtk.check_version(4, 16, 0) === null).css);
             const themeCss = new TextDecoder().decode(bytes);
             css.load_from_string(libadwaitaCss(appPalette({ themeCss }), appPalette({ themeCss, dark: true })));
             if (errors.length) throw new Error(errors.join('\n'));

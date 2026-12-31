@@ -181,10 +181,10 @@ export function watchBlurActive(Gio, onChange) {
 // construct outside it is logged once per load. Should the translation itself
 // fail, the file goes to GTK as written, which is what happened before the
 // contract existed.
-function themeCss(text, path, dark) {
+function themeCss(text, path, dark, Gtk) {
     if (!text) return '';
     try {
-        const { css, warnings } = translateTheme(text, dark);
+        const { css, warnings } = translateTheme(text, dark, Gtk.check_version(4, 16, 0) === null);
         for (const w of warnings) log(`[theme] ${path}:${w.line}: ${w.message}`);
         return css;
     } catch (e) {
@@ -252,7 +252,7 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
         adaptive = '';
     };
     const recolor = () => provider.load_from_string(
-        themeCss(adaptive, path, scheme.get_string('color-scheme') === 'prefer-dark'));
+        themeCss(adaptive, path, scheme.get_string('color-scheme') === 'prefer-dark', Gtk));
     const load = () => {
         let text = '';
         try {
@@ -275,7 +275,7 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
             }
         }
         stopScheme();
-        provider.load_from_string(themeCss(text, path, false));
+        provider.load_from_string(themeCss(text, path, false, Gtk));
     };
     load();
 
