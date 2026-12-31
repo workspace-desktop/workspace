@@ -8,7 +8,7 @@ use smithay::reexports::rustix::process::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::OwnedFd;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -214,6 +214,8 @@ impl Identity {
     fn vital(&self) -> bool {
         let name = self.program();
         let unit = self.unit.rsplit('/').next().unwrap_or("");
+        // Many apps start this way, such as "dbus-:1.2-org.gnome.Nautilus@0.service".
+        let by_bus = unit.starts_with("dbus-:");
         // These are per-app wrappers, not the user's service manager or bus.
         let helper = self.scope().is_some()
             && matches!(
@@ -249,10 +251,10 @@ impl Identity {
                 "pinentry",
             ]
             .iter()
-            .any(|s| !helper && name.starts_with(s) || unit.starts_with(s))
+            .any(|s| !helper && name.starts_with(s) || unit.starts_with(s) && !by_bus)
             // An app can have such a name too, but it runs in a scope.
             || unit.ends_with(".service")
-                && (unit.contains("portal") || unit.contains("keyring"))
+                && ["portal", "keyring", "secrets"].iter().any(|s| unit.contains(s))
     }
 
     /// A shell, a terminal or an editor with one: much may hang on it.
@@ -1119,7 +1121,6 @@ struct Session {
 struct List {
     session: Session,
     rows: Rows,
-    next: u64,
     /// How many programs Linux has closed since the computer started.
     kills: u64,
     closed: Option<String>,
@@ -1127,7 +1128,7 @@ struct List {
 
 /// The kernel counts every program it closes because memory ran out. Which one
 /// it was stands only in its log, and that is closed to normal users.
-fn kernel_kills() -> u64 {
+pub(super) fn kernel_kills() -> u64 {
     read_small("/proc/vmstat", 65536)
         .and_then(|s| {
             s.lines()
@@ -1176,7 +1177,6 @@ impl List {
         Self {
             session,
             rows: Rows::default(),
-            next: 0,
             kills: kernel_kills(),
             closed: None,
         }
@@ -1189,10 +1189,12 @@ impl List {
         if kills <= std::mem::replace(&mut self.kills, kills) {
             return;
         }
-        let stopped = self.session.warning.stopped.lock();
-        let stopped = stopped.unwrap_or_else(|e| e.into_inner());
-        // To read about processes can take long, and a press needs the lock.
-        let stopped: HashSet<String> = stopped.keys().cloned().collect();
+        // To read about processes can take long, and a press needs the lock meanwhile.
+        let stopped: HashSet<String> = {
+            let stopped = self.session.warning.stopped.lock();
+            let stopped = stopped.unwrap_or_else(|e| e.into_inner());
+            stopped.keys().cloned().collect()
+        };
         let gone = self.rows.iter().map(|(_, app)| app).filter(|app| {
             !stopped.contains(&app.key)
                 && app.members.iter().any(|p| {
@@ -1239,6 +1241,11 @@ impl List {
             // To stop a smaller one does not help.
             scan(w.kind, card.as_ref(), &windows, w.total / 100)
         };
+        // Linux can have closed one meanwhile, and the old list still has its name.
+        if !self.session.nested() {
+            self.note_kills(kernel_kills());
+            view.closed.clone_from(&self.closed);
+        }
         self.rows = Arc::new(self.place(apps));
         let stopped = w.stopped.lock().unwrap_or_else(|e| e.into_inner());
         let mut other = used;
@@ -1278,6 +1285,9 @@ impl List {
     /// Every program keeps its row while it is in the list, so no button moves
     /// away under the pointer. New ones take the rows that are free.
     fn place(&mut self, apps: Vec<App>) -> Vec<(u64, App)> {
+        // No number comes twice. A press can wait while the warning closes and opens
+        // again, and must not find another program then.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut slots: Vec<Option<(u64, App)>> = Vec::new();
         slots.resize_with(apps.len().min(ROWS - 1), || None);
         let mut new = Vec::new();
@@ -1289,10 +1299,7 @@ impl List {
             match old {
                 Some(i) if i < slots.len() => slots[i] = Some((self.rows[i].0, app)),
                 Some(i) => new.push((self.rows[i].0, app)),
-                None => {
-                    self.next += 1;
-                    new.push((self.next, app));
-                }
+                None => new.push((NEXT.fetch_add(1, Ordering::Relaxed), app)),
             }
         }
         let mut new = new.into_iter();
@@ -1886,6 +1893,9 @@ mod tests {
         // "b" ended, and the new one takes its place.
         assert_eq!(look(&["d", "c", "a"]).0, ["a", "d", "c"]);
         assert_eq!(look(&["c"]).0, ["c"]);
+        // The warning closed and opened again. A press from before finds nothing.
+        let other = session(Kind::Ram).place(apps(&["x"]));
+        assert_ne!(other[0].0, id);
         assert_eq!(look(&["1", "2", "3", "4", "5", "6"]).0.len(), ROWS - 1);
     }
 
@@ -2050,6 +2060,16 @@ mod tests {
         );
         assert!(wallpaper.desktop() && wallpaper.protected());
         assert!(app(810001, "helper", "/session.slice/other.service").protected());
+        let bus = "/user.slice/app.slice/app-dbus.slice/dbus-:1.2-org";
+        for (program, name, vital) in [
+            ("nautilus", "gnome.Nautilus", false),
+            ("at-spi2-registryd", "a11y.atspi.Registry", true),
+            ("ksecretd", "freedesktop.secrets", true),
+            ("document", "freedesktop.portal.Documents", true),
+        ] {
+            let unit = format!("{bus}.{name}@0.service");
+            assert_eq!(app(810002, program, &unit).protected(), vital, "{name}");
+        }
         let mut other = app(810001, "browser", "/app.slice/run-1.scope");
         other.uid += 1;
         assert!(other.pin().is_none());

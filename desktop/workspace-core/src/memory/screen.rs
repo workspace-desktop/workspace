@@ -106,7 +106,9 @@ struct Question {
     text: Typed,
     reply: async_channel::Sender<String>,
     body: String,
-    since: Instant,
+    /// It is in the last picture that went to the display, and there since then.
+    sent: bool,
+    seen: Option<Instant>,
 }
 
 /// Longer ones do not fit into one line to the portal.
@@ -138,7 +140,8 @@ impl Question {
             text: Typed::new()?,
             reply: reply.clone(),
             body: body.into(),
-            since: Instant::now(),
+            sent: false,
+            seen: None,
         })
     }
 
@@ -221,6 +224,8 @@ pub(crate) struct Screen {
     keys_from: Option<Instant>,
     asking: Option<Asking>,
     ended: Option<Instant>,
+    /// How many programs Linux had closed when the warning opened.
+    kills: u64,
 }
 
 impl Screen {
@@ -290,7 +295,7 @@ impl Screen {
         match hit {
             Hit::Keep => self.known(now),
             // An Enter for the list must not send a password that is not typed yet.
-            Hit::Go => self.seen.is_some_and(old) && self.question().is_some_and(|q| old(q.since)),
+            Hit::Go => self.question().is_some_and(|q| q.seen.is_some_and(old)),
             Hit::Row(id) => {
                 let row = self.rows.iter().find(|r| r.id == id);
                 self.seen.is_some_and(old)
@@ -325,7 +330,16 @@ impl Screen {
                 *choice = None;
             }
         }
+        let closed = self.view.closed.take();
         self.view = view;
+        self.view.closed = self.view.closed.take().or(closed);
+    }
+
+    /// Linux has closed a program, but the list is still busy and can't name it yet.
+    fn count_kills(&mut self, kills: u64) {
+        if kills > self.kills && self.view.closed.is_none() {
+            self.view.closed = Some("a program".into());
+        }
     }
 
     /// The last picture is on its way to the display.
@@ -333,6 +347,11 @@ impl Screen {
         if self.made == Some(true) {
             self.made = None;
             self.on_way = true;
+            // The question hides the list.
+            if let Some(question) = self.asking.as_mut().and_then(|a| a.question.as_mut()) {
+                question.sent = true;
+                return;
+            }
             for row in &mut self.rows {
                 row.sent = true;
             }
@@ -344,10 +363,20 @@ impl Screen {
         if !std::mem::take(&mut self.on_way) {
             return false;
         }
+        let question = self.asking.as_mut().and_then(|a| a.question.as_mut());
+        if let Some(question) = question.filter(|q| q.sent) {
+            question.seen.get_or_insert(now);
+        }
         for row in self.rows.iter_mut().filter(|r| r.sent) {
             row.seen.get_or_insert(now);
         }
         self.seen.replace(self.seen.unwrap_or(now)).is_none()
+    }
+
+    /// Somebody pressed keys a moment ago that did nothing here, maybe for a password.
+    fn typing(&self) -> bool {
+        let lately = |at: Instant| Instant::now() < at + PAUSE;
+        self.keys_from.is_some_and(lately)
     }
 
     /// "One moment" stays until the list says what came of it.
@@ -484,6 +513,7 @@ impl WorkspaceCore {
             keys_from: None,
             asking: None,
             ended: None,
+            kills: apps::kernel_kills(),
         });
         self.memory_take_input();
         self.memory_check(w);
@@ -586,6 +616,7 @@ impl WorkspaceCore {
             return;
         };
         let now = Instant::now();
+        let told = screen.view.closed.is_some();
         let mut left_open = false;
         match news {
             News::View(view) => screen.look(view),
@@ -611,10 +642,16 @@ impl WorkspaceCore {
                 }
                 let this = |a: &mut Asking| Arc::ptr_eq(&a.asker, &asker);
                 left_open = screen.asking.take_if(this).is_some_and(|a| a.aside);
+                if !problem.is_empty() {
+                    // Another try does not have to wait for the next list.
+                    screen.pressing.retain(|p| p.act != Act::Ask);
+                }
                 screen.done(problem);
             }
         }
-        if !w.live() && screen.ended.is_none() {
+        // What Linux closed can be known a moment later, and that wants reading.
+        if !w.live() && (screen.ended.is_none() || screen.view.closed.is_some() && !told) {
+            screen.count_kills(apps::kernel_kills());
             screen.ended = Some(now);
             screen.hint = "";
             screen.focus = None;
@@ -651,8 +688,7 @@ impl WorkspaceCore {
             let Some(screen) = screen.filter(|s| s.ended == Some(ended)) else {
                 return;
             };
-            let typing = |at: Instant| Instant::now() < at + PAUSE;
-            if screen.keys_from.is_some_and(typing) {
+            if screen.typing() {
                 state.memory_leave(ended, PAUSE);
             } else {
                 state.memory_shut();
@@ -670,7 +706,8 @@ impl WorkspaceCore {
         if screen.asking.as_ref().is_some_and(|a| a.aside) {
             return true;
         }
-        if screen.enough() {
+        // The rest of a password must not go to an app or into the new dialog.
+        if screen.enough() && !screen.typing() {
             self.memory_shut();
             return true;
         }
@@ -725,6 +762,9 @@ impl WorkspaceCore {
             return Some(reply);
         }
         (screen.hover, screen.focus, screen.pressed) = (None, None, None);
+        for row in &mut screen.rows {
+            (row.sent, row.seen) = (false, None);
+        }
         self.queue_redraw();
         None
     }
@@ -1196,6 +1236,7 @@ mod tests {
             keys_from: None,
             asking: None,
             ended: None,
+            kills: apps::kernel_kills(),
         };
         screen.look(view(rows));
         appear(&mut screen, Instant::now());
@@ -1298,6 +1339,7 @@ mod tests {
             state.memory.screen = Some(s);
             let (reply, answer) = async_channel::bounded(1);
             let back = state.memory_question("", BODY, mode, asker, reply);
+            appear(state.memory.screen.as_mut().unwrap(), Instant::now());
             (back, answer)
         };
         let press = |state: &mut WorkspaceCore, sym, letter| {
@@ -1548,6 +1590,101 @@ mod tests {
     }
 
     #[test]
+    fn a_question_hides_the_rows_and_needs_its_own_picture() {
+        let mut events = calloop::EventLoop::try_new().unwrap();
+        let display = smithay::reexports::wayland_server::Display::new().unwrap();
+        let mut state = WorkspaceCore::new(&mut events, display);
+        let start = Instant::now();
+        let mut s = screen(vec![row(1, Act::Stop)]);
+        appear(&mut s, start);
+        s.asking = Some(Asking::default());
+        *s.asking.as_ref().unwrap().asker.pid.lock().unwrap() = 7;
+        // A picture of the list is on its way when the question comes.
+        s.made = Some(true);
+        s.send();
+        state.memory.screen = Some(s);
+        let mode = crate::bus::PromptMode::Secret;
+        let (reply, _answer) = async_channel::bounded(1);
+        assert!(state
+            .memory_question("", BODY, mode, Some(7), reply)
+            .is_none());
+        let s = state.memory.screen.as_mut().unwrap();
+        s.show(start);
+        let later = start + GUARD;
+        assert!(!s.meant(Hit::Go, later), "only the list was there");
+        appear(s, start);
+        assert!(!s.meant(Hit::Go, start) && s.meant(Hit::Go, later));
+        // The question is over. Nobody could see the list behind it.
+        s.asking = None;
+        assert!(!s.meant(Hit::Row(1), later));
+        appear(s, later);
+        assert!(!s.meant(Hit::Row(1), later) && s.meant(Hit::Row(1), later + GUARD));
+    }
+
+    #[test]
+    fn a_client_hears_nothing_of_the_keys_for_the_warning() {
+        use smithay::backend::input::KeyState::{Pressed, Released};
+        let mut events = calloop::EventLoop::try_new().unwrap();
+        let display = smithay::reexports::wayland_server::Display::new().unwrap();
+        let mut state = WorkspaceCore::new(&mut events, display);
+        let key = |code| ("kbd".to_string(), code);
+        // "a" was held before the warning came, and "s" is pressed after that.
+        state.route_keyboard_key(key(38), Pressed, 0);
+        state.memory.screen = Some(screen(vec![row(1, Act::Stop)]));
+        assert!(state.route_keyboard_key(key(39), Pressed, 1));
+        let held = state.held_repeating_keys();
+        assert_eq!(held.iter().map(|k| k.raw()).collect::<Vec<_>>(), [38]);
+        assert!(state.route_keyboard_key(key(39), Released, 2));
+        for (shift, state_of_it) in [(50, Pressed), (50, Released)] {
+            assert!(state.route_keyboard_key(key(shift), state_of_it, 3));
+        }
+        assert!(!state.route_keyboard_key(key(38), Released, 4));
+    }
+
+    #[test]
+    fn a_name_that_comes_after_the_good_news_can_be_read() {
+        let mut events = calloop::EventLoop::try_new().unwrap();
+        let display = smithay::reexports::wayland_server::Display::new().unwrap();
+        let mut state = WorkspaceCore::new(&mut events, display);
+        let s = screen(vec![row(1, Act::Stop)]);
+        let w = s.warning.clone();
+        state.memory.screen = Some(s);
+        w.active.store(false, Ordering::Release);
+        let mut news = |closed: Option<&str>| {
+            let view = View {
+                closed: closed.map(Into::into),
+                ..view(Vec::new())
+            };
+            state.memory_news(w.clone(), News::View(view));
+            state.memory.screen.as_ref().unwrap().ended.unwrap()
+        };
+        let first = news(None);
+        assert_eq!(news(None), first);
+        // It starts again, so it stays as long as this text needs.
+        let named = news(Some("script"));
+        assert!(named > first);
+        assert_eq!(news(Some("script")), named);
+    }
+
+    #[test]
+    fn a_busy_list_does_not_hide_that_linux_closed_a_program() {
+        let mut s = screen(vec![row(1, Act::Stop)]);
+        s.count_kills(s.kills);
+        assert_eq!(s.view.closed, None);
+        s.count_kills(s.kills + 1);
+        assert_eq!(s.view.closed.as_deref(), Some("a program"));
+        // An old list does not take it back, and the next one can have the name.
+        s.look(view(Vec::new()));
+        assert_eq!(s.view.closed.as_deref(), Some("a program"));
+        s.look(View {
+            closed: Some("script".into()),
+            ..view(Vec::new())
+        });
+        s.count_kills(s.kills + 1);
+        assert_eq!(s.view.closed.as_deref(), Some("script"));
+    }
+
+    #[test]
     fn a_dialog_does_not_wait_for_the_good_news() {
         let mut events = calloop::EventLoop::try_new().unwrap();
         let display = smithay::reexports::wayland_server::Display::new().unwrap();
@@ -1560,6 +1697,10 @@ mod tests {
         w.active.store(false, Ordering::Release);
         state.memory_news(w, News::View(view(Vec::new())));
         assert!(state.memory_shows());
+        // This may be the rest of a password.
+        state.memory_key('a' as u32, Some('a'), Instant::now());
+        assert!(!state.memory_lets_dialogs_open());
+        state.memory.screen.as_mut().unwrap().keys_from = Some(Instant::now() - PAUSE);
         assert!(state.memory_lets_dialogs_open() && !state.memory_shows());
     }
 

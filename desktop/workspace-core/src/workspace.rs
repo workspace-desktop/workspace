@@ -2240,24 +2240,9 @@ impl WorkspaceCore {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        let held = keyboard.pressed_keys();
-        let repeating: Vec<_> = keyboard.with_xkb_state(self, |ctx| {
-            let Ok(xkb) = ctx.xkb().lock() else {
-                return Vec::new();
-            };
-            // SAFETY: the keymap is only read.
-            let keymap = unsafe { xkb.keymap() };
-            held.iter()
-                .copied()
-                .filter(|key| keymap.key_repeats(*key))
-                .collect()
-        });
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.start_time.elapsed().as_millis() as u32;
-        for key in repeating {
-            if self.voice.owns_code(key.raw()) {
-                continue;
-            }
+        for key in self.held_repeating_keys() {
             keyboard.input_forward(
                 self,
                 key,
@@ -2267,6 +2252,30 @@ impl WorkspaceCore {
                 false,
             );
         }
+    }
+
+    /// The held keys that a client may repeat. It never got the press of a frozen key,
+    /// and that may be a letter of a password for the memory warning.
+    pub(crate) fn held_repeating_keys(&mut self) -> Vec<smithay::input::keyboard::Keycode> {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return Vec::new();
+        };
+        let mut held = keyboard.pressed_keys();
+        held.retain(|key| {
+            let code = key.raw();
+            !self.voice.owns_code(code) && !self.frozen_keys.iter().any(|(_, c)| *c == code)
+        });
+        keyboard.with_xkb_state(self, |ctx| {
+            let Ok(xkb) = ctx.xkb().lock() else {
+                return Vec::new();
+            };
+            // SAFETY: the keymap is only read.
+            let keymap = unsafe { xkb.keymap() };
+            held.iter()
+                .copied()
+                .filter(|key| keymap.key_repeats(*key))
+                .collect()
+        })
     }
 
     /// Run the pointer update held back while a screen was frozen: clamp it

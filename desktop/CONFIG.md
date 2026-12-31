@@ -1789,7 +1789,7 @@ A shortage must last half a second, unless memory still fills quickly. Then the
 warning fills one screen, and the others turn dark. The Core draws it
 and loads what it needs at login, so nothing has to start while memory is full. The sound
 plays once the warning is visible. An open dialog closes as if you had pressed Cancel, and
-no other dialog opens until there is enough room again. In full screen, only a RAM shortage opens it. A game may use all
+no other dialog opens while the warning is up. In full screen, only a RAM shortage opens it. A game may use all
 graphics memory, so that case sends a notification with "Review apps".
 
 The list has up to five programs and the rest. Programs with less than one
