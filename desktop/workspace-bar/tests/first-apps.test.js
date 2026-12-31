@@ -32,6 +32,7 @@ same('the first pins of a new dock', firstApps(FIRST_PINS, on({ ...GNOME, filesp
     ['firefox', 'filespace', 'org.gnome.TextEditor', 'org.gnome.Calculator', 'org.gnome.Ptyxis']);
 same('a wanted app goes before the others of its kind', firstApps(['foot'], on({ foot: 'Foot', 'org.gnome.Console': 'Console' })), ['foot']);
 same('one app under two ids', firstApps(['steam', 'com.valvesoftware.Steam'], on({ steam: 'Steam', 'com.valvesoftware.Steam': 'Steam' })), ['steam']);
+same('a kind whose first app has the name of another one', firstApps(['x', 'foot', 'kitty'], on({ x: 'Foot', foot: 'Foot', kitty: 'Kitty' })), ['x', 'kitty']);
 same('an id with .desktop, and what is no id', firstApps(['steam.desktop', 'steam', '../x', '', 7, null], on({ steam: 'Steam', '../x': 'X' })), ['steam']);
 same('the favorites of a start menu on Mint', FIRST_FAVORITES.filter((id) => id in MINT),
     ['firefox', 'nemo', 'org.x.velocitty', 'org.x.editor', 'org.gnome.Calculator']);

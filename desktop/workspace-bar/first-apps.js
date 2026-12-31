@@ -6,7 +6,7 @@
 const BROWSERS = ['firefox', 'firefox_firefox', 'org.mozilla.firefox', 'firefox-esr', 'chromium', 'chromium-browser',
     'google-chrome', 'com.google.Chrome', 'brave-browser', 'com.brave.Browser', 'vivaldi-stable', 'librewolf', 'zen',
     'app.zen_browser.zen', 'org.gnome.Epiphany', 'org.kde.falkon'];
-const FILES = ['filespace', 'org.gnome.Nautilus', 'nemo', 'org.kde.dolphin', 'thunar', 'caja', 'pcmanfm-qt', 'pcmanfm',
+const FILES = ['filespace', 'org.gnome.Nautilus', 'nemo', 'org.kde.dolphin', 'thunar', 'caja-browser', 'pcmanfm-qt', 'pcmanfm',
     'io.elementary.files', 'com.system76.CosmicFiles'];
 const TERMINALS = ['org.gnome.Ptyxis', 'org.gnome.Console', 'org.gnome.Terminal', 'org.x.velocitty', 'org.kde.konsole',
     'xfce4-terminal', 'mate-terminal', 'com.system76.CosmicTerm', 'com.mitchellh.ghostty', 'kitty', 'Alacritty',
@@ -36,9 +36,9 @@ export function firstApps(wanted, nameOf) {
     const found = [];
     const add = (id) => {
         const name = nameOf(id);
-        if (!name) return false;
-        if (!names.has(name)) found.push(id);
+        if (!name || names.has(name)) return false;
         names.add(name);
+        found.push(id);
         return true;
     };
     const done = new Set();
