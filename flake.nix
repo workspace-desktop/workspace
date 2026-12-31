@@ -2,9 +2,16 @@
   description = "Workspace, a Wayland desktop for Linux";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+  # The photos that the desktop shows until the user picks one.
+  inputs.wallpapers.url = "github:workspace-desktop/wallpapers";
+  inputs.wallpapers.flake = false;
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      wallpapers,
+    }:
     let
       each = nixpkgs.lib.genAttrs [
         "x86_64-linux"
@@ -24,7 +31,7 @@
 
       # The package comes from the nixpkgs of the system, so it uses the same libraries and
       # the same portals as the rest of it.
-      nixosModules.default = import ./packaging/nix/module.nix build;
+      nixosModules.default = import ./packaging/nix/module.nix { inherit build wallpapers; };
 
       checks.x86_64-linux = import ./packaging/nix/test.nix {
         pkgs = pkgs.x86_64-linux;

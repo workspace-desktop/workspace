@@ -142,7 +142,8 @@ An update gives everything a new path, but the Core only accepts callers of its 
 So the start scripts that `nix/paths.nix` changes hand over to the version of the running
 session until the next login.
 
-`nix flake update` moves `flake.lock` to a newer nixpkgs.
+`nix flake update` moves `flake.lock` to a newer nixpkgs and to the newest photos from
+[workspace-desktop/wallpapers](https://github.com/workspace-desktop/wallpapers).
 
 ## For a build service
 

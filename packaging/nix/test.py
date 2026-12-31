@@ -119,6 +119,9 @@ with subtest("the login screen starts the session"):
     no_failures()
     machine.send_key("esc")
     wait_window("Set up Workspace", there=False)
+    machine.succeed("grep -q leaves.jpg /run/current-system/sw/share/workspace/wallpapers/workspace/wallpapers.json")
+    pause(2)
+    machine.screenshot("01-photo")
 
 with subtest("the launcher starts a terminal and an X11 app"):
     launch("foot", "foot")
