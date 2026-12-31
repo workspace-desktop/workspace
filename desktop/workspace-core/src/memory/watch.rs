@@ -19,6 +19,8 @@ const PRESSURE: &str = "/proc/pressure/memory";
 /// Warn when RAM would be full within this time at the speed it fills now. That
 /// is the time left to read the list and stop something.
 const SOON: Duration = Duration::from_secs(8);
+/// The same while there is still more room.
+const FAST: Duration = Duration::from_secs(2);
 
 /// The time between two readings while the warning is on the screen.
 const LIVE_MS: i32 = 500;
@@ -67,19 +69,25 @@ impl Fall {
     /// The time until it is full at this speed. None while it does not fill, or
     /// is not known long enough to say.
     fn left(&mut self, r: Reading, now: Instant) -> Option<Duration> {
-        let falling = self.0.back().is_some_and(|(_, last)| r.free() < *last);
+        let last = self.0.back().copied();
         self.0.push_back((now, r.free()));
         while self.0.len() > 2 && now.duration_since(self.0[1].0) >= Duration::from_secs(2) {
             self.0.pop_front();
         }
         let (then, before) = self.0[0];
         let took = now.duration_since(then);
-        // Readings from before a pause say nothing about now.
-        if !falling || took < Duration::from_millis(500) || took > Duration::from_secs(5) {
+        if took < Duration::from_millis(500) {
             return None;
         }
-        let lost = before.checked_sub(r.free()).filter(|lost| *lost > 0)?;
-        Some(took.mul_f64(r.free() as f64 / lost as f64))
+        let lost = before.checked_sub(r.free()).filter(|lost| *lost > 0)? as f64;
+        // A program that has loaded everything still changes a little. Only a loss
+        // at a similar speed since the last reading counts.
+        let (at, free) = last?;
+        let latest = free.checked_sub(r.free())? as f64 * took.as_secs_f64();
+        if latest * 4. < lost * now.duration_since(at).as_secs_f64() {
+            return None;
+        }
+        Some(took.mul_f64(r.free() as f64 / lost))
     }
 }
 
@@ -100,11 +108,18 @@ fn ram_ms(r: Reading, left: Option<Duration>) -> i32 {
     })
 }
 
-/// A program that loads something big also fills RAM quickly. That is no reason
-/// for an alarm while more than a fifth is free, or 3 GiB on a small computer.
+/// A program that loads something big also fills RAM quickly. Nobody knows when it
+/// is done, so there has to be little left, or too little time to wait for that.
 fn soon(r: Reading, left: Option<Duration>) -> bool {
     let plenty = (r.total / 5).max((3072 * MIB).min(r.total / 2));
-    r.free() <= plenty && left.is_some_and(|left| left <= SOON)
+    let limit = if r.free() <= r.reserve() * 2 {
+        SOON
+    } else if r.free() <= plenty {
+        FAST
+    } else {
+        return false;
+    };
+    left.is_some_and(|left| left <= limit)
 }
 
 #[derive(Default)]
@@ -315,6 +330,8 @@ pub fn run(mut wake: UnixStream, source: Source, tx: Sender<DbusCmd>) {
                 trigger = None;
                 graphics.since = None;
                 normal.since = None;
+                // Readings from before the pause say nothing about later.
+                fall = Fall::default();
                 continue;
             }
             if !fake {
@@ -475,10 +492,11 @@ mod tests {
 
     /// Readings of a computer with `total` GB, in which `speed` GB/s disappear
     /// from `free` GB on, until the warning. Returns how much was left then.
-    fn fill(total: u64, mut free: f64, speed: f64) -> Option<f64> {
+    fn fill(total: u64, mut free: f64, speed: f64, end: f64) -> Option<f64> {
         let (mut fall, mut e) = (Fall::default(), Episode::default());
         let mut now = Instant::now();
-        while free > 0. {
+        let mut still = 0;
+        while free > 0. && still < 20 {
             let r = Reading {
                 kind: Kind::Ram,
                 total: total << 30,
@@ -492,6 +510,11 @@ mod tests {
             let next = ram_ms(r, left);
             now += Duration::from_millis(next as u64);
             free -= speed * f64::from(next) / 1000.;
+            if free < end {
+                // Every program changes a little all the time.
+                still += 1;
+                free = end - 0.0005 * f64::from(still);
+            }
         }
         None
     }
@@ -506,12 +529,12 @@ mod tests {
             (64, 50., 0.5),
             (64, 50., 3.),
         ] {
-            let left = fill(total, free, speed).expect("no warning");
-            assert!(left / speed >= 2., "{total} GB: {left} GB at {speed} GB/s");
+            let left = fill(total, free, speed, 0.).expect("no warning");
+            assert!(left / speed >= 1., "{total} GB: {left} GB at {speed} GB/s");
             assert!(left / speed <= 8., "{total} GB: {left} GB at {speed} GB/s");
         }
         // Five scripts filled a test machine in 1.2 seconds.
-        assert!(fill(6, 5., 4.5).is_some());
+        assert!(fill(6, 5., 4.5, 0.).is_some());
     }
     #[test]
     fn loading_something_big_is_no_reason_to_warn() {
@@ -531,16 +554,22 @@ mod tests {
         }
     }
     #[test]
-    fn a_pause_does_not_count_as_a_fall() {
-        let mut fall = Fall::default();
-        let start = Instant::now();
-        let r = |used: u64| Reading {
-            kind: Kind::Ram,
-            total: 8 << 30,
-            used: used << 30,
-        };
-        assert!(fall.left(r(1), start).is_none());
-        // The computer was locked for an hour.
-        assert!(fall.left(r(7), start + Duration::from_secs(3600)).is_none());
+    fn a_load_that_ends_with_enough_room_gives_no_warning() {
+        for (total, free, speed, end) in [
+            // A game, a virtual machine and a build on a small computer.
+            (8, 5.5, 0.5, 2.),
+            (8, 5.5, 1., 2.),
+            (8, 4., 0.5, 2.),
+            (8, 2.8, 0.5, 1.8),
+            (8, 2.8, 0.9, 1.9),
+            (16, 9., 1., 3.),
+            (16, 6., 1.5, 3.),
+            // A language model on a big one.
+            (64, 30., 1., 9.),
+            (64, 20., 3., 9.),
+        ] {
+            let at = fill(total, free, speed, end);
+            assert_eq!(at, None, "{total} GB, {free} to {end} GB at {speed} GB/s");
+        }
     }
 }

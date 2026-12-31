@@ -21,8 +21,6 @@ struct Identity {
     unit: String,
     exe: String,
     shell: bool,
-    /// The first process of a container. Its end takes the others along.
-    first: bool,
 }
 
 fn field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
@@ -75,8 +73,6 @@ impl Identity {
                 || (matches!(p, "/usr/bin/gjs" | "/usr/bin/gjs-console")
                     && crate::authz::pid_allowed(pid))
         });
-        let inside = status.lines().find_map(|s| s.strip_prefix("NSpid:"));
-        let inside = inside.unwrap_or("").split_whitespace().skip(1).last();
         // For a program of another user the kernel tells only this short name.
         let exe =
             binary.unwrap_or_else(|| comm.split_once('(').map_or("", |(_, s)| s).replace('/', ""));
@@ -93,7 +89,6 @@ impl Identity {
                 unit,
                 exe,
                 shell,
-                first: inside == Some("1"),
             },
             bytes,
         ))
@@ -151,10 +146,10 @@ impl Identity {
         // The login session itself hangs on a shell script.
         let session = self.unit.contains("/session-")
             && matches!(self.program(), "sh" | "bash" | "dash" | "zsh" | "fish");
-        session
-            || self.pid <= 1
+        self.pid <= 1
             || self.container().is_none()
-                && (self.vital()
+                && (session
+                    || self.vital()
                     || self.foreign()
                         && [
                             "NetworkManager",
@@ -424,12 +419,29 @@ struct App {
     note: String,
     windowed: bool,
     x11: bool,
+    /// The X11 server gave its list, and it has no window of either kind.
+    windowless: bool,
     members: Vec<Identity>,
     unload: bool,
     /// Needs a password: another user runs it, or a part of it.
     ask: bool,
-    /// Its largest process, which gives a container its name.
-    largest: (u64, String),
+    /// The bytes, the number and the program of its largest process. That gives a
+    /// container its name.
+    largest: (u64, u32, String),
+}
+
+impl App {
+    /// Whether "Stop" may end it without a word, because it has no window that could
+    /// ask about unsaved work. `owners` are the processes with an X11 window now. The
+    /// inner None means that the X11 server gave no answer in time. Then only what the
+    /// list was made from counts, and without that "Force stop" has to come first.
+    fn may_end(&self, owners: Option<Option<&std::collections::HashSet<u32>>>) -> bool {
+        match owners {
+            None => true,
+            Some(None) => self.windowless,
+            Some(Some(ids)) => !self.members.iter().any(|p| ids.contains(&p.pid)),
+        }
+    }
 }
 
 /// How much memory each byte of swap takes, from the list of swaps and what a
@@ -516,7 +528,7 @@ fn grouped(
         let app = groups.entry(group(owner, all, windows)).or_default();
         app.bytes = app.bytes.saturating_add(*bytes);
         if *bytes >= app.largest.0 {
-            app.largest = (*bytes, p.program().to_owned());
+            app.largest = (*bytes, p.pid, p.program().to_owned());
         }
         app.members.push(p.clone());
     }
@@ -536,6 +548,7 @@ fn grouped(
                 .members
                 .iter()
                 .any(|p| x11.is_some_and(|ids| ids.contains(&p.pid)));
+            app.windowless = x11.is_some() && !app.windowed && !app.x11;
             app.key = format!("{key}:{}:{}", root.pid, root.start);
             let named = |p: &Identity| {
                 let id = windows.get(&p.pid).map(String::as_str);
@@ -566,14 +579,14 @@ fn grouped(
             {
                 app.reason = "Your computer needs this";
             } else if root.container().is_some() {
-                app.name = app_name(&app.largest.1, &app.largest.1);
+                app.name = app_name(&app.largest.2, &app.largest.2);
                 app.note = if app.ask {
                     "Stops the whole container, needs your password".into()
                 } else {
                     "Stops the whole container".into()
                 };
             } else if app.ask && root.service().is_some() {
-                app.name = app_name(&app.largest.1, &app.largest.1);
+                app.name = app_name(&app.largest.2, &app.largest.2);
                 app.note = "Stops the whole service, needs your password".into();
             } else if app.ask {
                 app.note = if root.uid == 0 {
@@ -902,6 +915,13 @@ pub(super) struct Stopped {
 }
 
 impl Stopped {
+    fn now(members: &[&Identity]) -> Self {
+        Self {
+            at: Instant::now(),
+            members: members.iter().map(|p| (p.pid, (*p).clone())).collect(),
+        }
+    }
+
     fn ready(&self) -> bool {
         self.at.elapsed() >= Duration::from_secs(3)
     }
@@ -1012,18 +1032,16 @@ fn kernel_kills() -> u64 {
         .unwrap_or(0)
 }
 
-/// A program of the system, never one from a folder the user can write to.
-fn tool(name: &str) -> Option<String> {
-    [
-        "/run/wrappers/bin",
-        "/usr/bin",
-        "/bin",
-        "/run/current-system/sw/bin",
-    ]
-    .iter()
-    .map(|dir| format!("{dir}/{name}"))
-    .find(|path| std::path::Path::new(path).exists())
-}
+/// Runs as administrator after the password, with `number:start` of each process.
+/// The answer can take two minutes. A process that is gone by then can have left its
+/// number to another program, and that one started later.
+const END: &str = r#"for i
+do
+    read -r s < "/proc/${i%:*}/stat" || continue
+    set -- ${s##*) }
+    shift 19
+    [ "$1" = "${i#*:}" ] && kill -KILL "${i%:*}"
+done"#;
 
 impl Session {
     fn new(
@@ -1060,8 +1078,9 @@ impl Session {
         matches!(self.source, super::Source::Nested(_))
     }
 
-    /// Name the program Linux closed since the last look: the largest one of the
-    /// list that is gone, unless the user stopped it.
+    /// Name the program Linux closed since the last look. It takes the largest
+    /// process it can find, so that is the largest one of the list that is gone,
+    /// unless the user stopped it. If all of them are there, nobody knows.
     fn note_kills(&mut self, kills: u64) {
         if kills <= std::mem::replace(&mut self.kills, kills) {
             return;
@@ -1074,11 +1093,11 @@ impl Session {
         let gone = self.rows.iter().map(|(_, app)| app).filter(|app| {
             !stopped.contains_key(&app.key)
                 && app.members.iter().any(|p| {
-                    p.program() == app.largest.1
-                        && Identity::read(p.pid).is_none_or(|(now, _)| now != *p)
+                    p.pid == app.largest.1 && Identity::read(p.pid).is_none_or(|(now, _)| now != *p)
                 })
         });
-        let largest = gone.max_by_key(|app| app.bytes).map(|app| app.name.clone());
+        let largest = gone.max_by_key(|app| app.largest.0);
+        let largest = largest.map(|app| app.name.clone());
         if largest.is_some() || self.closed.is_none() {
             self.closed = Some(largest.unwrap_or_else(|| "a program".into()));
         }
@@ -1198,10 +1217,9 @@ impl Session {
     }
 
     /// End a program of another user. polkit asks for the password on the low
-    /// memory screen. Then `kill` runs as administrator.
+    /// memory screen. Then [`END`] runs as administrator.
     fn end_foreign(&self, app: &App, tx: &Sender<DbusCmd>) -> Result<(), &'static str> {
         const FAILED: &str = "Could not stop it.";
-        let kill = tool("kill").ok_or(FAILED)?;
         let asker = Arc::new(super::Asker::default());
         let asking = News::Asking {
             name: app.name.clone(),
@@ -1212,28 +1230,21 @@ impl Session {
             std::thread::sleep(Duration::from_secs(2));
             return Ok(());
         }
-        // The end of its first process ends a whole container, also what started
-        // since the last look.
-        let first = app
-            .members
-            .iter()
-            .any(|p| p.first && p.container().is_some());
+        // The first process of a container is one of them. Its end ends the rest,
+        // also what started since the last look.
         let pinned: Vec<_> = app
             .members
             .iter()
-            .filter(|p| p.first || !first)
             .filter_map(|p| Some((p, p.pin_foreign()?)))
             .collect();
         let running = || pinned.iter().any(|(_, fd)| crate::authz::pidfd_alive(fd));
         if !running() {
             return Ok(());
         }
-        let pkexec = tool("pkexec").ok_or(FAILED)?;
         let mut started = asker.pid.lock().unwrap_or_else(|e| e.into_inner());
-        let mut child = std::process::Command::new(pkexec)
-            .arg(&kill)
-            .arg("-KILL")
-            .args(pinned.iter().map(|(p, _)| p.pid.to_string()))
+        let mut child = std::process::Command::new("/usr/bin/pkexec")
+            .args(["/bin/sh", "-c", END, "sh"])
+            .args(pinned.iter().map(|(p, _)| format!("{}:{}", p.pid, p.start)))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1250,8 +1261,6 @@ impl Session {
                 Ok(None) => {}
                 Err(_) => return Err(FAILED),
             }
-            // Its numbers may belong to other programs once it is gone, so the
-            // password must not come too late.
             if over() || !running() || since.elapsed() > Duration::from_secs(120) {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1259,13 +1268,20 @@ impl Session {
             }
             std::thread::sleep(Duration::from_millis(100));
         };
+        // From here on another question is from another program.
+        *asker.pid.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        if code == Some(0) || code == Some(1) {
+            let mut stopped = self.warning.stopped.lock();
+            let stopped = stopped.as_deref_mut().ok();
+            stopped.map(|s| s.insert(app.key.clone(), Stopped::now(&[])));
+        }
         // The kernel needs a moment to give the memory of a large program back.
         for _ in 0..20 {
             if !running() {
                 return Ok(());
             }
-            // It never ran. Otherwise it ended all that it could, and also fails
-            // when only one of them was gone already.
+            // It never ran. Otherwise it ended all that it could, and says 1 when
+            // the last one was gone already.
             if matches!(code, None | Some(126 | 127)) {
                 break;
             }
@@ -1360,8 +1376,8 @@ impl Session {
                     Identity::read(v.pid)
                         .is_none_or(|(p, _)| p.program() == crate::authz::BRIDGE_NAME)
                 });
-                let owners = bridged.then(super::x11::owners).flatten();
-                !owners.is_some_and(|ids| pinned.iter().any(|(p, _)| ids.contains(&p.pid)))
+                let owners = bridged.then(super::x11::owners);
+                app.may_end(owners.as_ref().map(Option::as_ref))
             };
         }
         if !windows && signal {
@@ -1380,10 +1396,7 @@ impl Session {
         if !force {
             w.stopped.lock().ok()?.insert(
                 app.key.clone(),
-                Stopped {
-                    at: Instant::now(),
-                    members: pinned.iter().map(|(p, _)| (p.pid, (*p).clone())).collect(),
-                },
+                Stopped::now(&pinned.iter().map(|(p, _)| *p).collect::<Vec<_>>()),
             );
             if windows {
                 notify(
@@ -1772,7 +1785,7 @@ mod tests {
                 key: name.into(),
                 name: name.into(),
                 bytes,
-                largest: (bytes, name.into()),
+                largest: (bytes, u32::MAX - 1, name.into()),
                 members: vec![p],
                 ..App::default()
             };
@@ -1791,6 +1804,62 @@ mod tests {
         assert_eq!(s.closed, None);
         s.note_kills(4);
         assert_eq!(s.closed.as_deref(), Some("large"));
+        // A smaller process of the browser ended by itself at that moment. Nobody
+        // knows which program it was.
+        s.closed = None;
+        s.rows = vec![row("browser", 9)];
+        s.rows[0].1.largest.1 = 1;
+        s.note_kills(5);
+        assert_eq!(s.closed.as_deref(), Some("a program"));
+    }
+
+    #[test]
+    fn a_program_whose_windows_nobody_knows_is_not_ended_at_once() {
+        let mut a = App {
+            members: vec![app(11, "editor", ""), app(12, "helper", "")],
+            ..App::default()
+        };
+        let list = |ids: &[u32]| {
+            ids.iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+        };
+        assert!(a.may_end(None), "there are no X11 windows at all");
+        assert!(a.may_end(Some(Some(&list(&[13])))));
+        assert!(!a.may_end(Some(Some(&list(&[13, 12])))));
+        // The server does not answer, now or when the list was made.
+        assert!(!a.may_end(Some(None)));
+        a.windowless = true;
+        assert!(a.may_end(Some(None)));
+        assert!(!a.may_end(Some(Some(&list(&[11])))), "it opened one since");
+    }
+
+    #[test]
+    fn a_number_that_another_program_has_now_is_left_alone() {
+        let start = |sleeper: &std::process::Child| Identity::read(sleeper.id()).unwrap().0.start;
+        let mut sleepers: Vec<_> = (0..2)
+            .map(|_| {
+                std::process::Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let [old, other] = [start(&sleepers[0]), start(&sleepers[1]) + 1];
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", END, "sh"])
+            .arg(format!("{}:1", u32::MAX))
+            .arg(format!("{}:{old}", sleepers[0].id()))
+            .arg(format!("{}:{other}", sleepers[1].id()))
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.code().is_some_and(|c| c < 126));
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(sleepers[0].wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(sleepers[1].try_wait().unwrap().is_none());
+        sleepers[1].kill().unwrap();
+        sleepers[1].wait().unwrap();
     }
 
     #[test]

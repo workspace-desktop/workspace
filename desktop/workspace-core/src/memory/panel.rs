@@ -593,15 +593,17 @@ impl Kit {
     }
 
     /// The parts for one frame, the front one first. Also uploads them, so this
-    /// runs once at login to have the textures.
-    pub fn elements(&self, renderer: &mut GlesRenderer, out: &mut Vec<OverlayElement>) {
+    /// runs once at login to have the textures. False if a part is missing, because
+    /// the graphics card had no room for it.
+    pub fn elements(&self, renderer: &mut GlesRenderer, out: &mut Vec<OverlayElement>) -> bool {
+        let mut whole = true;
         let mut push = |buffer: &MemoryRenderBuffer, rect: Rect, part: Option<(i32, i32)>| {
             let at = rect
                 .loc
                 .to_f64()
                 .to_physical(self.scale)
                 .to_i32_round::<i32>();
-            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+            match MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 at.to_f64(),
                 buffer,
@@ -610,7 +612,8 @@ impl Kit {
                 Some(rect.size),
                 Use::Unspecified,
             ) {
-                out.push(OverlayElement::Memory(e.into()));
+                Ok(e) => out.push(OverlayElement::Memory(e.into())),
+                Err(_) => whole = false,
             }
         };
         for ((key, buffer), rect) in self.parts.iter().zip(self.layout.parts) {
@@ -624,6 +627,7 @@ impl Kit {
             let place = Rect::from_size((size.w, size.h / 2).into());
             push(&self.glow, place, Some(GLOW));
         }
+        whole
     }
 }
 

@@ -2677,6 +2677,7 @@ fn paint_surface(
             state
                 .voice
                 .submitted(output, voice_indicator, frame_started);
+            state.memory.submitted(output, &state.loop_handle);
         }
         state.perf.record_frame(frame_started.elapsed());
         // A self-paced surface gets no real flip events to time; its compose time

@@ -1769,12 +1769,13 @@ them when the session locks, dims or switches away, or after a minute
 without input unless an app is keeping the screen awake.
 
 * For RAM, the Core reads `/proc/meminfo` at least every two seconds, and up to
-  four times a second while memory fills. It warns when less than a fifth is free, or
-  less than 3 GiB on a small computer, and the rest would be used up within
-  eight seconds at the current speed. It also warns when less than one twelfth
-  is free, between 512 MiB and 4 GiB, and programs already wait for memory. For
-  that it uses a Linux PSI trigger, or the PSI counter if the kernel denies the
-  trigger. A large file cache alone won't cause a warning.
+  four times a second while memory fills. Its limit is one twelfth of the RAM,
+  between 512 MiB and 4 GiB. It warns when less than that is free and programs
+  already wait for memory. For that it uses a Linux PSI trigger, or the PSI counter
+  if the kernel denies the trigger. When memory fills quickly, it warns earlier:
+  with less than twice the limit free if the rest lasts eight seconds or less at the
+  current speed, and with less than a fifth or 3 GiB free if it lasts two seconds or
+  less. A large file cache alone won't cause a warning.
 * For graphics memory, the Core reads `mem_info_vram_total` and
   `mem_info_vram_used` on the primary discrete AMD card. Integrated
   AMD graphics share RAM, so the Core skips them. It checks the AMD
@@ -1786,9 +1787,10 @@ without input unless an app is keeping the screen awake.
   A single large allocation can still fill a card between checks.
 
 A shortage must last half a second, or less if memory is low and still fills
-quickly. Then the warning fills one screen, and the others turn dark. The Core draws it and loads what it needs at login, so
-nothing has to start while memory is full. The sound plays once the warning is
-visible. In full screen, only a RAM shortage opens it. A game may use all
+quickly. Then the warning fills one screen, and the others turn dark. The Core draws it
+and loads what it needs at login, so nothing has to start while memory is full. The sound
+plays once the warning is visible. An open dialog closes as if you had pressed Cancel, and
+no other dialog opens until the warning is gone. In full screen, only a RAM shortage opens it. A game may use all
 graphics memory, so that case sends a notification with "Review apps".
 
 The list has up to five programs and the rest. Programs with less than one
@@ -1802,11 +1804,13 @@ program.
   without a window gets the signal `TERM`. If it is still there after three
   seconds, the button becomes "Force stop", which discards unsaved work.
 * Stop with three dots is for a program of another user, such as one that runs
-  as root or in a container. It asks for your password and then runs `kill`
-  through `pkexec`.
+  as root or in a container. It asks for your password. Then a few lines of shell
+  script run through `pkexec` and send `KILL` to each process that is still the same
+  one.
 * Parts of the system and the desktop have no button.
 
-If Linux closes a program because memory ran out, the warning names it.
+If Linux closes a program because memory ran out, the warning says so, with the name
+if the largest process of a program in the list is gone.
 Escape or "Keep everything running" dismisses the warning for ten minutes. It
 comes back earlier when half of the RAM that was still free is used up too. For
 graphics memory you get one silent notification instead. The warning ignores

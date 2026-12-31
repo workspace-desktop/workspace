@@ -4560,6 +4560,10 @@ impl WorkspaceCore {
         mode: crate::bus::PromptMode,
         voice: bool,
     ) {
+        if self.memory_refuses_dialogs() {
+            let _ = reply.try_send("cancel".to_string());
+            return;
+        }
         // One system modal at a time. The role is claimed ASYNCHRONOUSLY (the child sends
         // `MODAL` back over the socket), so gating on `self.modal`/`pending_modal` alone
         // races two back-to-back Confirms — both would pass before either claimed. Gate on

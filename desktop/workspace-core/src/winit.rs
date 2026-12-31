@@ -492,6 +492,7 @@ pub fn init_winit(
                     if rendered && !submit_failed {
                         if had_damage {
                             state.voice.submitted(&output, voice_indicator, frame_started);
+                            state.memory.submitted(&output, &state.loop_handle);
                             // Wakes copy_with_damage requests held for this output.
                             // Never inline: the capture borrows this backend.
                             state.screencopy_output_damaged(&output);

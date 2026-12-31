@@ -17,6 +17,7 @@ use smithay::input::keyboard::keysyms;
 use smithay::input::pointer::MotionEvent;
 use smithay::output::Output;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::calloop::LoopHandle;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -55,8 +56,8 @@ pub enum News {
 /// The process that asks for the password.
 #[derive(Debug, Default)]
 pub struct Asker {
-    /// Its number, 0 before it runs. The lock is held while it starts, so its
-    /// question never comes before its number.
+    /// Its number, 0 before and after it runs. The lock is held while it starts, so
+    /// its question never comes before its number.
     pub pid: Mutex<u32>,
     /// The user typed a password.
     pub answered: AtomicBool,
@@ -70,7 +71,7 @@ impl Asker {
     fn is(&self, pid: u32) -> bool {
         for _ in 0..20 {
             if let Ok(own) = self.pid.try_lock() {
-                return *own == pid;
+                return pid != 0 && *own == pid;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -94,7 +95,6 @@ struct Question {
     secret: bool,
     text: Typed,
     reply: async_channel::Sender<String>,
-    title: String,
     body: String,
 }
 
@@ -102,12 +102,7 @@ struct Question {
 const LONGEST: usize = 512;
 
 impl Question {
-    fn new(
-        title: &str,
-        body: &str,
-        secret: bool,
-        reply: &async_channel::Sender<String>,
-    ) -> Option<Self> {
+    fn new(body: &str, secret: bool, reply: &async_channel::Sender<String>) -> Option<Self> {
         let mut lines = body.lines();
         let user = lines.find_map(|l| l.strip_prefix("Authenticate as: "))?;
         let own = std::env::var("USER").is_ok_and(|name| name == user);
@@ -131,7 +126,6 @@ impl Question {
             secret,
             text: Typed::new()?,
             reply: reply.clone(),
-            title: title.into(),
             body: body.into(),
         })
     }
@@ -143,11 +137,10 @@ impl Question {
     }
 
     /// What the dialog needs. The typed part is gone, it has to be typed again.
-    fn hand_over(mut self) -> (String, String, async_channel::Sender<String>) {
+    fn hand_over(mut self) -> (String, async_channel::Sender<String>) {
         let nobody = async_channel::bounded(1).0;
         let reply = std::mem::replace(&mut self.reply, nobody);
-        let take = std::mem::take::<String>;
-        (take(&mut self.title), take(&mut self.body), reply)
+        (std::mem::take(&mut self.body), reply)
     }
 
     fn send(self) {
@@ -191,13 +184,14 @@ pub(crate) struct Screen {
     /// Since when the user can see each row with the program and the button it has
     /// now. None before the picture of it is there.
     since: Vec<(u64, Act, Option<Instant>)>,
-    /// No list was there to see yet.
-    first: bool,
     hint: &'static str,
     hover: Option<Hit>,
     pressed: Option<Hit>,
     focus: Option<Hit>,
     opened: Instant,
+    /// The picture that was made last has all its parts. None once it is on its way
+    /// to the display.
+    made: Option<bool>,
     drawn: bool,
     /// The user can see it since then.
     seen: Option<Instant>,
@@ -303,16 +297,57 @@ impl Screen {
 
     /// The rows are in the picture that goes to the display now.
     fn show(&mut self, now: Instant) {
-        if self.view.rows.is_none() {
-            return;
-        }
-        // Only what changes after the first list could trade places under the pointer.
-        let first = std::mem::take(&mut self.first);
-        let at = if first { now - GUARD } else { now };
         for row in &mut self.since {
-            row.2.get_or_insert(at);
+            row.2.get_or_insert(now);
         }
     }
+
+    /// The question is over. A key that was meant for it must not close the screen.
+    fn asked(&mut self) {
+        self.keys_from = Some(Instant::now() + TYPING);
+    }
+}
+
+impl super::Monitor {
+    /// The last picture for `output` is on its way to the display. What it shows can be
+    /// pressed from now on. The sound never warns of something nobody can see.
+    pub(crate) fn submitted(
+        &mut self,
+        output: &Output,
+        handle: &LoopHandle<'static, crate::CalloopData>,
+    ) {
+        let screen = self.screen.as_mut();
+        let Some(screen) = screen.filter(|s| s.output == *output && s.made == Some(true)) else {
+            return;
+        };
+        screen.made = None;
+        screen.show(Instant::now());
+        if !std::mem::replace(&mut screen.drawn, true) {
+            later(handle, Duration::from_millis(40), |state| {
+                if let Some(screen) = &mut state.memory.screen {
+                    screen.seen = Some(Instant::now());
+                    if !screen.enough() {
+                        state.warning_sound();
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn later(
+    handle: &LoopHandle<'static, crate::CalloopData>,
+    delay: Duration,
+    then: impl FnOnce(&mut WorkspaceCore) + 'static,
+) {
+    let mut then = Some(then);
+    let timer = Timer::from_duration(delay);
+    let _ = handle.insert_source(timer, move |_, _, data| {
+        if let Some(then) = then.take() {
+            then(&mut data.state);
+        }
+        TimeoutAction::Drop
+    });
 }
 
 impl WorkspaceCore {
@@ -358,9 +393,17 @@ impl WorkspaceCore {
     /// False if there is nobody to list the programs. Then a message has to do.
     pub(super) fn memory_open(&mut self, w: Arc<Warning>) -> bool {
         let Some(output) = self.memory_output() else {
-            self.memory.pending = Some(w);
+            // No screen is connected. Try again as long as memory is low.
+            self.memory.limits.last_open.remove(&w.kind);
+            w.delivered.store(false, Ordering::Release);
+            self.memory_later(CHECK, move |state| state.memory_warning(w, false));
             return true;
         };
+        // An open dialog could not be answered behind the warning, and the system asks
+        // for one password at a time.
+        if let Some((reply, _)) = &self.pending_confirm {
+            self.cancel_prompt(&reply.downgrade());
+        }
         let silent = self.alerts_are_silent();
         if !self.memory_ask(apps::Ask::Open(w.clone(), silent)) {
             self.memory.lister = None;
@@ -377,12 +420,12 @@ impl WorkspaceCore {
             warning: w.clone(),
             output,
             since: Vec::new(),
-            first: true,
             hint: "",
             hover: None,
             pressed: None,
             focus: None,
             opened: Instant::now(),
+            made: None,
             drawn: false,
             seen: None,
             keys_from: None,
@@ -404,9 +447,13 @@ impl WorkspaceCore {
             if !Arc::ptr_eq(&screen.warning, &w) {
                 return;
             }
+            let part = screen.made == Some(false);
             if !w.live() && !screen.enough() {
                 let view = screen.view.clone();
                 state.memory_news(w.clone(), News::View(view));
+            }
+            if part {
+                state.queue_redraw();
             }
             state.memory_follow();
             state.memory_check(w);
@@ -502,6 +549,9 @@ impl WorkspaceCore {
                 return;
             }
             News::Done(problem) => {
+                if screen.question().is_some() {
+                    screen.asked();
+                }
                 screen.hint = problem;
                 screen.asking = None;
             }
@@ -513,6 +563,9 @@ impl WorkspaceCore {
             screen.hover = None;
             screen.pressed = None;
             // Nothing has to be stopped any more, so no password is needed.
+            if screen.question().is_some() {
+                screen.asked();
+            }
             if let Some(asking) = &mut screen.asking {
                 asking.question = None;
             }
@@ -544,10 +597,16 @@ impl WorkspaceCore {
         });
     }
 
-    /// Take a question for a password if it belongs to this screen. Another program
-    /// can ask at the same moment, and that one has to say what it is for: its
-    /// question comes back, and the dialog for it gets the screen. `asker` is the
-    /// process that polkit asks for.
+    /// No dialog opens while memory is full: it could not be answered behind the
+    /// warning. Only the one that this screen handed its question to.
+    pub(crate) fn memory_refuses_dialogs(&self) -> bool {
+        let aside = |s: &Screen| s.asking.as_ref().is_some_and(|a| a.aside);
+        self.memory.screen.as_ref().is_some_and(|s| !aside(s))
+    }
+
+    /// Take a question for a password if it belongs to this screen, or give it back.
+    /// `asker` is the process that polkit asks for. Another program can ask at the
+    /// same moment, and that one has to try again later.
     pub(crate) fn memory_question(
         &mut self,
         title: &str,
@@ -575,16 +634,21 @@ impl WorkspaceCore {
         }
         let secret = mode == PromptMode::Secret;
         let answer = secret || mode == PromptMode::VisibleInput;
-        if answer && asker.is_some_and(|pid| asking.asker.is(pid)) {
+        let own = asker.is_some_and(|pid| asking.asker.is(pid));
+        if answer && own {
             if screen.ended.is_some() {
                 let _ = reply.try_send("cancel".into());
                 return None;
             }
-            asking.question = Question::new(title, body, secret, &reply);
+            asking.question = Question::new(body, secret, &reply);
         }
         if asking.question.is_none() {
-            asking.aside = true;
-            self.memory_swap(true);
+            // The dialog has more room for a question that does not fit in here, and
+            // for one that does not say who asks.
+            if answer && (own || asker.is_none()) {
+                asking.aside = true;
+                self.memory_swap(true);
+            }
             return Some(reply);
         }
         (screen.hover, screen.focus, screen.pressed) = (None, None, None);
@@ -607,6 +671,9 @@ impl WorkspaceCore {
             return false;
         }
         asking.question = None;
+        if let Some(screen) = &mut self.memory.screen {
+            screen.asked();
+        }
         self.queue_redraw();
         true
     }
@@ -645,6 +712,8 @@ impl WorkspaceCore {
             return;
         };
         asking.aside = true;
+        // The system only knows the command, and that says little.
+        let title = format!("Stop {}?", asking.name);
         self.memory_swap(true);
         let mode = if question.secret {
             crate::bus::PromptMode::Secret
@@ -652,7 +721,7 @@ impl WorkspaceCore {
             crate::bus::PromptMode::VisibleInput
         };
         // The dialog answers from here on.
-        let (title, body, reply) = question.hand_over();
+        let (body, reply) = question.hand_over();
         self.spawn_prompt(&title, &body, reply, mode, false);
     }
 
@@ -661,14 +730,7 @@ impl WorkspaceCore {
         delay: Duration,
         then: impl FnOnce(&mut WorkspaceCore) + 'static,
     ) {
-        let mut then = Some(then);
-        let timer = Timer::from_duration(delay);
-        let _ = self.loop_handle.insert_source(timer, move |_, _, data| {
-            if let Some(then) = then.take() {
-                then(&mut data.state);
-            }
-            TimeoutAction::Drop
-        });
+        later(&self.loop_handle, delay, then);
     }
 
     fn memory_press(&mut self, hit: Hit) {
@@ -863,26 +925,32 @@ impl WorkspaceCore {
         let mut out = Vec::new();
         let (dark, accent) = (self.overview.dark, crate::accent::rgb());
         if !here {
-            // Once at login: this gives every part its texture.
-            let view = View::default();
-            let sample = Shown {
-                question: None,
-                kind: super::Kind::Ram,
-                total: 1,
-                view: &view,
-                enough: false,
-                hint: "",
-                hover: None,
-                focus: None,
+            // Once at login: this gives every part its texture. The first picture has
+            // all rows, and the second one the button that replaces them.
+            let view = View {
+                rows: Some(vec![super::panel::Line::default(); ROWS]),
+                ..View::default()
             };
-            kit.draw(&sample, dark, accent);
-            kit.elements(renderer, &mut out);
+            for enough in [false, true] {
+                let sample = Shown {
+                    question: None,
+                    kind: super::Kind::Ram,
+                    total: 1,
+                    view: &view,
+                    enough,
+                    hint: "",
+                    hover: None,
+                    focus: None,
+                };
+                kit.draw(&sample, dark, accent);
+                kit.elements(renderer, &mut out);
+            }
             self.memory.ready = true;
             return None;
         }
         let screen = self.memory.screen.as_mut()?;
         kit.draw(&screen.shown(), dark, accent);
-        kit.elements(renderer, &mut out);
+        screen.made = Some(kit.elements(renderer, &mut out));
         let back = self
             .memory
             .back
@@ -896,19 +964,6 @@ impl WorkspaceCore {
             1.,
             Use::Unspecified,
         )));
-        screen.show(Instant::now());
-        if !std::mem::replace(&mut screen.drawn, true) {
-            // By then the picture is on its way to the display. The sound never
-            // warns of something nobody can see.
-            self.memory_later(Duration::from_millis(40), |state| {
-                if let Some(screen) = &mut state.memory.screen {
-                    screen.seen = Some(Instant::now());
-                    if !screen.enough() {
-                        state.warning_sound();
-                    }
-                }
-            });
-        }
         Some(out)
     }
 
@@ -983,12 +1038,12 @@ mod tests {
             output,
             view: View::default(),
             since: Vec::new(),
-            first: true,
             hint: "",
             hover: None,
             pressed: None,
             focus: None,
             opened: Instant::now(),
+            made: None,
             drawn: true,
             seen: None,
             keys_from: None,
@@ -1053,7 +1108,7 @@ mod tests {
     #[test]
     fn a_question_says_whose_password_it_wants() {
         let (reply, _answer) = async_channel::bounded(1);
-        let ask = |body: &str| Question::new("", body, true, &reply);
+        let ask = |body: &str| Question::new(body, true, &reply);
         let own = ask(BODY).unwrap();
         assert_eq!(own.label, "Password");
         assert!(own.more.ends_with("the password of someone."));
@@ -1136,15 +1191,64 @@ mod tests {
         assert!(state.memory_question_over(&owner));
         assert!(!state.memory_question_over(&owner));
         assert_eq!(answer.try_recv().unwrap(), "cancel");
+        // The Escape that was meant for it leaves the list open.
+        press(&mut state, keysyms::KEY_Escape, None);
+        assert!(state.memory_shows());
 
-        // Another program asks at the same moment: its dialog gets the screen.
-        // Until that is there the list stays, and nothing on it can be pressed.
-        for asker in [Some(8), None] {
-            let (back, _answer) = ask(&mut state, asker);
-            assert!(back.is_some());
-            let screen = state.memory.screen.as_ref().unwrap();
-            assert!(screen.asking.as_ref().unwrap().aside && screen.question().is_none());
-            assert!(state.memory_shows());
+        // Another program asks at the same moment. No dialog opens for it, and the
+        // question of this screen can still come.
+        let (back, answer) = ask(&mut state, Some(8));
+        state.spawn_prompt("", BODY, back.unwrap(), mode, false);
+        assert_eq!(answer.try_recv().unwrap(), "cancel");
+        assert!(state.memory_refuses_dialogs());
+        let (reply, _answer) = async_channel::bounded(1);
+        assert!(state
+            .memory_question("", BODY, mode, Some(7), reply)
+            .is_none());
+        assert!(state.memory_asks());
+
+        // polkit does not say who asks, so the dialog has to. Until that is there the
+        // list stays, and nothing on it can be pressed.
+        let (back, _answer) = ask(&mut state, None);
+        assert!(back.is_some() && !state.memory_refuses_dialogs());
+        let screen = state.memory.screen.as_ref().unwrap();
+        assert!(screen.asking.as_ref().unwrap().aside && screen.question().is_none());
+        assert!(state.memory_shows());
+    }
+
+    #[test]
+    fn an_open_dialog_ends_when_the_warning_comes() {
+        let mut events = calloop::EventLoop::try_new().unwrap();
+        let display = smithay::reexports::wayland_server::Display::new().unwrap();
+        let mut state = WorkspaceCore::new(&mut events, display);
+        let (reply, answer) = async_channel::bounded(1);
+        state.pending_confirm = Some((reply, String::new()));
+        // No screen is connected yet, so the warning waits and the dialog stays.
+        let w = screen(Vec::new()).warning;
+        assert!(state.memory_open(w.clone()));
+        assert!(answer.try_recv().is_err() && state.memory.screen.is_none());
+        let output = screen(Vec::new()).output;
+        output.create_global::<WorkspaceCore>(&state.display_handle);
+        state.space.map_output(&output, (0, 0));
+        state.memory_open(w);
+        assert_eq!(answer.try_recv().unwrap(), "cancel");
+    }
+
+    #[test]
+    fn only_a_whole_picture_on_the_display_counts() {
+        let mut events = calloop::EventLoop::try_new().unwrap();
+        let display = smithay::reexports::wayland_server::Display::new().unwrap();
+        let mut state = WorkspaceCore::new(&mut events, display);
+        let mut s = screen(Vec::new());
+        s.drawn = false;
+        s.look(view(vec![row(1, Act::Stop)]));
+        let output = s.output.clone();
+        state.memory.screen = Some(s);
+        for (made, seen) in [(None, false), (Some(false), false), (Some(true), true)] {
+            state.memory.screen.as_mut().unwrap().made = made;
+            state.memory.submitted(&output, &state.loop_handle);
+            let s = state.memory.screen.as_ref().unwrap();
+            assert_eq!((s.drawn, s.since[0].2.is_some()), (seen, seen), "{made:?}");
         }
     }
 
