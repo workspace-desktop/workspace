@@ -4101,6 +4101,7 @@ impl WorkspaceCore {
         let mut command = std::process::Command::new(&script);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         apply_gjs_glibc_tunables(&mut command);
+        usual_memory_score(&mut command);
         match command.spawn() {
             Ok(child) => {
                 let pid = child.id();
@@ -4226,6 +4227,7 @@ impl WorkspaceCore {
         let mut command = std::process::Command::new(&script);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         apply_gjs_glibc_tunables(&mut command);
+        usual_memory_score(&mut command);
         command.arg(arg);
         match command.spawn() {
             Ok(child) => {
@@ -4628,6 +4630,7 @@ impl WorkspaceCore {
         deny_core_dumps(&mut command);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         apply_gjs_glibc_tunables(&mut command);
+        usual_memory_score(&mut command);
         command.env("WORKSPACE_PROMPT_TITLE", title);
         command.env("WORKSPACE_PROMPT_BODY", body);
         // Set the mode explicitly — never inherit it from the compositor's ambient env.
@@ -4849,6 +4852,7 @@ impl WorkspaceCore {
         let mut command = std::process::Command::new(&script);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         apply_gjs_glibc_tunables(&mut command);
+        usual_memory_score(&mut command);
         // A PRIVATE control socket on fd 3: the screenshot methods live only here (not
         // the session bus), so possession of the fd is the capability. A random app
         // never gets it, so it can never reach the captures.
@@ -4913,6 +4917,7 @@ impl WorkspaceCore {
         let mut command = std::process::Command::new(&script);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         apply_gjs_glibc_tunables(&mut command);
+        usual_memory_score(&mut command);
         let (core_end, child_end) = self.attach_control_fd(&mut command)?;
         let child = match command.spawn() {
             Ok(child) => child,
@@ -4969,6 +4974,7 @@ impl WorkspaceCore {
         // The polkit agent relays passwords through this process.
         deny_core_dumps(&mut command);
         apply_gjs_glibc_tunables(&mut command);
+        usual_memory_score(&mut command);
         let Some(control_pair) = self.attach_control_fd(&mut command) else {
             tracing::warn!("control fd unavailable; not spawning workspace-portal");
             return;
@@ -6486,6 +6492,41 @@ pub(crate) fn deny_core_dumps(command: &mut std::process::Command) {
     }
 }
 
+/// Start `command`'s child with the usual memory score of 0. The Core has -100, so Linux
+/// closes it late when the memory is full. A child inherits that, and so does every app that
+/// it opens. The child writes its own score before exec, so it can't start anything with the
+/// old one. An error only leaves the score as it is.
+///
+/// The lock screen and the X11 server keep the low score, because the session needs them. So
+/// do tools that open nothing and end at once, like the one that plays a sound.
+pub(crate) fn usual_memory_score(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `raise_low_score` makes only async-signal-safe calls.
+    unsafe {
+        command.pre_exec(|| {
+            raise_low_score(c"/proc/self/oom_score_adj");
+            Ok(())
+        });
+    }
+}
+
+/// Write 0 into a score file that has a number below 0. Runs between fork and exec: open,
+/// pread, pwrite and close only.
+fn raise_low_score(file: &std::ffi::CStr) {
+    let mut sign = 0u8;
+    // SAFETY: `file` ends in a zero byte, and `sign` has room for the one byte read.
+    unsafe {
+        let fd = libc::open(file.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        if fd < 0 {
+            return;
+        }
+        if libc::pread(fd, (&raw mut sign).cast(), 1, 0) == 1 && sign == b'-' {
+            libc::pwrite(fd, c"0".as_ptr().cast(), 1, 0);
+        }
+        libc::close(fd);
+    }
+}
+
 /// A per-spawn, unguessable namespace for workspace-prompt's modal layer surface. The security
 /// of the modal role rests on this being secret: 128 bits from getrandom(2), hex-encoded
 /// onto a `workspace-prompt-` prefix (kept for log/debug legibility). A local attacker who
@@ -7410,6 +7451,47 @@ mod helper_spawn_tests {
         let mut cmd = std::process::Command::new("true");
         apply_gjs_glibc_tunables_with(&mut cmd, existing.map(OsStr::new));
         cmd
+    }
+
+    #[test]
+    fn only_a_low_memory_score_is_raised() {
+        use std::os::unix::ffi::OsStrExt;
+        let file = std::env::temp_dir().join(format!("ws-score-{}", std::process::id()));
+        let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        // Linux takes the one byte as the whole number. A normal file keeps the rest.
+        for (before, after) in [("-100\n", "0100\n"), ("0\n", "0\n"), ("200\n", "200\n")] {
+            std::fs::write(&file, before).unwrap();
+            super::raise_low_score(&name);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
+        }
+        std::fs::remove_file(&file).unwrap();
+        super::raise_low_score(&name);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_started_program_never_has_a_low_memory_score() {
+        use std::os::unix::process::CommandExt;
+        let score = |first: &'static str| {
+            let mut command = std::process::Command::new("cat");
+            command.arg("/proc/self/oom_score_adj");
+            // SAFETY: a test. The child writes a short string to a file.
+            unsafe {
+                command
+                    .pre_exec(move || std::fs::write("/proc/self/oom_score_adj", first).or(Ok(())));
+            }
+            super::usual_memory_score(&mut command);
+            let out = command.output().unwrap().stdout;
+            String::from_utf8(out)
+                .unwrap()
+                .trim()
+                .parse::<i32>()
+                .unwrap()
+        };
+        // Everyone may raise a score, and only root may lower it. For others this checks
+        // that the program starts and keeps what it had.
+        assert!(score("-100") >= 0);
+        assert_eq!(score("900"), 900);
     }
 
     #[test]

@@ -128,6 +128,7 @@ fn run(
         }
     }
     crate::state::deny_core_dumps(&mut command);
+    crate::state::usual_memory_score(&mut command);
     crate::state::inherit_control_fd(&mut command, child.as_raw_fd());
     let live_fd = live.as_ref().map(AsRawFd::as_raw_fd);
     // SAFETY: the raw syscall takes only integers and touches only the

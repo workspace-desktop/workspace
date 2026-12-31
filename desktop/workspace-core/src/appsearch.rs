@@ -2032,17 +2032,6 @@ pub(crate) fn note_launched(launched: &crate::launchscreen::LaunchedProcess, pid
     }
 }
 
-/// The Core has a low score, so Linux closes it late when the memory is full. An app
-/// inherits that and has to start with 0 like all other programs.
-fn usual_score(file: &std::path::Path) {
-    let score = std::fs::read_to_string(file).ok();
-    if score.is_some_and(|s| s.trim().parse::<i32>().is_ok_and(|n| n < 0)) {
-        if let Err(e) = std::fs::write(file, "0") {
-            tracing::warn!(error = %e, "could not set the memory score of an app");
-        }
-    }
-}
-
 /// Start `argv` and wait for it to exit, on the calling thread. `launch` runs
 /// this off the compositor thread: checking `Path=` stats a path from the
 /// desktop file, and `Command::spawn` waits until the child has changed into
@@ -2153,6 +2142,7 @@ pub(crate) fn spawn(
         None => Stdio::null(),
     };
     cmd.stdin(Stdio::null()).stdout(out()).stderr(out());
+    crate::state::usual_memory_score(&mut cmd);
     let log_name = log
         .as_ref()
         .map_or("", |(_, name)| name.as_str())
@@ -2171,7 +2161,6 @@ pub(crate) fn spawn(
         Ok(mut child) => {
             tracing::info!(app = %name, "overview search: launched");
             let pid = child.id();
-            usual_score(std::path::Path::new(&format!("/proc/{pid}/oom_score_adj")));
             crate::launchfail::started(pid);
             on_spawn(pid);
             // Reap the child so it never zombies under us. 126 and 127 are
@@ -2246,20 +2235,6 @@ mod tests {
         );
         assert_eq!(args(Some(253)), ["--", "echo", "${HOME} and $$"]);
         assert_eq!(args(None), ["--", "echo", "$${HOME} and $$$$"]);
-    }
-
-    #[test]
-    fn an_app_does_not_keep_the_low_memory_score_of_the_core() {
-        let file = std::env::temp_dir().join(format!("ws-score-{}", std::process::id()));
-        for (before, after) in [("-100\n", "0"), ("0\n", "0\n"), ("200\n", "200\n")] {
-            std::fs::write(&file, before).unwrap();
-            usual_score(&file);
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
-        }
-        std::fs::remove_file(&file).unwrap();
-        // The app may be gone already.
-        usual_score(&file);
-        assert!(!file.exists());
     }
 
     #[test]

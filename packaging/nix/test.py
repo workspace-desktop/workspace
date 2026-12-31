@@ -136,6 +136,18 @@ with subtest("the launcher starts a terminal and an X11 app"):
     machine.succeed("pgrep -x foot")
     launch("xterm", "XTerm")
     machine.succeed("pgrep -x Xwayland")
+    # An app must not inherit the low score of the compositor, or Linux closes the rest of
+    # the desktop first. A tool that plays a sound can have it for a moment.
+    low = (
+        "grep -l '^-' $(pgrep -u alice | sed 's|.*|/proc/&/oom_score_adj|') 2>/dev/null"
+        " | sed 's|oom_score_adj|comm|' | xargs cat 2>/dev/null"
+        " | grep -vxE 'workspace-core|Xwayland|systemd|[(]sd-pam[)]'"
+    )
+    machine.wait_until_succeeds(
+        f'names=$({low} || true); echo "$names" >&2; test -z "$names"', timeout=30
+    )
+    score = machine.succeed("cat /proc/$(pgrep -x foot | head -n 1)/oom_score_adj")
+    assert score.strip() == "0", score
     machine.screenshot("02-terminal-and-x11")
     machine.send_key("meta_l")
     pause(3)

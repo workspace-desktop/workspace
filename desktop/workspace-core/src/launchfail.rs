@@ -505,11 +505,13 @@ fn details(
         "ask": action == Action::Ask, "code": f.code, "signal": f.signal,
     })
     .to_string();
-    let child = std::process::Command::new(script)
+    let mut command = std::process::Command::new(script);
+    command
         .env("CORE_WAYLAND_DISPLAY", socket)
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn();
+        .stdout(std::process::Stdio::null());
+    crate::state::usual_memory_score(&mut command);
+    let child = command.spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {

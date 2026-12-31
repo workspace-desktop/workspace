@@ -564,6 +564,11 @@ root_todo=()   # the specs that differ
 root_after=()  # the commands that follow them, for $PENDING
 for spec in "${ROOT_FILES[@]}"; do
     src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
+    # An administrator switches a file of systemd off with a link to /dev/null. Leave it off.
+    if [[ "$dest" = /etc/systemd/* && "$(stat -L -c %t:%T "$dest" 2>/dev/null)" = 1:3 ]]; then
+        echo "    $dest is switched off with a link to /dev/null, so it stays off"
+        continue
+    fi
     # Content AND mode: a session script that lost its x bit is as broken as a stale one.
     if ! cmp -s "$src" "$dest" || [ "$(stat -c %a "$dest" 2>/dev/null)" != "$mode" ] \
        || [ "$(stat -c %u:%g "$dest" 2>/dev/null)" != "0:0" ]; then

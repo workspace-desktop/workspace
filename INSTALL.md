@@ -3,6 +3,8 @@
 The package adds an entry to the login screen, and Workspace Settings, Workspace Monitor and
 Hardware check to the app menu. It starts nothing by itself. After installing, log out and
 choose Workspace. The [README](README.md#install) says which settings it shares with GNOME.
+The settings that protect the desktop from a full memory start with the next restart of the
+computer.
 
 Run the commands for your system once. They add the package repository of Workspace, so
 new versions come with the updates of your system. The

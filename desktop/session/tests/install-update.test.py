@@ -331,6 +331,19 @@ class InstallUpdateTests(unittest.TestCase):
         self.assert_memory_files()
         self.assertIn('when you restart the computer', result.stdout)
 
+    def test_a_switched_off_memory_file_stays_off(self):
+        off = next(iter(self.memory_files()))
+        off.parent.mkdir(parents=True)
+        off.symlink_to('/dev/null')
+        result = self.run_script('install-systemd-session.sh')
+        self.assertTrue(off.is_symlink())
+        self.assertIn('stays off', result.stdout)
+        for path in list(self.memory_files())[1:]: self.assertTrue(path.is_file(), path)
+        # Nothing is left to do, so the next run asks for no password.
+        self.clear_calls()
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertNotIn('sudo ', self.calls())
+
     def test_documented_removal_takes_the_memory_files_away(self):
         guide = (REPO / 'desktop/RUNNING-AS-A-SESSION.md').read_text().split('## Removal', 1)[1]
         [commands] = [b.split('```')[0] for b in guide.split('```sh\n')[1:] if self.MEMORY_CONF in b.split('```')[0]]

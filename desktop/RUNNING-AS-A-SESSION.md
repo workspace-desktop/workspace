@@ -171,7 +171,9 @@ logging into a new installation. Root-owned session and resolver files are share
 across users on the machine.
 
 The four `60-workspace-desktop.conf` files take full effect after a restart of the computer.
-They apply to every user. Each protects up to 512 MB, and only memory that is in use.
+The three in `/etc` apply to every user and every desktop. They protect up to 512 MB for all
+users together, and only memory that is in use. To switch one off, replace it with a link to
+`/dev/null`. The installer leaves such a link alone.
 
 Log out and select **Workspace (systemd)** in the display manager. Do not start
 `workspace-session.target` inside an existing graphical session as a nested test:

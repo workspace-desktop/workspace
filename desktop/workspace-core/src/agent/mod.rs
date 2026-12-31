@@ -1267,6 +1267,7 @@ impl Manager {
             if self.fail_renderer {
                 command.env("TEST_AGENT_NO_RENDERER", "1");
             }
+            crate::state::usual_memory_score(&mut command);
             let frames = datagram_channel(&mut command, FRAMES_FD)?;
             let user = datagram_channel(&mut command, USER_FD)?;
             if let Some(path) = self.desktop.get() {

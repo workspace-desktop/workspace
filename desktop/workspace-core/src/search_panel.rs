@@ -357,6 +357,7 @@ pub(crate) fn run_after(
     if capture {
         cmd.stdout(Stdio::piped());
     }
+    crate::state::usual_memory_score(&mut cmd);
     let spawned = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
