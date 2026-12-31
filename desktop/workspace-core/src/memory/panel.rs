@@ -136,7 +136,11 @@ impl Layout {
     pub fn new(size: Size<i32, Logical>) -> Self {
         let factor = (f64::from(size.w) / 1366.)
             .min(f64::from(size.h) / 768.)
-            .clamp(1., 1.25);
+            .clamp(1., 1.25)
+            // Smaller where the last row and the button would not fit, as on a
+            // 1366x768 laptop at 200 %.
+            .min(f64::from(size.w) / 692.)
+            .min(f64::from(size.h) / 520.);
         let px = |n: i32| (f64::from(n) * factor).round() as i32;
         let width = px(660).min(size.w - 32).max(1);
         let (head, bar, foot, gap) = (px(72), px(78), px(48), px(20));
@@ -650,7 +654,10 @@ impl Kit {
             return false;
         };
         let mut whole = true;
-        let mut push = |buffer: &MemoryRenderBuffer, rect: Rect, part: Option<(i32, i32)>| {
+        // `drawn` is how many pixels the buffer has. Without it only a part of the
+        // buffer shows when the display has a scale, because Smithay then takes as
+        // many pixels as the place has logical ones.
+        let mut push = |buffer: &MemoryRenderBuffer, rect: Rect, drawn: (i32, i32)| {
             let at = rect
                 .loc
                 .to_f64()
@@ -661,7 +668,7 @@ impl Kit {
                 at.to_f64(),
                 buffer,
                 None,
-                part.map(|size| Rectangle::from_size(Size::from(size).to_f64())),
+                Some(Rectangle::from_size(Size::from(drawn).to_f64())),
                 Some(rect.size),
                 Use::Unspecified,
             ) {
@@ -671,14 +678,14 @@ impl Kit {
         };
         for ((key, buffer), rect) in set.parts.iter().zip(set.layout.parts) {
             if key.as_ref() != Some(&Key::Empty) {
-                push(buffer, rect, None);
+                push(buffer, rect, pixels(rect.size, set.scale));
             }
         }
         let size = set.layout.size;
         // A small picture for a large place. The graphics card makes it smooth.
         if self.warns {
             let place = Rect::from_size((size.w, size.h / 2).into());
-            push(&self.glow, place, Some(GLOW));
+            push(&self.glow, place, GLOW);
         }
         whole
     }
@@ -1113,6 +1120,12 @@ mod tests {
             (1280, 720),
             (2560, 1440),
             (1080, 1920),
+            // At 200 %: Full HD, the same upright, 1366x768, 1280x720, 1024x768.
+            (960, 540),
+            (540, 960),
+            (683, 384),
+            (640, 360),
+            (512, 384),
         ] {
             let layout = Layout::new((w, h).into());
             let screen = Rect::from_size((w, h).into());
@@ -1219,6 +1232,43 @@ mod tests {
         view.closed = Some("script".into());
         kit.draw(&shown(&view), true, green);
         assert_eq!(changed(&first, &keys(&kit)), [HEAD]);
+    }
+
+    /// Needs a graphics card, like the other tests that draw with it.
+    #[test]
+    fn every_part_shows_whole_at_every_scale() {
+        use smithay::backend::renderer::element::Element;
+        let Some(mut renderer) = crate::switcher::tests::headless_renderer() else {
+            return;
+        };
+        let view = View {
+            used: 60 << 30,
+            rows: Some((1..=6).map(|id| line(id, Act::Stop)).collect()),
+            ..View::default()
+        };
+        for scale in [1., 1.25, 1.5, 2.] {
+            let mut kit = Kit::new(&TextRenderer::new());
+            kit.fit((1024, 768).into(), scale);
+            kit.draw(&shown(&view), true, [0.2, 0.7, 0.4]);
+            let mut out = Vec::new();
+            assert!(kit.elements(&mut renderer, &mut out));
+            let set = &kit.sets[kit.at];
+            let used = set.parts.iter().zip(set.layout.parts);
+            let places: Vec<_> = used
+                .filter(|((key, _), _)| key.as_ref() != Some(&Key::Empty))
+                .map(|(_, rect)| rect)
+                .collect();
+            // The glow is the last one.
+            assert_eq!(out.len(), places.len() + 1);
+            for (e, place) in out.iter().zip(places) {
+                let (w, h) = pixels(place.size, scale);
+                assert_eq!(e.src().size, (f64::from(w), f64::from(h)).into());
+                let shown = e.geometry(scale.into()).size;
+                assert!((shown.w - w).abs() <= 1 && (shown.h - h).abs() <= 1);
+            }
+            let glow = out[out.len() - 1].src().size;
+            assert_eq!(glow, (f64::from(GLOW.0), f64::from(GLOW.1)).into());
+        }
     }
 
     #[test]
