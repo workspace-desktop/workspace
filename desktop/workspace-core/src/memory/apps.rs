@@ -690,6 +690,11 @@ fn grouped(
         .map(|(key, mut app)| {
             app.members
                 .sort_by_key(|p| (!windows.contains_key(&p.pid), p.start, p.pid));
+            // The X11 server does not answer. Of what an app started in the unit of the
+            // bus or the portal, some can be apps with a window there, so they stay.
+            if x11.is_none() && app.members[0].opened {
+                app.members.truncate(1);
+            }
             let root = &app.members[0];
             app.windowed = windows.contains_key(&root.pid);
             app.x11 = app
@@ -912,6 +917,9 @@ impl Target {
     fn alone(mut self) -> Self {
         if self.members.first().is_some_and(|p| p.opened) {
             self.members.truncate(1);
+            if !self.members[0].runs_others() {
+                self.note = "";
+            }
         }
         self
     }
@@ -2240,6 +2248,7 @@ mod tests {
             free
         };
         assert!(free(&all).is_empty());
+        let fresh = all.clone();
         mark_opened(&mut all, |pid| windows.contains_key(&pid));
         let apps = [
             820010, 820011, 820030, 820040, 820041, 820042, 820070, 820080, 820081, 820082,
@@ -2298,6 +2307,14 @@ mod tests {
         assert_eq!(known(820070), Some(true));
         assert_eq!(known(820012), Some(false));
         assert!(needed.iter().all(|pid| known(*pid).is_none()));
+        // The X11 server does not answer, and nobody saw the window of the document yet.
+        let mut silent = fresh;
+        silent.get_mut(&820030).unwrap().1 = 100;
+        mark_opened(&mut silent, |pid| pid == 820030);
+        let files = HashMap::from([(820030, String::new())]);
+        let list = grouped(&silent, &files, None, 0);
+        let pids: Vec<_> = list[0].members.iter().map(|p| p.pid).collect();
+        assert_eq!((pids, list[0].bytes), (vec![820030], 101));
         // What is known about a process by now does not make it another one.
         assert!(all[&820012].0 == run(820012, 820010, "firefox-content", portal).1 .0);
     }
