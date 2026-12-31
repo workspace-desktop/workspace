@@ -290,7 +290,7 @@ class InstallUpdateTests(unittest.TestCase):
         system = self.root / 'system/etc/systemd/system'
         kept = ['[Slice]', 'MemoryMin=512M']
         return {
-            system / 'user@.service.d' / self.MEMORY_CONF: ['[Service]', 'OOMScoreAdjust=-100', 'MemoryMin=512M'],
+            system / 'user@.service.d' / self.MEMORY_CONF: ['[Service]', 'OOMScoreAdjust=-100', 'MemoryMin=512M', 'LimitMEMLOCK=8M:infinity'],
             system / 'user.slice.d' / self.MEMORY_CONF: kept,
             system / 'user-.slice.d' / self.MEMORY_CONF: kept,
             self.home / '.config/systemd/user/session.slice.d' / self.MEMORY_CONF: kept,
