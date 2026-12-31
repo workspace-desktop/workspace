@@ -120,6 +120,17 @@ with subtest("the login screen starts the session"):
     machine.send_key("esc")
     wait_window("Set up Workspace", there=False)
 
+with subtest("a full memory does not end the desktop first"):
+    uid = machine.succeed("id -u alice").strip()
+    score = machine.succeed("cat /proc/$(pgrep -u alice -x workspace-core | head -n 1)/oom_score_adj")
+    assert score.strip() == "-100", score
+    # The protection only counts when every group above the compositor has it.
+    group = "/sys/fs/cgroup"
+    for part in ("user.slice", f"user-{uid}.slice", f"user@{uid}.service", "session.slice"):
+        group += f"/{part}"
+        kept = machine.succeed(f"cat {group}/memory.min").strip()
+        assert kept == str(512 * 1024 * 1024), f"{group}: {kept}"
+
 with subtest("the launcher starts a terminal and an X11 app"):
     launch("foot", "foot")
     machine.succeed("pgrep -x foot")

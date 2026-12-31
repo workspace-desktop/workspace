@@ -144,6 +144,7 @@ for changed system files. The DNS resolver is installed but not enabled.
 | --- | --- |
 | `~/.local/lib/workspace/` | Compositor, UI components, tools, config defaults, update and restore scripts |
 | `~/.config/systemd/user/` | `workspace-*` services, sockets, timers, the widgets path unit and the session target, and the components' `root.conf` drop-ins |
+| `~/.config/systemd/user/session.slice.d/60-workspace-desktop.conf` | Keeps the desktop in memory when another program fills it |
 | `~/.local/share/workspace/` | Session guide, source checkout record, and a deferred root-step script when needed |
 | `~/.local/bin/` | Links to `workspace-update`, `workspace-widget` and `workspace-agent`, and the start script `workspace-ext` |
 | `~/.local/share/applications/` | `org.workspacedesktop.Settings.desktop`, `org.workspacedesktop.Monitor.desktop`, `org.workspacedesktop.Check.desktop`, `org.workspacedesktop.Tour.desktop` and `org.workspacedesktop.Setup.desktop` |
@@ -153,6 +154,8 @@ for changed system files. The DNS resolver is installed but not enabled.
 | `/usr/lib/workspace/` | `workspace-resolver`, `workspace-resolver-ctl` and `workspace-tmp` |
 | `/usr/share/polkit-1/actions/` | `org.workspacedesktop.resolver.policy` and `org.workspacedesktop.tmp.policy`, which say who may change the resolver and `/tmp` |
 | `/etc/systemd/system/workspace-resolver.service` | Resolver system unit |
+| `/etc/systemd/system/user@.service.d/60-workspace-desktop.conf` | Makes Linux close the biggest program when the memory is full, and not the session first |
+| `60-workspace-desktop.conf` in `/etc/systemd/system/user.slice.d/` and `/etc/systemd/system/user-.slice.d/` | The part of the memory protection that systemd needs in the groups above the session |
 | `$XDG_CONFIG_HOME/xdg-desktop-portal-wlr/Workspace` | Workspace screencast chooser config; defaults to `~/.config/...` |
 
 The install prefix and user-unit paths currently use the literal home locations
@@ -166,6 +169,9 @@ If the installer cannot prompt for sudo, it leaves commands in
 `~/.local/share/workspace/pending-root-step.sh`. Read and run that script before
 logging into a new installation. Root-owned session and resolver files are shared
 across users on the machine.
+
+The four `60-workspace-desktop.conf` files take full effect after a restart of the computer.
+They apply to every user. Each protects up to 512 MB, and only memory that is in use.
 
 Log out and select **Workspace (systemd)** in the display manager. Do not start
 `workspace-session.target` inside an existing graphical session as a nested test:
@@ -283,8 +289,20 @@ From another desktop or TTY, remove the installed files listed above that you no
 longer need, then run `systemctl --user daemon-reload`. Removing the session entry
 hides Workspace from the login picker. Remove shared system files only when no
 other user needs them; after removing the resolver unit, run
-`sudo systemctl daemon-reload` too. Preserve configuration and snapshots until you
-have confirmed the replacement desktop and DNS work.
+`sudo systemctl daemon-reload` too. These commands remove the memory protection, and
+the folders only when nothing else is in them. Restart the computer afterwards:
+
+```sh
+for d in user@.service.d user.slice.d user-.slice.d; do
+    sudo rm -f "/etc/systemd/system/$d/60-workspace-desktop.conf"
+    sudo rmdir --ignore-fail-on-non-empty "/etc/systemd/system/$d"
+done
+rm -f ~/.config/systemd/user/session.slice.d/60-workspace-desktop.conf
+rmdir --ignore-fail-on-non-empty ~/.config/systemd/user/session.slice.d
+```
+
+Preserve configuration and snapshots until you have confirmed the replacement desktop
+and DNS work.
 
 If you also installed the older checkout-based session, it has two additional
 files: `/usr/local/bin/workspace-checkout-session` and

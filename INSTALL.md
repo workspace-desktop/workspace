@@ -163,7 +163,10 @@ out and choose your old desktop. To remove Workspace, remove its package:
 | Debian, Ubuntu, Linux Mint | `sudo apt remove workspace-desktop` |
 | NixOS | take the module out of your configuration, run `sudo nixos-rebuild switch`, then restart |
 
-Until that restart GDM, the login screen of GNOME, still lists Workspace on NixOS. Choosing it
+Restart the computer afterwards on every system. Until then the settings that protect the
+desktop from a full memory stay active.
+
+Until then GDM, the login screen of GNOME, still lists Workspace on NixOS. Choosing it
 leads back to the login screen.
 
 The photos and the file manager are packages of their own. The same command with

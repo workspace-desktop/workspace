@@ -18,6 +18,7 @@ All recipes call `stage.sh`, which puts the same files in the same places:
 | --- | --- |
 | `/usr/lib/workspace` | programs and shell code |
 | `/usr/lib/systemd/user` | the session's units |
+| `60-workspace-desktop.conf` in `/usr/lib/systemd/system/user@.service.d`, `user.slice.d` and `user-.slice.d` next to it, and `/usr/lib/systemd/user/session.slice.d` | keeps the desktop running when the memory is full, from the next restart of the computer |
 | `/usr/bin/workspace-session` | started by the login screen |
 | `/usr/share/applications` | Settings, Workspace Monitor, the hardware check, the tour and the setup |
 | `/usr/share/wayland-sessions/workspace.desktop` | the entry on the login screen |
@@ -33,6 +34,10 @@ the package instead, remove the home install as described in
 [Removal](../desktop/RUNNING-AS-A-SESSION.md#removal). Take the `root.conf` files under
 `~/.config/systemd/user/workspace-*.service.d` away too. They also apply to the units
 of the package and would send it to the removed files.
+
+The home install has its own copy of `60-workspace-desktop.conf` in `/etc/systemd/system` and
+`~/.config/systemd/user`. systemd reads that one instead of the file of the package, so
+remove it too. The commands are in the same section.
 
 Both put the resolver, two polkit policies and the portal files in the same places under
 `/usr`. pacman refuses to install over them and names the files. `pacman -U --overwrite`
