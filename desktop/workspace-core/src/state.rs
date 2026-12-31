@@ -6497,8 +6497,8 @@ pub(crate) fn deny_core_dumps(command: &mut std::process::Command) {
 /// it opens. The child writes its own score before exec, so it can't start anything with the
 /// old one. An error only leaves the score as it is.
 ///
-/// The lock screen and the X11 server keep the low score, because the session needs them. So
-/// do tools that open nothing and end at once, like the one that plays a sound.
+/// The lock screen keeps the low score, because the session needs it and it opens nothing. So
+/// do tools that end at once, like the one that plays a sound.
 pub(crate) fn usual_memory_score(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
     // SAFETY: `raise_low_score` makes only async-signal-safe calls.

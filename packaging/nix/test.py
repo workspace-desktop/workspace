@@ -141,7 +141,7 @@ with subtest("the launcher starts a terminal and an X11 app"):
     low = (
         "grep -l '^-' $(pgrep -u alice | sed 's|.*|/proc/&/oom_score_adj|') 2>/dev/null"
         " | sed 's|oom_score_adj|comm|' | xargs cat 2>/dev/null"
-        " | grep -vxE 'workspace-core|Xwayland|systemd|[(]sd-pam[)]'"
+        " | grep -vxE 'workspace-core|systemd|[(]sd-pam[)]'"
     )
     machine.wait_until_succeeds(
         f'names=$({low} || true); echo "$names" >&2; test -z "$names"', timeout=30
