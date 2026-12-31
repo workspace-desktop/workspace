@@ -71,9 +71,10 @@ If `preview` has moved on, ask for a new approval.
 
 Agents file ordinary work into `develop`. Release promotion PRs and release tags are
 maintainer actions, with two exceptions. An agent may open the PRs into `preview` when the
-maintainer asks for the release, and may do step 4 when it is approved. No workflow
-automatically merges a PR. The `PR target` check accepts ordinary PRs into `develop`, same-repository `release/*` PRs
-into `preview`, and same-repository `preview` PRs into `main`.
+maintainer asks for the release, and may do step 4 when it is approved. Merging a PR into
+`preview` still needs the maintainer's explicit request. No workflow automatically merges a
+PR. The `PR target` check accepts ordinary PRs into `develop`, same-repository `release/*`
+PRs into `preview`, and same-repository `preview` PRs into `main`.
 
 ## Builds and retries
 
