@@ -1312,10 +1312,28 @@ impl Workspace {
     }
 
     /// Drop layouts for outputs that no longer exist (monitor unplugged). Keeping
-    /// them would leak one layout per connector name ever seen.
+    /// them would leak one layout per connector name ever seen. The windows they still had to
+    /// place are on another screen by now, whose layout does that.
     pub fn retain_outputs(&mut self, live: &std::collections::HashSet<String>) {
+        let gone = self
+            .layouts
+            .iter()
+            .filter(|(name, _)| !live.contains(*name));
+        let unplaced: Vec<WinId> = gone.flat_map(|(_, l)| l.incoming()).collect();
         self.layouts.retain(|name, _| live.contains(name));
         self.kinds.retain(|name, _| live.contains(name));
+        unplaced.into_iter().for_each(|id| self.note_incoming(id));
+    }
+
+    /// Say that window `id` is new here ([`Layout::note_incoming`]). The layout of its screen
+    /// places it. One that has not drawn yet opens here, and that layout waits for it already.
+    pub fn note_incoming(&mut self, id: WinId) {
+        if self.layouts.values().any(|l| l.awaits_placement(id)) {
+            return;
+        }
+        for layout in self.layouts.values_mut() {
+            layout.note_incoming(id);
+        }
     }
 }
 
@@ -2139,6 +2157,100 @@ pub fn fit_within(size: Size<i32, Logical>, area: Size<i32, Logical>) -> Size<i3
     Size::from((size.w.min(area.w), size.h.min(area.h)))
 }
 
+/// The size a window that opens with `size` gets on a screen with this `room`, and never less
+/// than `least`, the smallest one its app allows. An app that draws less than that by itself is
+/// left alone. Pure.
+fn opening_size(
+    size: Size<i32, Logical>,
+    least: Size<i32, Logical>,
+    room: Size<i32, Logical>,
+) -> Size<i32, Logical> {
+    if size.w < least.w || size.h < least.h {
+        return size;
+    }
+    let fitted = fit_within(size, room);
+    Size::from((fitted.w.max(least.w), fitted.h.max(least.h)))
+}
+
+/// Ask `window`, which just opened with `size`, to fit into `room`, and return the size it is
+/// about to have. Many apps pick their first size without looking at the screen, and on a small
+/// one the lower end of the window would be out of reach. A window is asked once at most. One
+/// that opened maximised can still have that size, so it is left to its app.
+pub(crate) fn fit_opened(
+    window: &Window,
+    size: Size<i32, Logical>,
+    room: Size<i32, Logical>,
+) -> Size<i32, Logical> {
+    let fitted = opening_size(size, crate::snap::min_size_of(window), room);
+    let nothing = fitted == size || fitted.w <= 0 || fitted.h <= 0;
+    let asked = window.user_data().get::<OpeningSize>().is_some();
+    if nothing || asked || chill::has_filled(window) {
+        return size;
+    }
+    let Some(toplevel) = window.toplevel() else {
+        return size;
+    };
+    toplevel.with_pending_state(|state| {
+        set_tiled_states(state, false); // a float owns its size
+        state.size = Some(fitted);
+    });
+    toplevel.send_pending_configure();
+    let asked = || OpeningSize(std::cell::Cell::new(Some(fitted)));
+    window.user_data().insert_if_missing(asked);
+    fitted
+}
+
+/// The size that [`fit_opened`] asked the app of a window for, while that holds.
+struct OpeningSize(std::cell::Cell<Option<Size<i32, Logical>>>);
+
+/// The app of `window` has committed, in sight or not. Once it draws another size than
+/// [`fit_opened`] asked for, that is its own choice, as in any other window: the next configure
+/// does not take it back. A tile, a snap or a maximise can ask for the very same size. That one
+/// stays.
+pub(crate) fn forget_opening_size(window: &Window) {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    let Some(asked) = window.user_data().get::<OpeningSize>() else {
+        return;
+    };
+    let (Some(size), Some(toplevel)) = (asked.0.get(), window.toplevel()) else {
+        return;
+    };
+    let given = [
+        State::Maximized,
+        State::Fullscreen,
+        State::Resizing,
+        State::TiledLeft,
+        State::TiledRight,
+        State::TiledTop,
+        State::TiledBottom,
+    ];
+    let ours = toplevel.with_pending_state(|state| {
+        state.size == Some(size) && !given.iter().any(|given| state.states.contains(*given))
+    });
+    if ours {
+        let answered = toplevel.current_state().size == Some(size);
+        if !answered || drawn_size(toplevel) == size {
+            return;
+        }
+        toplevel.with_pending_state(|state| state.size = None);
+    }
+    asked.0.set(None);
+}
+
+/// The size of the last picture of `toplevel`. Its window can still count as large as before
+/// that, see `committed_out_of_sight`.
+fn drawn_size(toplevel: &smithay::wayland::shell::xdg::ToplevelSurface) -> Size<i32, Logical> {
+    use smithay::wayland::shell::xdg::SurfaceCachedState;
+    let surface = toplevel.wl_surface();
+    let whole = smithay::desktop::utils::bbox_from_surface_tree(surface, (0, 0));
+    let inside = with_states(surface, |states| {
+        let mut cached = states.cached_state.get::<SurfaceCachedState>();
+        cached.current().geometry
+    });
+    let inside = inside.and_then(|inside| inside.intersection(whole));
+    inside.unwrap_or(whole).size
+}
+
 /// `loc` moved the shortest way so that a window of `size` at it lies inside `area`
 /// (aligned to the area's origin on an axis where it does not fit). Pure.
 pub fn clamp_into(
@@ -2310,6 +2422,29 @@ mod partition_tests {
         let dp3 = Size::<i32, Logical>::from((DP3.2, DP3.3));
         let small = Size::<i32, Logical>::from((800, 600));
         assert_eq!(fit_within(small, dp3), small);
+    }
+
+    #[test]
+    fn a_new_window_opens_no_larger_than_its_screen_or_its_app_allows() {
+        let size = |w, h| Size::<i32, Logical>::from((w, h));
+        let laptop = size(1366, 716);
+        let none = size(0, 0);
+        assert_eq!(opening_size(size(1200, 760), none, laptop), size(1200, 716));
+        assert_eq!(
+            opening_size(size(1200, 760), size(400, 740), laptop),
+            size(1200, 740),
+            "its app cannot draw it any smaller"
+        );
+        let fixed = size(900, 900);
+        assert_eq!(opening_size(fixed, fixed, laptop), fixed);
+        assert_eq!(opening_size(size(640, 480), none, laptop), size(640, 480));
+        assert_eq!(
+            opening_size(size(640, 480), size(800, 600), laptop),
+            size(640, 480),
+            "it is never made larger"
+        );
+        let narrow = size(600, 900);
+        assert_eq!(opening_size(narrow, size(700, 400), laptop), narrow);
     }
 
     #[test]

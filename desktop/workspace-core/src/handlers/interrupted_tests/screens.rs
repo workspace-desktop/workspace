@@ -1714,3 +1714,342 @@ fn a_new_layout_on_one_screen_leaves_the_notes_of_another() {
         assert_eq!(desk.rect(&it), before);
     });
 }
+
+/// An app often picks its first size without a look at the screen. On a small one the
+/// lower end of its window, or the buttons of its dialog, would be out of reach.
+#[test]
+fn a_window_that_opens_too_large_is_asked_to_fit() {
+    // Chill keeps a margin of 8 all round.
+    for (mode, room) in [
+        ("chill", rect(8, 48, 1264, 744)),
+        ("floating", rect(0, 40, 1280, 760)),
+    ] {
+        let mut desk = Desk::new(mode);
+        desk.bar(40);
+        let screen = rect(0, 40, 1280, 760);
+        let inside = |desk: &Desk, window: &Window, room: Rectangle<i32, Logical>| {
+            let now = desk.data.state.space.element_geometry(window).unwrap();
+            assert!(room.contains_rect(now), "{mode}: {now:?}");
+        };
+        let (main, window) = desk.create();
+        desk.draw_as(main, (1200, 900));
+        assert_eq!(desk.app.sizes[&main], (1200, room.size.h), "{mode}");
+        desk.draw(main);
+        desk.glide();
+        inside(&desk, &window, room);
+
+        let (slot, dialog) = desk.create_over(Some(main));
+        desk.draw_as(slot, (500, 900));
+        assert_eq!(desk.app.sizes[&slot], (500, 760), "{mode}");
+        desk.draw(slot);
+        desk.glide();
+        inside(&desk, &dialog, screen);
+
+        // One that fits, and one that cannot be any smaller, keep their size.
+        let (slot, window) = desk.create();
+        desk.draw_as(slot, (400, 300));
+        let (fixed, large) = desk.create();
+        desk.windows[fixed].2.set_min_size(1000, 900);
+        desk.draw_as(fixed, (1000, 900));
+        for (slot, window, size) in [(slot, window, (400, 300)), (fixed, large, (1000, 900))] {
+            let asked = desk.app.sizes.get(&slot).copied().unwrap_or_default();
+            assert_eq!(asked, (0, 0), "{mode}");
+            assert_eq!(window.geometry().size, size.into(), "{mode}");
+        }
+    }
+}
+
+/// It is drawn for the first time while the user drags another window, or while its workspace
+/// is hidden, and is placed after that.
+#[test]
+fn a_window_that_opens_out_of_turn_is_asked_to_fit() {
+    for mode in ["chill", "floating"] {
+        for hidden in [true, false] {
+            let mut desk = Desk::new(mode);
+            let (_, other) = desk.open();
+            let (slot, window) = desk.create();
+            if hidden {
+                desk.state().activate_workspace(1);
+                desk.draw_as(slot, (1200, 900));
+                desk.state().activate_workspace(0);
+            } else {
+                desk.drag(&other, (300.0, 300.0));
+                desk.draw_as(slot, (1200, 900));
+                desk.button(ButtonState::Released);
+            }
+            desk.pump();
+            desk.glide();
+            desk.pump();
+            desk.draw(slot);
+            desk.glide();
+            let now = desk.data.state.space.element_geometry(&window).unwrap();
+            assert_eq!(now.size.w, 1200, "{mode}, hidden: {hidden}");
+            let screen = rect(0, 0, 1280, 800);
+            assert!(
+                screen.contains_rect(now),
+                "{mode}, hidden: {hidden}: {now:?}"
+            );
+        }
+    }
+}
+
+/// Its app draws it as large as the screen once more after the user has ended that.
+#[test]
+fn a_window_that_opens_maximised_gets_the_size_of_its_app_after_that() {
+    for mode in ["chill", "floating"] {
+        let mut desk = Desk::new(mode);
+        let (slot, window) = desk.create();
+        desk.windows[slot].2.set_maximized();
+        desk.pump();
+        desk.draw(slot);
+        let full = desk.app.sizes[&slot];
+        assert_eq!(full, (1280, 800), "{mode}");
+        desk.windows[slot].2.unset_maximized();
+        desk.pump();
+        desk.draw_as(slot, full);
+        desk.glide();
+        desk.pump();
+        assert_eq!(desk.app.sizes[&slot], (0, 0), "{mode}");
+        desk.draw(slot);
+        assert_eq!(window.geometry().size, (300, 200).into(), "{mode}");
+    }
+}
+
+/// The user has made it higher than the screen. It is no new window when it comes back.
+#[test]
+fn a_window_that_comes_back_keeps_a_size_larger_than_the_screen() {
+    for mode in ["chill", "floating"] {
+        let mut desk = Desk::new(mode);
+        let (slot, window) = desk.open();
+        desk.ask(&window, (400, 900));
+        desk.draw(slot);
+        desk.glide();
+        desk.windows[slot].2.set_maximized();
+        desk.pump();
+        desk.draw(slot);
+        let id = u32::try_from(window_state(&window).unwrap().id).unwrap();
+        assert!(desk.state().minimize_window(&window), "{mode}");
+        assert!(desk.state().restore_window_by_id(id), "{mode}");
+        desk.pump();
+        desk.windows[slot].2.unset_maximized();
+        for _ in 0..2 {
+            desk.pump();
+            desk.draw(slot);
+            desk.glide();
+        }
+        assert_eq!(window.geometry().size, (400, 900).into(), "{mode}");
+    }
+}
+
+/// The size it was asked for is for its first picture. What its app makes of the window after
+/// that stays when the keyboard goes to another one.
+#[test]
+fn a_window_that_was_asked_to_fit_can_take_another_size() {
+    for mode in ["chill", "floating"] {
+        let mut desk = Desk::new(mode);
+        let (_, other) = desk.open();
+        let (slot, window) = desk.create();
+        desk.draw_as(slot, (1200, 900));
+        let fitted = desk.app.sizes[&slot];
+        assert!(fitted.1 <= 800, "{mode}: {fitted:?}");
+        desk.draw(slot);
+        let focus = |desk: &mut Desk, window: &Window| {
+            let id = window_state(window).unwrap().id;
+            desk.state().focus_window_by_id(id as u32);
+            desk.pump();
+        };
+        focus(&mut desk, &other);
+        assert_eq!(desk.app.sizes[&slot], fitted, "{mode}");
+        focus(&mut desk, &window);
+        desk.draw_as(slot, (600, 500));
+        focus(&mut desk, &other);
+        desk.draw(slot);
+        assert_ne!(desk.app.sizes[&slot], fitted, "{mode}");
+    }
+}
+
+/// A dialog gets its place over its window, and its size, like one that opens in sight.
+#[test]
+fn a_dialog_that_opens_out_of_turn_is_asked_to_fit() {
+    for mode in ["chill", "floating"] {
+        for hidden in [true, false] {
+            let mut desk = Desk::new(mode);
+            let (main, other) = desk.open();
+            let (slot, dialog) = desk.create_over(Some(main));
+            if hidden {
+                desk.state().activate_workspace(1);
+                desk.draw_as(slot, (500, 900));
+                desk.state().activate_workspace(0);
+            } else {
+                desk.drag(&other, (300.0, 300.0));
+                desk.draw_as(slot, (500, 900));
+                desk.button(ButtonState::Released);
+            }
+            for _ in 0..2 {
+                desk.pump();
+                desk.glide();
+            }
+            assert_eq!(
+                desk.app.sizes[&slot],
+                (500, 800),
+                "{mode}, hidden: {hidden}"
+            );
+            desk.draw(slot);
+            desk.glide();
+            let now = desk.data.state.space.element_geometry(&dialog).unwrap();
+            let screen = rect(0, 0, 1280, 800);
+            assert!(
+                screen.contains_rect(now) && now.loc.x > 0,
+                "{mode}, hidden: {hidden}: {now:?}"
+            );
+        }
+    }
+}
+
+/// The same while nobody sees it.
+#[test]
+fn a_hidden_window_that_was_asked_to_fit_can_take_another_size() {
+    for mode in ["chill", "floating"] {
+        for minimised in [true, false] {
+            let mut desk = Desk::new(mode);
+            let (slot, window) = desk.create();
+            desk.draw_as(slot, (1200, 900));
+            let fitted = desk.app.sizes[&slot];
+            desk.draw(slot);
+            desk.glide();
+            let id = u32::try_from(window_state(&window).unwrap().id).unwrap();
+            if minimised {
+                assert!(desk.state().minimize_window(&window));
+            } else {
+                desk.state().activate_workspace(1);
+            }
+            desk.pump();
+            desk.draw_as(slot, (600, 500));
+            if minimised {
+                assert!(desk.state().restore_window_by_id(id));
+            } else {
+                desk.state().activate_workspace(0);
+            }
+            desk.pump();
+            let asked = desk.app.sizes[&slot];
+            assert_ne!(asked, fitted, "{mode}, minimised: {minimised}");
+        }
+    }
+}
+
+/// Alone on the screen a tile is as large as the room that Chill has. A terminal keeps to whole
+/// rows and never draws that very size.
+#[test]
+fn a_tile_as_large_as_the_first_size_keeps_it() {
+    let mut desk = Desk::new("chill");
+    let (slot, _) = desk.create();
+    desk.draw_as(slot, (1400, 900));
+    let fitted = desk.app.sizes[&slot];
+    desk.draw(slot);
+    let tiling = LayoutKind::from_mode("tiled").unwrap();
+    desk.state().set_workspace_layout(0, tiling);
+    desk.pump();
+    assert_eq!(desk.app.sizes[&slot], fitted, "the tile has another size");
+    desk.draw_as(slot, (fitted.0 - 4, fitted.1 - 4));
+    desk.state().activate_workspace(1);
+    desk.state().activate_workspace(0);
+    desk.pump();
+    assert_eq!(desk.app.sizes[&slot], fitted);
+}
+
+/// Another window is sent to the hidden workspace where it waits for its first picture.
+#[test]
+fn a_window_that_opens_out_of_sight_beside_a_new_one_is_asked_to_fit() {
+    let mut desk = Desk::new("chill");
+    let (slot, window) = desk.create();
+    let (fixed, large) = desk.create();
+    let (over, dialog) = desk.create_over(Some(slot));
+    desk.windows[fixed].2.set_min_size(1000, 900);
+    desk.state().activate_workspace(1);
+    let (_, other) = desk.open();
+    desk.state().move_window_to_workspace(&other, 0);
+    desk.draw_as(slot, (2600, 900));
+    desk.draw_as(fixed, (1000, 900));
+    desk.draw_as(over, (500, 900));
+    desk.state().activate_workspace(0);
+    for _ in 0..2 {
+        desk.pump();
+        desk.glide();
+    }
+    assert_eq!(desk.app.sizes[&slot], (1264, 784));
+    let asked = desk.app.sizes.get(&fixed).copied().unwrap_or_default();
+    assert_eq!(asked, (0, 0));
+    assert_eq!(large.geometry().size, (1000, 900).into());
+    assert_eq!(desk.app.sizes[&over], (500, 800));
+    desk.draw(slot);
+    desk.draw(over);
+    desk.glide();
+    for window in [&window, &dialog] {
+        let now = desk.data.state.space.element_geometry(window).unwrap();
+        assert!(rect(0, 0, 1280, 800).contains_rect(now), "{now:?}");
+    }
+}
+
+/// Its app draws it twice while nobody sees it. Only the last size counts.
+#[test]
+fn a_window_that_opens_out_of_sight_gets_a_place_for_its_last_size() {
+    for mode in ["chill", "floating"] {
+        let mut desk = Desk::new(mode);
+        let (slot, window) = desk.create();
+        desk.state().activate_workspace(1);
+        desk.draw_as(slot, (1200, 900));
+        desk.draw_as(slot, (600, 500));
+        desk.state().activate_workspace(0);
+        desk.pump();
+        desk.glide();
+        let asked = desk.app.sizes.get(&slot).copied().unwrap_or_default();
+        assert_eq!(asked, (0, 0), "{mode}");
+        let now = desk.data.state.space.element_geometry(&window).unwrap();
+        assert_eq!(now, rect(340, 150, 600, 500), "{mode}");
+    }
+}
+
+/// It is so wide that its middle is on the next screen. Only the one where it opens asks.
+#[test]
+fn a_very_wide_window_that_opens_on_another_workspace_fits_its_own_screen() {
+    for least in [(0, 0), (1270, 100)] {
+        let mut desk = Desk::new("chill");
+        let (slot, window) = desk.create();
+        desk.windows[slot].2.set_min_size(least.0, least.1);
+        desk.state().move_window_to_workspace(&window, 1);
+        desk.draw_as(slot, (2600, 900));
+        desk.state().activate_workspace(1);
+        desk.pump();
+        desk.glide();
+        assert_eq!(desk.app.sizes[&slot], (least.0.max(1264), 784));
+        desk.draw(slot);
+        desk.glide();
+        let now = desk.data.state.space.element_geometry(&window).unwrap();
+        assert!(rect(0, 0, 1280, 800).contains_rect(now), "{now:?}");
+    }
+}
+
+/// The screen it opens on goes before anybody sees it. The one that is left places it.
+#[test]
+fn a_window_that_opens_out_of_sight_gets_a_place_when_its_screen_goes() {
+    for moved in [false, true] {
+        let mut desk = Desk::new("chill");
+        desk.point((1920.0, 400.0));
+        let (slot, window) = desk.create();
+        if moved {
+            desk.state().move_window_to_workspace(&window, 1);
+        } else {
+            desk.state().activate_workspace(1);
+        }
+        desk.draw_as(slot, (1200, 900));
+        desk.screen_goes("DP-2", Some("DP-1"));
+        desk.state().activate_workspace(u32::from(moved));
+        desk.pump();
+        desk.draw(slot);
+        desk.glide();
+        let now = desk.data.state.space.element_geometry(&window).unwrap();
+        // In the middle, and as tall as the screen.
+        assert_eq!(now.loc.x, 40, "moved {moved}");
+        assert_eq!(now.size, (1200, 800).into(), "moved {moved}");
+    }
+}

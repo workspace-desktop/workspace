@@ -1,7 +1,7 @@
 //! Chill layout: a centred group of windows that keep their size.
 //!
 //! Chill does not resize windows, except to fit one onto a screen too small for
-//! it when it arrives there. Every window keeps the size its app or the user chose,
+//! it when it opens or arrives there. Every window keeps the size its app or the user chose,
 //! and the layout only decides positions. A screen's windows form one group,
 //! laid out in rows `layout.gap` apart and centred on the work area. Every
 //! placement, the fallbacks included, keeps windows inside the [`room`]: the
@@ -223,6 +223,8 @@ impl Budget {
 
 /// The floating layout plus Chill's placement. `awaiting` holds new windows whose
 /// first sized commit has not arrived yet: their size is unknown until then.
+/// `opening` holds those of them that have never been drawn, and get no larger
+/// than the screen has room for. One that comes back keeps the size it had.
 /// `members` is the group on this screen as last seen, so a window that leaves
 /// it (closed, minimised, moved away) can be told from one on another screen.
 /// `recentre` asks the next arrange to centre the group.
@@ -230,6 +232,7 @@ impl Budget {
 pub struct Chill {
     inner: Floating,
     awaiting: HashSet<WinId>,
+    opening: HashSet<WinId>,
     members: BTreeMap<WinId, Rect>,
     recentre: bool,
     /// Those that left a gap in the group, which the next arrange closes.
@@ -321,6 +324,7 @@ impl Chill {
         Self {
             inner: Floating::from_snapshot(snap),
             awaiting: snap.undrawn(),
+            opening: snap.undrawn(),
             ..Self::default()
         }
     }
@@ -629,6 +633,7 @@ impl Chill {
         for (id, w) in found {
             self.joining.remove(&id);
             self.awaiting.remove(&id);
+            self.opening.remove(&id);
             let Some(loc) = space.element_location(&w) else {
                 continue;
             };
@@ -658,7 +663,7 @@ impl Chill {
             } else {
                 // Not drawn yet, or filling the screen: it joins on its first
                 // normal commit, as a new window does.
-                self.awaiting.insert(id);
+                self.wait_for(id, &w);
             }
         }
     }
@@ -728,8 +733,8 @@ impl Chill {
     }
 
     /// Place the new windows that have a size but were not placed on their
-    /// first sized commit, because a move or resize grab held it back and the
-    /// client has not committed since.
+    /// first sized commit, because a move or resize grab held it back or their
+    /// workspace was hidden, and the client has not committed since.
     fn place_waiting(&mut self, space: &mut Space<Window>, area: LayoutArea) {
         let ready: Vec<(WinId, Window)> = space
             .elements()
@@ -737,19 +742,47 @@ impl Chill {
                 let id = window_state(w)?.id;
                 let ready = self.awaiting.contains(&id)
                     && Mixed::has_size(w)
-                    && !is_dialog(w)
                     && !is_fullscreen_or_maximized(w);
                 ready.then(|| (id, w.clone()))
             })
             .collect();
         for (id, w) in ready {
+            if is_dialog(&w) {
+                self.settle_recenter(space, area, &w);
+                continue;
+            }
             self.awaiting.remove(&id);
             self.inner.cancel_recenter(id);
             let (was, size) = self
                 .deferred
                 .remove(&id)
                 .unwrap_or_else(|| (None, size_ahead(&w)));
+            let size = self.first_size(id, &w, size, area);
             self.place(space, area, &w, size, was);
+        }
+    }
+
+    /// `window` gets its place on its next commit as a normal window.
+    fn wait_for(&mut self, id: WinId, window: &Window) {
+        self.awaiting.insert(id);
+        if !Mixed::has_size(window) {
+            self.opening.insert(id);
+        }
+    }
+
+    /// The size that `window`, about to get its place, has there: its own `size`, or when it
+    /// opens now, one that fits.
+    fn first_size(
+        &mut self,
+        id: WinId,
+        window: &Window,
+        size: Size<i32, Logical>,
+        area: LayoutArea,
+    ) -> Size<i32, Logical> {
+        if self.opening.remove(&id) {
+            super::fit_opened(window, size, room(area).size)
+        } else {
+            size
         }
     }
 
@@ -829,9 +862,14 @@ impl Layout for Chill {
         let was = space.element_location(&window);
         self.inner.map_new(space, area, window.clone());
         if fresh {
+            // The margin is not room for the window, so its app should not count on it.
+            let room = room(area).size;
+            if let Some(toplevel) = window.toplevel().filter(|_| room.w > 0 && room.h > 0) {
+                toplevel.with_pending_state(|state| state.bounds = Some(room));
+            }
             // Placed on its first sized commit, see settle_recenter.
             if let Some(id) = id {
-                self.awaiting.insert(id);
+                self.wait_for(id, &window);
             }
         } else if is_dialog(&window) {
             // A dialog keeps its place over its parent.
@@ -842,7 +880,7 @@ impl Layout for Chill {
             // Not drawn yet, or filling the screen: it joins on its first sized
             // commit as a normal window, as a new one does.
             if let Some(id) = id {
-                self.awaiting.insert(id);
+                self.wait_for(id, &window);
             }
         } else {
             // Already drawn, moved here from another workspace: it joins the
@@ -893,7 +931,7 @@ impl Layout for Chill {
             // Not drawn yet, or filling the screen: it stays where it is and
             // joins on its first commit as a normal window.
             if let Some(id) = window_state(&window).map(|s| s.id) {
-                self.awaiting.insert(id);
+                self.wait_for(id, &window);
             }
             return;
         }
@@ -914,7 +952,7 @@ impl Layout for Chill {
         // Drawn already, it is in the group where it stands.
         if swapped && !Mixed::has_size(new) && !is_dialog(new) {
             if let Some(id) = window_state(new).map(|s| s.id) {
-                self.awaiting.insert(id);
+                self.wait_for(id, new);
             }
         }
         swapped
@@ -923,6 +961,7 @@ impl Layout for Chill {
     fn forget(&mut self, window: &Window) {
         if let Some(id) = window_state(window).map(|s| s.id) {
             self.awaiting.remove(&id);
+            self.opening.remove(&id);
             self.deferred.remove(&id);
             self.joining.remove(&id);
             // A member left (closed, minimised, moved away): the arrange that
@@ -986,6 +1025,7 @@ impl Layout for Chill {
 
     fn cancel_recenter(&mut self, id: WinId) {
         self.awaiting.remove(&id);
+        self.opening.remove(&id);
         self.deferred.remove(&id);
         // The user gives it its place now. Until it is on another screen it has one in the
         // group, which leaves a gap then.
@@ -1009,6 +1049,8 @@ impl Layout for Chill {
         if !self.awaiting.contains(&id) || !Mixed::has_size(window) || is_dialog {
             if is_dialog && Mixed::has_size(window) {
                 self.awaiting.remove(&id);
+                self.opening.remove(&id);
+                self.deferred.remove(&id);
             }
             // A dialog centres over its parent, as in the floating layout.
             return self.inner.settle_recenter(space, area, window);
@@ -1031,7 +1073,7 @@ impl Layout for Chill {
         // pointer again. A placement the spent burst skipped reports
         // none, so a burst of first commits does not hit-test once each.
         // Its app can have taken note of the end of a maximise long before it draws that.
-        let size = size_ahead(window);
+        let size = self.first_size(id, window, size_ahead(window), area);
         self.place(space, area, window, size, was)
     }
 
@@ -1446,6 +1488,7 @@ fn picture(window: &Window) -> Option<Picture> {
 /// `window` takes over what its app has committed.
 pub fn on_commit(window: &Window) {
     window.on_commit();
+    super::forget_opening_size(window);
     if window
         .toplevel()
         .is_some_and(|top| fills_screen(&top.current_state()))
@@ -1460,6 +1503,12 @@ pub fn on_commit(window: &Window) {
 pub fn has_old_size(window: &Window) -> bool {
     let drawn = window.user_data().get::<DrawnFilling>();
     drawn.is_some_and(|d| d.0.borrow().is_some())
+}
+
+/// Whether the app of `window` has ever drawn it at a size that was not the window's own:
+/// filling the screen, or from before a change of its screen. It is no new window then.
+pub fn has_filled(window: &Window) -> bool {
+    window.user_data().get::<DrawnFilling>().is_some()
 }
 
 /// `window` is about to have another size than the one in the picture it has now.

@@ -874,7 +874,11 @@ impl WorkspaceCore {
             let waiting = ws.layout(&on).map_or(Vec::new(), |l| l.incoming());
             let area = self.work_area_for(&on);
             let mut layout = layout::build(kind, LayoutSnapshot { items }, area);
-            waiting.into_iter().for_each(|id| layout.note_incoming(id));
+            for id in waiting {
+                if !layout.awaits_placement(id) {
+                    layout.note_incoming(id);
+                }
+            }
             self.workspaces[idx].install_layout(&on, kind, layout);
             true
         } else {
@@ -1271,7 +1275,7 @@ impl WorkspaceCore {
                 });
             }
             for id in incoming {
-                self.note_incoming_id(idx, id);
+                self.workspaces[idx].note_incoming(id);
             }
             // No arrange now: activate_workspace arranges the target on entry.
         }
@@ -2821,13 +2825,7 @@ impl WorkspaceCore {
     /// layout that places arrivals (Chill) does so on activation.
     fn note_incoming(&mut self, target: usize, window: &smithay::desktop::Window) {
         if let Some(id) = layout::window_state(window).map(|s| s.id) {
-            self.note_incoming_id(target, id);
-        }
-    }
-
-    fn note_incoming_id(&mut self, target: usize, id: layout::WinId) {
-        for l in self.workspaces[target].layouts.values_mut() {
-            l.note_incoming(id);
+            self.workspaces[target].note_incoming(id);
         }
     }
 
