@@ -43,8 +43,9 @@ it does not establish that a desktop works on real hardware.
    as the promotion PR head.
 2. Merge the promotion after review. Use a merge commit for promotions so branch
    ancestry is preserved. The push to `preview` runs CI and produces a prerelease.
-   Test the resulting archive in a disposable VM or a separate test session,
-   including installation, startup, input, displays, and resource use.
+   Test the result in a disposable VM on every system that the table in
+   [packaging/README.md](../packaging/README.md) names, also on Ubuntu, Mint and Debian
+   each, including installation, startup, input, displays, and resource use. A PR into `develop` needs only one system.
 3. Keep unrelated development on `develop` while testing the candidate. Fix a
    candidate bug through `develop`, then cherry-pick the needed fix onto a
    temporary `release/<version>-fix` branch based on `preview` and open another

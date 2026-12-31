@@ -7,11 +7,12 @@ The hardware being aimed at minimum is a 4 core cpu from 2017 or newer with 8gb 
 - When the user asks for changes to be made, grill the user to get rid of anything ambiguous. This should not prevent you from working autonomously, but get you and the user on the same page. Before you start in depth work and it turns out wrong or having unintended consequences.
 - Before starting any work, check that your repo is actually up to date with the remote.
 - Say that you are an agent when you write issues, comments, PRs, discussions or anything else on GitHub. Start with a note that names your own model and your own user, for example "This is a <your model> agent. Writing on behalf of @<your user>." `gh api user --jq .login` prints the name of your user. Never write on behalf of @SilasVogt, the maintainer, unless they are your user. This also counts in forks.
+- Only Opus 5.6, Fable 5.2 and Gemini 4 Neon write code for Workspace. GPT-6.3 Astra, Grok 4.7, Kimi K3.1 Pro and DeepSeek V4.1 Flash 1214 only review. They report what they find and change no files.
 - Before filing a PR you need to do the following:
   - Require relevant checks for each change. If your changes would benefit from a VM run: Reserve VM or nested-session verification for changes that affect installation, startup, rendering, input, or other behavior that needs a running desktop. Identify disposable VMs explicitly. Only use throwaway VMs, never one that your user works with. If there is a throwaway virtualbox or similar virtual machine software installed, and there are throwaway VMs ready. Install your newly changed version of Workspace onto the VM, and run it. Take screenshots and verify the functionality you have added works, doesn't crash or cause any issues and check the actual real world hardware usage is low and acceptable. Virtualbox for example has a great cli that agents can use. 
-  - Test what needs a VM run on every system we make packages for: Arch or CachyOS, Fedora 44, openSUSE Tumbleweed, openSUSE Leap 16.1, Ubuntu 26.04, Linux Mint 27 and NixOS 26.11. [packaging/README.md](packaging/README.md) has the current list. Debian 13 has no package, because its Rust is too old. Say in the PR which ones you tested, and which ones you could not test.
+  - One system is enough for the VM run of a PR. If the change is about one system, such as its package, use that one. Say in the PR which one you used. All systems get their turn before a release, see below.
   - Some things can be tested in a nested Workspace wayland session, this highly depends on the actual machine you are running on and may inconvenience your user, if they are also trying to use the machine at the same time as you. For example apps may launch outside of the nested session. To launch it in a nested session use WORKSPACE_BACKEND=winit bash desktop/dev-supervisor.sh 
-  - When you are done, let other models review the change. Use at least 2 of these, through whatever coding tools are installed: Opus 5.6 on extra high, GPT-6.3 Astra, Grok 4.7, Kimi K3.1 Pro and DeepSeek V4.1 Flash 1214. For security and performance, use Kimi and DeepSeek. DeepSeek is cheap enough for several reviews after another. Check each finding yourself, then fix the real ones. Kimi is known to die silently if the diff it is given is too large.
+  - When you are done, let at least 2 other models review the change, through whatever coding tools are installed. Opus 5.6 on extra high, GPT-6.3 Astra, Grok 4.7, Kimi K3.1 Pro and DeepSeek V4.1 Flash 1214 are good for this. For security and performance, use Kimi and DeepSeek. DeepSeek is cheap enough for several reviews after another. Check each finding yourself, then fix the real ones. Kimi is known to die silently if the diff it is given is too large.
   - Also let Gemini 4 Neon look for dead code and for ways to use less memory.
   - If your user is not the maintainer, warn them before you use these models and ask if that is fine. The reviews can cost them money, and they send the code to other companies.
   - If you have the `council` skill, use it before a merge that the maintainer has asked for.
@@ -24,10 +25,13 @@ The hardware being aimed at minimum is a 4 core cpu from 2017 or newer with 8gb 
 
 ## Releases
 
-Before you release a new version, write a post for the news site and wait until Silas merges it.
-The guide is RELEASES.md in https://github.com/workspace-desktop/blog. That repository is private, so only maintainers and their agents can read it.
+Silas approves each new version by merging a post for the news site. The order is
 
-- The merged pull request in `blog` is Silas's approval, for exactly the commit it names. Without it, do not push a version tag or publish a release. Never merge that pull request yourself.
+1. Bring the version to `preview` and test it there, as steps 1 to 3 of [the release guide](docs/releases.md) describe. The test runs in a VM on every system we make packages for: Arch or CachyOS, Fedora 44, openSUSE Tumbleweed, openSUSE Leap 16.1, Ubuntu 26.04, Linux Mint 27, Debian 13 and NixOS 26.11. [packaging/README.md](packaging/README.md) has the current list.
+2. Write the post for the tested commit on `preview` and open its pull request. The guide is RELEASES.md in https://github.com/workspace-desktop/blog. That repository is private, so only maintainers and their agents can read it. Say in the pull request how the test went on each system. If you could not test one, put that at the top, so that Silas can decide.
+3. Wait until Silas merges the post. Never merge it yourself.
+4. Merge the approved commit from `preview` into `main` and push the tag, as step 4 of the release guide describes.
+
+- The merged pull request in `blog` is Silas's approval, for exactly the commit it names. Without it, do not push a version tag or publish a release.
 - `pnpm -s approved <repository> <tag>` in `blog` prints that commit. If it ends with any error, there is no approval, so do not release.
-- Here the approved commit is the tested one on `preview`. [The release guide](docs/releases.md) says what follows.
 - Every version needs this, also an alpha or a beta. Only nightlies and the automatic builds of `preview` need no post.
