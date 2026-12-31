@@ -62,16 +62,17 @@ private repository [`blog`](https://github.com/workspace-desktop/blog), whose RE
 describes how to write it. It names the version and the tested commit on `preview`. When
 Silas merges it, an agent may merge that commit from `preview` into `main` and push the tag
 of that version. The approval is for nothing else, and every test, check and review in this
-guide is still needed. The one exception is a system that the post names as not tested. By
-merging the post, Silas accepts that.
+guide is still needed. The one exception is a system that the pull request of the post names
+as not tested. By merging it, Silas accepts that.
 
 The promotion PR merges whatever is on `preview` at that moment. Merge it with
 `gh pr merge --merge --match-head-commit <approved commit>`, which refuses any other commit.
 If `preview` has moved on, ask for a new approval.
 
-Agents file ordinary work into `develop`. Apart from an approved step 4, release promotion
-PRs and release tags are maintainer actions. No workflow automatically merges a PR. The `PR target`
-check accepts ordinary PRs into `develop`, same-repository `release/*` PRs
+Agents file ordinary work into `develop`. Release promotion PRs and release tags are
+maintainer actions, with two exceptions. An agent may open the PRs into `preview` when the
+maintainer asks for the release, and may do step 4 when it is approved. No workflow
+automatically merges a PR. The `PR target` check accepts ordinary PRs into `develop`, same-repository `release/*` PRs
 into `preview`, and same-repository `preview` PRs into `main`.
 
 ## Builds and retries
