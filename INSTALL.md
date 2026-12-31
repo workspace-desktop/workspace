@@ -46,7 +46,7 @@ Arch and CachyOS:
 ```sh
 curl -fsS https://workspacedesktop.org/packages/workspace.asc | sudo pacman-key --add -
 sudo pacman-key --lsign-key 640851E3AA19FBF54DA4DFDF39A4B71B221B4E0B
-grep -qF "[workspace-desktop]" /etc/pacman.conf || printf "\n[workspace-desktop]\nServer = https://workspacedesktop.org/packages/arch\n" | sudo tee -a /etc/pacman.conf
+grep -qxF "[workspace-desktop]" /etc/pacman.conf || printf "\n[workspace-desktop]\nServer = https://workspacedesktop.org/packages/arch\n" | sudo tee -a /etc/pacman.conf
 sudo pacman -Syu workspace-desktop workspace-wallpapers filespace
 ```
 
