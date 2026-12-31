@@ -12,9 +12,10 @@ fn from_files(maps: &str) -> Vec<(usize, usize)> {
         let mut fields = line.split_whitespace();
         let (range, mode) = (fields.next()?, fields.next()?);
         let path = fields.nth(3)?;
-        // What is shared can be the picture of a window, and that belongs to an app.
+        // What is shared can be the picture of a window, and that belongs to an app. The
+        // gaps between the parts of a library cannot be read, but count for the limit.
         let other = ["/dev/", "/memfd:"].iter().any(|s| path.starts_with(s));
-        if !mode.ends_with('p') || !path.starts_with('/') || other {
+        if !mode.starts_with('r') || !mode.ends_with('p') || !path.starts_with('/') || other {
             return None;
         }
         let (start, end) = range.split_once('-')?;
@@ -44,7 +45,7 @@ fn lock(parts: &[(usize, usize)]) -> usize {
     };
     let mut locked = 0;
     for (start, length) in parts {
-        // SAFETY: this changes no content. If the part is gone by now, it fails.
+        // SAFETY: this changes no content, and an address that is not in use only fails.
         let result = unsafe { libc::mlock2(*start as *const _, *length, libc::MLOCK_ONFAULT) };
         if result == 0 {
             locked += length;
@@ -58,20 +59,20 @@ fn lock(parts: &[(usize, usize)]) -> usize {
     locked
 }
 
-/// Runs at login for each graphics card, once its driver is loaded.
+/// Runs at login for each graphics card, once its driver is loaded. It takes a few
+/// milliseconds. The main thread does it, so two cards cannot mix up the limit.
 pub(crate) fn keep() {
-    let run = || {
-        let parts = from_files(&read_small("/proc/self/maps", 4 << 20).unwrap_or_default());
-        let all: usize = parts.iter().map(|(_, length)| length).sum();
-        let locked = lock(&parts);
-        if locked < all {
-            // The limit comes from the file for user@.service, after the next start.
-            tracing::info!(locked, all, "a part of the code can leave the memory");
-        }
+    let Some(maps) = read_small("/proc/self/maps", 4 << 20) else {
+        tracing::warn!("cannot read which code is in use, all of it can leave the memory");
+        return;
     };
-    let _ = std::thread::Builder::new()
-        .name("memory-code".into())
-        .spawn(run);
+    let parts = from_files(&maps);
+    let all: usize = parts.iter().map(|(_, length)| length).sum();
+    let locked = lock(&parts);
+    if locked < all {
+        // The limit comes from the file for user@.service, after the next start.
+        tracing::info!(locked, all, "a part of the code can leave the memory");
+    }
 }
 
 #[cfg(test)]
@@ -91,6 +92,7 @@ mod tests {
 7f0000003000-7f0000004000 r--s 00000000 fe:00 43 /usr/share/icons/icon-theme.cache
 7f0000004000-7f0000006000 rw-p 00000000 00:00 0
 7f0000006000-7f0000008000 rw-p 00002000 fe:00 44 /usr/lib/libc.so.6
+7f0000008000-7f0000009000 ---p 00004000 fe:00 44 /usr/lib/libc.so.6
 ";
         let want = [
             (0x55d0_c0a0_0000, 0x10_0000),
@@ -102,12 +104,22 @@ mod tests {
 
     #[test]
     fn pages_are_locked_and_the_limit_stays_as_it_was() {
-        let limit = || {
-            let status = std::fs::read_to_string("/proc/self/limits").unwrap();
-            let line = status.lines().find(|l| l.starts_with("Max locked memory"));
-            line.unwrap().to_owned()
+        let limit = |new: libc::rlim_t| {
+            let mut now = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: both calls get a valid struct.
+            unsafe {
+                assert_eq!(libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut now), 0);
+                let old = now.rlim_cur;
+                now.rlim_cur = new;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_MEMLOCK, &now), 0);
+                old
+            }
         };
-        let before = limit();
+        // Too little for one page, so it has to be raised.
+        let before = limit(1);
         let file = std::fs::File::open("/proc/self/exe").unwrap();
         // SAFETY: a new private mapping of one page, which stays until the test ends.
         let page = unsafe {
@@ -124,7 +136,7 @@ mod tests {
         assert_ne!(page, libc::MAP_FAILED);
         // The second one does not exist.
         assert_eq!(lock(&[(page as usize, 4096), (4096, 4096)]), 4096);
-        assert_eq!(limit(), before);
+        assert_eq!(limit(before), 1);
         let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
         let own = maps.split_once(&format!("{:x}-", page as usize)).unwrap().1;
         let flags = own.lines().find(|l| l.starts_with("VmFlags:")).unwrap();
