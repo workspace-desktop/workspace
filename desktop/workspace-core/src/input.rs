@@ -877,7 +877,7 @@ impl WorkspaceCore {
             self.agent_key(sym);
         }
         if let Some((sym, letter)) = memory_key {
-            self.memory_key(sym, letter);
+            self.memory_key(sym, letter, crate::udev::happened(event_usec));
         }
         if control_key {
             self.agent_control_key(key_code, true);

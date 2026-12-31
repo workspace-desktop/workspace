@@ -490,9 +490,10 @@ pub fn init_winit(
                     // Diagnostics: painted-and-presented frames time the full
                     // compose+submit; a clean no-damage pass counts as a skip.
                     if rendered && !submit_failed {
+                        state.memory.submitted(&output);
+                        state.memory.presented(&output, &state.loop_handle);
                         if had_damage {
                             state.voice.submitted(&output, voice_indicator, frame_started);
-                            state.memory.submitted(&output, &state.loop_handle);
                             // Wakes copy_with_damage requests held for this output.
                             // Never inline: the capture borrows this backend.
                             state.screencopy_output_damaged(&output);

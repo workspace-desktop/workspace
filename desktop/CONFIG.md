@@ -1773,9 +1773,9 @@ without input unless an app is keeping the screen awake.
   between 512 MiB and 4 GiB. It warns when less than that is free and programs
   already wait for memory. For that it uses a Linux PSI trigger, or the PSI counter
   if the kernel denies the trigger. When memory fills quickly, it warns earlier:
-  with less than twice the limit free if the rest lasts eight seconds or less at the
-  current speed, and with less than a fifth or 3 GiB free if it lasts two seconds or
-  less. A large file cache alone won't cause a warning.
+  with less than one and a half times the limit free if the rest lasts eight seconds or
+  less at the current speed, and with less than a fifth or 3 GiB free if it lasts two
+  seconds or less. A large file cache alone won't cause a warning.
 * For graphics memory, the Core reads `mem_info_vram_total` and
   `mem_info_vram_used` on the primary discrete AMD card. Integrated
   AMD graphics share RAM, so the Core skips them. It checks the AMD

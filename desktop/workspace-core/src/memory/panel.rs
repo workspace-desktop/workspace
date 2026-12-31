@@ -13,6 +13,7 @@ use smithay::backend::renderer::element::{
     Kind as Use,
 };
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::output::{Output, WeakOutput};
 use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Shader,
@@ -395,12 +396,57 @@ fn at_row(y: f32, scale: f32) -> i32 {
 /// Everything the screen is made of, set aside at login.
 pub(super) struct Kit {
     text: TextRenderer,
-    parts: Vec<(Option<Key>, MemoryRenderBuffer)>,
     glow: MemoryRenderBuffer,
     /// The light behind the title goes with the danger.
     warns: bool,
+    /// The displays differ in size and scale. Those with parts of the same size share them.
+    sets: Vec<Set>,
+    /// The set in use.
+    at: usize,
+}
+
+struct Set {
     layout: Layout,
     scale: f64,
+    parts: Vec<(Option<Key>, MemoryRenderBuffer)>,
+}
+
+impl Set {
+    fn new(layout: Layout, scale: f64) -> Self {
+        let empty = |(w, h)| {
+            let size = Size::from((w, h));
+            MemoryRenderBuffer::new(Fourcc::Abgr8888, size, 1, Transform::Normal, None)
+        };
+        let parts = sizes(&layout, scale).map(|size| (None, empty(size)));
+        Self {
+            layout,
+            scale,
+            parts: parts.into(),
+        }
+    }
+
+    fn fits(&self, layout: &Layout, scale: f64) -> bool {
+        self.scale == scale
+            && self.layout.factor == layout.factor
+            && sizes(&self.layout, scale) == sizes(layout, scale)
+    }
+}
+
+fn sizes(layout: &Layout, scale: f64) -> [(i32, i32); PARTS] {
+    layout.parts.map(|rect| pixels(rect.size, scale))
+}
+
+/// A display that has the textures for the warning.
+pub(super) struct Ready {
+    pub output: WeakOutput,
+    pub size: Size<i32, Logical>,
+    pub scale: f64,
+}
+
+impl Ready {
+    pub fn is(&self, output: &Output, size: Size<i32, Logical>, scale: f64) -> bool {
+        self.output == *output && self.size == size && self.scale == scale
+    }
 }
 
 /// All that a part shows. Drawn again when it differs.
@@ -447,7 +493,6 @@ impl Kit {
         }
         Self {
             text: TextRenderer::resident(fonts),
-            parts: Vec::new(),
             glow: MemoryRenderBuffer::from_slice(
                 &pixels,
                 Fourcc::Abgr8888,
@@ -457,30 +502,31 @@ impl Kit {
                 None,
             ),
             warns: true,
-            layout: Layout::default(),
-            scale: 0.,
+            sets: Vec::new(),
+            at: 0,
         }
+    }
+
+    /// Forget the parts that none of these displays uses.
+    pub fn keep(&mut self, ready: &[Ready]) {
+        self.sets.retain(|set| {
+            let mut ready = ready.iter();
+            ready.any(|r| set.fits(&Layout::new(r.size), r.scale))
+        });
+        self.at = 0;
     }
 
     /// Make room for a screen of this size, and draw every letter once, so the
     /// first real warning has them ready.
     pub fn fit(&mut self, screen: Size<i32, Logical>, scale: f64) {
-        if self.layout.size == screen && self.scale == scale && !self.parts.is_empty() {
+        let layout = Layout::new(screen);
+        if let Some(at) = self.sets.iter().position(|set| set.fits(&layout, scale)) {
+            self.at = at;
+            self.sets[at].layout = layout;
             return;
         }
-        self.layout = Layout::new(screen);
-        self.scale = scale;
-        self.parts = self
-            .layout
-            .parts
-            .iter()
-            .map(|rect| {
-                let size = pixels(rect.size, scale);
-                let buffer =
-                    MemoryRenderBuffer::new(Fourcc::Abgr8888, size, 1, Transform::Normal, None);
-                (None, buffer)
-            })
-            .collect();
+        self.at = self.sets.len();
+        self.sets.push(Set::new(layout, scale));
         let letters: String = (' '..='~').collect();
         for (px, weight) in [
             (28, Weight::BOLD),
@@ -488,7 +534,7 @@ impl Kit {
             (15, Weight::SEMIBOLD),
             (13, Weight::NORMAL),
         ] {
-            let font = (self.layout.px(px) as f64 * scale) as f32;
+            let font = (layout.px(px) as f64 * scale) as f32;
             self.text
                 .rasterize_weighted(&letters, 8192, 8, font, [0; 3], weight);
         }
@@ -530,26 +576,28 @@ impl Kit {
 
     fn update(&mut self, keys: Vec<Key>) {
         for (i, key) in keys.into_iter().enumerate() {
-            if self
-                .parts
-                .get(i)
-                .is_some_and(|p| p.0.as_ref() != Some(&key))
-            {
+            let set = self.sets.get(self.at);
+            if set.is_some_and(|set| set.parts[i].0.as_ref() != Some(&key)) {
                 self.part(i, key);
             }
         }
     }
 
     fn part(&mut self, i: usize, key: Key) {
-        let rect = self.layout.parts[i];
-        let (w, h) = pixels(rect.size, self.scale);
+        let Set {
+            layout,
+            scale,
+            parts,
+        } = &mut self.sets[self.at];
+        let rect = layout.parts[i];
+        let (w, h) = pixels(rect.size, *scale);
         let Some(map) = Pixmap::new(w as u32, h as u32) else {
             return;
         };
-        let layout = self.layout;
+        let layout = *layout;
         let mut sheet = Sheet {
             map,
-            scale: self.scale as f32,
+            scale: *scale as f32,
             text: &mut self.text,
         };
         match &key {
@@ -583,7 +631,7 @@ impl Kit {
             Key::Empty => {}
         }
         let map = sheet.map;
-        let (drawn, buffer) = &mut self.parts[i];
+        let (drawn, buffer) = &mut parts[i];
         *drawn = Some(key);
         let _ = buffer.render().draw::<_, ()>(|pixels| {
             let n = pixels.len().min(map.data().len());
@@ -596,12 +644,15 @@ impl Kit {
     /// runs once at login to have the textures. False if a part is missing, because
     /// the graphics card had no room for it.
     pub fn elements(&self, renderer: &mut GlesRenderer, out: &mut Vec<OverlayElement>) -> bool {
+        let Some(set) = self.sets.get(self.at) else {
+            return false;
+        };
         let mut whole = true;
         let mut push = |buffer: &MemoryRenderBuffer, rect: Rect, part: Option<(i32, i32)>| {
             let at = rect
                 .loc
                 .to_f64()
-                .to_physical(self.scale)
+                .to_physical(set.scale)
                 .to_i32_round::<i32>();
             match MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
@@ -616,12 +667,12 @@ impl Kit {
                 Err(_) => whole = false,
             }
         };
-        for ((key, buffer), rect) in self.parts.iter().zip(self.layout.parts) {
+        for ((key, buffer), rect) in set.parts.iter().zip(set.layout.parts) {
             if key.as_ref() != Some(&Key::Empty) {
                 push(buffer, rect, None);
             }
         }
-        let size = self.layout.size;
+        let size = set.layout.size;
         // A small picture for a large place. The graphics card makes it smooth.
         if self.warns {
             let place = Rect::from_size((size.w, size.h / 2).into());
@@ -1140,7 +1191,13 @@ mod tests {
             rows: Some(vec![line(1, Act::Stop), line(2, Act::Stop)]),
             closed: None,
         };
-        let keys = |kit: &Kit| kit.parts.iter().map(|p| p.0.clone()).collect::<Vec<_>>();
+        let keys = |kit: &Kit| {
+            kit.sets[kit.at]
+                .parts
+                .iter()
+                .map(|p| p.0.clone())
+                .collect::<Vec<_>>()
+        };
         let green = [0.2, 0.7, 0.4];
         kit.draw(&shown(&view), true, green);
         let first = keys(&kit);
@@ -1183,6 +1240,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn displays_share_what_has_the_same_size() {
+        let mut kit = Kit::new(&TextRenderer::new());
+        let output = |size: (i32, i32), scale| Ready {
+            output: WeakOutput::default(),
+            size: size.into(),
+            scale,
+        };
+        // Two landscape displays, one on its side, and one with a scale.
+        let all = [
+            output((1920, 1080), 1.),
+            output((2560, 1440), 1.),
+            output((1080, 1920), 1.),
+            output((1920, 1080), 2.),
+        ];
+        let used: Vec<_> = all
+            .iter()
+            .map(|r| (kit.fit(r.size, r.scale), kit.at).1)
+            .collect();
+        assert_eq!(used, [0, 0, 1, 2]);
+        // The parts are shared, but not where they are.
+        assert_eq!(kit.sets[0].layout, Layout::new((2560, 1440).into()));
+        kit.fit((1920, 1080).into(), 1.);
+        assert_eq!(kit.sets[0].layout, Layout::new((1920, 1080).into()));
+        // The one with the scale is gone.
+        kit.keep(&all[..3]);
+        assert_eq!(kit.sets.len(), 2);
+        kit.fit((1080, 1920).into(), 1.);
+        assert_eq!((kit.at, kit.sets.len()), (1, 2));
     }
 
     #[test]

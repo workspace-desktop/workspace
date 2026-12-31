@@ -50,6 +50,11 @@ impl Reading {
         self.total.saturating_sub(self.used)
     }
 
+    /// The warning ends with this much room.
+    fn enough(self) -> u64 {
+        self.reserve() * 3 / 2
+    }
+
     fn next_ms(self) -> i32 {
         if self.free() <= self.reserve() * 2 {
             250
@@ -112,7 +117,8 @@ fn ram_ms(r: Reading, left: Option<Duration>) -> i32 {
 /// is done, so there has to be little left, or too little time to wait for that.
 fn soon(r: Reading, left: Option<Duration>) -> bool {
     let plenty = (r.total / 5).max((3072 * MIB).min(r.total / 2));
-    let limit = if r.free() <= r.reserve() * 2 {
+    // With more than this it would say "There is enough room again" right after.
+    let limit = if r.free() <= r.enough() {
         SOON
     } else if r.free() <= plenty {
         FAST
@@ -153,7 +159,7 @@ impl Episode {
             {
                 return Some(w.clone());
             }
-            if r.free() >= r.reserve() * 3 / 2 && !soon {
+            if r.free() >= r.enough() && !soon {
                 // A third is so much that it can't be a short dip.
                 let wait = if r.free() > r.total / 3 { 0 } else { 2 };
                 if now.duration_since(*self.clear.get_or_insert(now)) >= Duration::from_secs(wait) {
@@ -562,11 +568,15 @@ mod tests {
             (8, 4., 0.5, 2.),
             (8, 2.8, 0.5, 1.8),
             (8, 2.8, 0.9, 1.9),
+            (8, 2.8, 0.3, 1.2),
+            (8, 2., 0.2, 1.1),
             (16, 9., 1., 3.),
             (16, 6., 1.5, 3.),
+            (16, 8., 0.5, 2.1),
             // A language model on a big one.
             (64, 30., 1., 9.),
             (64, 20., 3., 9.),
+            (64, 20., 1., 7.),
         ] {
             let at = fill(total, free, speed, end);
             assert_eq!(at, None, "{total} GB, {free} to {end} GB at {speed} GB/s");

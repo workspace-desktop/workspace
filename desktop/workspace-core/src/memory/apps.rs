@@ -370,6 +370,20 @@ fn group(p: &Identity, all: &Processes, windows: &HashMap<u32, String>) -> Strin
         }
     }
     if let Some(scope) = p.scope() {
+        if p.foreign() {
+            // Two commands with sudo in one terminal are two rows.
+            let mut root = p;
+            for _ in 0..48 {
+                let Some((parent, _)) = all.get(&root.parent) else {
+                    break;
+                };
+                if !parent.foreign() || parent.scope() != Some(scope) {
+                    break;
+                }
+                root = parent;
+            }
+            return format!("{}:{}:{}", root.uid, root.pid, root.start);
+        }
         let flatpak = scope
             .rsplit('/')
             .next()
@@ -589,6 +603,8 @@ fn grouped(
                 app.name = app_name(&app.largest.2, &app.largest.2);
                 app.note = "Stops the whole service, needs your password".into();
             } else if app.ask {
+                // The first one is often "sudo".
+                app.name = app_name(&app.largest.2, &app.largest.2);
                 app.note = if root.uid == 0 {
                     "Runs as administrator, needs your password".into()
                 } else {
@@ -1876,6 +1892,29 @@ mod tests {
             .members
             .iter()
             .all(|p| p.foreign() && p.pin().is_none()));
+    }
+
+    #[test]
+    fn two_commands_with_sudo_in_one_terminal_are_two_rows() {
+        let term = "/user.slice/user@1000.service/app.slice/app-kitty-1.scope";
+        let all = Processes::from([
+            (8100, (app(8100, "kitty", term), 1)),
+            (8101, (root(8101, 8100, "sudo", term), 1)),
+            (8102, (root(8102, 8101, "pacman", term), 5)),
+            (8111, (root(8111, 8100, "sudo", term), 1)),
+            (8112, (root(8112, 8111, "bash", term), 1)),
+            (8113, (root(8113, 8112, "script", term), 400)),
+            (8114, (root(8114, 8112, "script", term), 300)),
+        ]);
+        let apps = grouped(&all, &HashMap::new(), Some(&Default::default()), 0);
+        let row = |a: &App| (a.name.clone(), a.ask, a.members.len());
+        let rows: Vec<_> = apps.iter().map(row).collect();
+        let want = [
+            ("script", true, 4),
+            ("pacman", true, 2),
+            ("kitty", false, 1),
+        ];
+        assert_eq!(rows, want.map(|(name, ask, n)| (name.to_owned(), ask, n)));
     }
 
     #[test]

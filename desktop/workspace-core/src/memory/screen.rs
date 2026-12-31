@@ -176,14 +176,25 @@ struct Asking {
     aside: bool,
 }
 
+/// What the user knows of one row.
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    id: u64,
+    act: Act,
+    /// It is in the last picture that went to the display.
+    sent: bool,
+    /// Since when the display shows it with this program and this button.
+    seen: Option<Instant>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Screen {
     warning: Arc<Warning>,
     output: Output,
     view: View,
-    /// Since when the user can see each row with the program and the button it has
-    /// now. None before the picture of it is there.
-    since: Vec<(u64, Act, Option<Instant>)>,
+    rows: Vec<Row>,
+    /// The row that was pressed last, until the next list says what came of it.
+    pressing: Option<u64>,
     hint: &'static str,
     hover: Option<Hit>,
     pressed: Option<Hit>,
@@ -192,7 +203,7 @@ pub(crate) struct Screen {
     /// The picture that was made last has all its parts. None once it is on its way
     /// to the display.
     made: Option<bool>,
-    drawn: bool,
+    on_way: bool,
     /// The user can see it since then.
     seen: Option<Instant>,
     keys_from: Option<Instant>,
@@ -268,24 +279,30 @@ impl Screen {
             Hit::Keep => self.known(now),
             Hit::Go => self.seen.is_some_and(old) && self.question().is_some(),
             Hit::Row(id) => {
-                let row = self.since.iter().find(|r| r.0 == id);
+                let row = self.rows.iter().find(|r| r.id == id);
                 self.seen.is_some_and(old)
-                    && row.is_some_and(|r| r.1 != Act::None && r.2.is_some_and(old))
+                    && row.is_some_and(|r| r.act != Act::None && r.seen.is_some_and(old))
             }
         }
     }
 
     fn look(&mut self, view: View) {
         let rows = view.rows.iter().flatten().enumerate();
-        self.since = rows
-            .map(|(i, r)| match self.since.get(i) {
-                Some(old) if (old.0, old.1) == (r.id, r.act) => *old,
-                _ => (r.id, r.act, None),
+        self.rows = rows
+            .map(|(i, r)| match self.rows.get(i) {
+                Some(old) if (old.id, old.act) == (r.id, r.act) => *old,
+                _ => Row {
+                    id: r.id,
+                    act: r.act,
+                    sent: false,
+                    seen: None,
+                },
             })
             .collect();
+        self.pressing = None;
         let gone = |hit: &Hit| match hit {
             Hit::Keep | Hit::Go => false,
-            Hit::Row(id) => !self.since.iter().any(|r| r.0 == *id && r.1 != Act::None),
+            Hit::Row(id) => !self.rows.iter().any(|r| r.id == *id && r.act != Act::None),
         };
         for choice in [&mut self.hover, &mut self.pressed, &mut self.focus] {
             if choice.as_ref().is_some_and(gone) {
@@ -295,11 +312,26 @@ impl Screen {
         self.view = view;
     }
 
-    /// The rows are in the picture that goes to the display now.
-    fn show(&mut self, now: Instant) {
-        for row in &mut self.since {
-            row.2.get_or_insert(now);
+    /// The last picture is on its way to the display.
+    fn send(&mut self) {
+        if self.made == Some(true) {
+            self.made = None;
+            self.on_way = true;
+            for row in &mut self.rows {
+                row.sent = true;
+            }
         }
+    }
+
+    /// The display shows the picture that was on its way. True if it is the first one.
+    fn show(&mut self, now: Instant) -> bool {
+        if !std::mem::take(&mut self.on_way) {
+            return false;
+        }
+        for row in self.rows.iter_mut().filter(|r| r.sent) {
+            row.seen.get_or_insert(now);
+        }
+        self.seen.replace(self.seen.unwrap_or(now)).is_none()
     }
 
     /// The question is over. A key that was meant for it must not close the screen.
@@ -309,28 +341,25 @@ impl Screen {
 }
 
 impl super::Monitor {
-    /// The last picture for `output` is on its way to the display. What it shows can be
-    /// pressed from now on. The sound never warns of something nobody can see.
-    pub(crate) fn submitted(
+    /// The last picture for `output` is on its way to the display.
+    pub(crate) fn submitted(&mut self, output: &Output) {
+        if let Some(screen) = self.screen.as_mut().filter(|s| s.output == *output) {
+            screen.send();
+        }
+    }
+
+    /// `output` shows that picture. What is in it can be pressed from now on, and the
+    /// sound never warns of something nobody can see.
+    pub(crate) fn presented(
         &mut self,
         output: &Output,
         handle: &LoopHandle<'static, crate::CalloopData>,
     ) {
-        let screen = self.screen.as_mut();
-        let Some(screen) = screen.filter(|s| s.output == *output && s.made == Some(true)) else {
+        let Some(screen) = self.screen.as_mut().filter(|s| s.output == *output) else {
             return;
         };
-        screen.made = None;
-        screen.show(Instant::now());
-        if !std::mem::replace(&mut screen.drawn, true) {
-            later(handle, Duration::from_millis(40), |state| {
-                if let Some(screen) = &mut state.memory.screen {
-                    screen.seen = Some(Instant::now());
-                    if !screen.enough() {
-                        state.warning_sound();
-                    }
-                }
-            });
+        if screen.show(Instant::now()) && !screen.enough() {
+            handle.insert_idle(|data| data.state.warning_sound());
         }
     }
 }
@@ -419,14 +448,15 @@ impl WorkspaceCore {
             },
             warning: w.clone(),
             output,
-            since: Vec::new(),
+            rows: Vec::new(),
+            pressing: None,
             hint: "",
             hover: None,
             pressed: None,
             focus: None,
             opened: Instant::now(),
             made: None,
-            drawn: false,
+            on_way: false,
             seen: None,
             keys_from: None,
             asking: None,
@@ -474,7 +504,7 @@ impl WorkspaceCore {
         let new = self.memory_output();
         if let Some((screen, new)) = self.memory.screen.as_mut().zip(new) {
             screen.output = new;
-            screen.drawn = false;
+            screen.on_way = false;
             screen.seen = None;
             self.queue_redraw();
         }
@@ -533,6 +563,7 @@ impl WorkspaceCore {
             return;
         };
         let now = Instant::now();
+        let mut left_open = false;
         match news {
             News::View(view) => screen.look(view),
             News::Asking { name, asker } => {
@@ -553,7 +584,8 @@ impl WorkspaceCore {
                     screen.asked();
                 }
                 screen.hint = problem;
-                screen.asking = None;
+                screen.pressing = None;
+                left_open = screen.asking.take().is_some_and(|a| a.aside);
             }
         }
         if !w.live() && screen.ended.is_none() {
@@ -575,6 +607,11 @@ impl WorkspaceCore {
                 GOOD
             };
             self.memory_leave(now, stay);
+        }
+        // A dialog that is open after that is from another program, which did not say so.
+        // Nobody could answer it behind the warning.
+        if let Some((reply, _)) = self.pending_confirm.as_ref().filter(|_| left_open) {
+            self.cancel_prompt(&reply.downgrade());
         }
         self.memory_swap(shown);
         self.queue_redraw();
@@ -679,14 +716,14 @@ impl WorkspaceCore {
     }
 
     /// A key while the screen asks for a password. `letter` is what it types.
-    fn memory_answer(&mut self, sym: u32, letter: Option<char>) {
+    fn memory_answer(&mut self, sym: u32, letter: Option<char>, now: Instant) {
         let asking = self.memory.screen.as_mut().and_then(|s| s.asking.as_mut());
         let Some(question) = asking.and_then(|a| a.question.as_mut()) else {
             return;
         };
         match sym {
-            keysyms::KEY_Escape => self.memory_press(Hit::Keep),
-            keysyms::KEY_Return | keysyms::KEY_KP_Enter => self.memory_press(Hit::Go),
+            keysyms::KEY_Escape => self.memory_press(Hit::Keep, now),
+            keysyms::KEY_Return | keysyms::KEY_KP_Enter => self.memory_press(Hit::Go, now),
             keysyms::KEY_BackSpace => {
                 question.text.pop();
             }
@@ -733,8 +770,8 @@ impl WorkspaceCore {
         later(&self.loop_handle, delay, then);
     }
 
-    fn memory_press(&mut self, hit: Hit) {
-        let now = Instant::now();
+    /// `now` is when it was pressed.
+    fn memory_press(&mut self, hit: Hit, now: Instant) {
         let Some(screen) = &mut self.memory.screen else {
             return;
         };
@@ -756,10 +793,11 @@ impl WorkspaceCore {
             Hit::Go => {}
             Hit::Keep => self.memory_keep(),
             // The answer to the last press is still on its way.
-            Hit::Row(_) if screen.asking.is_some() => {}
+            Hit::Row(id) if screen.asking.is_some() || screen.pressing == Some(id) => {}
             Hit::Row(id) => {
                 screen.hint = "";
-                let act = screen.since.iter().find(|r| r.0 == id).map(|r| r.1);
+                screen.pressing = Some(id);
+                let act = screen.rows.iter().find(|r| r.id == id).map(|r| r.act);
                 if let Some(act) = act {
                     self.memory_ask(apps::Ask::Stop(id, act));
                 }
@@ -768,14 +806,13 @@ impl WorkspaceCore {
         }
     }
 
-    /// A key while the screen is up. All of them end here.
-    pub(crate) fn memory_key(&mut self, sym: u32, letter: Option<char>) {
-        let now = Instant::now();
+    /// A key while the screen is up. All of them end here. `now` is when it was pressed.
+    pub(crate) fn memory_key(&mut self, sym: u32, letter: Option<char>, now: Instant) {
         let Some(screen) = &mut self.memory.screen else {
             return;
         };
         if screen.question().is_some() {
-            self.memory_answer(sym, letter);
+            self.memory_answer(sym, letter, now);
             return;
         }
         let shift = matches!(sym, keysyms::KEY_Shift_L | keysyms::KEY_Shift_R);
@@ -804,9 +841,9 @@ impl WorkspaceCore {
             screen.step(back);
             self.queue_redraw();
         } else if escape {
-            self.memory_press(Hit::Keep);
+            self.memory_press(Hit::Keep, now);
         } else if let Some(hit) = screen.focus {
-            self.memory_press(hit);
+            self.memory_press(hit, now);
         }
     }
 
@@ -837,6 +874,7 @@ impl WorkspaceCore {
         };
         // After a graphics card reset the display shows an old list for a moment.
         let hidden = crate::udev::display_frozen(self, at);
+        let at = crate::udev::happened(at);
         let (pos, time) = match event {
             InputEvent::PointerMotion { event, .. } => (
                 pointer.current_location() + event.delta(),
@@ -862,13 +900,13 @@ impl WorkspaceCore {
                     self.swallowed_buttons.insert(key);
                     let hit = hit.filter(|_| left);
                     if let Some(screen) = &mut self.memory.screen {
-                        screen.pressed = hit.filter(|h| screen.meant(*h, Instant::now()));
+                        screen.pressed = hit.filter(|h| screen.meant(*h, at));
                     }
                 } else {
                     self.swallowed_buttons.remove(&key);
                     let pressed = self.memory.screen.as_mut().and_then(|s| s.pressed.take());
                     if let Some(hit) = hit.filter(|_| left && hit == pressed) {
-                        self.memory_press(hit);
+                        self.memory_press(hit, at);
                     }
                 }
                 return;
@@ -910,23 +948,39 @@ impl WorkspaceCore {
                 .screen
                 .as_ref()
                 .is_some_and(|s| s.output == *output);
-        if !here && (self.memory.ready || self.intro.covers()) {
-            return None;
-        }
         let size = self.space.output_geometry(output)?.size;
         let scale = output.current_scale().fractional_scale();
+        if !here
+            && (self.memory.screen.is_some()
+                || self.intro.covers()
+                || self.memory.ready.iter().any(|r| r.is(output, size, scale)))
+        {
+            return None;
+        }
         let shelf = self.memory.lister.as_ref()?.kit.clone();
         let mut kit = shelf.lock().unwrap_or_else(|e| e.into_inner());
         if !here && kit.is_none() {
             return None;
         }
         let kit = kit.get_or_insert_with(|| Kit::new(&self.text_renderer));
+        if !here {
+            // This display is new or has changed. Forget the pictures of those that are gone.
+            let outputs: Vec<_> = self.space.outputs().cloned().collect();
+            let space = &self.space;
+            self.memory.ready.retain(|r| {
+                outputs.iter().any(|o| {
+                    let geo = space.output_geometry(o);
+                    geo.is_some_and(|g| r.is(o, g.size, o.current_scale().fractional_scale()))
+                })
+            });
+            kit.keep(&self.memory.ready);
+        }
         kit.fit(size, scale);
         let mut out = Vec::new();
         let (dark, accent) = (self.overview.dark, crate::accent::rgb());
         if !here {
-            // Once at login: this gives every part its texture. The first picture has
-            // all rows, and the second one the button that replaces them.
+            // Once for each display: this gives every part its texture. The first picture
+            // has all rows, and the second one the button that replaces them.
             let view = View {
                 rows: Some(vec![super::panel::Line::default(); ROWS]),
                 ..View::default()
@@ -945,7 +999,11 @@ impl WorkspaceCore {
                 kit.draw(&sample, dark, accent);
                 kit.elements(renderer, &mut out);
             }
-            self.memory.ready = true;
+            self.memory.ready.push(super::panel::Ready {
+                output: output.downgrade(),
+                size,
+                scale,
+            });
             return None;
         }
         let screen = self.memory.screen.as_mut()?;
@@ -1037,22 +1095,31 @@ mod tests {
             warning,
             output,
             view: View::default(),
-            since: Vec::new(),
+            rows: Vec::new(),
+            pressing: None,
             hint: "",
             hover: None,
             pressed: None,
             focus: None,
             opened: Instant::now(),
-            made: None,
-            drawn: true,
+            made: Some(true),
+            on_way: false,
             seen: None,
             keys_from: None,
             asking: None,
             ended: None,
         };
         screen.look(view(rows));
-        screen.show(Instant::now());
+        appear(&mut screen, Instant::now());
+        screen.seen = None;
         screen
+    }
+
+    /// The next picture goes to the display and is there at `now`.
+    fn appear(screen: &mut Screen, now: Instant) {
+        screen.made = Some(true);
+        screen.send();
+        screen.show(now);
     }
 
     fn view(rows: Vec<Line>) -> View {
@@ -1081,15 +1148,16 @@ mod tests {
         assert!(s.meant(Hit::Row(1), later));
         // Another program takes the second row. The first keeps its button.
         s.look(view(vec![row(1, Act::Stop), row(3, Act::Stop)]));
-        assert!(!s.meant(Hit::Row(3), later + GUARD), "not in a picture yet");
         s.show(later);
+        assert!(!s.meant(Hit::Row(3), later + GUARD), "not in a picture yet");
+        appear(&mut s, later);
         assert!(s.meant(Hit::Row(1), later));
         assert!(!s.meant(Hit::Row(3), later));
         assert!(!s.meant(Hit::Row(2), later));
         assert!(s.meant(Hit::Row(3), later + GUARD));
         // "Stop" turned into "Force stop" under the pointer.
         s.look(view(vec![row(1, Act::Force)]));
-        s.show(later);
+        appear(&mut s, later);
         assert!(!s.meant(Hit::Row(1), later + GUARD / 2));
     }
 
@@ -1144,7 +1212,9 @@ mod tests {
             let back = state.memory_question("", BODY, mode, asker, reply);
             (back, answer)
         };
-        let press = |state: &mut WorkspaceCore, sym, letter| state.memory_key(sym, letter);
+        let press = |state: &mut WorkspaceCore, sym, letter| {
+            state.memory_key(sym, letter, Instant::now());
+        };
 
         let (back, answer) = ask(&mut state, Some(7));
         assert!(back.is_none() && state.memory_shows());
@@ -1240,16 +1310,57 @@ mod tests {
         let display = smithay::reexports::wayland_server::Display::new().unwrap();
         let mut state = WorkspaceCore::new(&mut events, display);
         let mut s = screen(Vec::new());
-        s.drawn = false;
         s.look(view(vec![row(1, Act::Stop)]));
         let output = s.output.clone();
         state.memory.screen = Some(s);
-        for (made, seen) in [(None, false), (Some(false), false), (Some(true), true)] {
-            state.memory.screen.as_mut().unwrap().made = made;
-            state.memory.submitted(&output, &state.loop_handle);
+        let seen = |state: &WorkspaceCore| {
             let s = state.memory.screen.as_ref().unwrap();
-            assert_eq!((s.drawn, s.since[0].2.is_some()), (seen, seen), "{made:?}");
+            (s.seen.is_some(), s.rows[0].seen.is_some())
+        };
+        for (made, there) in [(None, false), (Some(false), false), (Some(true), true)] {
+            state.memory.screen.as_mut().unwrap().made = made;
+            state.memory.submitted(&output);
+            assert_eq!(seen(&state), (false, false), "still on its way");
+            state.memory.presented(&output, &state.loop_handle);
+            assert_eq!(seen(&state), (there, there), "{made:?}");
         }
+        // Another program gets the row while a picture is on its way. That one has the
+        // old row, so the new one waits for its own picture.
+        let s = state.memory.screen.as_mut().unwrap();
+        s.made = Some(true);
+        state.memory.submitted(&output);
+        let s = state.memory.screen.as_mut().unwrap();
+        s.look(view(vec![row(2, Act::Stop)]));
+        state.memory.presented(&output, &state.loop_handle);
+        assert_eq!(seen(&state), (true, false));
+    }
+
+    #[test]
+    fn a_press_counts_from_when_it_happened() {
+        let mut events = calloop::EventLoop::try_new().unwrap();
+        let display = smithay::reexports::wayland_server::Display::new().unwrap();
+        let mut state = WorkspaceCore::new(&mut events, display);
+        let mut s = screen(vec![row(1, Act::Stop)]);
+        let shown = Instant::now() - GUARD * 2;
+        appear(&mut s, shown);
+        s.rows[0].seen = Some(shown);
+        s.opened = shown;
+        state.memory.screen = Some(s);
+        // The Core gets to it long after the row came up, but it was pressed before.
+        state.memory_press(Hit::Row(1), shown + GUARD / 2);
+        let pressing = |state: &WorkspaceCore| state.memory.screen.as_ref().unwrap().pressing;
+        assert_eq!(pressing(&state), None);
+        state.memory_key(keysyms::KEY_Escape, None, shown + GUARD / 2);
+        assert!(state.memory_shows());
+        state.memory_press(Hit::Row(1), shown + GUARD);
+        assert_eq!(pressing(&state), Some(1), "a second click does nothing");
+        state
+            .memory
+            .screen
+            .as_mut()
+            .unwrap()
+            .look(view(vec![row(1, Act::Force)]));
+        assert_eq!(pressing(&state), None);
     }
 
     #[test]

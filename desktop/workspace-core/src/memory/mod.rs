@@ -76,8 +76,8 @@ pub(crate) struct Monitor {
     pending: Option<Arc<Warning>>,
     lister: Option<screen::Lister>,
     screen: Option<screen::Screen>,
-    /// The parts of the screen have their textures.
-    ready: bool,
+    /// The displays that have the textures for the warning.
+    ready: Vec<panel::Ready>,
     /// By screen: the sizes differ, and one that changes is drawn again.
     dim: HashMap<String, SolidColorBuffer>,
     back: Option<SolidColorBuffer>,
@@ -101,7 +101,7 @@ impl Monitor {
             let _ = lister.asks.send(apps::Ask::Source(source.clone()));
         }
         self.source = Some(source);
-        self.ready = false;
+        self.ready.clear();
         if self.enabled {
             self.worker = None;
             self.start(tx);
