@@ -6,7 +6,8 @@
 #     scrubbed otherwise;
 #   - with snapd installed, its desktop folder is appended to XDG_DATA_DIRS once;
 #   - the display manager hears once that the session has its screen;
-#   - a new user gets the default config and the Workspace theme, nobody else does.
+#   - a new user gets the default config and the Workspace theme, nobody else does;
+#   - the password store that the login opened is taken over.
 # Nothing reaches the real user manager.
 #
 #   bash desktop/session/tests/session-wrapper.test.sh
@@ -55,6 +56,7 @@ case "$*" in
     "--user is-active --quiet workspace-x11.socket") [ "${X11_ACTIVE:-$X11_UP}" = 1 ] && exit 0; exit 3 ;;
     "--user start workspace-x11.socket") [ "$X11_UP" = 1 ] && exit 0; exit 1 ;;
     "--user start workspace-session.target") [ "${TARGET_FAIL:-0}" = 1 ] && exit 1; exit 0 ;;
+    "--user is-active --quiet gnome-keyring-daemon.socket") [ "${KEYRING_SOCKET:-0}" = 1 ] && exit 0; exit 3 ;;
     "--user is-active"*) exit 3 ;;
     # RELAUNCH_FAIL=n: the first n updates of the relaunch marker fail.
     "--user set-environment WORKSPACE_CORE_RELAUNCH="*)
@@ -597,5 +599,19 @@ rm -f "$setup" "$state/first-run-done" "$state/setup-undo.json"
 run_wrapper 1
 for _ in $(seq 1 50); do grep -q '^busctl' "$T/calls" && break; sleep 0.1; done
 [ "$(grep -c '^busctl.*RegisterDisplay' "$T/calls")" = 1 ] || fail "the display manager was not told"
+
+# --- the password store -----------------------------------------------------------
+printf '#!/bin/sh\necho "keyring $*" >> "$CALLS"\n' > "$T/bin/gnome-keyring-daemon"
+chmod +x "$T/bin/gnome-keyring-daemon"
+# It runs in the background, so give it a moment.
+taken() { for _ in $(seq 20); do grep '^keyring' "$T/calls" && return; sleep 0.1; done; }
+cursor_run
+[ -z "$(taken)" ] || fail "started a password store that the login did not open"
+mkdir -p "$T/run/keyring"
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$T/run/keyring/control"
+cursor_run
+[ "$(taken)" = "keyring --start --components=secrets" ] || fail "did not take over the password store"
+cursor_run KEYRING_SOCKET=1
+[ -z "$(taken)" ] || fail "touched the password store that systemd starts"
 
 echo "session-wrapper: all checks passed"
