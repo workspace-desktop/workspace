@@ -483,13 +483,18 @@ const packPicture = (wp, theme) => unpickedPictures(wp, packs(), painted())?.[th
 // A stable key for the content a workspace resolves to on a monitor. Two workspaces that
 // share the same (global) wallpaper get the same key, so switching between them skips a
 // rebuild and doesn't restart a running slideshow. Per-workspace overrides key by path.
-function contentKey(wp, theme, connector, ws) {
+// The rest of the settings that decide what shows are in it too, so a change of any
+// other setting leaves the picture alone.
+function contentKey(wp, theme, connector, ws, target) {
+    const how = `${normalizeMode(wp.mode)} ${target ? `${target.w}x${target.h}` : ''}`;
     const wsPath = imageForWorkspace(wp, connector, theme, ws);
-    if (wsPath) return `ws:${wsPath}`;
+    if (wsPath) return `${how} ws:${wsPath}`;
     if (resolveSource(wp) === 'folder') {
-        return `folder:${resolveFolder(wp, theme)}:${resolveRotation(wp)}`;
+        const rotation = resolveRotation(wp);
+        const pace = rotation === 'slideshow' ? `${resolveInterval(wp)}:${resolveFade(wp)}` : '';
+        return `${how} folder:${resolveFolder(wp, theme)}:${rotation}:${pace}`;
     }
-    return `img:${imageFor(wp, connector, theme) || ''}`;
+    return `${how} img:${imageFor(wp, connector, theme) || ''}`;
 }
 
 // The image makeContent last showed for a folder scanned from its first file:
@@ -625,9 +630,8 @@ app.connect('activate', () => {
     // Arm hot-reload + hold the app alive BEFORE building: if a bad config makes a surface
     // fail to build, the watcher must still be live so the user can fix it and recover.
     app.hold();
-    // Only reload when the WALLPAPER section actually changes. The bar shares this config
-    // file, so a bar edit fires the watcher too — but reloading the wallpaper for that would
-    // black-flash the desktop for no reason, so diff the wallpaper section and ignore the rest.
+    // The bar shares this config file, so a bar edit fires the watcher too. Only a change
+    // of the wallpaper section counts.
     const _mons = Gdk.Display.get_default()?.get_monitors?.();
     if (_mons) {
         _mons.connect('items-changed', () => scheduleRebuild('monitor set changed'));
@@ -654,12 +658,14 @@ app.connect('activate', () => {
         // No schema (a non-GNOME box): there is no preference to follow.
     }
 
-    let wpSig = JSON.stringify(loadWallpaper());
+    let last = loadWallpaper();
     _configMonitor = watchConfig(() => {
-        const sig = JSON.stringify(loadWallpaper());
-        if (sig === wpSig) return;
-        wpSig = sig;
-        scheduleRebuild('wallpaper config changed');
+        const wp = loadWallpaper();
+        if (JSON.stringify(wp) === JSON.stringify(last)) return;
+        const pictures = (w) => JSON.stringify({ ...w, desktop: null });
+        const redraw = pictures(wp) !== pictures(last);
+        last = wp;
+        applyConfig(wp, redraw);
     });
     // A theme that paints the desktop takes the place of a package's picture.
     _themeWatch = watchPaths(() => [THEME_CSS], () => {
@@ -733,7 +739,7 @@ function scheduleRebuild(reason) {
 // The other of the two pictures, in place and on every screen at once. The Core
 // holds the screens still while the desktop changes its style. A big picture
 // takes longer to load, and then fades in on its own (swap.js).
-function restyle(wp, theme) {
+function restyle(wp, theme, hold) {
     // A rebuild is due anyway and reads the style itself.
     if (_rebuildPending) return;
     forgetPacks();
@@ -741,11 +747,11 @@ function restyle(wp, theme) {
     _activeBuildKeys = used;
     try {
         swapTogether(_windows, w => w.restyle(wp, theme),
-            () => GLib.get_monotonic_time() / 1000, () => fadeWallpaper({ Gio, GLib }))
+            () => GLib.get_monotonic_time() / 1000, () => fadeWallpaper({ Gio, GLib }), hold)
             .catch(e => logError(e, 'workspace-wallpaper: no new picture'));
     } catch (e) {
         logError(e, 'workspace-wallpaper: could not change the style in place');
-        scheduleRebuild('system colour scheme changed');
+        scheduleRebuild('no change in place');
         return;
     } finally {
         _activeBuildKeys = null;
@@ -754,24 +760,33 @@ function restyle(wp, theme) {
     _lastTheme = theme;
 }
 
-function buildAll() {
-    const wp = loadWallpaper();
-    const theme = resolveTheme(wp);
-    const mode = normalizeMode(wp.mode);
+// New settings in the windows that are there. Closing them and opening new ones, as a
+// rebuild does, leaves the screens black for a moment. `redraw` is false when the
+// pictures stay as they are.
+function applyConfig(wp, redraw) {
+    const screens = screensNow();
+    const windowOf = (screen) => _windows.find((w) => w.connector === screen.connector);
+    if (_rebuildPending || screens.length !== _windows.length || !screens.every(windowOf)) {
+        scheduleRebuild('wallpaper config changed');
+        return;
+    }
+    for (const screen of screens) windowOf(screen).setScreen(screen, wp);
+    if (redraw) restyle(wp, resolveTheme(wp), 0); // no fade runs yet, so ask for one
+}
+
+// The screens there are now, each with the size to load a picture in and whether it is
+// the primary one.
+function screensNow() {
     const display = Gdk.Display.get_default();
     const monitors = display ? display.get_monitors() : null;
     const count = monitors ? monitors.get_n_items() : 0;
-    if (count === 0) {
-        safeBuildOne(wp, theme, mode, null, 'default', activeWs, true);
-        return;
-    }
     // Desktop icons live on the PRIMARY monitor only: every window shows the
     // same folder, and duplicating the grid per output doubles every launch
     // target for no benefit (per-output placement is future work). Primary =
     // the Core's configured Outputs1 flag — GDK's enumeration order does NOT
     // track it — falling back to the first monitor when unset/unreachable.
     // (A primary change alone doesn't touch the wallpaper config, so it lands
-    // on the next wallpaper restart — acceptable for a rare operation.)
+    // on the next change of it — acceptable for a rare operation.)
     const { primary, sizes: outputSizes } = readOutputsMeta();
     let primaryIdx = 0;
     if (primary) {
@@ -782,32 +797,39 @@ function buildAll() {
             }
         }
     }
-    const monitorTargets = Array.from({ length: count }, (_, i) => {
+    return Array.from({ length: count }, (_, i) => {
         const monitor = monitors.get_item(i);
         const connector = monitor.get_connector() || `monitor-${i}`;
-        return { monitor, connector, target: targetForMonitor(monitor, connector, outputSizes) };
+        return {
+            monitor, connector, target: targetForMonitor(monitor, connector, outputSizes), primary: i === primaryIdx,
+        };
     });
+}
+
+function buildAll() {
+    const wp = loadWallpaper();
+    const theme = resolveTheme(wp);
+    const mode = normalizeMode(wp.mode);
+    const screens = screensNow();
+    if (screens.length === 0) {
+        safeBuildOne(wp, theme, mode, null, 'default', activeWs, true);
+        return;
+    }
     // Biggest physical screen first so matching aspects share one texture.
-    const order = Array.from({ length: count }, (_, i) => i).sort((a, b) => {
-        const ta = monitorTargets[a].target;
-        const tb = monitorTargets[b].target;
-        const areaA = ta ? ta.w * ta.h : 0;
-        const areaB = tb ? tb.w * tb.h : 0;
-        return areaB - areaA;
-    });
+    const area = ({ target }) => (target ? target.w * target.h : 0);
+    const order = [...screens].sort((a, b) => area(b) - area(a));
     const usedTextureKeys = new Set();
     _activeBuildKeys = usedTextureKeys;
     try {
-        for (const i of order) {
-            const { monitor, connector, target } = monitorTargets[i];
-            safeBuildOne(wp, theme, mode, monitor, connector, activeWs, i === primaryIdx, target);
+        for (const { monitor, connector, target, primary } of order) {
+            safeBuildOne(wp, theme, mode, monitor, connector, activeWs, primary, target);
         }
     } finally {
         _activeBuildKeys = null;
     }
-    dropStaleTextures(wp, theme, mode, monitorTargets, usedTextureKeys);
+    dropStaleTextures(wp, theme, mode, screens, usedTextureKeys);
     _lastTheme = theme;
-    log(`workspace-wallpaper: ${count} monitor(s), theme=${theme}, mode=${mode}, workspace=${activeWs}`);
+    log(`workspace-wallpaper: ${screens.length} monitor(s), theme=${theme}, mode=${mode}, workspace=${activeWs}`);
 }
 
 // Forget the decoded pictures that neither `used` nor another workspace needs.
@@ -936,8 +958,9 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     };
     // Swap this monitor's wallpaper to workspace `wsIdx`, unless it resolves to the same
     // wallpaper (then keep the current widget so a running slideshow isn't restarted).
+    const keyFor = (wsIdx) => contentKey(wp, theme, connector, wsIdx, target);
     const applyWorkspace = (wsIdx) => {
-        const key = contentKey(wp, theme, connector, wsIdx);
+        const key = keyFor(wsIdx);
         if (key !== curKey) show(key, makeContent(wp, theme, mode, connector, wsIdx, target));
     };
     const show = (key, next) => {
@@ -964,16 +987,33 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     // Desktop icons (+ optional Stacks), primary output only. Attached AFTER
     // the first content so the grid starts above the image; applyWorkspace
     // re-raises it on every later swap.
-    const desktop = resolveDesktop(wp);
-    if (primary && desktop.icons) {
+    let shownIcons = null;
+    const setIcons = () => {
+        const { icons, stacks } = resolveDesktop(wp);
+        const want = primary && icons ? `stacks: ${stacks}` : null;
+        if (want === shownIcons) return;
+        shownIcons = want;
+        if (iconsWidget) {
+            closeDesktopPopovers();
+            iconsTeardown();
+            overlay.remove_overlay(iconsWidget);
+            iconsWidget = iconsTeardown = null;
+        }
+        if (!want) return;
         try {
-            const attached = attachDesktopIcons(overlay, { stacks: desktop.stacks });
+            const attached = attachDesktopIcons(overlay, { stacks });
             iconsWidget = attached.widget;
             iconsTeardown = attached.teardown;
         } catch (e) {
             logError(e, 'workspace-wallpaper: desktop icons failed to build (wallpaper continues)');
         }
-    }
+    };
+    setIcons();
+    const setScreen = (screen, nextWp) => {
+        ({ target, primary } = screen);
+        wp = nextWp;
+        setIcons();
+    };
 
     // Right-click the desktop → a context menu (Edit Wallpaper… launches the settings GUI).
     // Pass the settings path only if it exists, so a missing settings.js greys the item out
@@ -998,18 +1038,19 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     const restyle = (nextWp, nextTheme) => {
         wp = nextWp;
         theme = nextTheme;
-        const key = contentKey(wp, theme, connector, activeWs);
+        mode = normalizeMode(wp.mode);
+        const key = keyFor(activeWs);
         const next = key === curKey ? null : makeContent(wp, theme, mode, connector, activeWs, target);
         return windowSwap({
             get closed() { return closed; },
             get current() { return curKey; },
-            due: () => contentKey(wp, theme, connector, activeWs),
+            due: () => keyFor(activeWs),
             look: paintBase,
             show,
             drop: content => { if (content?._slideTimer) GLib.source_remove(content._slideTimer); },
         }, key, next);
     };
-    _windows.push({ win, connector, target, applyWorkspace, restyle, teardown });
+    _windows.push({ win, connector, get target() { return target; }, applyWorkspace, setScreen, restyle, teardown });
 }
 
 // Append a new (empty, opt-in) bar on `edge` to the USER config — workspace-bar's watcher

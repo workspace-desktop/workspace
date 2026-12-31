@@ -16,13 +16,13 @@ const screen = () => ({
     show(key, next) { this.current = key; this.log.push(`show ${next}`); },
     drop(next) { if (next) this.log.push(`drop ${next}`); },
 });
-const change = (screens, style, ms, fade) => swapTogether(screens, s => {
+const change = (screens, style, ms, fade, hold) => swapTogether(screens, s => {
     if (s.broken) throw new Error('no picture');
     if (s === screens[0]) clock += ms;
     s.style = style;
     const key = s.due();
     return windowSwap(s, key, key === s.current ? null : `picture ${key}`);
-}, now, fade);
+}, now, fade, hold);
 // A Core that answers when the test says so.
 const core = () => {
     const c = { asked: 0 };
@@ -39,6 +39,17 @@ const core = () => {
     change([a, b], 'dark', HOLD_MS - 1, c.fade);
     assert.equal(c.asked, 0);
     for (const s of [a, b]) assert.deepEqual(s.log, ['look dark', 'show picture dark 0']);
+}
+{
+    // Another wallpaper, and no fade runs yet: it asks for one, however fast it loads.
+    const [a, b, c] = [screen(), screen(), core()];
+    change([a, b], 'red', 0, c.fade, 0);
+    await settle();
+    assert.equal(c.asked, 1);
+    assert.deepEqual([a.log, b.log], [[], []]);
+    c.answer();
+    await settle();
+    for (const s of [a, b]) assert.deepEqual(s.log, ['look red', 'show picture red 0']);
 }
 {
     // Slow: nothing changes on any screen until the Core has its copies.

@@ -2337,8 +2337,11 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
     // monitors, the old one is still the surface's monitor until it leaves it.
     let watchedSurface = null;
     const surfaceSigIds = [];
+    // The screens the window is on. On a hidden workspace it is on none, and GTK then
+    // names any of them, so the pictures keep the shape they have and none is loaded.
+    const shownOn = new Set();
     const onMonitorsChanged = () => {
-        if (tornDown || !pageActive) return;
+        if (tornDown || !pageActive || shownOn.size === 0) return;
         refreshGeometryAndScale();
         syncPreview();
         enqueueMissingThumbs();
@@ -2350,6 +2353,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             }
         }
         surfaceSigIds.length = 0;
+        shownOn.clear();
         watchedSurface = null;
     };
     const watchSurface = () => {
@@ -2358,8 +2362,17 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         unwatchSurface();
         if (!surface) return;
         watchedSurface = surface;
-        surfaceSigIds.push(surface.connect('enter-monitor', onMonitorsChanged));
-        surfaceSigIds.push(surface.connect('leave-monitor', onMonitorsChanged));
+        const now = Gdk.Display.get_default()?.get_monitor_at_surface(surface);
+        if (now) shownOn.add(now);
+        surfaceSigIds.push(surface.connect('enter-monitor', (_s, monitor) => {
+            shownOn.add(monitor);
+            onMonitorsChanged();
+        }));
+        surfaceSigIds.push(surface.connect('leave-monitor', (_s, monitor) => {
+            shownOn.delete(monitor);
+            if (shownOn.size === 0) stopThumbLoader();
+            else onMonitorsChanged();
+        }));
     };
 
     scroll.connect('changed', enqueueMissingThumbs);

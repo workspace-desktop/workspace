@@ -13,9 +13,10 @@ let turn = 0;
  * once when loading was fast enough for the fade that runs, or once `fade()`
  * has resolved, for pictures that need a fade of their own. By then a newer
  * change of style may have started, and only its pictures count. When one window
- * fails, the others drop theirs and the error goes to the caller.
+ * fails, the others drop theirs and the error goes to the caller. `hold` is how long
+ * the screens stand still already, 0 when no fade runs.
  */
-export function swapTogether(windows, prepare, now, fade) {
+export function swapTogether(windows, prepare, now, fade, hold = HOLD_MS) {
     const mine = ++turn;
     const start = now();
     const swaps = [];
@@ -28,7 +29,7 @@ export function swapTogether(windows, prepare, now, fade) {
     const show = () => {
         for (const swap of swaps) swap(mine === turn);
     };
-    if (now() - start < HOLD_MS) show();
+    if (now() - start < hold) show();
     else return fade().then(show);
     return Promise.resolve();
 }
