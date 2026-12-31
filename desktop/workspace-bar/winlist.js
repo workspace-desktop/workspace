@@ -102,6 +102,10 @@ const RUNNERS = new Set(`
 export const namesProgram = (id) => id !== '' && /^[^.]*(\.\d*)*$/.test(id) && !startsOthers(id);
 export const startsOthers = (name) => RUNNERS.has(name) || RUNNERS.has(name.replace(/[\d.-]+$/, ''));
 
+// The program that was started for a window of this name: mintupdate runs mintUpdate.py, and
+// the windows of gnome-terminal are those of gnome-terminal-server.
+const startedAs = (name) => name.replace(/(\.py|-server)$/, '');
+
 // What the installed apps are found by when there is no `<app_id>.desktop`. Each
 // entry is { id, wmClass, program, icon, visible }: the id without `.desktop`, the
 // StartupWMClass, the file name of the program its Exec starts, the icon's name, and
@@ -110,7 +114,7 @@ export const startsOthers = (name) => RUNNERS.has(name) || RUNNERS.has(name.repl
 export function makeAppIndex(entries) {
     const ids = new Map();
     const classes = new Map(); // class -> { visible: [id], hidden: [id] }
-    const programs = new Map(); // program -> { all: [id], named: [id] }
+    const programs = new Map(); // program -> { all: [id], own: id, named: [id] }
     const low = (s) => (s || '').toLowerCase();
     for (const e of [...entries].sort((a, b) => Number(b.visible) - Number(a.visible))) {
         const id = idKey(e.id);
@@ -123,10 +127,11 @@ export function makeAppIndex(entries) {
         }
         const program = low(e.program);
         if (!e.visible || !namesProgram(program)) continue;
-        const list = programs.get(program) ?? { all: [], named: [] };
+        const list = programs.get(program) ?? { all: [], own: null, named: [] };
         list.all.push(e.id);
         // The program's own entry, among others that start it with options.
-        if (id === program || low(e.icon) === program) list.named.push(e.id);
+        if (id === program) list.own ??= e.id;
+        if (low(e.icon) === program) list.named.push(e.id);
         programs.set(program, list);
     }
     const only = (list) => (list?.length === 1 ? list[0] : null);
@@ -145,8 +150,9 @@ export function makeAppIndex(entries) {
         // because a program picks its app_id freely: for names, icons and grouping,
         // never to start something.
         findApp(appId) {
-            const found = programs.get(idKey(appId));
-            return known(appId) ?? only(found?.all) ?? only(found?.named) ?? null;
+            const name = idKey(appId);
+            const found = programs.get(name) ?? programs.get(startedAs(name));
+            return known(appId) ?? only(found?.all) ?? found?.own ?? only(found?.named) ?? null;
         },
         // Whether findApp has nothing but the name of a program to go by.
         byProgram: (appId) => known(appId) === null,

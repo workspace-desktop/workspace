@@ -1198,24 +1198,33 @@ impl WindowAppIndex {
 
     /// The visible entry whose `Exec` starts the program `app_id`, for a window
     /// that [`Self::lookup`] does not know: GTK 3 apps on Wayland send the name of
-    /// their program. Only if there is one such entry, or one of several that has the
-    /// program's name as its icon or id. The bar's findApp (winlist.js) does the same.
+    /// their program. Of several such entries the one with the program's name as its id, or
+    /// the only one with that icon. The bar's findApp (winlist.js) does the same.
     fn lookup_program(&self, app_id: &str) -> Option<WindowAppInfo> {
         let lower = app_id.trim().to_lowercase();
-        let needle = lower.strip_suffix(".desktop").unwrap_or(&lower);
+        let mut needle = lower.strip_suffix(".desktop").unwrap_or(&lower);
+        let starts = |e: &WindowDesktopEntry| e.program.as_deref() == Some(needle);
+        if !self.entries.iter().any(starts) {
+            needle = started_as(needle);
+        }
         if !names_program(needle) {
             return None;
         }
         let starts = |e: &&WindowDesktopEntry| e.program.as_deref() == Some(needle);
         let named = |e: &&WindowDesktopEntry| {
             let icon = e.info.icon.as_deref();
-            e.stem == needle || icon.is_some_and(|i| i.eq_ignore_ascii_case(needle))
+            icon.is_some_and(|i| i.eq_ignore_ascii_case(needle))
         };
         let only = |mut found: Box<dyn Iterator<Item = &WindowDesktopEntry> + '_>| {
             let first = found.next()?;
             found.next().is_none().then(|| first.info.clone())
         };
+        let own = || {
+            let mut found = self.entries.iter().filter(starts);
+            found.find(|e| e.stem == needle).map(|e| e.info.clone())
+        };
         only(Box::new(self.entries.iter().filter(starts)))
+            .or_else(own)
             .or_else(|| only(Box::new(self.entries.iter().filter(starts).filter(named))))
     }
 }
@@ -1230,6 +1239,14 @@ const RUNNERS: &str = "appimage-run bash bun busctl bwrap chrt dash dbus-launch 
     perl php pkexec podman prime-run primusrun python qml qmlscene ruby run0 runuser setpriv \
     setsid sh snap stdbuf su sudo switcherooctl systemd-run tclsh timeout toolbox uwsm waydroid \
     wine wish xdg-open zsh";
+
+/// The program that was started for a window of this name: mintupdate runs mintUpdate.py,
+/// and the windows of gnome-terminal are those of gnome-terminal-server.
+fn started_as(app_id: &str) -> &str {
+    let name = app_id.strip_suffix(".py");
+    name.or_else(|| app_id.strip_suffix("-server"))
+        .unwrap_or(app_id)
+}
 
 /// Whether the lower case `app_id` can be the name of a program, as GTK 3 sends it:
 /// "xed" for org.x.editor.desktop. Not a reverse name such as "org.gnome.maps", which
@@ -3405,6 +3422,12 @@ mod tests {
         write("web", "electron33 /opt/web", "e", "");
         write("as-root", "pkexec partitions", "p", "");
         write("bad", "\"unclosed", "u", "");
+        // Their windows have the name of the program that this one starts.
+        write("mintupdate", "mintupdate", "mintupdate", "");
+        write("mintupdate-kde", "mintupdate", "mintupdate", "");
+        write("org.gnome.Terminal", "gnome-terminal", "t", "");
+        write("player", "media", "p", "");
+        write("sharing", "media-server", "s", "");
 
         let index = WindowAppIndex::from_dirs(std::slice::from_ref(&base), &[]);
         let find = |id: &str| index.lookup_program(id).map(|i| i.name);
@@ -3415,6 +3438,9 @@ mod tests {
             ("rhythmbox", "org.gnome.Rhythmbox3"),
             ("gimp-3.0", "gimp"),
             ("office", "office-start"),
+            ("mintUpdate.py", "mintupdate"),
+            ("gnome-terminal-server", "org.gnome.Terminal"),
+            ("media-server", "sharing"),
         ] {
             assert_eq!(find(id).as_deref(), Some(app), "{id}");
             // What decides about an app never sees a guess.
@@ -3433,6 +3459,9 @@ mod tests {
             "/usr/bin/xed",
             "xe",
             "",
+            "python3.py",
+            "cinnamon-settings.py",
+            ".py",
         ] {
             assert_eq!(find(id), None, "{id}");
         }

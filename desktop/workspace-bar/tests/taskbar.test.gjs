@@ -171,12 +171,18 @@ async function checkAppIndex() {
         // A wrapper, however few start it.
         entry('some-game', 'env'), entry('some-script', 'python3.12'), entry('some-flatpak', 'flatpak'),
         entry('org.gnome.Maps', 'org.gnome.maps'),
+        // The windows of these have the name of the program that this one starts.
+        entry('mintupdate-kde', 'mintupdate', { icon: 'mintupdate' }), entry('mintupdate', 'mintupdate', { icon: 'mintupdate' }),
+        entry('org.gnome.Terminal', 'gnome-terminal'),
+        entry('sharing', 'media-server'), entry('player', 'media'),
     ]);
     const cases = {
         'xed': 'org.x.editor', 'XED': 'org.x.editor', 'org.x.editor': 'org.x.editor',
         'Code - OSS': 'code-oss', 'gimp-3.0': 'gimp', 'pix': 'org.x.pix',
         'cinnamon-settings': null, 'only-hidden': null, 'env': null, 'python3.12': null, 'flatpak': null,
         'org.unknown.xed': null, '': null, 'xe': null,
+        'mintUpdate.py': 'mintupdate', 'gnome-terminal-server': 'org.gnome.Terminal',
+        'media-server': 'sharing', 'python3.py': null, 'cinnamon-settings.py': null, '.py': null,
     };
     for (const [appId, id] of Object.entries(cases))
         assert(findApp(appId) === id, `the app of '${appId}': ${findApp(appId)}, not ${id}`);
