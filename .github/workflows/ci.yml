@@ -535,17 +535,15 @@ jobs:
   # and toolchain files, so it runs as uid 65532 like the rest of the repository code.
   # Its cargo home, where it fetches crates and the advisory database, is inside the
   # container and goes away with it.
+  # One job checks every crate. A check takes about a second, and a machine for each
+  # crate spent almost all of its time on setup. A failure does not stop the others.
   deny:
-    name: cargo-deny · ${{ matrix.crate }}
+    name: cargo-deny
     runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
       options: --init --security-opt=no-new-privileges
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        crate: [workspace-core, workspace-resolver, workspace-scratch, workspace-storage, workspace-usage, workspace-picker, voice-protocol, live-reflex, live-tree, workspace-chatgpt, workspace-voice]
     steps:
       - name: Tools rustup and the checkout need
         run: |
@@ -600,6 +598,13 @@ jobs:
       # Advisories, licences, duplicate/wildcard bans and registry sources, against
       # the allow list in deny.toml at the repository root.
       - name: cargo deny check
-        env:
-          CRATE: ${{ matrix.crate }}
-        run: $AS_RUNNER cargo deny --log-level warn --manifest-path "desktop/$CRATE/Cargo.toml" --config deny.toml check
+        run: |
+          failed=()
+          for crate in workspace-core workspace-resolver workspace-scratch workspace-storage workspace-usage workspace-picker voice-protocol live-reflex live-tree workspace-chatgpt workspace-voice; do
+            echo "::group::$crate"
+            $AS_RUNNER cargo deny --log-level warn --manifest-path "desktop/$crate/Cargo.toml" --config deny.toml check || failed+=("$crate")
+            echo "::endgroup::"
+          done
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "::error::cargo-deny failed for ${failed[*]}"; exit 1
+          fi
