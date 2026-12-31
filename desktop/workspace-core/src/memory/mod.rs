@@ -4,6 +4,7 @@
 pub(crate) mod apps;
 mod panel;
 mod screen;
+mod typed;
 mod watch;
 mod x11;
 
@@ -24,7 +25,7 @@ pub(crate) use screen::{Asker, News};
 use watch::Source;
 pub(crate) use x11::{classes_of as x11_classes, Marked};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind {
     Gpu,
     Ram,
@@ -95,8 +96,11 @@ impl Monitor {
         device: Option<(std::path::PathBuf, smithay::backend::drm::WeakDrmDeviceFd)>,
         tx: Option<&Sender<DbusCmd>>,
     ) {
-        self.source = Some(Source::Primary(device));
-        self.lister = None;
+        let source = Source::Primary(device);
+        if let Some(lister) = &self.lister {
+            let _ = lister.asks.send(apps::Ask::Source(source.clone()));
+        }
+        self.source = Some(source);
         self.ready = false;
         if self.enabled {
             self.worker = None;
@@ -170,10 +174,13 @@ fn pause(kind: Kind) -> Duration {
     })
 }
 
+/// For each kind of memory: to keep everything running on a full graphics card
+/// says nothing about normal memory.
 #[derive(Default)]
 struct Limits {
-    last_open: Option<Instant>,
-    kept: Option<(Instant, u64)>,
+    last_open: HashMap<Kind, Instant>,
+    /// When, and how much was free then, in parts of 10000.
+    kept: HashMap<Kind, (Instant, u64)>,
 }
 
 impl Limits {
@@ -184,10 +191,11 @@ impl Limits {
     }
 
     fn keep(&mut self, w: &Warning, now: Instant) {
-        // A further loss of half the remaining headroom warrants one
-        // silent notice, even if the original shortage never cleared.
+        // Half of what is left now is worth another message, also if the
+        // shortage never ended.
         let free = w.free();
-        self.kept = Some((now, free.saturating_mul(10000) / w.total));
+        let left = free.saturating_mul(10000) / w.total;
+        self.kept.insert(w.kind, (now, left));
         if free > 0 {
             w.worse_at.store(w.total - free / 2, Ordering::Release);
         }
@@ -204,17 +212,17 @@ impl Limits {
         if locked {
             return Route::Wait;
         }
-        if let Some((at, left)) = self.kept {
+        if let Some((at, left)) = self.kept.get(&w.kind).copied() {
             if now.duration_since(at) < Duration::from_secs(600) {
                 let now_left = w.free().saturating_mul(10000) / w.total;
                 if left > 0 && now_left <= left / 2 {
                     // Normal memory that goes on filling up ends in closed
                     // apps, so that needs the user again.
-                    if w.kind == Kind::Ram && !fullscreen {
-                        self.kept = None;
+                    if w.kind == Kind::Ram {
+                        self.kept.remove(&w.kind);
                         return Route::Prompt;
                     }
-                    self.kept = Some((at, 0));
+                    self.kept.insert(w.kind, (at, 0));
                     return Route::Quiet;
                 }
                 if left > 0 {
@@ -223,10 +231,10 @@ impl Limits {
                 }
                 return Route::Skip;
             }
-            self.kept = None;
+            self.kept.remove(&w.kind);
         }
-        if let Some(at) = self.last_open.filter(|_| !requested) {
-            let wait = pause(w.kind).saturating_sub(now.duration_since(at));
+        if let Some(at) = self.last_open.get(&w.kind).filter(|_| !requested) {
+            let wait = pause(w.kind).saturating_sub(now.duration_since(*at));
             if !wait.is_zero() {
                 return Route::Later(wait);
             }
@@ -260,7 +268,7 @@ impl WorkspaceCore {
             // It comes back after the unlock.
             if let Some(w) = self.memory.screen.as_ref().map(|s| s.warning().clone()) {
                 w.delivered.store(false, Ordering::Release);
-                self.memory.limits.last_open = None;
+                self.memory.limits.last_open.clear();
                 self.memory.pending = Some(w);
                 self.memory_shut();
             }
@@ -292,16 +300,14 @@ impl WorkspaceCore {
             return;
         }
         if let Some(open) = &self.memory.screen {
-            let same = Arc::ptr_eq(open.warning(), &w);
-            // Normal memory comes first: without it nothing runs on.
-            if same {
+            if Arc::ptr_eq(open.warning(), &w) {
                 return;
             }
+            // Normal memory comes first: without it nothing runs on.
             if open.warning().live() && w.kind == Kind::Gpu {
                 self.memory_later(pause(Kind::Ram), |state| state.memory_warning(w, false));
                 return;
             }
-            self.memory_shut();
         }
         let Some(tx) = self.dbus_cmd_tx.clone() else {
             return;
@@ -328,15 +334,16 @@ impl WorkspaceCore {
             Route::Wait => self.memory.pending = Some(w),
             Route::Quiet => self.memory_notice(w, tx, true),
             Route::Skip => {}
-            Route::Later(wait) => self.memory_later(wait, move |state| {
-                if state.memory.screen.is_none() {
-                    state.memory_warning(w, false);
-                }
-            }),
+            Route::Later(wait) => {
+                self.memory_later(wait, move |state| state.memory_warning(w, false));
+            }
             Route::Notify => self.memory_notice(w, tx, false),
             Route::Prompt => {
-                self.memory.limits.last_open = Some(now);
-                self.memory_open(w);
+                self.memory_shut();
+                self.memory.limits.last_open.insert(w.kind, now);
+                if !self.memory_open(w.clone()) {
+                    self.memory_notice(w, tx, false);
+                }
             }
         }
     }
@@ -603,7 +610,9 @@ mod tests {
                 false,
             )
         };
-        assert_eq!(route(5, Kind::Ram, 92), Route::Skip);
+        // That says nothing about normal memory.
+        assert_eq!(route(5, Kind::Ram, 92), Route::Prompt);
+        assert_eq!(route(5, Kind::Gpu, 92), Route::Skip);
         // Graphics memory says it once, in a notice.
         assert_eq!(route(10, Kind::Gpu, 96), Route::Quiet);
         assert_eq!(route(599, Kind::Gpu, 99), Route::Skip);
@@ -612,7 +621,8 @@ mod tests {
         let first = warning(Kind::Ram, 92);
         limits.keep(&first, now);
         assert_eq!(first.worse_at.load(Ordering::Acquire), 96);
-        let mut route = |used| limits.route(&warning(Kind::Ram, used), now, false, false, false);
+        // Also over a game.
+        let mut route = |used| limits.route(&warning(Kind::Ram, used), now, false, true, false);
         assert_eq!(route(95), Route::Skip);
         assert_eq!(route(96), Route::Prompt);
     }
@@ -621,7 +631,7 @@ mod tests {
     fn a_second_screen_waits_for_a_moment() {
         let now = Instant::now();
         let mut limits = Limits {
-            last_open: Some(now),
+            last_open: [Kind::Ram, Kind::Gpu].map(|kind| (kind, now)).into(),
             ..Default::default()
         };
         let mut route = |kind, seconds, requested| {

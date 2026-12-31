@@ -2566,10 +2566,10 @@ impl WorkspaceCore {
                 // Grab the keyboard for the modal — focus can't be stolen while it's up.
                 keyboard.set_focus(self, Some(modal), serial);
             } else if had {
-                // A modal granted during a GPU freeze took FreezeGrab with it.
-                // Put it back first, so the focus change below waits for the
-                // thaw like any other made while the screen is frozen.
-                if crate::udev::frozen_now(self) {
+                // A modal granted during a GPU freeze or behind a panel of the Core
+                // took FreezeGrab with it. Put it back first, so the focus change
+                // below waits like any other made while the screen is frozen.
+                if crate::udev::frozen_now(self) || self.panel_shows() {
                     self.start_input_freeze();
                 }
                 // Cleared: hand focus back to whatever should have it now.

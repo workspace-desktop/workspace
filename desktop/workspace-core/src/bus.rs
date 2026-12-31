@@ -1269,7 +1269,7 @@ impl Core1 {
                 .send(DbusCmd::Confirm {
                     title: "Open this to Voice?".into(),
                     body: format!("This takes {name} off the list \"{group}\". Voice can then see it after it asks you once per login. If it may use your apps, it can also click and type there."),
-                                        reply,
+                    reply,
                     mode: PromptMode::Confirm,
                     asker: None,
                 })

@@ -21,6 +21,8 @@ struct Identity {
     unit: String,
     exe: String,
     shell: bool,
+    /// The first process of a container. Its end takes the others along.
+    first: bool,
 }
 
 fn field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
@@ -73,6 +75,9 @@ impl Identity {
                 || (matches!(p, "/usr/bin/gjs" | "/usr/bin/gjs-console")
                     && crate::authz::pid_allowed(pid))
         });
+        let inside = status.lines().find_map(|s| s.strip_prefix("NSpid:"));
+        let inside = inside.unwrap_or("").split_whitespace().skip(1).last();
+        // For a program of another user the kernel tells only this short name.
         let exe =
             binary.unwrap_or_else(|| comm.split_once('(').map_or("", |(_, s)| s).replace('/', ""));
         let bytes = ["RssAnon:", "VmSwap:"].map(|name| {
@@ -88,6 +93,7 @@ impl Identity {
                 unit,
                 exe,
                 shell,
+                first: inside == Some("1"),
             },
             bytes,
         ))
@@ -107,19 +113,32 @@ impl Identity {
         self.shell || self.pid == std::process::id() || service
     }
 
-    /// Runs in a container of Docker, Podman or another tool.
-    fn container(&self) -> bool {
-        self.unit.split('/').any(|part| {
-            [
+    /// The container of Docker, Podman or another tool that it runs in. One with a
+    /// systemd of its own has more groups below that.
+    fn container(&self) -> Option<&str> {
+        let mut end = 0;
+        for part in self.unit.split('/') {
+            end += part.len();
+            let tools = [
                 "docker-",
                 "libpod-",
                 "cri-containerd-",
                 "crio-",
                 "lxc.payload",
-            ]
-            .iter()
-            .any(|s| part.starts_with(s))
-        })
+            ];
+            if tools.iter().any(|s| part.starts_with(s)) {
+                return self.unit.get(..end);
+            }
+            end += 1;
+        }
+        None
+    }
+
+    /// The service of the system that it belongs to, such as a database.
+    fn service(&self) -> Option<&str> {
+        let at = self.unit.find("/system.slice/")?;
+        let end = self.unit[at..].find(".service")? + ".service".len();
+        self.unit.get(..at + end)
     }
 
     /// A program the user can end, but only with the password of an administrator.
@@ -134,7 +153,7 @@ impl Identity {
             && matches!(self.program(), "sh" | "bash" | "dash" | "zsh" | "fish");
         session
             || self.pid <= 1
-            || !self.container()
+            || self.container().is_none()
                 && (self.vital()
                     || self.foreign()
                         && [
@@ -150,19 +169,15 @@ impl Identity {
 
     fn protected(&self) -> bool {
         // What runs in a container belongs to no part of this system.
-        let system = [
-            "/session.slice/",
-            "/init.scope",
-            "/system.slice/",
-            "/background.slice/",
-        ];
+        let system = ["/session.slice/", "/init.scope"];
         !self.exe.starts_with('/')
             || self.needed()
-            || !self.container() && system.iter().any(|s| self.unit.contains(s))
+            || self.container().is_none() && system.iter().any(|s| self.unit.contains(s))
     }
 
     fn vital(&self) -> bool {
         let name = self.program();
+        let unit = self.unit.rsplit('/').next().unwrap_or("");
         // These are per-app wrappers, not the user's service manager or bus.
         let helper = self.scope().is_some()
             && matches!(
@@ -198,16 +213,10 @@ impl Identity {
                 "pinentry",
             ]
             .iter()
-            .any(|s| {
-                (!helper && name.starts_with(s))
-                    || self
-                        .unit
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|u| u.starts_with(s))
-            })
-            || self.unit.contains("portal")
-            || self.unit.contains("keyring")
+            .any(|s| !helper && name.starts_with(s) || unit.starts_with(s))
+            // An app can have such a name too, but it runs in a scope.
+            || unit.ends_with(".service")
+                && (unit.contains("portal") || unit.contains("keyring"))
     }
 
     /// A shell, a terminal or an editor with one: much may hang on it.
@@ -348,8 +357,8 @@ fn group(p: &Identity, all: &Processes, windows: &HashMap<u32, String>) -> Strin
     if p.desktop() && p.uid == geteuid().as_raw() {
         return "desktop".into();
     }
-    if p.container() {
-        return format!("container:{}", p.unit);
+    if let Some(container) = p.container() {
+        return format!("container:{container}");
     }
     // An agent can open a window inside its own scope. That window is the
     // app here, and the agent that opened it must outlive it.
@@ -377,6 +386,9 @@ fn group(p: &Identity, all: &Processes, windows: &HashMap<u32, String>) -> Strin
     if p.unit == OLLAMA {
         return format!("ollama:{}", p.uid);
     }
+    if let Some(service) = p.service() {
+        return format!("service:{service}");
+    }
     let mut root = p;
     for _ in 0..48 {
         if windows.contains_key(&root.pid) {
@@ -385,9 +397,14 @@ fn group(p: &Identity, all: &Processes, windows: &HashMap<u32, String>) -> Strin
         let Some((parent, _)) = all.get(&root.parent) else {
             break;
         };
+        let stays = if p.foreign() {
+            parent.needed()
+        } else {
+            parent.protected()
+        };
         if parent.uid != p.uid
             || parent.unit != p.unit
-            || parent.protected()
+            || stays
             || matches!(parent.program(), "sh" | "bash" | "zsh" | "fish")
         {
             break;
@@ -545,16 +562,19 @@ fn grouped(
                 app.ask = false;
             } else if app.ask && app.members.iter().any(Identity::needed)
                 || app.members.len() > 512
-                || !root.container() && !app.ask && root.protected()
+                || root.container().is_none() && !app.ask && root.protected()
             {
                 app.reason = "Your computer needs this";
-            } else if root.container() {
+            } else if root.container().is_some() {
                 app.name = app_name(&app.largest.1, &app.largest.1);
                 app.note = if app.ask {
                     "Stops the whole container, needs your password".into()
                 } else {
                     "Stops the whole container".into()
                 };
+            } else if app.ask && root.service().is_some() {
+                app.name = app_name(&app.largest.1, &app.largest.1);
+                app.note = "Stops the whole service, needs your password".into();
             } else if app.ask {
                 app.note = if root.uid == 0 {
                     "Runs as administrator, needs your password".into()
@@ -897,6 +917,8 @@ pub(super) enum Ask {
     /// The row and the button it had when the user pressed it.
     Stop(u64, Act),
     Close,
+    /// There is another graphics card now.
+    Source(super::Source),
 }
 
 enum Ended {
@@ -911,7 +933,7 @@ enum Ended {
 pub(super) fn serve(
     inbox: mpsc::Receiver<Ask>,
     shared: Arc<SharedState>,
-    source: super::Source,
+    mut source: super::Source,
     tx: Sender<DbusCmd>,
 ) {
     let mut session: Option<Session> = None;
@@ -938,6 +960,12 @@ pub(super) fn serve(
                 ));
             }
             Some(Ask::Close) => session = None,
+            Some(Ask::Source(now)) => {
+                source = now;
+                if let Some(s) = &mut session {
+                    s.source = source.clone();
+                }
+            }
             Some(Ask::Stop(id, act)) => {
                 if let Some(s) = &session {
                     s.press(id, act, &tx);
@@ -1174,7 +1202,7 @@ impl Session {
     fn end_foreign(&self, app: &App, tx: &Sender<DbusCmd>) -> Result<(), &'static str> {
         const FAILED: &str = "Could not stop it.";
         let kill = tool("kill").ok_or(FAILED)?;
-        let asker = super::Asker::default();
+        let asker = Arc::new(super::Asker::default());
         let asking = News::Asking {
             name: app.name.clone(),
             asker: asker.clone(),
@@ -1184,9 +1212,16 @@ impl Session {
             std::thread::sleep(Duration::from_secs(2));
             return Ok(());
         }
+        // The end of its first process ends a whole container, also what started
+        // since the last look.
+        let first = app
+            .members
+            .iter()
+            .any(|p| p.first && p.container().is_some());
         let pinned: Vec<_> = app
             .members
             .iter()
+            .filter(|p| p.first || !first)
             .filter_map(|p| Some((p, p.pin_foreign()?)))
             .collect();
         let running = || pinned.iter().any(|(_, fd)| crate::authz::pidfd_alive(fd));
@@ -1194,7 +1229,7 @@ impl Session {
             return Ok(());
         }
         let pkexec = tool("pkexec").ok_or(FAILED)?;
-        let mut started = asker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut started = asker.pid.lock().unwrap_or_else(|e| e.into_inner());
         let mut child = std::process::Command::new(pkexec)
             .arg(&kill)
             .arg("-KILL")
@@ -1207,6 +1242,8 @@ impl Session {
         *started = child.id();
         drop(started);
         let since = Instant::now();
+        // The user kept everything running, or there is enough room again.
+        let over = || asker.off.load(Ordering::Acquire) || !self.warning.live();
         let code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code(),
@@ -1215,7 +1252,7 @@ impl Session {
             }
             // Its numbers may belong to other programs once it is gone, so the
             // password must not come too late.
-            if !running() || since.elapsed() > Duration::from_secs(120) {
+            if over() || !running() || since.elapsed() > Duration::from_secs(120) {
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -1237,7 +1274,11 @@ impl Session {
         match code {
             // The user closed the dialog.
             Some(126) => Err(""),
-            Some(127) => Err("The password was not accepted."),
+            None if over() => Err(""),
+            Some(127) if asker.answered.load(Ordering::Acquire) => {
+                Err("The password was not accepted.")
+            }
+            Some(127) => Err("Could not ask for the password. Try again."),
             _ => Err(FAILED),
         }
     }
@@ -1275,7 +1316,12 @@ impl Session {
             reply,
         ))
         .ok()?;
-        let mut windows = rx.recv_timeout(Duration::from_secs(1)).ok()?;
+        let mut windows = match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(closed) => closed,
+            // The desktop is slow now, but the request still gets there.
+            Err(mpsc::RecvTimeoutError::Timeout) if !force => true,
+            Err(_) => return None,
+        };
         if !w.live() || self.shared.session_locked.load(Ordering::Acquire) {
             return None;
         }
@@ -1395,6 +1441,17 @@ mod tests {
             pid,
             uid: geteuid().as_raw(),
             exe: format!("/usr/bin/{exe}"),
+            unit: unit.into(),
+            ..Identity::default()
+        }
+    }
+
+    /// A program of the administrator. The kernel tells only its short name.
+    fn root(pid: u32, parent: u32, exe: &str, unit: &str) -> Identity {
+        Identity {
+            pid,
+            parent,
+            exe: exe.into(),
             unit: unit.into(),
             ..Identity::default()
         }
@@ -1565,18 +1622,16 @@ mod tests {
     fn a_container_is_one_row_that_a_password_can_stop() {
         let unit = "/system.slice/docker-744f20edbdcc.scope";
         let mut all = Processes::new();
-        for (pid, parent, exe, bytes) in [
-            (7001, 7000, "/usr/bin/bash", 1),
-            (7002, 7001, "/usr/bin/yes", 1),
-            (7003, 7001, "/usr/bin/script", 900),
+        for (pid, parent, exe, inside, bytes) in [
+            (7001, 7000, "systemd", "", 1),
+            (7002, 7001, "yes", "/system.slice/yes.service", 1),
+            (7003, 7001, "script", "/user.slice/user-0.slice", 900),
         ] {
-            let mut p = app(pid, exe, unit);
-            (p.uid, p.parent, p.exe) = (0, parent, exe.into());
+            let p = root(pid, parent, exe, &format!("{unit}{inside}"));
             all.insert(pid, (p, bytes));
         }
         // The tool that made the container is a part of the system.
-        let mut docker = app(700, "dockerd", "/system.slice/docker.service");
-        docker.uid = 0;
+        let docker = root(700, 1, "dockerd", "/system.slice/docker.service");
         all.insert(700, (docker, 5));
         let apps = grouped(&all, &HashMap::new(), Some(&Default::default()), 0);
         assert_eq!(apps.len(), 2);
@@ -1589,17 +1644,12 @@ mod tests {
 
     #[test]
     fn a_program_of_another_user_needs_a_password_and_the_system_stays() {
-        let mut job = app(8001, "updatedb", "/system.slice/updatedb.service");
-        job.uid = 0;
-        let mut network = app(
-            8002,
-            "NetworkManager",
-            "/system.slice/NetworkManager.service",
-        );
-        network.uid = 0;
-        let mut init = app(1, "systemd", "/init.scope");
-        init.uid = 0;
-        let all = Processes::from([(8001, (job, 9)), (8002, (network, 8)), (1, (init, 7))]);
+        let network = "/system.slice/NetworkManager.service";
+        let all = Processes::from([
+            (8001, (root(8001, 1, "updatedb", "/user.slice/x.scope"), 9)),
+            (8002, (root(8002, 1, "NetworkManager", network), 8)),
+            (1, (root(1, 0, "systemd", "/init.scope"), 7)),
+        ]);
         let apps = grouped(&all, &HashMap::new(), Some(&Default::default()), 0);
         assert!(apps[0].ask && apps[0].reason.is_empty());
         assert!(apps[0].note.contains("administrator"));
@@ -1608,6 +1658,52 @@ mod tests {
         }
         for (floor, rows) in [(8, 2), (9, 1), (20, 0)] {
             assert_eq!(grouped(&all, &HashMap::new(), None, floor).len(), rows);
+        }
+    }
+
+    #[test]
+    fn all_of_a_service_or_of_a_job_with_workers_is_one_row() {
+        let service = "/system.slice/postgresql.service";
+        let job = "/user.slice/user-1000.slice/session-4.scope";
+        let mut all = Processes::from([(9000, (root(9000, 1, "postgres", service), 1))]);
+        for pid in 9001..9011 {
+            // The workers of some services have a user of their own.
+            let mut p = root(pid, 9000, "postgres", service);
+            p.uid = 26;
+            all.insert(pid, (p, 10));
+        }
+        all.insert(9100, (root(9100, 50, "make", job), 1));
+        for pid in 9101..9111 {
+            all.insert(pid, (root(pid, 9100, "cc1plus", job), 5));
+        }
+        let apps = grouped(&all, &HashMap::new(), Some(&Default::default()), 0);
+        assert_eq!(apps.len(), 2);
+        assert_eq!((apps[0].bytes, apps[0].members.len()), (101, 11));
+        assert_eq!((apps[1].bytes, apps[1].members.len()), (51, 11));
+        assert!(apps[0].note.contains("whole service"));
+        assert!(apps.iter().all(|a| a.ask && a.reason.is_empty()));
+    }
+
+    #[test]
+    fn only_parts_of_the_system_have_no_button() {
+        for (exe, unit) in [
+            (
+                "syncthing",
+                "/system.slice/system-syncthing.slice/s@me.service",
+            ),
+            (
+                "localsearch-3",
+                "/user.slice/background.slice/localsearch-3.service",
+            ),
+            ("portal2_linux", "/app.slice/app-steam-portal2-77.scope"),
+        ] {
+            assert!(!app(8100, exe, unit).protected(), "{exe}");
+        }
+        for (exe, unit) in [
+            ("kde", "/app.slice/plasma-xdg-desktop-portal-kde.service"),
+            ("secrets", "/session.slice/any.service"),
+        ] {
+            assert!(app(8100, exe, unit).protected(), "{exe}");
         }
     }
 
@@ -1706,7 +1802,11 @@ mod tests {
         let all = HashMap::from([(1651, (server, 0)), (1652, (child, 1024))]);
         let apps = grouped(&all, &HashMap::new(), None, 0);
         assert!(apps[0].unload && apps[0].name == "Ollama");
-        assert!(apps[0].members.iter().all(Identity::protected));
+        // They get no signal: `pin` refuses programs of other users.
+        assert!(apps[0]
+            .members
+            .iter()
+            .all(|p| p.foreign() && p.pin().is_none()));
     }
 
     #[test]

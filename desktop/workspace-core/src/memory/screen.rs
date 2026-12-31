@@ -1,6 +1,7 @@
 //! Opens the low memory screen, takes its input and closes it again.
 
 use super::panel::{Act, Hit, Kit, Layout, Question as Asked, Shown, View, ROWS};
+use super::typed::Typed;
 use super::{apps, Warning};
 use crate::bus::DbusCmd;
 use crate::overlay::OverlayElement;
@@ -17,7 +18,7 @@ use smithay::input::pointer::MotionEvent;
 use smithay::output::Output;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,10 @@ use std::time::{Duration, Instant};
 const GUARD: Duration = Duration::from_millis(500);
 /// Typing that goes on ends with a pause this long.
 const TYPING: Duration = Duration::from_millis(400);
+/// Escape closes the screen after this long, even if no picture of it came up.
+const BLIND: Duration = Duration::from_secs(3);
+/// How often the screen makes sure that somebody can see it.
+const CHECK: Duration = Duration::from_millis(500);
 /// The screen closes by itself only after such a pause on top of that.
 const PAUSE: Duration = Duration::from_secs(1);
 /// "There is enough room again" stays this long, and longer when Linux closed
@@ -39,7 +44,7 @@ pub enum News {
     /// The system is about to ask for a password, to end the program `name`.
     Asking {
         name: String,
-        asker: Asker,
+        asker: Arc<Asker>,
     },
     /// A press on Stop is done. The text says what went wrong, or is empty.
     Done(&'static str),
@@ -47,9 +52,31 @@ pub enum News {
     Aside,
 }
 
-/// The number of the process that asks for the password, 0 before it runs. The
-/// lock is held while it starts, so its question never comes before its number.
-pub type Asker = Arc<Mutex<u32>>;
+/// The process that asks for the password.
+#[derive(Debug, Default)]
+pub struct Asker {
+    /// Its number, 0 before it runs. The lock is held while it starts, so its
+    /// question never comes before its number.
+    pub pid: Mutex<u32>,
+    /// The user typed a password.
+    pub answered: AtomicBool,
+    /// Nobody waits for it any more, so it has to end.
+    pub off: AtomicBool,
+}
+
+impl Asker {
+    /// It starts in a moment. If that takes long, the question is from another
+    /// program: the desktop never waits for a program to load.
+    fn is(&self, pid: u32) -> bool {
+        for _ in 0..20 {
+            if let Ok(own) = self.pid.try_lock() {
+                return *own == pid;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+}
 
 /// The thread that lists the programs, and what it prepares at login.
 #[derive(Debug)]
@@ -61,11 +88,11 @@ pub(super) struct Lister {
 /// The question for a password that polkit has for the user. The answer goes to
 /// it through the portal, like one from the password dialog.
 struct Question {
-    /// Whose password, in words.
+    /// Whose password, or what the system says about it.
     more: String,
     label: String,
     secret: bool,
-    text: String,
+    text: Typed,
     reply: async_channel::Sender<String>,
     title: String,
     body: String,
@@ -90,12 +117,19 @@ impl Question {
             format!("the password of {user}")
         };
         let label = lines.next_back().unwrap_or("").trim().trim_end_matches(':');
+        // Between the two stands what the system has to say, such as that the
+        // account is locked.
+        let said = lines.map(str::trim).filter(|l| !l.is_empty());
+        let said = said.collect::<Vec<_>>().join(" ");
         Some(Self {
-            more: format!("Another user runs it, so this needs {whose}."),
+            more: if said.is_empty() {
+                format!("Another user runs it, so this needs {whose}.")
+            } else {
+                said
+            },
             label: if label.is_empty() { "Password" } else { label }.into(),
             secret,
-            // It never grows, or it would leave copies behind.
-            text: String::with_capacity(LONGEST * 4),
+            text: Typed::new()?,
             reply: reply.clone(),
             title: title.into(),
             body: body.into(),
@@ -103,7 +137,7 @@ impl Question {
     }
 
     fn type_in(&mut self, letter: char) {
-        if !letter.is_control() && self.text.chars().count() < LONGEST {
+        if !letter.is_control() && self.text.as_str().chars().count() < LONGEST {
             self.text.push(letter);
         }
     }
@@ -118,7 +152,7 @@ impl Question {
 
     fn send(self) {
         use base64::Engine;
-        let text = base64::engine::general_purpose::STANDARD.encode(&self.text);
+        let text = base64::engine::general_purpose::STANDARD.encode(self.text.as_str());
         if let Err(e) = self.reply.try_send(format!("SECRET:{text}")) {
             crate::control::wipe_string(e.into_inner());
         }
@@ -128,7 +162,6 @@ impl Question {
 
 impl Drop for Question {
     fn drop(&mut self) {
-        crate::control::wipe_string(std::mem::take(&mut self.text));
         // Without an answer it means "Cancel".
         let _ = self.reply.try_send("cancel".into());
     }
@@ -144,7 +177,7 @@ impl std::fmt::Debug for Question {
 #[derive(Debug, Default)]
 struct Asking {
     name: String,
-    asker: Asker,
+    asker: Arc<Asker>,
     question: Option<Question>,
     /// The password dialog gets the screen as soon as it is there.
     aside: bool,
@@ -155,12 +188,16 @@ pub(crate) struct Screen {
     warning: Arc<Warning>,
     output: Output,
     view: View,
-    /// When each row got the program and the button it has now.
-    since: Vec<(u64, Act, Instant)>,
+    /// Since when the user can see each row with the program and the button it has
+    /// now. None before the picture of it is there.
+    since: Vec<(u64, Act, Option<Instant>)>,
+    /// No list was there to see yet.
+    first: bool,
     hint: &'static str,
     hover: Option<Hit>,
     pressed: Option<Hit>,
     focus: Option<Hit>,
+    opened: Instant,
     drawn: bool,
     /// The user can see it since then.
     seen: Option<Instant>,
@@ -188,8 +225,8 @@ impl Screen {
             name: &asking.name,
             more: &q.more,
             label: &q.label,
-            dots: q.text.chars().count(),
-            plain: if q.secret { "" } else { &q.text },
+            dots: q.text.as_str().chars().count(),
+            plain: if q.secret { "" } else { q.text.as_str() },
         });
         Shown {
             question,
@@ -223,31 +260,33 @@ impl Screen {
         self.focus = Some(all[next]);
     }
 
+    /// The user had time to see the screen. Somebody who can't see it needs a way
+    /// out too.
+    fn known(&self, now: Instant) -> bool {
+        let since = |at: Instant| now.saturating_duration_since(at);
+        self.seen.is_some_and(|at| since(at) >= GUARD) || since(self.opened) >= BLIND
+    }
+
     /// Whether a press on `hit` at `now` was meant for what is there.
     fn meant(&self, hit: Hit, now: Instant) -> bool {
         let old = |at: Instant| now.saturating_duration_since(at) >= GUARD;
-        if !self.seen.is_some_and(old) {
-            return false;
-        }
         match hit {
-            Hit::Keep => true,
-            Hit::Go => self.question().is_some(),
+            Hit::Keep => self.known(now),
+            Hit::Go => self.seen.is_some_and(old) && self.question().is_some(),
             Hit::Row(id) => {
                 let row = self.since.iter().find(|r| r.0 == id);
-                row.is_some_and(|r| r.1 != Act::None && old(r.2))
+                self.seen.is_some_and(old)
+                    && row.is_some_and(|r| r.1 != Act::None && r.2.is_some_and(old))
             }
         }
     }
 
-    fn look(&mut self, view: View, now: Instant) {
+    fn look(&mut self, view: View) {
         let rows = view.rows.iter().flatten().enumerate();
         self.since = rows
             .map(|(i, r)| match self.since.get(i) {
                 Some(old) if (old.0, old.1) == (r.id, r.act) => *old,
-                // The first list appears as soon as it is there. Only what
-                // changes later could trade places under the pointer.
-                _ if self.view.rows.is_none() => (r.id, r.act, now - GUARD),
-                _ => (r.id, r.act, now),
+                _ => (r.id, r.act, None),
             })
             .collect();
         let gone = |hit: &Hit| match hit {
@@ -260,6 +299,19 @@ impl Screen {
             }
         }
         self.view = view;
+    }
+
+    /// The rows are in the picture that goes to the display now.
+    fn show(&mut self, now: Instant) {
+        if self.view.rows.is_none() {
+            return;
+        }
+        // Only what changes after the first list could trade places under the pointer.
+        let first = std::mem::take(&mut self.first);
+        let at = if first { now - GUARD } else { now };
+        for row in &mut self.since {
+            row.2.get_or_insert(at);
+        }
     }
 }
 
@@ -286,35 +338,51 @@ impl WorkspaceCore {
         self.agent_watch.is_some() || self.memory_shows()
     }
 
-    pub(super) fn memory_open(&mut self, w: Arc<Warning>) {
+    /// The screen for the warning: the one with the pointer.
+    fn memory_output(&self) -> Option<Output> {
         let pointer = self.seat.get_pointer().map(|p| p.current_location());
-        let Some(output) = pointer
+        let output = pointer
             .and_then(|pos| self.output_at(pos).map(|(o, _)| o.clone()))
-            .or_else(|| self.primary_output())
-        else {
+            .or_else(|| self.primary_output())?;
+        let source = self.displays.mirror_source(&output.name());
+        let source = source.and_then(|name| self.space.outputs().find(|o| o.name() == *name));
+        Some(source.cloned().unwrap_or(output))
+    }
+
+    /// Tell the thread that lists the programs. It exists since the login.
+    fn memory_ask(&self, ask: apps::Ask) -> bool {
+        let lister = self.memory.lister.as_ref();
+        lister.is_some_and(|l| l.asks.send(ask).is_ok())
+    }
+
+    /// False if there is nobody to list the programs. Then a message has to do.
+    pub(super) fn memory_open(&mut self, w: Arc<Warning>) -> bool {
+        let Some(output) = self.memory_output() else {
             self.memory.pending = Some(w);
-            return;
+            return true;
         };
-        let source = match self.displays.mirror_source(&output.name()) {
-            Some(name) => self.space.outputs().find(|o| o.name() == *name).cloned(),
-            None => None,
-        };
-        let ask = apps::Ask::Open(w.clone(), self.alerts_are_silent());
-        if let Some(lister) = &self.memory.lister {
-            let _ = lister.asks.send(ask);
+        let silent = self.alerts_are_silent();
+        if !self.memory_ask(apps::Ask::Open(w.clone(), silent)) {
+            self.memory.lister = None;
+            self.memory_prepare();
+            if !self.memory_ask(apps::Ask::Open(w.clone(), silent)) {
+                return false;
+            }
         }
         self.memory.screen = Some(Screen {
             view: View {
                 used: w.used.load(Ordering::Acquire),
                 ..View::default()
             },
-            warning: w,
-            output: source.unwrap_or(output),
+            warning: w.clone(),
+            output,
             since: Vec::new(),
+            first: true,
             hint: "",
             hover: None,
             pressed: None,
             focus: None,
+            opened: Instant::now(),
             drawn: false,
             seen: None,
             keys_from: None,
@@ -322,6 +390,47 @@ impl WorkspaceCore {
             ended: None,
         });
         self.memory_take_input();
+        self.memory_check(w);
+        true
+    }
+
+    /// While the warning takes all input, somebody has to see it: its screen can be
+    /// unplugged. And it ends with the shortage, whatever the other threads do.
+    fn memory_check(&mut self, w: Arc<Warning>) {
+        self.memory_later(CHECK, move |state| {
+            let Some(screen) = &state.memory.screen else {
+                return;
+            };
+            if !Arc::ptr_eq(&screen.warning, &w) {
+                return;
+            }
+            if !w.live() && !screen.enough() {
+                let view = screen.view.clone();
+                state.memory_news(w.clone(), News::View(view));
+            }
+            state.memory_follow();
+            state.memory_check(w);
+        });
+    }
+
+    /// Move the warning if its screen is gone or shows the picture of another one.
+    fn memory_follow(&mut self) {
+        let Some(screen) = &self.memory.screen else {
+            return;
+        };
+        let name = screen.output.name();
+        if self.space.outputs().any(|o| *o == screen.output)
+            && self.displays.mirror_source(&name).is_none()
+        {
+            return;
+        }
+        let new = self.memory_output();
+        if let Some((screen, new)) = self.memory.screen.as_mut().zip(new) {
+            screen.output = new;
+            screen.drawn = false;
+            screen.seen = None;
+            self.queue_redraw();
+        }
     }
 
     /// Nothing behind the screen gets keys, clicks or the rest of a drag.
@@ -337,12 +446,13 @@ impl WorkspaceCore {
     }
 
     pub(super) fn memory_shut(&mut self) {
-        if self.memory.screen.take().is_none() {
+        let Some(screen) = self.memory.screen.take() else {
             return;
+        };
+        if let Some(asking) = screen.asking {
+            asking.asker.off.store(true, Ordering::Release);
         }
-        if let Some(lister) = &self.memory.lister {
-            let _ = lister.asks.send(apps::Ask::Close);
-        }
+        self.memory_ask(apps::Ask::Close);
         self.memory_give_input();
     }
 
@@ -367,15 +477,17 @@ impl WorkspaceCore {
 
     pub(crate) fn memory_news(&mut self, w: Arc<Warning>, news: News) {
         let shown = self.memory_shows();
-        let Some(screen) = &mut self.memory.screen else {
+        let screen = self.memory.screen.as_mut();
+        let Some(screen) = screen.filter(|s| Arc::ptr_eq(&s.warning, &w)) else {
+            // The user was faster.
+            if let News::Asking { asker, .. } = news {
+                asker.off.store(true, Ordering::Release);
+            }
             return;
         };
-        if !Arc::ptr_eq(&screen.warning, &w) {
-            return;
-        }
         let now = Instant::now();
         match news {
-            News::View(view) => screen.look(view, now),
+            News::View(view) => screen.look(view),
             News::Asking { name, asker } => {
                 screen.hint = "One moment";
                 screen.asking = Some(Asking {
@@ -456,9 +568,14 @@ impl WorkspaceCore {
             let _ = reply.try_send("confirm".into());
             return None;
         }
-        let own = *asking.asker.lock().unwrap_or_else(|e| e.into_inner());
+        // One question at a time, as with the dialogs.
+        if asking.question.is_some() {
+            let _ = reply.try_send("cancel".into());
+            return None;
+        }
         let secret = mode == PromptMode::Secret;
-        if asker.is_some_and(|pid| pid == own) && (secret || mode == PromptMode::VisibleInput) {
+        let answer = secret || mode == PromptMode::VisibleInput;
+        if answer && asker.is_some_and(|pid| asking.asker.is(pid)) {
             if screen.ended.is_some() {
                 let _ = reply.try_send("cancel".into());
                 return None;
@@ -562,13 +679,16 @@ impl WorkspaceCore {
         if !screen.meant(hit, now) {
             return;
         }
-        if let Some(question) = screen.asking.as_mut().and_then(|a| a.question.take()) {
-            if hit == Hit::Go {
-                screen.hint = "One moment";
-                question.send();
+        if let Some(asking) = &mut screen.asking {
+            if let Some(question) = asking.question.take() {
+                if hit == Hit::Go {
+                    screen.hint = "One moment";
+                    asking.asker.answered.store(true, Ordering::Release);
+                    question.send();
+                }
+                self.queue_redraw();
+                return;
             }
-            self.queue_redraw();
-            return;
         }
         match hit {
             Hit::Go => {}
@@ -578,8 +698,8 @@ impl WorkspaceCore {
             Hit::Row(id) => {
                 screen.hint = "";
                 let act = screen.since.iter().find(|r| r.0 == id).map(|r| r.1);
-                if let Some((lister, act)) = self.memory.lister.as_ref().zip(act) {
-                    let _ = lister.asks.send(apps::Ask::Stop(id, act));
+                if let Some(act) = act {
+                    self.memory_ask(apps::Ask::Stop(id, act));
                 }
                 self.queue_redraw();
             }
@@ -610,11 +730,8 @@ impl WorkspaceCore {
             keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
         );
         let escape = sym == keysyms::KEY_Escape;
-        let seen = screen
-            .seen
-            .is_some_and(|at| now.duration_since(at) >= GUARD);
         let typing = screen.keys_from.is_some_and(|at| now < at);
-        if !(back || on || enter || escape) || typing || !seen {
+        if !(back || on || enter || escape) || typing || !screen.known(now) {
             // Words that were meant for an app must not press a button here.
             if !shift {
                 screen.keys_from = Some(now + TYPING);
@@ -631,6 +748,12 @@ impl WorkspaceCore {
         }
     }
 
+    /// A password is typed here, so no key may end up in a log.
+    pub(crate) fn memory_asks(&self) -> bool {
+        let screen = self.memory.screen.as_ref();
+        screen.is_some_and(|s| s.question().is_some())
+    }
+
     fn memory_hit(&self, pos: Point<f64, Logical>) -> Option<Hit> {
         let screen = self.memory.screen.as_ref()?;
         let geo = self.space.output_geometry(&screen.output)?;
@@ -644,6 +767,14 @@ impl WorkspaceCore {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
+        let at = match &event {
+            InputEvent::PointerMotion { event, .. } => Event::time(event),
+            InputEvent::PointerMotionAbsolute { event, .. } => Event::time(event),
+            InputEvent::PointerButton { event, .. } => Event::time(event),
+            _ => return,
+        };
+        // After a graphics card reset the display shows an old list for a moment.
+        let hidden = crate::udev::display_frozen(self, at);
         let (pos, time) = match event {
             InputEvent::PointerMotion { event, .. } => (
                 pointer.current_location() + event.delta(),
@@ -664,7 +795,7 @@ impl WorkspaceCore {
                     event.button_code(),
                 );
                 let hit = self.memory_hit(pointer.current_location());
-                let left = event.button_code() == 0x110;
+                let left = event.button_code() == 0x110 && !hidden;
                 if event.state() == ButtonState::Pressed {
                     self.swallowed_buttons.insert(key);
                     let hit = hit.filter(|_| left);
@@ -682,6 +813,9 @@ impl WorkspaceCore {
             }
             _ => return,
         };
+        if hidden {
+            return;
+        }
         let location = self.clamp_to_outputs(pos);
         pointer.motion(
             self,
@@ -762,13 +896,16 @@ impl WorkspaceCore {
             1.,
             Use::Unspecified,
         )));
+        screen.show(Instant::now());
         if !std::mem::replace(&mut screen.drawn, true) {
             // By then the picture is on its way to the display. The sound never
             // warns of something nobody can see.
             self.memory_later(Duration::from_millis(40), |state| {
                 if let Some(screen) = &mut state.memory.screen {
                     screen.seen = Some(Instant::now());
-                    state.warning_sound();
+                    if !screen.enough() {
+                        state.warning_sound();
+                    }
                 }
             });
         }
@@ -846,17 +983,20 @@ mod tests {
             output,
             view: View::default(),
             since: Vec::new(),
+            first: true,
             hint: "",
             hover: None,
             pressed: None,
             focus: None,
+            opened: Instant::now(),
             drawn: true,
             seen: None,
             keys_from: None,
             asking: None,
             ended: None,
         };
-        screen.look(view(rows), Instant::now());
+        screen.look(view(rows));
+        screen.show(Instant::now());
         screen
     }
 
@@ -885,14 +1025,26 @@ mod tests {
         let later = start + GUARD * 4;
         assert!(s.meant(Hit::Row(1), later));
         // Another program takes the second row. The first keeps its button.
-        s.look(view(vec![row(1, Act::Stop), row(3, Act::Stop)]), later);
+        s.look(view(vec![row(1, Act::Stop), row(3, Act::Stop)]));
+        assert!(!s.meant(Hit::Row(3), later + GUARD), "not in a picture yet");
+        s.show(later);
         assert!(s.meant(Hit::Row(1), later));
         assert!(!s.meant(Hit::Row(3), later));
         assert!(!s.meant(Hit::Row(2), later));
         assert!(s.meant(Hit::Row(3), later + GUARD));
         // "Stop" turned into "Force stop" under the pointer.
-        s.look(view(vec![row(1, Act::Force)]), later);
+        s.look(view(vec![row(1, Act::Force)]));
+        s.show(later);
         assert!(!s.meant(Hit::Row(1), later + GUARD / 2));
+    }
+
+    #[test]
+    fn a_screen_that_never_came_up_can_be_closed() {
+        let mut s = screen(vec![row(1, Act::Stop)]);
+        s.opened = Instant::now();
+        assert!(!s.meant(Hit::Keep, s.opened + GUARD));
+        assert!(s.meant(Hit::Keep, s.opened + BLIND));
+        assert!(!s.meant(Hit::Row(1), s.opened + BLIND), "but nothing else");
     }
 
     const BODY: &str = "Action: org.freedesktop.policykit.exec\nProgram: Not provided\n\
@@ -905,6 +1057,12 @@ mod tests {
         let own = ask(BODY).unwrap();
         assert_eq!(own.label, "Password");
         assert!(own.more.ends_with("the password of someone."));
+        let locked = BODY.replace("\n\nPassword", "\n\nThe account is locked.\n\nPassword");
+        let locked = ask(&locked).unwrap();
+        assert_eq!(
+            (&*locked.more, &*locked.label),
+            ("The account is locked.", "Password")
+        );
         assert!(ask("Action: org.example.other\n").is_none());
         assert!(ask("").is_none());
     }
@@ -920,7 +1078,10 @@ mod tests {
             s.seen = Some(Instant::now() - GUARD);
             s.asking = Some(Asking {
                 name: "script".into(),
-                asker: Arc::new(Mutex::new(7)),
+                asker: Arc::new(Asker {
+                    pid: Mutex::new(7),
+                    ..Asker::default()
+                }),
                 ..Asking::default()
             });
             state.memory.screen = Some(s);
@@ -941,7 +1102,7 @@ mod tests {
         press(&mut state, keysyms::KEY_Return, Some('\r'));
         // "sesame"
         assert_eq!(answer.try_recv().unwrap(), "SECRET:c2VzYW1l");
-        assert!(state.memory_shows());
+        assert!(state.memory_shows() && !state.memory_asks());
 
         let (_, answer) = ask(&mut state, Some(7));
         press(&mut state, 'a' as u32, Some('a'));
@@ -949,10 +1110,22 @@ mod tests {
         assert_eq!(answer.try_recv().unwrap(), "cancel");
         assert!(state.memory_shows(), "back to the list");
 
-        // The lock closes the screen, and with it the question.
+        // The lock closes the screen, and with it the question and its program.
         let (_, answer) = ask(&mut state, Some(7));
+        let asking = state.memory.screen.as_ref().unwrap().asking.as_ref();
+        let asker = asking.unwrap().asker.clone();
         state.memory_shut();
         assert_eq!(answer.try_recv().unwrap(), "cancel");
+        assert!(asker.off.load(Ordering::Acquire));
+
+        // One question at a time.
+        let (_, first) = ask(&mut state, Some(7));
+        let (reply, second) = async_channel::bounded(1);
+        assert!(state
+            .memory_question("", BODY, mode, Some(8), reply)
+            .is_none());
+        assert_eq!(second.try_recv().unwrap(), "cancel");
+        assert!(first.try_recv().is_err() && state.memory_asks());
 
         // polkit no longer wants it.
         let (_, answer) = ask(&mut state, Some(7));
@@ -989,10 +1162,50 @@ mod tests {
         assert_eq!(s.focus, Some(Hit::Keep));
         // The chosen program is gone: Enter must not press its successor.
         s.focus = Some(Hit::Row(3));
-        s.look(
-            view(vec![row(1, Act::Stop), row(4, Act::Stop)]),
-            Instant::now(),
-        );
+        s.look(view(vec![row(1, Act::Stop), row(4, Act::Stop)]));
         assert_eq!(s.focus, None);
+    }
+
+    #[test]
+    fn the_warning_moves_when_its_screen_goes_and_ends_with_the_shortage() {
+        let mut events = calloop::EventLoop::try_new().unwrap();
+        let display = smithay::reexports::wayland_server::Display::new().unwrap();
+        let mut state = WorkspaceCore::new(&mut events, display);
+        let mode = smithay::output::Mode {
+            size: (1280, 800).into(),
+            refresh: 60_000,
+        };
+        let add = |state: &mut WorkspaceCore, name: &str, x| {
+            let output = screen(Vec::new()).output;
+            let output = Output::new(name.into(), output.physical_properties());
+            output.change_current_state(Some(mode), None, None, Some((x, 0).into()));
+            output.set_preferred(mode);
+            state.space.map_output(&output, (x, 0));
+            output
+        };
+        let left = add(&mut state, "left", 0);
+        let right = add(&mut state, "right", 1280);
+        let mut s = screen(vec![row(1, Act::Stop)]);
+        s.output = right.clone();
+        s.seen = Some(Instant::now());
+        let warning = s.warning.clone();
+        state.memory.screen = Some(s);
+        state.memory_follow();
+        let shown = |state: &WorkspaceCore| {
+            let s = state.memory.screen.as_ref().unwrap();
+            (s.output.name(), s.seen.is_some(), s.enough())
+        };
+        assert_eq!(shown(&state), ("right".into(), true, false));
+        state.space.unmap_output(&right);
+        state.memory_follow();
+        assert_eq!(shown(&state), ("left".into(), false, false));
+        // Without any screen it waits for the next one.
+        state.space.unmap_output(&left);
+        state.memory_follow();
+        assert_eq!(shown(&state).0, "left");
+
+        warning.active.store(false, Ordering::Release);
+        state.memory_news(warning, News::View(view(Vec::new())));
+        assert!(shown(&state).2);
     }
 }

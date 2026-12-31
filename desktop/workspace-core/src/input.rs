@@ -482,7 +482,8 @@ impl WorkspaceCore {
         }
         let locked = self.locked();
         // Smithay logs keycodes and symbols at trace level.
-        let _quiet = locked.then(|| tracing::dispatcher::set_default(&tracing::Dispatch::none()));
+        let secret = locked || self.memory_asks();
+        let _quiet = secret.then(|| tracing::dispatcher::set_default(&tracing::Dispatch::none()));
         let keyboard = self.seat.get_keyboard().unwrap();
         use crate::shortcuts::{Action, Builtin};
         use smithay::reexports::wayland_server::Resource;

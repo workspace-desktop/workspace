@@ -413,9 +413,9 @@ enum Key {
     Words(Colors, &'static str),
     /// The label, the number of dots, an answer that is no secret.
     Field(Colors, String, usize, String),
-    /// "Stop" and "Back", with the one under the pointer. Only "Close" once the
-    /// danger is over.
-    Answer(Colors, Option<Hit>, bool),
+    /// "Stop" and "Back", with the one under the pointer and the one the keyboard
+    /// chose. Only "Close" once the danger is over.
+    Answer(Colors, Option<Hit>, Option<Hit>, bool),
     Foot(Colors, &'static str, bool, bool),
     Empty,
 }
@@ -504,13 +504,13 @@ impl Kit {
         let mut keys = vec![Key::Empty; PARTS];
         keys[HEAD] = Key::Head(colors, title, more, shown.enough);
         if shown.enough {
-            keys[ANSWER] = Key::Answer(colors, shown.hover, true);
+            keys[ANSWER] = Key::Answer(colors, shown.hover, shown.focus, true);
             self.update(keys);
             return;
         }
         if let Some(q) = &shown.question {
             keys[BAR] = Key::Field(colors, q.label.into(), q.dots, q.plain.into());
-            keys[ANSWER] = Key::Answer(colors, shown.hover, false);
+            keys[ANSWER] = Key::Answer(colors, shown.hover, shown.focus, false);
             self.update(keys);
             return;
         }
@@ -574,7 +574,9 @@ impl Kit {
             Key::Field(colors, label, dots, plain) => {
                 field(&mut sheet, &layout, colors, label, *dots, plain)
             }
-            Key::Answer(colors, hover, over) => answer(&mut sheet, &layout, colors, *hover, *over),
+            Key::Answer(colors, hover, focus, over) => {
+                answer(&mut sheet, &layout, colors, [*hover, *focus], *over)
+            }
             Key::Foot(colors, hint, hover, focus) => {
                 foot(&mut sheet, &layout, colors, hint, *hover, *focus)
             }
@@ -869,7 +871,13 @@ fn field(
     }
 }
 
-fn answer(sheet: &mut Sheet, layout: &Layout, colors: &Colors, hover: Option<Hit>, over: bool) {
+fn answer(
+    sheet: &mut Sheet,
+    layout: &Layout,
+    colors: &Colors,
+    [hover, focus]: [Option<Hit>; 2],
+    over: bool,
+) {
     let from = layout.parts[ANSWER].loc;
     let plain = mix(colors.back, colors.text, 0.12);
     let buttons = if over {
@@ -894,7 +902,7 @@ fn answer(sheet: &mut Sheet, layout: &Layout, colors: &Colors, hover: Option<Hit
             place.into(),
             face,
             hover == Some(hit),
-            false,
+            focus == Some(hit),
         );
     }
 }
