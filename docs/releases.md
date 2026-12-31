@@ -43,8 +43,9 @@ it does not establish that a desktop works on real hardware.
    as the promotion PR head.
 2. Merge the promotion after review. Use a merge commit for promotions so branch
    ancestry is preserved. The push to `preview` runs CI and produces a prerelease.
-   Test the resulting archive in a disposable VM or a separate test session,
-   including installation, startup, input, displays, and resource use.
+   Test the result in a disposable VM on every system that the table in
+   [packaging/README.md](../packaging/README.md) names, also on Ubuntu, Mint and Debian
+   each, including installation, startup, input, displays, and resource use. A PR into `develop` needs only one system.
 3. Keep unrelated development on `develop` while testing the candidate. Fix a
    candidate bug through `develop`, then cherry-pick the needed fix onto a
    temporary `release/<version>-fix` branch based on `preview` and open another
@@ -61,7 +62,8 @@ private repository [`blog`](https://github.com/workspace-desktop/blog), whose RE
 describes how to write it. It names the version and the tested commit on `preview`. When
 Silas merges it, an agent may merge that commit from `preview` into `main` and push the tag
 of that version. The approval is for nothing else, and every test, check and review in this
-guide is still needed.
+guide is still needed. The one exception is a system that the post names as not tested. By
+merging the post, Silas accepts that.
 
 The promotion PR merges whatever is on `preview` at that moment. Merge it with
 `gh pr merge --merge --match-head-commit <approved commit>`, which refuses any other commit.
