@@ -1,6 +1,7 @@
-//! Low memory warnings. One thread watches how much is free, and one lists the
-//! apps while the warning is up. The Core draws the warning itself (`panel`,
-//! `screen`), so nothing has to start when memory is full.
+//! Low memory warnings. One thread watches how much is free. While the warning is up
+//! one lists the apps, and two end those that the user stops, so a press never waits
+//! for the list or for the password that another program needs. The Core draws the
+//! warning itself (`panel`, `screen`), so nothing has to start when memory is full.
 pub(crate) mod apps;
 mod panel;
 mod screen;
@@ -76,6 +77,8 @@ pub(crate) struct Monitor {
     pending: Option<Arc<Warning>>,
     lister: Option<screen::Lister>,
     screen: Option<screen::Screen>,
+    /// How many times the user pressed a button in a list.
+    presses: u64,
     /// The displays that have the textures for the warning.
     ready: Vec<panel::Ready>,
     /// By screen: the sizes differ, and one that changes is drawn again.

@@ -6,10 +6,10 @@ use calloop::channel::Sender;
 use smithay::reexports::rustix::process::{
     geteuid, pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -29,6 +29,54 @@ fn field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
         .find_map(|s| s.strip_prefix(name))?
         .split_whitespace()
         .next()
+}
+
+fn is_gjs(exe: &str) -> bool {
+    matches!(exe, "/usr/bin/gjs" | "/usr/bin/gjs-console")
+}
+
+/// Whether the systemd unit is a service of the desktop. The bars and the wallpaper run
+/// in the slice of the apps.
+fn own_service(unit: &str) -> bool {
+    ["/session.slice/", "/app.slice/"].iter().any(|slice| {
+        unit.split_once(slice)
+            .is_some_and(|(_, unit)| unit.starts_with("workspace-") && unit.ends_with(".service"))
+    })
+}
+
+/// Whether a gjs runs a part of the desktop. Only its command line tells, and while
+/// memory is full Linux can take seconds to fetch that from the swap. So this looks only
+/// if the unit does not say it, and once for each process. A window of Settings has a
+/// group of its own like every app, and can be stopped like one.
+fn script_of_the_desktop(pid: u32, start: u64, unit: &str) -> bool {
+    static KNOWN: Mutex<BTreeMap<(u32, u64), bool>> = Mutex::new(BTreeMap::new());
+    if own_service(unit) {
+        return true;
+    }
+    if app_scope(unit).is_some() {
+        return false;
+    }
+    let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(is) = known().get(&(pid, start)) {
+        return *is;
+    }
+    let is = crate::authz::pid_allowed(pid);
+    let mut known = known();
+    if known.len() >= 256 {
+        known.clear();
+    }
+    known.insert((pid, start), is);
+    is
+}
+
+/// The group that systemd made for one app.
+fn app_scope(unit: &str) -> Option<&str> {
+    let (_, tail) = unit.split_once("/app.slice/")?;
+    let name = tail
+        .split('/')
+        .find(|s| s.ends_with(".scope") || s.starts_with("app-") && s.ends_with(".service"))?;
+    let end = unit.find(name)? + name.len();
+    unit.get(..end)
 }
 
 impl Identity {
@@ -70,8 +118,7 @@ impl Identity {
             install
                 .as_ref()
                 .is_some_and(|dir| std::path::Path::new(p).parent() == Some(dir))
-                || (matches!(p, "/usr/bin/gjs" | "/usr/bin/gjs-console")
-                    && crate::authz::pid_allowed(pid))
+                || is_gjs(p) && script_of_the_desktop(pid, start, &unit)
         });
         // For a program of another user the kernel tells only this short name.
         let exe =
@@ -99,13 +146,7 @@ impl Identity {
     }
 
     fn desktop(&self) -> bool {
-        // The bars and the wallpaper run in the slice of the apps.
-        let service = ["/session.slice/", "/app.slice/"].iter().any(|slice| {
-            self.unit.split_once(slice).is_some_and(|(_, unit)| {
-                unit.starts_with("workspace-") && unit.ends_with(".service")
-            })
-        });
-        self.shell || self.pid == std::process::id() || service
+        self.shell || self.pid == std::process::id() || own_service(&self.unit)
     }
 
     /// The container of Docker, Podman or another tool that it runs in. One with a
@@ -234,12 +275,7 @@ impl Identity {
     }
 
     fn scope(&self) -> Option<&str> {
-        let (_, tail) = self.unit.split_once("/app.slice/")?;
-        let unit = tail
-            .split('/')
-            .find(|s| s.ends_with(".scope") || s.starts_with("app-") && s.ends_with(".service"))?;
-        let end = self.unit.find(unit)? + unit.len();
-        self.unit.get(..end)
+        app_scope(&self.unit)
     }
 
     fn pin(&self) -> Option<OwnedFd> {
@@ -433,8 +469,6 @@ struct App {
     note: String,
     windowed: bool,
     x11: bool,
-    /// The X11 server gave its list, and it has no window of either kind.
-    windowless: bool,
     members: Vec<Identity>,
     unload: bool,
     /// Needs a password: another user runs it, or a part of it.
@@ -447,12 +481,12 @@ struct App {
 impl App {
     /// Whether "Stop" may end it without a word, because it has no window that could
     /// ask about unsaved work. `owners` are the processes with an X11 window now. The
-    /// inner None means that the X11 server gave no answer in time. Then only what the
-    /// list was made from counts, and without that "Force stop" has to come first.
+    /// inner None means that the X11 server gave no answer in time. It can have opened a
+    /// window since the list was made, so "Force stop" has to come first then.
     fn may_end(&self, owners: Option<Option<&std::collections::HashSet<u32>>>) -> bool {
         match owners {
             None => true,
-            Some(None) => self.windowless,
+            Some(None) => false,
             Some(Some(ids)) => !self.members.iter().any(|p| ids.contains(&p.pid)),
         }
     }
@@ -562,7 +596,6 @@ fn grouped(
                 .members
                 .iter()
                 .any(|p| x11.is_some_and(|ids| ids.contains(&p.pid)));
-            app.windowless = x11.is_some() && !app.windowed && !app.x11;
             app.key = format!("{key}:{}:{}", root.pid, root.start);
             let named = |p: &Identity| {
                 let id = windows.get(&p.pid).map(String::as_str);
@@ -792,10 +825,10 @@ impl Target {
         }
         // Settings and the like are programs of the desktop. Only the one that
         // owns the window may go, and never a service the desktop runs on.
-        if p.shell
-            && p.pid != std::process::id()
+        if p.pid != std::process::id()
             && matches!(p.program(), "gjs" | "gjs-console")
             && !p.unit.contains("/session.slice/")
+            && (p.shell || crate::authz::pid_allowed(p.pid))
         {
             return Some(target);
         }
@@ -950,11 +983,37 @@ const LOOK: Duration = Duration::from_millis(1200);
 pub(super) enum Ask {
     /// The warning, and whether the user chose "None" as the alert sound.
     Open(Arc<Warning>, bool),
-    /// The row and the button it had when the user pressed it.
-    Stop(u64, Act),
+    /// The press with this number is done, so the list is old.
+    Look(u64),
     Close,
     /// There is another graphics card now.
     Source(super::Source),
+}
+
+/// The user pressed a button in the list: the row, and what the button said.
+#[derive(Clone, Debug)]
+pub(super) struct Press {
+    pub number: u64,
+    pub warning: Arc<Warning>,
+    pub row: u64,
+    pub act: Act,
+}
+
+type Rows = Arc<Vec<(u64, App)>>;
+
+/// The list that is on the screen, for the thread that ends programs.
+#[derive(Clone, Default)]
+pub(super) struct Board(Arc<Mutex<Option<(Session, Rows)>>>);
+
+impl Board {
+    fn put(&self, now: Option<(Session, Rows)>) {
+        // The old one goes after the lock.
+        let _old = std::mem::replace(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()), now);
+    }
+
+    fn get(&self) -> Option<(Session, Rows)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 enum Ended {
@@ -970,9 +1029,10 @@ pub(super) fn serve(
     inbox: mpsc::Receiver<Ask>,
     shared: Arc<SharedState>,
     mut source: super::Source,
+    board: Board,
     tx: Sender<DbusCmd>,
 ) {
-    let mut session: Option<Session> = None;
+    let mut session: Option<List> = None;
     loop {
         let ask = if session.is_some() {
             match inbox.recv_timeout(LOOK) {
@@ -986,48 +1046,79 @@ pub(super) fn serve(
                 Err(_) => return,
             }
         };
+        let mut done = None;
         match ask {
             Some(Ask::Open(warning, silent)) => {
-                session = Some(Session::new(
-                    warning,
-                    shared.clone(),
-                    source.clone(),
+                session = Some(List::new(Session {
                     silent,
-                ));
+                    warning,
+                    shared: shared.clone(),
+                    source: source.clone(),
+                }));
             }
-            Some(Ask::Close) => session = None,
+            Some(Ask::Close) => {
+                session = None;
+                board.put(None);
+            }
             Some(Ask::Source(now)) => {
                 source = now;
                 if let Some(s) = &mut session {
-                    s.source = source.clone();
+                    s.session.source = source.clone();
                 }
             }
-            Some(Ask::Stop(id, act)) => {
-                if let Some(s) = &session {
-                    s.press(id, act, &tx);
-                }
-            }
+            Some(Ask::Look(press)) => done = Some(press),
             None => {}
         }
         let Some(s) = &mut session else {
             continue;
         };
-        let view = s.refresh();
-        if s.tell(News::View(view), &tx).is_none() {
+        let view = View {
+            done,
+            ..s.refresh()
+        };
+        let live = s.session.warning.live();
+        // Before the user can press one of these rows.
+        board.put(live.then(|| (s.session.clone(), s.rows.clone())));
+        if s.session.tell(News::View(view), &tx).is_none() {
             return;
         }
-        if !s.warning.live() {
+        if !live {
             session = None;
         }
     }
 }
 
+/// The thread that ends what the user stops. To make the list can take seconds while
+/// memory is full, and a press must not wait for that. There is another one for the
+/// programs that need a password, since that can take minutes.
+pub(super) fn end_pressed(
+    inbox: mpsc::Receiver<Press>,
+    board: Board,
+    asks: mpsc::Sender<Ask>,
+    tx: Sender<DbusCmd>,
+) {
+    for press in inbox {
+        if let Some((session, rows)) = board.get() {
+            if Arc::ptr_eq(&session.warning, &press.warning) {
+                session.press(&rows, press.row, press.act, &tx);
+            }
+        }
+        let _ = asks.send(Ask::Look(press.number));
+    }
+}
+
+/// A warning that is up, and what it takes to end a program.
+#[derive(Clone)]
 struct Session {
     silent: bool,
     warning: Arc<Warning>,
     shared: Arc<SharedState>,
     source: super::Source,
-    rows: Vec<(u64, App)>,
+}
+
+struct List {
+    session: Session,
+    rows: Rows,
     next: u64,
     /// How many programs Linux has closed since the computer started.
     kills: u64,
@@ -1050,34 +1141,19 @@ fn kernel_kills() -> u64 {
 
 /// Runs as administrator after the password, with `number:start` of each process.
 /// The answer can take two minutes. A process that is gone by then can have left its
-/// number to another program, and that one started later.
+/// number to another program, and that one started later. The name of a process can have
+/// a line break, and a `shift` by too much ends some shells.
 const END: &str = r#"for i
 do
-    read -r s < "/proc/${i%:*}/stat" || continue
+    s=
+    while read -r l || [ -n "$l" ]; do s="$s $l"; done < "/proc/${i%:*}/stat" || continue
     set -- ${s##*) }
+    [ $# -ge 20 ] || continue
     shift 19
     [ "$1" = "${i#*:}" ] && kill -KILL "${i%:*}"
 done"#;
 
 impl Session {
-    fn new(
-        warning: Arc<Warning>,
-        shared: Arc<SharedState>,
-        source: super::Source,
-        silent: bool,
-    ) -> Self {
-        Self {
-            silent,
-            warning,
-            shared,
-            source,
-            rows: Vec::new(),
-            next: 0,
-            kills: kernel_kills(),
-            closed: None,
-        }
-    }
-
     fn tell(&self, news: News, tx: &Sender<DbusCmd>) -> Option<()> {
         let w = self.warning.clone();
         tx.send(DbusCmd::MemoryNews(w, news)).ok()
@@ -1093,6 +1169,18 @@ impl Session {
     fn nested(&self) -> bool {
         matches!(self.source, super::Source::Nested(_))
     }
+}
+
+impl List {
+    fn new(session: Session) -> Self {
+        Self {
+            session,
+            rows: Rows::default(),
+            next: 0,
+            kills: kernel_kills(),
+            closed: None,
+        }
+    }
 
     /// Name the program Linux closed since the last look. It takes the largest
     /// process it can find, so that is the largest one of the list that is gone,
@@ -1101,13 +1189,12 @@ impl Session {
         if kills <= std::mem::replace(&mut self.kills, kills) {
             return;
         }
-        let stopped = self
-            .warning
-            .stopped
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let stopped = self.session.warning.stopped.lock();
+        let stopped = stopped.unwrap_or_else(|e| e.into_inner());
+        // To read about processes can take long, and a press needs the lock.
+        let stopped: HashSet<String> = stopped.keys().cloned().collect();
         let gone = self.rows.iter().map(|(_, app)| app).filter(|app| {
-            !stopped.contains_key(&app.key)
+            !stopped.contains(&app.key)
                 && app.members.iter().any(|p| {
                     p.pid == app.largest.1 && Identity::read(p.pid).is_none_or(|(now, _)| now != *p)
                 })
@@ -1120,41 +1207,43 @@ impl Session {
     }
 
     fn refresh(&mut self) -> View {
-        if !self.nested() {
+        let w = self.session.warning.clone();
+        if !self.session.nested() {
             self.note_kills(kernel_kills());
         }
-        let w = self.warning.clone();
         let used = w.used.load(Ordering::Acquire);
         let mut view = View {
             used,
             rows: Some(Vec::new()),
             closed: self.closed.clone(),
+            done: None,
         };
         if !w.live() {
             return view;
         }
         let windows = self
+            .session
             .shared
             .windows_snapshot()
             .into_iter()
             .map(|v| (v.pid, v.app_id))
             .collect();
-        let apps = if self.nested() {
+        let apps = if self.session.nested() {
             fixture(w.kind, &windows)
         } else {
             let card = if w.kind == Kind::Gpu {
-                self.card()
+                self.session.card()
             } else {
                 None
             };
             // To stop a smaller one does not help.
             scan(w.kind, card.as_ref(), &windows, w.total / 100)
         };
-        self.rows = self.place(apps);
+        self.rows = Arc::new(self.place(apps));
         let stopped = w.stopped.lock().unwrap_or_else(|e| e.into_inner());
         let mut other = used;
         let rows = view.rows.get_or_insert_default();
-        for (id, app) in &self.rows {
+        for (id, app) in self.rows.iter() {
             other = other.saturating_sub(app.bytes);
             let pending = stopped.get(&app.key);
             let (act, note) = if !app.reason.is_empty() {
@@ -1212,16 +1301,20 @@ impl Session {
             .filter_map(|slot| slot.or_else(|| new.next()))
             .collect()
     }
+}
 
-    fn press(&self, id: u64, act: Act, tx: &Sender<DbusCmd>) {
-        let Some((_, app)) = self.rows.iter().find(|(i, _)| *i == id) else {
+impl Session {
+    fn press(&self, rows: &[(u64, App)], id: u64, act: Act, tx: &Sender<DbusCmd>) {
+        let Some((_, app)) = rows.iter().find(|(i, _)| *i == id) else {
             return;
         };
         if !app.reason.is_empty() || !self.warning.live() || app.ask != (act == Act::Ask) {
             return;
         }
         let news = if act == Act::Ask {
-            News::Done(self.end_foreign(app, tx).err().unwrap_or(""))
+            let asker = Arc::new(super::Asker::default());
+            let problem = self.end_foreign(app, &asker, tx).err().unwrap_or("");
+            News::Asked { asker, problem }
         } else {
             match self.stop(app, act == Act::Force, tx) {
                 Some(Ended::Sent) => News::Done(""),
@@ -1234,9 +1327,13 @@ impl Session {
 
     /// End a program of another user. polkit asks for the password on the low
     /// memory screen. Then [`END`] runs as administrator.
-    fn end_foreign(&self, app: &App, tx: &Sender<DbusCmd>) -> Result<(), &'static str> {
+    fn end_foreign(
+        &self,
+        app: &App,
+        asker: &Arc<super::Asker>,
+        tx: &Sender<DbusCmd>,
+    ) -> Result<(), &'static str> {
         const FAILED: &str = "Could not stop it.";
-        let asker = Arc::new(super::Asker::default());
         let asking = News::Asking {
             name: app.name.clone(),
             asker: asker.clone(),
@@ -1348,12 +1445,9 @@ impl Session {
             reply,
         ))
         .ok()?;
-        let mut windows = match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(closed) => closed,
-            // The desktop is slow now, but the request still gets there.
-            Err(mpsc::RecvTimeoutError::Timeout) if !force => true,
-            Err(_) => return None,
-        };
+        // Without the answer nobody knows if a window got the request. A slow desktop still
+        // answers, and one that drops the request ends this wait.
+        let mut windows = rx.recv().ok()?;
         if !w.live() || self.shared.session_locked.load(Ordering::Acquire) {
             return None;
         }
@@ -1757,14 +1851,18 @@ mod tests {
         assert!(apps.iter().all(|a| a.reason.is_empty() && !a.ask));
     }
 
-    fn session(kind: Kind) -> Session {
+    fn session(kind: Kind) -> List {
         let w = Arc::new(Warning::new(super::super::watch::Reading {
             kind,
             total: 100,
             used: 98,
         }));
-        let source = super::super::Source::Primary(None);
-        Session::new(w, SharedState::new(0, 1), source, false)
+        List::new(Session {
+            silent: false,
+            warning: w,
+            shared: SharedState::new(0, 1),
+            source: super::super::Source::Primary(None),
+        })
     }
 
     #[test]
@@ -1778,7 +1876,7 @@ mod tests {
         };
         let mut s = session(Kind::Ram);
         let mut look = |keys: &[&str]| {
-            s.rows = s.place(apps(keys));
+            s.rows = Arc::new(s.place(apps(keys)));
             let keys = s.rows.iter().map(|(_, a)| a.key.clone());
             (keys.collect::<Vec<_>>(), s.rows[0].0)
         };
@@ -1807,8 +1905,8 @@ mod tests {
             };
             (bytes, gone)
         };
-        s.rows = vec![row("small", 1), row("large", 9), row("stopped", 99)];
-        s.warning.stopped.lock().unwrap().insert(
+        s.rows = Arc::new(vec![row("small", 1), row("large", 9), row("stopped", 99)]);
+        s.session.warning.stopped.lock().unwrap().insert(
             "stopped".into(),
             Stopped {
                 at: Instant::now(),
@@ -1823,15 +1921,16 @@ mod tests {
         // A smaller process of the browser ended by itself at that moment. Nobody
         // knows which program it was.
         s.closed = None;
-        s.rows = vec![row("browser", 9)];
-        s.rows[0].1.largest.1 = 1;
+        let mut browser = row("browser", 9);
+        browser.1.largest.1 = 1;
+        s.rows = Arc::new(vec![browser]);
         s.note_kills(5);
         assert_eq!(s.closed.as_deref(), Some("a program"));
     }
 
     #[test]
     fn a_program_whose_windows_nobody_knows_is_not_ended_at_once() {
-        let mut a = App {
+        let a = App {
             members: vec![app(11, "editor", ""), app(12, "helper", "")],
             ..App::default()
         };
@@ -1843,39 +1942,45 @@ mod tests {
         assert!(a.may_end(None), "there are no X11 windows at all");
         assert!(a.may_end(Some(Some(&list(&[13])))));
         assert!(!a.may_end(Some(Some(&list(&[13, 12])))));
-        // The server does not answer, now or when the list was made.
-        assert!(!a.may_end(Some(None)));
-        a.windowless = true;
-        assert!(a.may_end(Some(None)));
-        assert!(!a.may_end(Some(Some(&list(&[11])))), "it opened one since");
+        assert!(!a.may_end(Some(None)), "the server does not answer");
     }
 
     #[test]
     fn a_number_that_another_program_has_now_is_left_alone() {
+        use std::os::unix::process::ExitStatusExt;
         let start = |sleeper: &std::process::Child| Identity::read(sleeper.id()).unwrap().0.start;
-        let mut sleepers: Vec<_> = (0..2)
-            .map(|_| {
-                std::process::Command::new("sleep")
-                    .arg("60")
+        // The first one has a bracket and a line break in its name.
+        let dir = std::env::temp_dir().join(format!("memory-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let odd = dir.join("a)\nb");
+        std::os::unix::fs::symlink("/bin/sh", &odd).unwrap();
+        let mut sleepers: Vec<_> = [odd.as_path(), "/bin/sh".as_ref(), "/bin/sh".as_ref()]
+            .into_iter()
+            .map(|name| {
+                std::process::Command::new(name)
+                    .args(["-c", "read answer"])
+                    .stdin(std::process::Stdio::piped())
                     .spawn()
                     .unwrap()
             })
             .collect();
-        let [old, other] = [start(&sleepers[0]), start(&sleepers[1]) + 1];
+        std::fs::remove_dir_all(&dir).unwrap();
+        let number =
+            |i: usize, later| format!("{}:{}", sleepers[i].id(), start(&sleepers[i]) + later);
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", END, "sh"])
             .arg(format!("{}:1", u32::MAX))
-            .arg(format!("{}:{old}", sleepers[0].id()))
-            .arg(format!("{}:{other}", sleepers[1].id()))
+            .args([number(0, 0), number(1, 0), number(2, 1)])
             .stderr(std::process::Stdio::null())
             .status()
             .unwrap();
         assert!(status.code().is_some_and(|c| c < 126));
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(sleepers[0].wait().unwrap().signal(), Some(libc::SIGKILL));
-        assert!(sleepers[1].try_wait().unwrap().is_none());
-        sleepers[1].kill().unwrap();
-        sleepers[1].wait().unwrap();
+        for ended in &mut sleepers[..2] {
+            assert_eq!(ended.wait().unwrap().signal(), Some(libc::SIGKILL));
+        }
+        assert!(sleepers[2].try_wait().unwrap().is_none());
+        sleepers[2].kill().unwrap();
+        sleepers[2].wait().unwrap();
     }
 
     #[test]
@@ -2224,25 +2329,16 @@ mod tests {
             child.wait().unwrap();
             return;
         }
-        let w = Arc::new(Warning::new(super::super::watch::Reading {
-            kind: Kind::Ram,
-            total: 100,
-            used: 98,
-        }));
-        let mut session = Session::new(
-            w.clone(),
-            SharedState::new(0, 1),
-            super::super::Source::Primary(None),
-            false,
-        );
-        session.rows.push((
+        let session = session(Kind::Ram).session;
+        let w = session.warning.clone();
+        let mut rows = vec![(
             1,
             App {
                 key: "test".into(),
                 members: vec![p],
                 ..App::default()
             },
-        ));
+        )];
         let (tx, rx) = calloop::channel::channel();
         let warning = w.clone();
         let core = std::thread::spawn(move || {
@@ -2264,26 +2360,99 @@ mod tests {
         });
         const NO: &str = "Could not stop it. Try again.";
         let mut expected = Vec::new();
-        let mut press = |session: &Session, id, act, answer: Option<&'static str>| {
-            session.press(id, act, &tx);
+        let mut press = |rows: &[(u64, App)], id, act, answer: Option<&'static str>| {
+            session.press(rows, id, act, &tx);
             expected.extend(answer);
         };
         // Not before the polite request, and never another row.
-        press(&session, 1, Act::Force, Some(NO));
-        press(&session, 2, Act::Stop, None);
+        press(&rows, 1, Act::Force, Some(NO));
+        press(&rows, 2, Act::Stop, None);
         // It is an own program, so no password is asked for.
-        press(&session, 1, Act::Ask, None);
-        press(&session, 1, Act::Stop, Some(""));
-        press(&session, 1, Act::Force, Some(NO));
+        press(&rows, 1, Act::Ask, None);
+        press(&rows, 1, Act::Stop, Some(""));
+        press(&rows, 1, Act::Force, Some(NO));
         assert!(child.try_wait().unwrap().is_none());
         w.stopped.lock().unwrap().get_mut("test").unwrap().at -= Duration::from_secs(6);
-        session.rows[0].1.members[0].start += 1;
-        press(&session, 1, Act::Force, Some(NO));
-        session.rows[0].1.members[0].start -= 1;
-        press(&session, 1, Act::Force, Some(""));
+        rows[0].1.members[0].start += 1;
+        press(&rows, 1, Act::Force, Some(NO));
+        rows[0].1.members[0].start -= 1;
+        press(&rows, 1, Act::Force, Some(""));
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
         drop(tx);
         assert_eq!(core.join().unwrap(), (expected, vec![false, true]));
+    }
+
+    #[test]
+    fn a_press_does_not_wait_for_the_list() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let p = started(&child);
+        if p.protected() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            return;
+        }
+        let list = session(Kind::Ram);
+        let app = App {
+            key: "test".into(),
+            members: vec![p],
+            ..App::default()
+        };
+        let board = Board::default();
+        board.put(Some((list.session.clone(), Arc::new(vec![(1, app)]))));
+        let (presses, inbox) = mpsc::channel();
+        // Nobody makes a list now, and nobody reads these.
+        let (asks, looks) = mpsc::channel();
+        let (tx, rx) = calloop::channel::channel();
+        let thread = std::thread::spawn(move || end_pressed(inbox, board, asks, tx));
+        let w = list.session.warning.clone();
+        let press = |number, warning: &Arc<Warning>| {
+            let press = Press {
+                number,
+                warning: warning.clone(),
+                row: 1,
+                act: Act::Stop,
+            };
+            presses.send(press).unwrap();
+        };
+        // The row is from another warning, so it can be another program.
+        let other = session(Kind::Ram).session.warning;
+        press(1, &other);
+        press(2, &w);
+        match rx.recv().unwrap() {
+            DbusCmd::MemoryClose(from, _, false, reply) => {
+                assert!(Arc::ptr_eq(&from, &w));
+                reply.send(false).unwrap();
+            }
+            wrong => panic!("wrong command {wrong:?}"),
+        }
+        assert!(matches!(
+            rx.recv().unwrap(),
+            DbusCmd::MemoryNews(_, News::Done(""))
+        ));
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        drop(presses);
+        thread.join().unwrap();
+        assert!(matches!(looks.recv(), Ok(Ask::Look(1))));
+        assert!(matches!(looks.recv(), Ok(Ask::Look(2))));
+    }
+
+    #[test]
+    fn the_unit_says_what_is_part_of_the_desktop() {
+        let user = "/user.slice/user-1000.slice/user@1000.service";
+        // This process is no part of the desktop, so only the unit can say yes.
+        let own = |unit: &str| script_of_the_desktop(std::process::id(), 1, unit);
+        assert!(own(&format!(
+            "{user}/session.slice/workspace-portal.service"
+        )));
+        assert!(own(&format!("{user}/app.slice/workspace-bar.service")));
+        assert!(!own(&format!(
+            "{user}/app.slice/app-org.gnome.Weather-7.scope"
+        )));
+        assert!(!own(&format!("{user}/app.slice/other.service")));
     }
 
     #[test]

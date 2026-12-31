@@ -70,6 +70,8 @@ pub struct View {
     pub rows: Option<Vec<Line>>,
     /// A program that Linux closed meanwhile.
     pub closed: Option<String>,
+    /// It knows what came of this many presses on Stop.
+    pub done: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -709,8 +711,6 @@ fn words(shown: &Shown) -> (String, String) {
     }
     let title = match shown.kind {
         Kind::Gpu => "Your graphics memory is almost full",
-        // The warning comes before that if a program is fast.
-        Kind::Ram if shown.view.used < shown.total / 5 * 4 => "Your memory is filling up fast",
         Kind::Ram => "Your memory is almost full",
     };
     let more = match &shown.view.closed {
@@ -1139,7 +1139,7 @@ mod tests {
         let view = View {
             used: 60 << 30,
             rows: Some(rows),
-            closed: None,
+            ..View::default()
         };
         let middle = |i: usize| {
             let b = layout.button(i);
@@ -1189,7 +1189,7 @@ mod tests {
         let mut view = View {
             used: 60 << 30,
             rows: Some(vec![line(1, Act::Stop), line(2, Act::Stop)]),
-            closed: None,
+            ..View::default()
         };
         let keys = |kit: &Kit| {
             kit.sets[kit.at]

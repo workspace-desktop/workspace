@@ -1774,8 +1774,7 @@ without input unless an app is keeping the screen awake.
   already wait for memory. For that it uses a Linux PSI trigger, or the PSI counter
   if the kernel denies the trigger. When memory fills quickly, it warns earlier:
   with less than one and a half times the limit free if the rest lasts eight seconds or
-  less at the current speed, and with less than a fifth or 3 GiB free if it lasts two
-  seconds or less. A large file cache alone won't cause a warning.
+  less at the current speed. A large file cache alone won't cause a warning.
 * For graphics memory, the Core reads `mem_info_vram_total` and
   `mem_info_vram_used` on the primary discrete AMD card. Integrated
   AMD graphics share RAM, so the Core skips them. It checks the AMD
@@ -1786,11 +1785,11 @@ without input unless an app is keeping the screen awake.
   That leaves about 410 MiB on a 4 GiB card and 2.4 GiB on a 24 GiB card.
   A single large allocation can still fill a card between checks.
 
-A shortage must last half a second, or less if memory is low and still fills
-quickly. Then the warning fills one screen, and the others turn dark. The Core draws it
+A shortage must last half a second, unless memory still fills quickly. Then the
+warning fills one screen, and the others turn dark. The Core draws it
 and loads what it needs at login, so nothing has to start while memory is full. The sound
 plays once the warning is visible. An open dialog closes as if you had pressed Cancel, and
-no other dialog opens until the warning is gone. In full screen, only a RAM shortage opens it. A game may use all
+no other dialog opens until there is enough room again. In full screen, only a RAM shortage opens it. A game may use all
 graphics memory, so that case sends a notification with "Review apps".
 
 The list has up to five programs and the rest. Programs with less than one
@@ -1818,7 +1817,7 @@ typing until you pause. Use Tab or the arrow keys to choose a button, then
 press Enter or Space.
 
 The desktop keeps up to 512 MB of its own memory while others fill the rest,
-and Linux closes the biggest program first. Four small systemd files do that:
+and Linux closes other programs before it. Four small systemd files do that:
 see [Running as a session](RUNNING-AS-A-SESSION.md).
 
 ## Screenshots (`screenshots`)

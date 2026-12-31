@@ -37,6 +37,9 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// something, since that wants reading.
 const GOOD: Duration = Duration::from_secs(3);
 const CLOSED: Duration = Duration::from_secs(15);
+/// After a press the screen says that it takes a moment, unless it is done by then.
+const SLOW: Duration = Duration::from_millis(200);
+const MOMENT: &str = "One moment";
 
 /// What the thread that lists the programs reports.
 #[derive(Clone, Debug)]
@@ -49,6 +52,11 @@ pub enum News {
     },
     /// A press on Stop is done. The text says what went wrong, or is empty.
     Done(&'static str),
+    /// The same for a program that needed a password.
+    Asked {
+        asker: Arc<Asker>,
+        problem: &'static str,
+    },
     /// An app was asked to close its window and may have a question.
     Aside,
 }
@@ -79,10 +87,12 @@ impl Asker {
     }
 }
 
-/// The thread that lists the programs, and what it prepares at login.
+/// The threads that list the programs and end them, and what is prepared at login.
 #[derive(Debug)]
 pub(super) struct Lister {
     pub asks: mpsc::Sender<apps::Ask>,
+    stops: mpsc::Sender<apps::Press>,
+    passwords: mpsc::Sender<apps::Press>,
     pub kit: Arc<Mutex<Option<Kit>>>,
 }
 
@@ -96,6 +106,7 @@ struct Question {
     text: Typed,
     reply: async_channel::Sender<String>,
     body: String,
+    since: Instant,
 }
 
 /// Longer ones do not fit into one line to the portal.
@@ -127,6 +138,7 @@ impl Question {
             text: Typed::new()?,
             reply: reply.clone(),
             body: body.into(),
+            since: Instant::now(),
         })
     }
 
@@ -193,8 +205,8 @@ pub(crate) struct Screen {
     output: Output,
     view: View,
     rows: Vec<Row>,
-    /// The row that was pressed last, until the next list says what came of it.
-    pressing: Option<u64>,
+    /// What was pressed, until a list says what came of it.
+    pressing: Vec<apps::Press>,
     hint: &'static str,
     hover: Option<Hit>,
     pressed: Option<Hit>,
@@ -277,7 +289,8 @@ impl Screen {
         let old = |at: Instant| now.saturating_duration_since(at) >= GUARD;
         match hit {
             Hit::Keep => self.known(now),
-            Hit::Go => self.seen.is_some_and(old) && self.question().is_some(),
+            // An Enter for the list must not send a password that is not typed yet.
+            Hit::Go => self.seen.is_some_and(old) && self.question().is_some_and(|q| old(q.since)),
             Hit::Row(id) => {
                 let row = self.rows.iter().find(|r| r.id == id);
                 self.seen.is_some_and(old)
@@ -299,7 +312,10 @@ impl Screen {
                 },
             })
             .collect();
-        self.pressing = None;
+        self.pressing.retain(|p| view.done != Some(p.number));
+        if self.pressing.is_empty() && self.asking.is_none() && self.hint == MOMENT {
+            self.hint = "";
+        }
         let gone = |hit: &Hit| match hit {
             Hit::Keep | Hit::Go => false,
             Hit::Row(id) => !self.rows.iter().any(|r| r.id == *id && r.act != Act::None),
@@ -332,6 +348,13 @@ impl Screen {
             row.seen.get_or_insert(now);
         }
         self.seen.replace(self.seen.unwrap_or(now)).is_none()
+    }
+
+    /// "One moment" stays until the list says what came of it.
+    fn done(&mut self, problem: &'static str) {
+        if !problem.is_empty() || self.hint != MOMENT {
+            self.hint = problem;
+        }
     }
 
     /// The question is over. A key that was meant for it must not close the screen.
@@ -449,7 +472,7 @@ impl WorkspaceCore {
             warning: w.clone(),
             output,
             rows: Vec::new(),
-            pressing: None,
+            pressing: Vec::new(),
             hint: "",
             hover: None,
             pressed: None,
@@ -567,25 +590,28 @@ impl WorkspaceCore {
         match news {
             News::View(view) => screen.look(view),
             News::Asking { name, asker } => {
-                screen.hint = "One moment";
+                screen.hint = MOMENT;
                 screen.asking = Some(Asking {
                     name,
                     asker,
                     ..Asking::default()
                 });
             }
+            // The rest of a password must not go to that app. The list says that it closes.
+            News::Aside if screen.asking.is_some() => {}
             News::Aside => {
                 self.memory.limits.aside(&w);
                 self.memory_shut();
                 return;
             }
-            News::Done(problem) => {
+            News::Done(problem) => screen.done(problem),
+            News::Asked { asker, problem } => {
                 if screen.question().is_some() {
                     screen.asked();
                 }
-                screen.hint = problem;
-                screen.pressing = None;
-                left_open = screen.asking.take().is_some_and(|a| a.aside);
+                let this = |a: &mut Asking| Arc::ptr_eq(&a.asker, &asker);
+                left_open = screen.asking.take_if(this).is_some_and(|a| a.aside);
+                screen.done(problem);
             }
         }
         if !w.live() && screen.ended.is_none() {
@@ -634,11 +660,21 @@ impl WorkspaceCore {
         });
     }
 
-    /// No dialog opens while memory is full: it could not be answered behind the
-    /// warning. Only the one that this screen handed its question to.
-    pub(crate) fn memory_refuses_dialogs(&self) -> bool {
-        let aside = |s: &Screen| s.asking.as_ref().is_some_and(|a| a.aside);
-        self.memory.screen.as_ref().is_some_and(|s| !aside(s))
+    /// False while no dialog can open: it could not be answered behind the warning. Only
+    /// the one that this screen handed its question to can. "There is enough room again"
+    /// closes for any of them.
+    pub(crate) fn memory_lets_dialogs_open(&mut self) -> bool {
+        let Some(screen) = &self.memory.screen else {
+            return true;
+        };
+        if screen.asking.as_ref().is_some_and(|a| a.aside) {
+            return true;
+        }
+        if screen.enough() {
+            self.memory_shut();
+            return true;
+        }
+        false
     }
 
     /// Take a question for a password if it belongs to this screen, or give it back.
@@ -781,10 +817,12 @@ impl WorkspaceCore {
         if let Some(asking) = &mut screen.asking {
             if let Some(question) = asking.question.take() {
                 if hit == Hit::Go {
-                    screen.hint = "One moment";
+                    screen.hint = MOMENT;
                     asking.asker.answered.store(true, Ordering::Release);
                     question.send();
                 }
+                // The second Escape of two must not close the list too.
+                screen.asked();
                 self.queue_redraw();
                 return;
             }
@@ -792,17 +830,51 @@ impl WorkspaceCore {
         match hit {
             Hit::Go => {}
             Hit::Keep => self.memory_keep(),
-            // The answer to the last press is still on its way.
-            Hit::Row(id) if screen.asking.is_some() || screen.pressing == Some(id) => {}
             Hit::Row(id) => {
-                screen.hint = "";
-                screen.pressing = Some(id);
-                let act = screen.rows.iter().find(|r| r.id == id).map(|r| r.act);
-                if let Some(act) = act {
-                    self.memory_ask(apps::Ask::Stop(id, act));
+                let Some(act) = screen.rows.iter().find(|r| r.id == id).map(|r| r.act) else {
+                    return;
+                };
+                // The answer to the last press is still on its way. The system asks for one
+                // password at a time, and the other programs do not have to wait for it.
+                let ask = act == Act::Ask;
+                let mut pressing = screen.pressing.iter();
+                if pressing.any(|p| p.row == id || ask && p.act == Act::Ask) {
+                    return;
                 }
+                let asking = screen.asking.is_some();
+                if ask && asking {
+                    return;
+                }
+                screen.hint = if asking { MOMENT } else { "" };
+                self.memory.presses += 1;
+                let press = apps::Press {
+                    number: self.memory.presses,
+                    warning: screen.warning.clone(),
+                    row: id,
+                    act,
+                };
+                screen.pressing.push(press.clone());
+                if let Some(lister) = &self.memory.lister {
+                    let thread = if ask {
+                        &lister.passwords
+                    } else {
+                        &lister.stops
+                    };
+                    let _ = thread.send(press);
+                }
+                self.memory_later(SLOW, |state| state.memory_slow());
                 self.queue_redraw();
             }
+        }
+    }
+
+    fn memory_slow(&mut self) {
+        let Some(screen) = &mut self.memory.screen else {
+            return;
+        };
+        if !screen.pressing.is_empty() && screen.asking.is_none() && screen.hint.is_empty() {
+            screen.hint = MOMENT;
+            self.queue_redraw();
         }
     }
 
@@ -1054,8 +1126,19 @@ pub(super) fn lister(
     text: &crate::text::TextRenderer,
 ) -> Option<Lister> {
     let (asks, inbox) = mpsc::channel();
+    let board = apps::Board::default();
     let kit = Arc::new(Mutex::new(None));
     let (fonts, ready) = (text.clone_db(), kit.clone());
+    let thread = |name: &str| {
+        let (presses, pressed) = mpsc::channel();
+        let (board, look, news) = (board.clone(), asks.clone(), tx.clone());
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || apps::end_pressed(pressed, board, look, news))
+            .ok()?;
+        Some(presses)
+    };
+    let (stops, passwords) = (thread("memory-stop")?, thread("memory-ask")?);
     std::thread::Builder::new()
         .name("memory-apps".into())
         .spawn(move || {
@@ -1065,10 +1148,15 @@ pub(super) fn lister(
                 .unwrap_or_else(|e| e.into_inner())
                 .get_or_insert(made);
             let _ = tx.send(DbusCmd::MemoryReady);
-            apps::serve(inbox, shared, source, tx);
+            apps::serve(inbox, shared, source, board, tx);
         })
         .ok()?;
-    Some(Lister { asks, kit })
+    Some(Lister {
+        asks,
+        stops,
+        passwords,
+        kit,
+    })
 }
 
 #[cfg(test)]
@@ -1096,7 +1184,7 @@ mod tests {
             output,
             view: View::default(),
             rows: Vec::new(),
-            pressing: None,
+            pressing: Vec::new(),
             hint: "",
             hover: None,
             pressed: None,
@@ -1213,11 +1301,14 @@ mod tests {
             (back, answer)
         };
         let press = |state: &mut WorkspaceCore, sym, letter| {
-            state.memory_key(sym, letter, Instant::now());
+            state.memory_key(sym, letter, Instant::now() + GUARD);
         };
 
         let (back, answer) = ask(&mut state, Some(7));
         assert!(back.is_none() && state.memory_shows());
+        // This Enter was for the list.
+        state.memory_key(keysyms::KEY_Return, Some('\r'), Instant::now());
+        assert!(answer.try_recv().is_err() && state.memory_asks());
         for letter in "sesamx".chars() {
             press(&mut state, letter as u32, Some(letter));
         }
@@ -1233,7 +1324,11 @@ mod tests {
         press(&mut state, 'a' as u32, Some('a'));
         press(&mut state, keysyms::KEY_Escape, None);
         assert_eq!(answer.try_recv().unwrap(), "cancel");
-        assert!(state.memory_shows(), "back to the list");
+        state.memory_key(keysyms::KEY_Escape, None, Instant::now());
+        assert!(
+            state.memory_shows(),
+            "back to the list, also with two of them"
+        );
 
         // The lock closes the screen, and with it the question and its program.
         let (_, answer) = ask(&mut state, Some(7));
@@ -1262,7 +1357,7 @@ mod tests {
         assert!(!state.memory_question_over(&owner));
         assert_eq!(answer.try_recv().unwrap(), "cancel");
         // The Escape that was meant for it leaves the list open.
-        press(&mut state, keysyms::KEY_Escape, None);
+        state.memory_key(keysyms::KEY_Escape, None, Instant::now());
         assert!(state.memory_shows());
 
         // Another program asks at the same moment. No dialog opens for it, and the
@@ -1270,7 +1365,7 @@ mod tests {
         let (back, answer) = ask(&mut state, Some(8));
         state.spawn_prompt("", BODY, back.unwrap(), mode, false);
         assert_eq!(answer.try_recv().unwrap(), "cancel");
-        assert!(state.memory_refuses_dialogs());
+        assert!(!state.memory_lets_dialogs_open() && state.memory_shows());
         let (reply, _answer) = async_channel::bounded(1);
         assert!(state
             .memory_question("", BODY, mode, Some(7), reply)
@@ -1280,7 +1375,7 @@ mod tests {
         // polkit does not say who asks, so the dialog has to. Until that is there the
         // list stays, and nothing on it can be pressed.
         let (back, _answer) = ask(&mut state, None);
-        assert!(back.is_some() && !state.memory_refuses_dialogs());
+        assert!(back.is_some() && state.memory_lets_dialogs_open());
         let screen = state.memory.screen.as_ref().unwrap();
         assert!(screen.asking.as_ref().unwrap().aside && screen.question().is_none());
         assert!(state.memory_shows());
@@ -1348,19 +1443,124 @@ mod tests {
         state.memory.screen = Some(s);
         // The Core gets to it long after the row came up, but it was pressed before.
         state.memory_press(Hit::Row(1), shown + GUARD / 2);
-        let pressing = |state: &WorkspaceCore| state.memory.screen.as_ref().unwrap().pressing;
-        assert_eq!(pressing(&state), None);
+        let pressing = |state: &WorkspaceCore| {
+            let rows = state.memory.screen.as_ref().unwrap().pressing.iter();
+            rows.map(|p| p.row).collect::<Vec<_>>()
+        };
+        assert!(pressing(&state).is_empty());
         state.memory_key(keysyms::KEY_Escape, None, shown + GUARD / 2);
         assert!(state.memory_shows());
         state.memory_press(Hit::Row(1), shown + GUARD);
-        assert_eq!(pressing(&state), Some(1), "a second click does nothing");
-        state
-            .memory
-            .screen
-            .as_mut()
-            .unwrap()
-            .look(view(vec![row(1, Act::Force)]));
-        assert_eq!(pressing(&state), None);
+        assert_eq!(pressing(&state), [1]);
+        state.memory_press(Hit::Row(1), shown + GUARD);
+        assert_eq!(pressing(&state), [1], "a second click does nothing");
+        // It takes long. A list from before says nothing about that press.
+        state.memory_slow();
+        let look = |state: &mut WorkspaceCore, done| {
+            let view = View {
+                done,
+                ..view(vec![row(1, Act::Force)])
+            };
+            let screen = state.memory.screen.as_mut().unwrap();
+            screen.look(view);
+            screen.hint
+        };
+        assert_eq!(look(&mut state, None), MOMENT);
+        assert_eq!(pressing(&state), [1]);
+        assert_eq!(look(&mut state, Some(1)), "");
+        assert!(pressing(&state).is_empty());
+    }
+
+    #[test]
+    fn other_programs_can_be_stopped_while_the_system_asks_for_a_password() {
+        let mut events = calloop::EventLoop::try_new().unwrap();
+        let display = smithay::reexports::wayland_server::Display::new().unwrap();
+        let mut state = WorkspaceCore::new(&mut events, display);
+        let (asks, _looks) = mpsc::channel();
+        let (stops, stopped) = mpsc::channel();
+        let (passwords, asked) = mpsc::channel();
+        let kit = Arc::default();
+        state.memory.lister = Some(Lister {
+            asks,
+            stops,
+            passwords,
+            kit,
+        });
+        let rows = || {
+            let acts = [Act::Ask, Act::Ask, Act::Stop, Act::Stop];
+            (1..).zip(acts).map(|(id, act)| row(id, act)).collect()
+        };
+        let mut s = screen(rows());
+        appear(&mut s, Instant::now());
+        let w = s.warning.clone();
+        state.memory.screen = Some(s);
+        let at = Instant::now() + GUARD;
+        for id in 1..=3 {
+            state.memory_press(Hit::Row(id), at);
+        }
+        let numbers = |inbox: &mpsc::Receiver<apps::Press>| {
+            let all = inbox.try_iter().map(|p| (p.row, p.number));
+            all.collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(&asked), [(1, 1)], "one password at a time");
+        assert_eq!(numbers(&stopped), [(3, 2)]);
+
+        let asker = Arc::new(Asker::default());
+        let asking = News::Asking {
+            name: "script".into(),
+            asker: asker.clone(),
+        };
+        state.memory_news(w.clone(), asking);
+        // What becomes of the others does not end the wait for the password.
+        state.memory_news(w.clone(), News::Done(""));
+        state.memory_news(w.clone(), News::Aside);
+        let look = |state: &mut WorkspaceCore, done| {
+            let view = View {
+                done: Some(done),
+                ..view(rows())
+            };
+            state.memory_news(w.clone(), News::View(view));
+        };
+        look(&mut state, 2);
+        state.memory_press(Hit::Row(2), at);
+        state.memory_press(Hit::Row(4), at);
+        assert_eq!(numbers(&asked), []);
+        assert_eq!(numbers(&stopped), [(4, 3)]);
+        let now = |state: &WorkspaceCore| {
+            let s = state.memory.screen.as_ref().unwrap();
+            (s.asking.is_some(), s.hint)
+        };
+        assert_eq!(now(&state), (true, MOMENT));
+        let over = |asker: &Arc<Asker>| News::Asked {
+            asker: asker.clone(),
+            problem: "",
+        };
+        // An older request, from before the warning closed and opened again.
+        state.memory_news(w.clone(), over(&Arc::default()));
+        assert!(now(&state).0);
+        state.memory_news(w.clone(), over(&asker));
+        look(&mut state, 3);
+        assert_eq!(now(&state), (false, MOMENT));
+        look(&mut state, 1);
+        assert_eq!(now(&state), (false, ""));
+        state.memory_press(Hit::Row(2), at);
+        assert_eq!(numbers(&asked), [(2, 4)]);
+    }
+
+    #[test]
+    fn a_dialog_does_not_wait_for_the_good_news() {
+        let mut events = calloop::EventLoop::try_new().unwrap();
+        let display = smithay::reexports::wayland_server::Display::new().unwrap();
+        let mut state = WorkspaceCore::new(&mut events, display);
+        assert!(state.memory_lets_dialogs_open());
+        let s = screen(vec![row(1, Act::Stop)]);
+        let w = s.warning.clone();
+        state.memory.screen = Some(s);
+        assert!(!state.memory_lets_dialogs_open());
+        w.active.store(false, Ordering::Release);
+        state.memory_news(w, News::View(view(Vec::new())));
+        assert!(state.memory_shows());
+        assert!(state.memory_lets_dialogs_open() && !state.memory_shows());
     }
 
     #[test]

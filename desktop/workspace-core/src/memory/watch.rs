@@ -16,11 +16,9 @@ use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 const PRESSURE: &str = "/proc/pressure/memory";
-/// Warn when RAM would be full within this time at the speed it fills now. That
-/// is the time left to read the list and stop something.
+/// Warn when little is left and RAM would be full within this time at the speed it
+/// fills now. That is the time to read the list and stop something.
 const SOON: Duration = Duration::from_secs(8);
-/// The same while there is still more room.
-const FAST: Duration = Duration::from_secs(2);
 
 /// The time between two readings while the warning is on the screen.
 const LIVE_MS: i32 = 500;
@@ -113,19 +111,11 @@ fn ram_ms(r: Reading, left: Option<Duration>) -> i32 {
     })
 }
 
-/// A program that loads something big also fills RAM quickly. Nobody knows when it
-/// is done, so there has to be little left, or too little time to wait for that.
+/// A program that loads something big also fills RAM quickly, and nobody knows when it
+/// is done. If it leaves more than this, the warning would say "There is enough room
+/// again" right after.
 fn soon(r: Reading, left: Option<Duration>) -> bool {
-    let plenty = (r.total / 5).max((3072 * MIB).min(r.total / 2));
-    // With more than this it would say "There is enough room again" right after.
-    let limit = if r.free() <= r.enough() {
-        SOON
-    } else if r.free() <= plenty {
-        FAST
-    } else {
-        return false;
-    };
-    left.is_some_and(|left| left <= limit)
+    r.free() <= r.enough() && left.is_some_and(|left| left <= SOON)
 }
 
 #[derive(Default)]
@@ -146,8 +136,8 @@ impl Episode {
         now: Instant,
     ) -> Option<Arc<Warning>> {
         let low = r.free() <= r.reserve();
-        // Low and still falling fast: every moment counts.
-        let wait = if low && soon { 0 } else { 500 };
+        // While it still fills, every moment counts.
+        let wait = if soon { 0 } else { 500 };
         if let Some(w) = &self.warning {
             w.used.store(r.used, Ordering::Release);
             let threshold = w.worse_at.load(Ordering::Acquire);
@@ -536,7 +526,7 @@ mod tests {
             (64, 50., 3.),
         ] {
             let left = fill(total, free, speed, 0.).expect("no warning");
-            assert!(left / speed >= 1., "{total} GB: {left} GB at {speed} GB/s");
+            assert!(left / speed >= 0.7, "{total} GB: {left} GB at {speed} GB/s");
             assert!(left / speed <= 8., "{total} GB: {left} GB at {speed} GB/s");
         }
         // Five scripts filled a test machine in 1.2 seconds.
@@ -564,7 +554,8 @@ mod tests {
         for (total, free, speed, end) in [
             // A game, a virtual machine and a build on a small computer.
             (8, 5.5, 0.5, 2.),
-            (8, 5.5, 1., 2.),
+            (8, 5.5, 1., 1.5),
+            (8, 5.5, 2., 1.1),
             (8, 4., 0.5, 2.),
             (8, 2.8, 0.5, 1.8),
             (8, 2.8, 0.9, 1.9),

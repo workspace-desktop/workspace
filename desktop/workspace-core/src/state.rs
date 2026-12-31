@@ -4562,7 +4562,7 @@ impl WorkspaceCore {
         mode: crate::bus::PromptMode,
         voice: bool,
     ) {
-        if self.memory_refuses_dialogs() {
+        if !self.memory_lets_dialogs_open() {
             let _ = reply.try_send("cancel".to_string());
             return;
         }
@@ -5602,6 +5602,8 @@ exit 0"#;
                 });
             });
             self.reload_voice();
+            // The memory warning needs this at once, and a file can take seconds then.
+            self.alerts_are_silent();
             self.shortcuts = crate::shortcuts::table();
             let cfg = layout_config();
             // Read now as well, so a failed read of any is retried below.

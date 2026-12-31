@@ -598,8 +598,10 @@ impl WorkspaceCore {
                     // A modifier's release goes out, straight to the client:
                     // Smithay counted its press as held, and only a release
                     // the client receives carries the modifier state that
-                    // clears it. No shell chord runs on it.
-                    if modified_sym.is_modifier_key() {
+                    // clears it. No shell chord runs on it. While the memory
+                    // warning is up it may belong to a password, and the state
+                    // goes out when that closes.
+                    if modified_sym.is_modifier_key() && !state.memory_shows() {
                         return FilterResult::Forward;
                     }
                     return FilterResult::Intercept(());
