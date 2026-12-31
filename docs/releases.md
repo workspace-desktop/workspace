@@ -56,8 +56,19 @@ it does not establish that a desktop works on real hardware.
    The stable archive is a new build of the accepted source, not the identical
    binary archive previously published for preview.
 
-Agents file ordinary work into `develop`. Release promotion PRs and release tags
-are maintainer actions. No workflow automatically merges a PR. The `PR target`
+The explicit approval in step 4 is a merged post for the news site. The post is in the
+private repository [`blog`](https://github.com/workspace-desktop/blog), whose RELEASES.md
+describes how to write it. It names the version and the tested commit on `preview`. When
+Silas merges it, an agent may merge that commit from `preview` into `main` and push the tag
+of that version. The approval is for nothing else, and every test, check and review in this
+guide is still needed.
+
+The promotion PR merges whatever is on `preview` at that moment. Merge it with
+`gh pr merge --merge --match-head-commit <approved commit>`, which refuses any other commit.
+If `preview` has moved on, ask for a new approval.
+
+Agents file ordinary work into `develop`. Apart from an approved step 4, release promotion
+PRs and release tags are maintainer actions. No workflow automatically merges a PR. The `PR target`
 check accepts ordinary PRs into `develop`, same-repository `release/*` PRs
 into `preview`, and same-repository `preview` PRs into `main`.
 
