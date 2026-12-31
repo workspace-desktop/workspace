@@ -120,7 +120,7 @@ class AgentTest(unittest.TestCase):
         self.request(program)
 
     def request(self, program='/usr/bin/example'):
-        details = {'command_line': 'private arguments'}
+        details = {'command_line': 'private arguments', 'polkit.caller-pid': '4321'}
         if program:
             details['program'] = program
         params = GLib.Variant('(sssa{ss}sa(sa{sv}))', (
@@ -135,8 +135,9 @@ class AgentTest(unittest.TestCase):
 
         self.conn.call(self.sender, self.path, AGENT, 'BeginAuthentication', params,
                        None, 0, 5000, None, complete)
-        kind, title, body = self.reader.readline().split()
+        kind, title, body, asker = self.reader.readline().split()
         self.assertEqual(kind, b'AUTH')
+        self.assertEqual(asker, b'4321')
         self.assertEqual(base64.b64decode(title), b'Edit settings')
         name = pwd.getpwuid(os.getuid()).pw_name
         self.assertEqual(base64.b64decode(body).decode(),
@@ -198,7 +199,7 @@ class AgentTest(unittest.TestCase):
     def test_long_messages_leave_room_for_the_question(self):
         self.start_request()
         self.control.sendall(b'OK SECRET:' + base64.b64encode(b'talk-test-only') + b'\n')
-        kind, _title, body = self.reader.readline().split()
+        kind, _title, body, _asker = self.reader.readline().split()
         self.assertEqual(kind, b'AUTH')
         text = base64.b64decode(body).decode()
         self.assertTrue(text.startswith('Action: org.example.edit\n'))

@@ -2196,7 +2196,9 @@ impl WlrLayerShellHandler for WorkspaceCore {
         // or died before sending MODAL_OFF), drop the role now. Otherwise a crashed prompt
         // would leave `self.modal` pointing at a dead surface and wedge input recovery.
         if self.modal.as_ref() == Some(surface.wl_surface()) {
+            let memory = self.memory_shows();
             self.modal = None;
+            self.memory_swap(memory);
             self.modal_ns = None;
             self.ensure_workspace_invariant();
             // The seat still holds the dead surface as pointer focus until the next motion;

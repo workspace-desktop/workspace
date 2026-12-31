@@ -494,6 +494,7 @@ impl WorkspaceCore {
         let mut phys = PhysKey::new(key_code, device_id);
         let mut dispatch = None;
         let mut watch_key = None;
+        let mut memory_key = None;
         let mut control_key = false;
         let mut enter = false;
         let mut lock_requested = false;
@@ -600,6 +601,13 @@ impl WorkspaceCore {
                     if modified_sym.is_modifier_key() {
                         return FilterResult::Forward;
                     }
+                    return FilterResult::Intercept(());
+                }
+                if pressed && state.memory_shows() {
+                    state.frozen_keys.insert(phys.take_owned());
+                    let letter = char::from_u32(xkb::keysym_to_utf32(modified_sym))
+                        .filter(|_| !(mods.ctrl || mods.alt || mods.logo));
+                    memory_key = Some((raw_sym, letter));
                     return FilterResult::Intercept(());
                 }
                 // Consume releases for keys the Alt+Tab switcher
@@ -867,6 +875,9 @@ impl WorkspaceCore {
         if let Some(sym) = watch_key {
             self.agent_key(sym);
         }
+        if let Some((sym, letter)) = memory_key {
+            self.memory_key(sym, letter);
+        }
         if control_key {
             self.agent_control_key(key_code, true);
         }
@@ -929,6 +940,10 @@ impl WorkspaceCore {
     }
 
     fn dispatch_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        if self.memory_shows() && !matches!(&event, InputEvent::Keyboard { .. }) {
+            self.memory_input(event);
+            return;
+        }
         if self.agent_watch.is_some() && !matches!(&event, InputEvent::Keyboard { .. }) {
             let Some(pointer) = self.seat.get_pointer() else {
                 return;

@@ -2173,7 +2173,7 @@ impl WorkspaceCore {
     /// The screens show new pixels again: release the keyboard and apply the
     /// last focus change asked for meanwhile.
     pub(crate) fn end_input_freeze(&mut self) {
-        if self.agent_watch.is_some() || crate::udev::frozen_now(self) {
+        if self.panel_shows() || crate::udev::frozen_now(self) {
             return;
         }
         let Some(keyboard) = self.seat.get_keyboard() else {

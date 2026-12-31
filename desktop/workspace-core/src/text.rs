@@ -136,6 +136,43 @@ impl TextRenderer {
         Self::new()
     }
 
+    /// A renderer that holds the UI font itself in memory instead of a mapping of
+    /// its file. When memory is full, Linux drops mapped files first, and text
+    /// would wait for the disk. `fonts` comes from [`Self::clone_db`], and its
+    /// other fonts still draw what this one cannot.
+    pub(crate) fn resident(fonts: (String, cosmic_text::fontdb::Database)) -> Self {
+        use cosmic_text::fontdb::{Query, Source};
+        let (locale, mut db) = fonts;
+        let ui = Query {
+            families: &[Family::SansSerif],
+            ..Query::default()
+        };
+        let file = db.query(&ui).and_then(|id| match db.face_source(id)?.0 {
+            Source::File(path) | Source::SharedFile(path, _) => Some(path),
+            Source::Binary(_) => None,
+        });
+        if let Some((path, data)) = file.and_then(|p| Some((p.clone(), std::fs::read(p).ok()?))) {
+            let mapped: Vec<_> = db
+                .faces()
+                .filter(|f| match &f.source {
+                    Source::File(p) | Source::SharedFile(p, _) => *p == path,
+                    Source::Binary(_) => false,
+                })
+                .map(|f| f.id)
+                .collect();
+            for id in mapped {
+                db.remove_face(id);
+            }
+            db.load_font_source(Source::Binary(std::sync::Arc::new(data)));
+        }
+        Self {
+            font_system: FontSystem::new_with_locale_and_db(locale, db),
+            swash_cache: SwashCache::new(),
+            raster_ops: 0,
+            system_fonts_loaded: true,
+        }
+    }
+
     fn load_system_fonts(&mut self) {
         if self.system_fonts_loaded {
             return;
@@ -353,8 +390,21 @@ impl TextRenderer {
         font_px: f32,
         rgb: [u8; 3],
     ) -> (i32, Vec<u8>) {
+        self.rasterize_weighted(text, max_width, height, font_px, rgb, Weight::NORMAL)
+    }
+
+    /// [`Self::rasterize_ellipsized`] in another weight.
+    pub(crate) fn rasterize_weighted(
+        &mut self,
+        text: &str,
+        max_width: i32,
+        height: i32,
+        font_px: f32,
+        rgb: [u8; 3],
+        weight: Weight,
+    ) -> (i32, Vec<u8>) {
         let Some((metrics, mut buffer, used_w)) =
-            self.shape_ellipsized(text, max_width, height, font_px)
+            self.shape_ellipsized(text, max_width, height, font_px, weight)
         else {
             return (0, Vec::new());
         };
@@ -398,6 +448,7 @@ impl TextRenderer {
         max_width: i32,
         height: i32,
         font_px: f32,
+        weight: Weight,
     ) -> Option<(Metrics, Buffer, i32)> {
         if max_width <= 0 || height <= 0 {
             return None;
@@ -424,7 +475,7 @@ impl TextRenderer {
             // `used_w` raster before callers centre it inside a pill.
             buf.set_text(
                 single.as_ref(),
-                &Attrs::new(),
+                &Attrs::new().weight(weight),
                 Shaping::Advanced,
                 Some(Align::Left),
             );
@@ -690,7 +741,9 @@ mod tests {
 
         // Verify shaping emits an ellipsis for overflowing text and omits it
         // for text that already fits.
-        let (_, short_buf, _) = tr.shape_ellipsized("Files", 240, 24, 13.0).unwrap();
+        let (_, short_buf, _) = tr
+            .shape_ellipsized("Files", 240, 24, 13.0, Weight::NORMAL)
+            .unwrap();
         let short_has_ellipsis = short_buf.layout_runs().any(|r| {
             r.text.contains('\u{2026}')
                 || r.glyphs
@@ -699,7 +752,9 @@ mod tests {
         });
         assert!(!short_has_ellipsis, "short label must not ellipsize");
 
-        let (_, long_buf, _) = tr.shape_ellipsized(long, 110, 24, 13.0).unwrap();
+        let (_, long_buf, _) = tr
+            .shape_ellipsized(long, 110, 24, 13.0, Weight::NORMAL)
+            .unwrap();
         let long_runs: Vec<_> = long_buf.layout_runs().collect();
         assert_eq!(long_runs.len(), 1);
         assert!(
@@ -709,9 +764,13 @@ mod tests {
         );
 
         // Hard line breaks stay on one shaped line even on a tall canvas.
-        let (_, multiline_buf, multi_w) = tr.shape_ellipsized("A\nB", 200, 100, 13.0).unwrap();
+        let (_, multiline_buf, multi_w) = tr
+            .shape_ellipsized("A\nB", 200, 100, 13.0, Weight::NORMAL)
+            .unwrap();
         assert_eq!(multiline_buf.layout_runs().count(), 1);
-        let (_, spaced_buf, spaced_w) = tr.shape_ellipsized("A B", 200, 100, 13.0).unwrap();
+        let (_, spaced_buf, spaced_w) = tr
+            .shape_ellipsized("A B", 200, 100, 13.0, Weight::NORMAL)
+            .unwrap();
         assert_eq!(spaced_buf.layout_runs().count(), 1);
         assert_eq!(multi_w, spaced_w);
 

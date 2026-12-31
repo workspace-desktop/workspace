@@ -481,9 +481,6 @@ pub fn capture_offscreen(
     }
     // The system modal is on the screen but never in a picture: it asks for passwords,
     // and its eye button shows them. A capture has what is behind it.
-    if let Some(dim) = state.memory_dim(output) {
-        elements.push(crate::overview::OverviewElement::Chrome(dim).into());
-    }
     // The exit fade rides on chrome_elements on the normal path; the overview and
     // the slide carry it themselves (as both live renderers do), so a recording of
     // a logout mid-slide fades like the screen.

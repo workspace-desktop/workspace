@@ -728,13 +728,13 @@ function cancelControlPrompt() {
     }
 }
 
-async function requestInput(record, title, prompt, echoOn) {
+async function requestInput(record, title, prompt, echoOn, asker) {
     try {
         const kind = echoOn ? 'AUTH_ECHO' : 'AUTH';
         const safeTitle = capUtf8(title, 256);
         const safePrompt = capUtf8(prompt, PROMPT_BYTES);
         const reply = await controlRequest(
-            `${kind} ${b64(safeTitle)} ${b64(safePrompt)}`,
+            `${kind} ${b64(safeTitle)} ${b64(safePrompt)}${asker && ` ${asker}`}`,
             () => {
                 if (record.cancelled) return false;
                 record.modalPending = true;
@@ -816,7 +816,7 @@ function promptBody(context, messages, request) {
     return [context, capUtf8(messages.join('\n\n'), room), question].filter(Boolean).join('\n\n');
 }
 
-function runAuthSession(identity, cookie, title, context) {
+function runAuthSession(identity, cookie, title, context, asker) {
     return new Promise((resolve) => {
         const session = PolkitAgent.Session.new(identity, cookie);
         const record = {
@@ -855,7 +855,7 @@ function runAuthSession(identity, cookie, title, context) {
             record.promptPending = true;
             const body = promptBody(context, record.messages, request);
             record.messages.length = 0;
-            requestInput(record, title, body, echoOn)
+            requestInput(record, title, body, echoOn, asker)
                 .then((response) => {
                     const live = record.session;
                     if (!live || record.cancelled || record.sessionCompleted) return;
@@ -914,7 +914,9 @@ const agentImpl = {
         try {
             started = true;
             const context = authenticationContext(action, details, identity);
-            const result = await runAuthSession(identity, cookie, title, context);
+            // polkit writes this one itself. The Core knows its own request by it.
+            const asker = /^\d{1,10}$/.exec(details['polkit.caller-pid'] ?? '')?.[0] ?? '';
+            const result = await runAuthSession(identity, cookie, title, context, asker);
             if (result.error) throw result.error;
             if (result.cancelled) {
                 invocation.return_dbus_error('org.freedesktop.PolicyKit1.Error.Cancelled', 'authentication cancelled');

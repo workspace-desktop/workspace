@@ -1,15 +1,15 @@
-use super::{notify, Kind, Warning};
+use super::panel::{Act, Line, View, ROWS};
+use super::{notify, Kind, News, Warning};
 use crate::bus::{DbusCmd, SharedState};
 use crate::gpureset::{kfd_vram, read_small, vram_users, Card};
 use calloop::channel::Sender;
-use serde_json::json;
 use smithay::reexports::rustix::process::{
     geteuid, pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal,
 };
 use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,7 +32,8 @@ fn field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
 }
 
 impl Identity {
-    fn read(pid: u32) -> Option<(Self, u64)> {
+    /// The process, and the bytes it has for itself in memory and in swap.
+    fn read(pid: u32) -> Option<(Self, [u64; 2])> {
         let path = format!("/proc/{pid}");
         let stat = read_small(&format!("{path}/stat"), 4096)?;
         let (comm, rest) = stat.rsplit_once(") ")?;
@@ -74,10 +75,10 @@ impl Identity {
         });
         let exe =
             binary.unwrap_or_else(|| comm.split_once('(').map_or("", |(_, s)| s).replace('/', ""));
-        let rss = field(&status, "RssAnon:")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0)
-            .saturating_mul(1024);
+        let bytes = ["RssAnon:", "VmSwap:"].map(|name| {
+            let kb = field(&status, name).and_then(|s| s.parse::<u64>().ok());
+            kb.unwrap_or(0).saturating_mul(1024)
+        });
         Some((
             Self {
                 pid,
@@ -88,7 +89,7 @@ impl Identity {
                 exe,
                 shell,
             },
-            rss,
+            bytes,
         ))
     }
 
@@ -97,17 +98,70 @@ impl Identity {
     }
 
     fn desktop(&self) -> bool {
-        self.shell
-            || self.pid == std::process::id()
-            || self
-                .unit
-                .split_once("/session.slice/")
-                .is_some_and(|(_, unit)| {
-                    unit.starts_with("workspace-") && unit.ends_with(".service")
-                })
+        // The bars and the wallpaper run in the slice of the apps.
+        let service = ["/session.slice/", "/app.slice/"].iter().any(|slice| {
+            self.unit.split_once(slice).is_some_and(|(_, unit)| {
+                unit.starts_with("workspace-") && unit.ends_with(".service")
+            })
+        });
+        self.shell || self.pid == std::process::id() || service
+    }
+
+    /// Runs in a container of Docker, Podman or another tool.
+    fn container(&self) -> bool {
+        self.unit.split('/').any(|part| {
+            [
+                "docker-",
+                "libpod-",
+                "cri-containerd-",
+                "crio-",
+                "lxc.payload",
+            ]
+            .iter()
+            .any(|s| part.starts_with(s))
+        })
+    }
+
+    /// A program the user can end, but only with the password of an administrator.
+    fn foreign(&self) -> bool {
+        self.uid != geteuid().as_raw()
+    }
+
+    /// Without it the computer or the session stops working.
+    fn needed(&self) -> bool {
+        // The login session itself hangs on a shell script.
+        let session = self.unit.contains("/session-")
+            && matches!(self.program(), "sh" | "bash" | "dash" | "zsh" | "fish");
+        session
+            || self.pid <= 1
+            || !self.container()
+                && (self.vital()
+                    || self.foreign()
+                        && [
+                            "NetworkManager",
+                            "wpa_supplicant",
+                            "dockerd",
+                            "containerd",
+                            "udisksd",
+                        ]
+                        .iter()
+                        .any(|s| self.program().starts_with(s)))
     }
 
     fn protected(&self) -> bool {
+        // What runs in a container belongs to no part of this system.
+        let system = [
+            "/session.slice/",
+            "/init.scope",
+            "/system.slice/",
+            "/background.slice/",
+        ];
+        !self.exe.starts_with('/')
+            || self.needed()
+            || !self.container() && system.iter().any(|s| self.unit.contains(s))
+    }
+
+    fn vital(&self) -> bool {
         let name = self.program();
         // These are per-app wrappers, not the user's service manager or bus.
         let helper = self.scope().is_some()
@@ -115,21 +169,10 @@ impl Identity {
                 name,
                 "xdg-dbus-proxy" | "systemd-inhibit" | "dbus-run-session"
             );
-        self.pid <= 1
-            || matches!(
-                name,
-                "workspace-core" | "workspace-lock" | crate::authz::BRIDGE_NAME
-            )
-            || self.desktop()
-            || !self.exe.starts_with('/')
-            || [
-                "/session.slice/",
-                "/init.scope",
-                "/system.slice/",
-                "/background.slice/",
-            ]
-            .iter()
-            .any(|s| self.unit.contains(s))
+        matches!(
+            name,
+            "workspace-core" | "workspace-lock" | crate::authz::BRIDGE_NAME
+        ) || self.desktop()
             || [
                 "systemd",
                 "dbus-",
@@ -215,6 +258,16 @@ impl Identity {
         self.valid(&fd).then_some(fd)
     }
 
+    /// For a program of another user. A signal needs a password, looking does not.
+    fn pin_foreign(&self) -> Option<OwnedFd> {
+        if self.needed() || self.desktop() {
+            return None;
+        }
+        let pid = Pid::from_raw(self.pid.try_into().ok()?)?;
+        let fd = pidfd_open(pid, PidfdFlags::empty()).ok()?;
+        self.valid(&fd).then_some(fd)
+    }
+
     fn valid(&self, fd: &OwnedFd) -> bool {
         Self::read(self.pid).is_some_and(|(current, _)| current == *self)
             && crate::authz::pidfd_alive(fd)
@@ -276,7 +329,11 @@ fn appimage_owner<'a>(
         return None;
     }
     let (owner_parent, unit) = q.scope()?.rsplit_once('/')?;
-    (owner_parent == parent
+    // Newer Electron apps move into a slice of their own below the same parent.
+    let near = owner_parent.strip_prefix(parent).is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with("/app-") && rest[1..].find('/').is_none()
+    });
+    (near
         && unit.starts_with("app-")
         && unit.ends_with(&format!("-{}.scope", q.pid))
         && q.uid == p.uid
@@ -290,6 +347,9 @@ fn appimage_owner<'a>(
 fn group(p: &Identity, all: &Processes, windows: &HashMap<u32, String>) -> String {
     if p.desktop() && p.uid == geteuid().as_raw() {
         return "desktop".into();
+    }
+    if p.container() {
+        return format!("container:{}", p.unit);
     }
     // An agent can open a window inside its own scope. That window is the
     // app here, and the agent that opened it must outlive it.
@@ -342,15 +402,39 @@ struct App {
     key: String,
     name: String,
     bytes: u64,
+    /// Why it cannot be stopped here. Empty if it can.
     reason: &'static str,
-    note: &'static str,
+    note: String,
     windowed: bool,
     x11: bool,
     members: Vec<Identity>,
     unload: bool,
+    /// Needs a password: another user runs it, or a part of it.
+    ask: bool,
+    /// Its largest process, which gives a container its name.
+    largest: (u64, String),
+}
+
+/// How much memory each byte of swap takes, from the list of swaps and what a
+/// compressed one says about itself. A swap on a disk takes none.
+fn swap_share(swaps: &str, held: impl Fn(&str) -> Option<u64>) -> f64 {
+    let (mut used, mut memory) = (0, 0);
+    for line in swaps.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let (name, kb) = (fields.next().unwrap_or(""), fields.nth(2));
+        used += kb.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 1024;
+        memory += name.strip_prefix("/dev/").and_then(&held).unwrap_or(0);
+    }
+    (memory as f64 / used.max(1) as f64).min(1.)
 }
 
 fn processes() -> Processes {
+    let zram = |name: &str| {
+        let name = name.starts_with("zram").then_some(name)?;
+        let stat = read_small(&format!("/sys/block/{name}/mm_stat"), 512)?;
+        stat.split_whitespace().nth(2)?.parse().ok()
+    };
+    let share = swap_share(&read_small("/proc/swaps", 8192).unwrap_or_default(), zram);
     let mut all = Processes::new();
     for entry in std::fs::read_dir("/proc")
         .into_iter()
@@ -361,14 +445,15 @@ fn processes() -> Processes {
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
         };
-        if let Some((id, rss)) = Identity::read(pid) {
-            all.insert(pid, (id, rss));
+        if let Some((id, [ram, swap])) = Identity::read(pid) {
+            all.insert(pid, (id, ram + (swap as f64 * share) as u64));
         }
     }
     all
 }
 
-fn scan(kind: Kind, card: Option<&Card>, windows: &HashMap<u32, String>) -> Vec<App> {
+/// The largest programs with at least `floor` bytes.
+fn scan(kind: Kind, card: Option<&Card>, windows: &HashMap<u32, String>, floor: u64) -> Vec<App> {
     let mut all = processes();
     // Record process identities before attributing the card's counters.
     if kind == Kind::Gpu {
@@ -393,13 +478,14 @@ fn scan(kind: Kind, card: Option<&Card>, windows: &HashMap<u32, String>) -> Vec<
             }
         }
     }
-    grouped(&all, &windows, x11.as_ref())
+    grouped(&all, &windows, x11.as_ref(), floor)
 }
 
 fn grouped(
     all: &Processes,
     windows: &HashMap<u32, String>,
     x11: Option<&std::collections::HashSet<u32>>,
+    floor: u64,
 ) -> Vec<App> {
     let mut aliases = HashMap::new();
     for (p, _) in all.values() {
@@ -412,14 +498,17 @@ fn grouped(
         let owner = aliases.get(&(p.uid, p.scope())).copied().unwrap_or(p);
         let app = groups.entry(group(owner, all, windows)).or_default();
         app.bytes = app.bytes.saturating_add(*bytes);
+        if *bytes >= app.largest.0 {
+            app.largest = (*bytes, p.program().to_owned());
+        }
         app.members.push(p.clone());
     }
     let mut apps = groups
         .into_iter()
-        .filter(|(_, a)| a.bytes > 0)
+        .filter(|(_, a)| a.bytes >= floor.max(1))
         .collect::<Vec<_>>();
     apps.sort_by(|(ka, a), (kb, b)| b.bytes.cmp(&a.bytes).then(ka.cmp(kb)));
-    apps.truncate(5);
+    apps.truncate(ROWS - 1);
     apps.into_iter()
         .map(|(key, mut app)| {
             app.members
@@ -431,44 +520,59 @@ fn grouped(
                 .iter()
                 .any(|p| x11.is_some_and(|ids| ids.contains(&p.pid)));
             app.key = format!("{key}:{}:{}", root.pid, root.start);
-            let id = windows
-                .get(&root.pid)
-                .map(String::as_str)
-                .unwrap_or(root.program());
-            app.name = label(
-                &crate::appsearch::lookup_window_app(id)
-                    .map(|a| a.name)
-                    .unwrap_or_else(|| root.program().to_owned()),
-            );
+            let named = |p: &Identity| {
+                let id = windows.get(&p.pid).map(String::as_str);
+                app_name(id.unwrap_or(p.program()), p.program())
+            };
+            app.ask = app.members.iter().any(Identity::foreign);
+            // Whose window started it: "opencode" alone says little.
+            let starter = (!app.windowed)
+                .then(|| {
+                    app.members
+                        .iter()
+                        .find_map(|p| ancestor_window(p, all, windows))
+                })
+                .flatten()
+                .map(named);
+            app.name = named(root);
             if key == "desktop" {
                 app.name = "Workspace".into();
                 app.reason = "Your desktop";
+                app.ask = false;
             } else if root.unit == OLLAMA {
                 app.name = "Ollama".into();
                 app.unload = true;
-            } else if root.uid != geteuid().as_raw() {
-                app.reason = "Another user runs this app";
-            } else if root.protected()
+                app.ask = false;
+            } else if app.ask && app.members.iter().any(Identity::needed)
                 || app.members.len() > 512
-                || (root.scope().is_none() && !app.windowed)
+                || !root.container() && !app.ask && root.protected()
             {
                 app.reason = "Your computer needs this";
-            } else if !app.windowed
-                && app
-                    .members
-                    .iter()
-                    .any(|p| ancestor_window(p, all, windows).is_some())
-            {
-                app.reason = "Close it in the app that started it";
-            } else if !app.windowed && x11.is_none() {
-                app.reason = "Close the app in its own window";
+            } else if root.container() {
+                app.name = app_name(&app.largest.1, &app.largest.1);
+                app.note = if app.ask {
+                    "Stops the whole container, needs your password".into()
+                } else {
+                    "Stops the whole container".into()
+                };
+            } else if app.ask {
+                app.note = if root.uid == 0 {
+                    "Runs as administrator, needs your password".into()
+                } else {
+                    "Another user runs this, needs your password".into()
+                };
             } else if app.members.iter().any(|p| {
                 p.runs_others()
                     || (p.pid != root.pid && windows.contains_key(&p.pid) && p.exe != root.exe)
             }) {
-                app.note = "This also closes everything started from it.";
+                app.note = "This also closes everything started from it".into();
             } else if app.x11 {
-                app.note = "This asks the X11 window to close.";
+                app.note = "This asks the window to close".into();
+            } else if let Some(name) = starter {
+                app.note = format!("Started by {name}");
+            } else if !app.windowed && x11.is_none() {
+                // Nobody could say whether it has a window of the X11 kind.
+                app.note = "Unsaved changes may be lost".into();
             }
             app
         })
@@ -503,15 +607,18 @@ fn fixture(kind: Kind, windows: &HashMap<u32, String>) -> Vec<App> {
             });
         }
     }
-    for (name, size, reason) in [
-        ("Workspace", 17, "Your desktop"),
-        ("Backup", 9, "Another user runs this app"),
-    ] {
+    for (name, size, reason) in [("Workspace", 17, "Your desktop"), ("Backup", 9, "")] {
         apps.push(App {
             key: name.into(),
             name: name.into(),
             bytes: size,
             reason,
+            ask: reason.is_empty(),
+            note: if reason.is_empty() {
+                "Runs as administrator, needs your password".into()
+            } else {
+                String::new()
+            },
             ..App::default()
         });
     }
@@ -529,11 +636,20 @@ fn fixture(kind: Kind, windows: &HashMap<u32, String>) -> Vec<App> {
 
 /// What to call the app of a window. `program` is for one without an app id.
 fn app_name(app_id: &str, program: &str) -> String {
-    let short = app_id.rsplit('.').next().unwrap_or("");
+    let plain = |s: &str| s.strip_suffix(".exe").unwrap_or(s).to_owned();
+    let id = plain(app_id);
+    let short = id.rsplit('.').next().unwrap_or("");
     label(
-        &crate::appsearch::lookup_window_app(app_id)
+        &crate::appsearch::lookup_window_app(&id)
             .map(|a| a.name)
-            .unwrap_or_else(|| if short.is_empty() { program } else { short }.into()),
+            .unwrap_or_else(|| {
+                // The end of "python3.14" is no name.
+                if short.chars().all(|c| c.is_ascii_digit()) {
+                    plain(program)
+                } else {
+                    short.into()
+                }
+            }),
     )
 }
 
@@ -767,23 +883,122 @@ pub(super) struct Stopped {
 
 impl Stopped {
     fn ready(&self) -> bool {
-        self.at.elapsed() >= Duration::from_secs(5)
+        self.at.elapsed() >= Duration::from_secs(3)
     }
 }
 
-pub(crate) struct Session {
+/// How often the list is made again while the warning is up.
+const LOOK: Duration = Duration::from_millis(1200);
+
+#[derive(Debug)]
+pub(super) enum Ask {
+    /// The warning, and whether the user chose "None" as the alert sound.
+    Open(Arc<Warning>, bool),
+    /// The row and the button it had when the user pressed it.
+    Stop(u64, Act),
+    Close,
+}
+
+enum Ended {
+    Sent,
+    /// The app got the same request as from the close button of its window. It
+    /// may want to ask something, so the user has to see it.
+    Window,
+}
+
+/// The thread that lists the programs. It exists from login on and sleeps until
+/// a warning opens.
+pub(super) fn serve(
+    inbox: mpsc::Receiver<Ask>,
+    shared: Arc<SharedState>,
+    source: super::Source,
+    tx: Sender<DbusCmd>,
+) {
+    let mut session: Option<Session> = None;
+    loop {
+        let ask = if session.is_some() {
+            match inbox.recv_timeout(LOOK) {
+                Ok(ask) => Some(ask),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match inbox.recv() {
+                Ok(ask) => Some(ask),
+                Err(_) => return,
+            }
+        };
+        match ask {
+            Some(Ask::Open(warning, silent)) => {
+                session = Some(Session::new(
+                    warning,
+                    shared.clone(),
+                    source.clone(),
+                    silent,
+                ));
+            }
+            Some(Ask::Close) => session = None,
+            Some(Ask::Stop(id, act)) => {
+                if let Some(s) = &session {
+                    s.press(id, act, &tx);
+                }
+            }
+            None => {}
+        }
+        let Some(s) = &mut session else {
+            continue;
+        };
+        let view = s.refresh();
+        if s.tell(News::View(view), &tx).is_none() {
+            return;
+        }
+        if !s.warning.live() {
+            session = None;
+        }
+    }
+}
+
+struct Session {
     silent: bool,
-    pub warning: Arc<Warning>,
+    warning: Arc<Warning>,
     shared: Arc<SharedState>,
     source: super::Source,
     rows: Vec<(u64, App)>,
     next: u64,
-    opened: Option<Instant>,
+    /// How many programs Linux has closed since the computer started.
+    kills: u64,
+    closed: Option<String>,
+}
+
+/// The kernel counts every program it closes because memory ran out. Which one
+/// it was stands only in its log, and that is closed to normal users.
+fn kernel_kills() -> u64 {
+    read_small("/proc/vmstat", 65536)
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("oom_kill "))?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+/// A program of the system, never one from a folder the user can write to.
+fn tool(name: &str) -> Option<String> {
+    [
+        "/run/wrappers/bin",
+        "/usr/bin",
+        "/bin",
+        "/run/current-system/sw/bin",
+    ]
+    .iter()
+    .map(|dir| format!("{dir}/{name}"))
+    .find(|path| std::path::Path::new(path).exists())
 }
 
 impl Session {
-    /// `silent`: the user chose "None" as the alert sound.
-    pub fn new(
+    fn new(
         warning: Arc<Warning>,
         shared: Arc<SharedState>,
         source: super::Source,
@@ -796,8 +1011,14 @@ impl Session {
             source,
             rows: Vec::new(),
             next: 0,
-            opened: None,
+            kills: kernel_kills(),
+            closed: None,
         }
+    }
+
+    fn tell(&self, news: News, tx: &Sender<DbusCmd>) -> Option<()> {
+        let w = self.warning.clone();
+        tx.send(DbusCmd::MemoryNews(w, news)).ok()
     }
 
     fn card(&self) -> Option<Card> {
@@ -811,102 +1032,221 @@ impl Session {
         matches!(self.source, super::Source::Nested(_))
     }
 
-    fn refresh(&mut self) -> String {
-        let w = &self.warning;
-        let used = w.used.load(Ordering::Acquire);
-        let mut rows = Vec::new();
-        if w.live() {
-            let windows = self
-                .shared
-                .windows_snapshot()
-                .into_iter()
-                .map(|v| (v.pid, v.app_id))
-                .collect();
-            let apps = if self.nested() {
-                fixture(w.kind, &windows)
-            } else {
-                let card = if w.kind == Kind::Gpu {
-                    self.card()
-                } else {
-                    None
-                };
-                scan(w.kind, card.as_ref(), &windows)
-            };
-            let mut other = used;
-            let stopped = w.stopped.lock().unwrap_or_else(|e| e.into_inner());
-            self.rows = apps
-                .into_iter()
-                .map(|app| {
-                    let previous = self
-                        .rows
-                        .iter()
-                        .find(|(_, a)| a.key == app.key && a.name == app.name);
-                    let id = match previous {
-                        Some((id, _)) => *id,
-                        None => {
-                            self.next += 1;
-                            self.next
-                        }
-                    };
-                    let pending = stopped.get(&app.key);
-                    let force = pending.is_some_and(|s| s.ready()) && app.reason.is_empty();
-                    let reason = if force {
-                        "You will lose unsaved changes."
-                    } else if pending.is_some() && app.reason.is_empty() {
-                        "Waiting for the app to close"
-                    } else if app.reason.is_empty() {
-                        app.note
-                    } else {
-                        app.reason
-                    };
-                    let stop = app.reason.is_empty() && (pending.is_none() || force);
-                    rows.push(json!({
-                        "id": id, "name": app.name, "bytes": app.bytes,
-                        "reason": reason, "stop": stop, "force": force
-                    }));
-                    other = other.saturating_sub(app.bytes);
-                    (id, app)
+    /// Name the program Linux closed since the last look: the largest one of the
+    /// list that is gone, unless the user stopped it.
+    fn note_kills(&mut self, kills: u64) {
+        if kills <= std::mem::replace(&mut self.kills, kills) {
+            return;
+        }
+        let stopped = self
+            .warning
+            .stopped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let gone = self.rows.iter().map(|(_, app)| app).filter(|app| {
+            !stopped.contains_key(&app.key)
+                && app.members.iter().any(|p| {
+                    p.program() == app.largest.1
+                        && Identity::read(p.pid).is_none_or(|(now, _)| now != *p)
                 })
-                .collect();
-            if other > 0 {
-                rows.push(json!({"id":0,"name":"Other apps","bytes":other}));
+        });
+        let largest = gone.max_by_key(|app| app.bytes).map(|app| app.name.clone());
+        if largest.is_some() || self.closed.is_none() {
+            self.closed = Some(largest.unwrap_or_else(|| "a program".into()));
+        }
+    }
+
+    fn refresh(&mut self) -> View {
+        if !self.nested() {
+            self.note_kills(kernel_kills());
+        }
+        let w = self.warning.clone();
+        let used = w.used.load(Ordering::Acquire);
+        let mut view = View {
+            used,
+            rows: Some(Vec::new()),
+            closed: self.closed.clone(),
+        };
+        if !w.live() {
+            return view;
+        }
+        let windows = self
+            .shared
+            .windows_snapshot()
+            .into_iter()
+            .map(|v| (v.pid, v.app_id))
+            .collect();
+        let apps = if self.nested() {
+            fixture(w.kind, &windows)
+        } else {
+            let card = if w.kind == Kind::Gpu {
+                self.card()
+            } else {
+                None
+            };
+            // To stop a smaller one does not help.
+            scan(w.kind, card.as_ref(), &windows, w.total / 100)
+        };
+        self.rows = self.place(apps);
+        let stopped = w.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        let mut other = used;
+        let rows = view.rows.get_or_insert_default();
+        for (id, app) in &self.rows {
+            other = other.saturating_sub(app.bytes);
+            let pending = stopped.get(&app.key);
+            let (act, note) = if !app.reason.is_empty() {
+                (Act::None, app.reason)
+            } else if app.ask {
+                (Act::Ask, app.note.as_str())
+            } else {
+                match pending {
+                    None => (Act::Stop, app.note.as_str()),
+                    Some(s) if s.ready() => (Act::Force, "You will lose unsaved changes"),
+                    Some(_) => (Act::None, "Waiting for the app to close"),
+                }
+            };
+            rows.push(Line {
+                id: *id,
+                name: app.name.clone(),
+                note: note.to_owned(),
+                bytes: app.bytes,
+                act,
+            });
+        }
+        if other > 0 {
+            rows.push(Line {
+                name: "Everything else".into(),
+                bytes: other,
+                ..Line::default()
+            });
+        }
+        view
+    }
+
+    /// Every program keeps its row while it is in the list, so no button moves
+    /// away under the pointer. New ones take the rows that are free.
+    fn place(&mut self, apps: Vec<App>) -> Vec<(u64, App)> {
+        let mut slots: Vec<Option<(u64, App)>> = Vec::new();
+        slots.resize_with(apps.len().min(ROWS - 1), || None);
+        let mut new = Vec::new();
+        for app in apps.into_iter().take(ROWS - 1) {
+            let old = self
+                .rows
+                .iter()
+                .position(|(_, a)| a.key == app.key && a.name == app.name);
+            match old {
+                Some(i) if i < slots.len() => slots[i] = Some((self.rows[i].0, app)),
+                Some(i) => new.push((self.rows[i].0, app)),
+                None => {
+                    self.next += 1;
+                    new.push((self.next, app));
+                }
             }
         }
-        self.opened.get_or_insert_with(Instant::now);
-        json!({"gpu":w.kind==Kind::Gpu,"total":w.total,"used":used,"rows":rows,"enough":!w.live()})
-            .to_string()
+        let mut new = new.into_iter();
+        slots
+            .into_iter()
+            .filter_map(|slot| slot.or_else(|| new.next()))
+            .collect()
     }
 
-    pub fn request(&mut self, line: &str, token: &str, tx: &Sender<DbusCmd>) -> String {
-        self.warning.touch();
-        if let Some(rgb) = line.strip_prefix("MEMORY ") {
-            let Ok(colour) = u32::from_str_radix(rgb, 16) else {
-                return "ERR".into();
-            };
-            self.warning.background.store(colour, Ordering::Release);
-            return self.refresh();
+    fn press(&self, id: u64, act: Act, tx: &Sender<DbusCmd>) {
+        let Some((_, app)) = self.rows.iter().find(|(i, _)| *i == id) else {
+            return;
+        };
+        if !app.reason.is_empty() || !self.warning.live() || app.ask != (act == Act::Ask) {
+            return;
         }
-        self.stop(line, token, tx).unwrap_or("ERR").into()
+        let news = if act == Act::Ask {
+            News::Done(self.end_foreign(app, tx).err().unwrap_or(""))
+        } else {
+            match self.stop(app, act == Act::Force, tx) {
+                Some(Ended::Sent) => News::Done(""),
+                Some(Ended::Window) => News::Aside,
+                None => News::Done("Could not stop it. Try again."),
+            }
+        };
+        self.tell(news, tx);
     }
 
-    fn stop(&self, line: &str, token: &str, tx: &Sender<DbusCmd>) -> Option<&'static str> {
-        let (verb, id) = line.split_once(' ')?;
-        let id = id.parse::<u64>().ok()?;
-        let (_, app) = self.rows.iter().find(|(i, _)| *i == id)?;
+    /// End a program of another user. polkit asks for the password on the low
+    /// memory screen. Then `kill` runs as administrator.
+    fn end_foreign(&self, app: &App, tx: &Sender<DbusCmd>) -> Result<(), &'static str> {
+        const FAILED: &str = "Could not stop it.";
+        let kill = tool("kill").ok_or(FAILED)?;
+        let asker = super::Asker::default();
+        let asking = News::Asking {
+            name: app.name.clone(),
+            asker: asker.clone(),
+        };
+        self.tell(asking, tx).ok_or(FAILED)?;
+        if self.nested() {
+            std::thread::sleep(Duration::from_secs(2));
+            return Ok(());
+        }
+        let pinned: Vec<_> = app
+            .members
+            .iter()
+            .filter_map(|p| Some((p, p.pin_foreign()?)))
+            .collect();
+        let running = || pinned.iter().any(|(_, fd)| crate::authz::pidfd_alive(fd));
+        if !running() {
+            return Ok(());
+        }
+        let pkexec = tool("pkexec").ok_or(FAILED)?;
+        let mut started = asker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut child = std::process::Command::new(pkexec)
+            .arg(&kill)
+            .arg("-KILL")
+            .args(pinned.iter().map(|(p, _)| p.pid.to_string()))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|_| FAILED)?;
+        *started = child.id();
+        drop(started);
+        let since = Instant::now();
+        let code = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code(),
+                Ok(None) => {}
+                Err(_) => return Err(FAILED),
+            }
+            // Its numbers may belong to other programs once it is gone, so the
+            // password must not come too late.
+            if !running() || since.elapsed() > Duration::from_secs(120) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        // The kernel needs a moment to give the memory of a large program back.
+        for _ in 0..20 {
+            if !running() {
+                return Ok(());
+            }
+            // It never ran. Otherwise it ended all that it could, and also fails
+            // when only one of them was gone already.
+            if matches!(code, None | Some(126 | 127)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        match code {
+            // The user closed the dialog.
+            Some(126) => Err(""),
+            Some(127) => Err("The password was not accepted."),
+            _ => Err(FAILED),
+        }
+    }
+
+    fn stop(&self, app: &App, force: bool, tx: &Sender<DbusCmd>) -> Option<Ended> {
         let w = &self.warning;
-        if !app.reason.is_empty()
-            || !w.live()
-            || self.opened?.elapsed() < Duration::from_millis(650)
-        {
-            return None;
-        }
-        let force = verb == "FORCE";
         let stopped = w.stopped.lock().ok()?;
         let prior = stopped.get(&app.key);
-        if !matches!(verb, "STOP" | "FORCE")
-            || force != prior.is_some()
-            || prior.is_some_and(|s| !s.ready())
-        {
+        if force != prior.is_some() || prior.is_some_and(|s| !s.ready()) {
             return None;
         }
         let mut pinned = Vec::new();
@@ -927,9 +1267,9 @@ impl Session {
             }
         }
         drop(stopped);
-        let (reply, rx) = std::sync::mpsc::channel();
+        let (reply, rx) = mpsc::channel();
         tx.send(DbusCmd::MemoryClose(
-            token.into(),
+            w.clone(),
             pinned.iter().map(|(p, fd)| (p.pid, fd.clone())).collect(),
             force,
             reply,
@@ -945,47 +1285,40 @@ impl Session {
             } else {
                 Vec::new()
             };
-            return app
-                .members
-                .iter()
-                .any(|p| {
-                    p.unit == OLLAMA
-                        && Identity::read(p.pid).is_some_and(|(current, ram)| {
-                            current == *p
-                                && match w.kind {
-                                    Kind::Ram => ram > 0,
-                                    Kind::Gpu => kfd.iter().any(|(pid, b)| *pid == p.pid && *b > 0),
-                                }
-                        })
-                })
-                .then_some("UNLOAD");
+            let loaded = app.members.iter().any(|p| {
+                p.unit == OLLAMA
+                    && Identity::read(p.pid).is_some_and(|(current, [ram, swap])| {
+                        current == *p
+                            && match w.kind {
+                                Kind::Ram => ram + swap > 0,
+                                Kind::Gpu => kfd.iter().any(|(pid, b)| *pid == p.pid && *b > 0),
+                            }
+                    })
+            });
+            return (loaded && unload_models().is_some()).then_some(Ended::Sent);
         }
+        let mut signal = !self.nested();
         if !force && !self.nested() {
             if app.x11 {
+                // A display server that does not answer closes nothing. "Force
+                // stop" comes next.
                 windows |= super::x11::close(|pid| {
                     pinned.iter().any(|(p, fd)| p.pid == pid && p.valid(fd))
-                })?;
+                })
+                .unwrap_or(false);
             }
-            // A window that disappeared, or an ownership lookup that failed,
-            // must never turn a close request into a signal.
-            if !windows {
-                if app.windowed {
-                    return None;
-                }
-                // A new bridge window can appear between refresh and click.
-                let current = self.shared.windows_snapshot();
-                if current.iter().any(|v| {
+            // A window that disappeared must never turn a close request into a
+            // signal, and neither must one that opened since the last look.
+            signal = !app.windowed && !app.x11 && {
+                let bridged = self.shared.windows_snapshot().iter().any(|v| {
                     Identity::read(v.pid)
                         .is_none_or(|(p, _)| p.program() == crate::authz::BRIDGE_NAME)
-                }) {
-                    let owners = super::x11::owners().filter(|owners| !owners.is_empty())?;
-                    if pinned.iter().any(|(p, _)| owners.contains(&p.pid)) {
-                        return None;
-                    }
-                }
-            }
+                });
+                let owners = bridged.then(super::x11::owners).flatten();
+                !owners.is_some_and(|ids| pinned.iter().any(|(p, _)| ids.contains(&p.pid)))
+            };
         }
-        if !windows && !self.nested() {
+        if !windows && signal {
             let signal = if force { Signal::KILL } else { Signal::TERM };
             // Check all of them first: the end of one gives its children another
             // parent, and they would no longer pass.
@@ -1007,8 +1340,6 @@ impl Session {
                 },
             );
             if windows {
-                // This notice is the only one, the prompt adds none when it ends.
-                w.fallback.store(true, Ordering::Release);
                 notify(
                     w.clone(),
                     tx.clone(),
@@ -1019,8 +1350,41 @@ impl Session {
                 );
             }
         }
-        Some(if windows { "CLOSE" } else { "SENT" })
+        Some(if windows { Ended::Window } else { Ended::Sent })
     }
+}
+
+/// Ask Ollama to let go of every model it holds. It goes on running.
+fn unload_models() -> Option<()> {
+    let list = ollama("GET", "/api/ps", "")?;
+    let models = list.get("models")?.as_array()?;
+    for model in models.iter().take(32) {
+        let name = model.get("name").or_else(|| model.get("model"))?.as_str()?;
+        let body = serde_json::json!({ "model": name, "keep_alive": 0, "stream": false });
+        ollama("POST", "/api/generate", &body.to_string())?;
+    }
+    Some(())
+}
+
+fn ollama(method: &str, path: &str, body: &str) -> Option<serde_json::Value> {
+    use std::io::{Read, Write};
+    let limit = Duration::from_secs(5);
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], 11434));
+    let mut stream = std::net::TcpStream::connect_timeout(&address, limit).ok()?;
+    stream.set_read_timeout(Some(limit)).ok()?;
+    stream.set_write_timeout(Some(limit)).ok()?;
+    // Version 1.0, so the answer comes in one piece and ends with the connection.
+    let head = format!(
+        "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).ok()?;
+    stream.write_all(body.as_bytes()).ok()?;
+    let mut answer = String::new();
+    stream.take(1 << 20).read_to_string(&mut answer).ok()?;
+    let (head, body) = answer.split_once("\r\n\r\n")?;
+    let ok = head.split_whitespace().nth(1) == Some("200");
+    ok.then(|| serde_json::from_str(body).ok()).flatten()
 }
 
 #[cfg(test)]
@@ -1092,7 +1456,7 @@ mod tests {
             process(130519, 130342, "pipewire", scope),
         ]);
         let windows = HashMap::from([(130342, "Zen".into())]);
-        let apps = grouped(&all, &windows, Some(&Default::default()));
+        let apps = grouped(&all, &windows, Some(&Default::default()), 0);
         assert_eq!(apps.len(), 1);
         assert!(apps[0].reason.is_empty());
         assert_eq!(apps[0].members[0].pid, 130342);
@@ -1120,18 +1484,21 @@ mod tests {
         ]);
         all.get_mut(&914183).unwrap().1 = 0;
         let windows = HashMap::from([(914183, "T3 Code".into())]);
-        let apps = grouped(&all, &windows, Some(&Default::default()));
+        let apps = grouped(&all, &windows, Some(&Default::default()), 0);
         assert_eq!(apps.len(), 2);
         assert_eq!(apps[0].bytes, 5);
         assert_eq!(apps[0].members[0].pid, 914183);
         assert!(apps[0].reason.is_empty() && apps[0].windowed);
         assert!(!apps[0].note.is_empty());
         assert_eq!(apps[1].bytes, 2);
-        assert!(!apps[1].reason.is_empty());
+        // The agent can be stopped by itself.
+        assert!(apps[1].reason.is_empty());
+        assert_eq!(apps[1].note, "Started by T3 Code");
         all.get_mut(&799379).unwrap().0.parent = 2233;
-        assert!(grouped(&all, &windows, Some(&Default::default()))[1]
-            .reason
-            .is_empty());
+        assert_eq!(
+            grouped(&all, &windows, Some(&Default::default()), 0)[1].note,
+            ""
+        );
     }
 
     #[test]
@@ -1146,7 +1513,7 @@ mod tests {
             process(799501, 799500, "blender-helper", agent),
         ]);
         let windows = HashMap::from([(914183, "T3 Code".into()), (799500, "Blender".into())]);
-        let apps = grouped(&all, &windows, Some(&Default::default()));
+        let apps = grouped(&all, &windows, Some(&Default::default()), 0);
         let row = |pid| apps.iter().find(|a| a.members[0].pid == pid).unwrap();
         let mut pids: Vec<_> = row(799500).members.iter().map(|p| p.pid).collect();
         pids.sort();
@@ -1156,7 +1523,8 @@ mod tests {
             .iter()
             .find(|a| a.members.iter().any(|p| p.pid == 799379))
             .unwrap();
-        assert!(!rest.reason.is_empty() && rest.members.len() == 2);
+        assert_eq!(rest.note, "Started by T3 Code");
+        assert!(rest.reason.is_empty() && rest.members.len() == 2);
         assert_eq!(row(914183).members.len(), 1);
     }
 
@@ -1169,9 +1537,10 @@ mod tests {
             process(990001, 914592, "render", "run-p990001-i990002.scope"),
         ]);
         let windows = HashMap::from([(914183, "T3 Code".into())]);
-        let apps = grouped(&all, &windows, Some(&Default::default()));
+        let apps = grouped(&all, &windows, Some(&Default::default()), 0);
         let job = apps.iter().find(|a| a.members[0].pid == 990001).unwrap();
-        assert!(job.members.len() == 1 && !job.reason.is_empty());
+        assert!(job.members.len() == 1 && job.reason.is_empty());
+        assert_eq!(job.note, "Started by T3 Code");
         assert_eq!(apps.len(), 2);
     }
 
@@ -1184,12 +1553,148 @@ mod tests {
             process(921164, 921163, "editor", unit),
         ]);
         let windows = HashMap::from([(921162, "BlackBox".into())]);
-        let apps = grouped(&all, &windows, Some(&Default::default()));
+        let apps = grouped(&all, &windows, Some(&Default::default()), 0);
         assert!(apps[0].reason.is_empty() && apps[0].note.contains("everything started"));
-        let unresolved = grouped(&all, &HashMap::new(), None);
-        assert!(!unresolved[0].reason.is_empty());
-        let clients = grouped(&all, &windows, Some(&[921162].into()));
+        let unresolved = grouped(&all, &HashMap::new(), None, 0);
+        assert!(unresolved[0].reason.is_empty() && !unresolved[0].note.is_empty());
+        let clients = grouped(&all, &windows, Some(&[921162].into()), 0);
         assert!(clients[0].windowed && clients[0].x11);
+    }
+
+    #[test]
+    fn a_container_is_one_row_that_a_password_can_stop() {
+        let unit = "/system.slice/docker-744f20edbdcc.scope";
+        let mut all = Processes::new();
+        for (pid, parent, exe, bytes) in [
+            (7001, 7000, "/usr/bin/bash", 1),
+            (7002, 7001, "/usr/bin/yes", 1),
+            (7003, 7001, "/usr/bin/script", 900),
+        ] {
+            let mut p = app(pid, exe, unit);
+            (p.uid, p.parent, p.exe) = (0, parent, exe.into());
+            all.insert(pid, (p, bytes));
+        }
+        // The tool that made the container is a part of the system.
+        let mut docker = app(700, "dockerd", "/system.slice/docker.service");
+        docker.uid = 0;
+        all.insert(700, (docker, 5));
+        let apps = grouped(&all, &HashMap::new(), Some(&Default::default()), 0);
+        assert_eq!(apps.len(), 2);
+        assert_eq!((&*apps[0].name, apps[0].bytes), ("script", 902));
+        assert!(apps[0].ask && apps[0].reason.is_empty());
+        assert!(apps[0].note.contains("container"));
+        assert!(apps[0].members.iter().all(|p| !p.needed()));
+        assert!(!apps[1].reason.is_empty());
+    }
+
+    #[test]
+    fn a_program_of_another_user_needs_a_password_and_the_system_stays() {
+        let mut job = app(8001, "updatedb", "/system.slice/updatedb.service");
+        job.uid = 0;
+        let mut network = app(
+            8002,
+            "NetworkManager",
+            "/system.slice/NetworkManager.service",
+        );
+        network.uid = 0;
+        let mut init = app(1, "systemd", "/init.scope");
+        init.uid = 0;
+        let all = Processes::from([(8001, (job, 9)), (8002, (network, 8)), (1, (init, 7))]);
+        let apps = grouped(&all, &HashMap::new(), Some(&Default::default()), 0);
+        assert!(apps[0].ask && apps[0].reason.is_empty());
+        assert!(apps[0].note.contains("administrator"));
+        for app in &apps[1..] {
+            assert!(!app.reason.is_empty(), "{}", app.name);
+        }
+        for (floor, rows) in [(8, 2), (9, 1), (20, 0)] {
+            assert_eq!(grouped(&all, &HashMap::new(), None, floor).len(), rows);
+        }
+    }
+
+    #[test]
+    fn every_own_program_can_be_stopped_and_says_who_started_it() {
+        let main = "app-com.t3tools.T3Code.slice/app-com.t3tools.T3Code-914183.scope";
+        let run = "run-p914183-i931766.scope";
+        let agents = "app-t3code.slice/t3code-opencode-2daad771.scope";
+        let exe = "/tmp/.mount_T3-CodaDDLci/t3code";
+        let all = HashMap::from([
+            process(914183, 913547, exe, main),
+            process(914188, 2233, "T3-Code-x86_64.AppImage", run),
+            process(799379, 914183, "opencode.exe", agents),
+        ]);
+        let windows = HashMap::from([(914183, "T3 Code".into())]);
+        let apps = grouped(&all, &windows, Some(&Default::default()), 0);
+        // The program that unpacked the app belongs to its row.
+        assert_eq!(apps.len(), 2);
+        assert_eq!((&*apps[0].name, apps[0].bytes), ("T3 Code", 2));
+        assert_eq!(apps[1].name, "opencode");
+        assert_eq!(apps[1].note, "Started by T3 Code");
+        assert!(apps.iter().all(|a| a.reason.is_empty() && !a.ask));
+    }
+
+    fn session(kind: Kind) -> Session {
+        let w = Arc::new(Warning::new(super::super::watch::Reading {
+            kind,
+            total: 100,
+            used: 98,
+        }));
+        let source = super::super::Source::Primary(None);
+        Session::new(w, SharedState::new(0, 1), source, false)
+    }
+
+    #[test]
+    fn a_program_keeps_its_row_while_others_grow() {
+        let apps = |keys: &[&str]| {
+            let app = |key: &&str| App {
+                key: (*key).into(),
+                ..App::default()
+            };
+            keys.iter().map(app).collect::<Vec<_>>()
+        };
+        let mut s = session(Kind::Ram);
+        let mut look = |keys: &[&str]| {
+            s.rows = s.place(apps(keys));
+            let keys = s.rows.iter().map(|(_, a)| a.key.clone());
+            (keys.collect::<Vec<_>>(), s.rows[0].0)
+        };
+        let (first, id) = look(&["a", "b", "c"]);
+        assert_eq!(first, ["a", "b", "c"]);
+        assert_eq!(look(&["c", "a", "b"]), (first, id));
+        // "b" ended, and the new one takes its place.
+        assert_eq!(look(&["d", "c", "a"]).0, ["a", "d", "c"]);
+        assert_eq!(look(&["c"]).0, ["c"]);
+        assert_eq!(look(&["1", "2", "3", "4", "5", "6"]).0.len(), ROWS - 1);
+    }
+
+    #[test]
+    fn the_screen_names_what_linux_closed_but_not_what_the_user_stopped() {
+        let mut s = session(Kind::Ram);
+        let row = |name: &str, bytes| {
+            let mut p = app(u32::MAX - 1, name, "");
+            p.start = 1;
+            let gone = App {
+                key: name.into(),
+                name: name.into(),
+                bytes,
+                largest: (bytes, name.into()),
+                members: vec![p],
+                ..App::default()
+            };
+            (bytes, gone)
+        };
+        s.rows = vec![row("small", 1), row("large", 9), row("stopped", 99)];
+        s.warning.stopped.lock().unwrap().insert(
+            "stopped".into(),
+            Stopped {
+                at: Instant::now(),
+                members: HashMap::new(),
+            },
+        );
+        s.kills = 3;
+        s.note_kills(3);
+        assert_eq!(s.closed, None);
+        s.note_kills(4);
+        assert_eq!(s.closed.as_deref(), Some("large"));
     }
 
     #[test]
@@ -1199,7 +1704,7 @@ mod tests {
         let mut child = app(1652, "llama-server", OLLAMA);
         child.uid = 948;
         let all = HashMap::from([(1651, (server, 0)), (1652, (child, 1024))]);
-        let apps = grouped(&all, &HashMap::new(), None);
+        let apps = grouped(&all, &HashMap::new(), None, 0);
         assert!(apps[0].unload && apps[0].name == "Ollama");
         assert!(apps[0].members.iter().all(Identity::protected));
     }
@@ -1225,6 +1730,12 @@ mod tests {
         }
         let desktop = app(810000, "gjs", "/session.slice/workspace-bar.service");
         assert!(desktop.desktop() && desktop.protected());
+        let wallpaper = app(
+            810000,
+            "gjs",
+            "/user.slice/app.slice/workspace-wallpaper.service",
+        );
+        assert!(wallpaper.desktop() && wallpaper.protected());
         assert!(app(810001, "helper", "/session.slice/other.service").protected());
         let mut other = app(810001, "browser", "/app.slice/run-1.scope");
         other.uid += 1;
@@ -1289,6 +1800,26 @@ mod tests {
         let t = Target::find(914600, None, "x", &all, &owners).unwrap();
         assert!(!t.reason.is_empty());
         assert!(Target::find(4242, None, "x", &all, &owners).is_none());
+    }
+
+    #[test]
+    fn compressed_swap_counts_as_the_memory_it_takes() {
+        let head = "Filename Type Size Used Priority\n";
+        let zram = "/dev/zram0 partition 65731580 4000 100\n";
+        let disk = "/dev/nvme0n1p3 partition 65731580 4000 -2\n";
+        let held = |name: &str| (name == "zram0").then_some(1000 * 1024);
+        let share = |lines: &str| swap_share(&format!("{head}{lines}"), held);
+        assert_eq!(share(zram), 0.25);
+        assert_eq!(share(disk), 0.);
+        assert_eq!(share(&format!("{zram}{disk}")), 0.125);
+        assert_eq!(share(""), 0.);
+    }
+
+    #[test]
+    fn a_version_is_no_name() {
+        assert_eq!(app_name("python3.14", "python3.14"), "python3.14");
+        assert_eq!(app_name("org.example.Paint", "paint"), "Paint");
+        assert_eq!(app_name("opencode.exe", "opencode.exe"), "opencode");
     }
 
     #[test]
@@ -1505,32 +2036,46 @@ mod tests {
             },
         ));
         let (tx, rx) = calloop::channel::channel();
-        session.opened = Some(Instant::now());
-        assert_eq!(session.request("STOP 1", "token", &tx), "ERR");
-        session.opened = Some(Instant::now() - Duration::from_secs(1));
-        assert_eq!(session.request("FORCE 1", "token", &tx), "ERR");
-        assert_eq!(session.request("STOP 2", "token", &tx), "ERR");
-        let worker = std::thread::spawn(move || {
-            for expected in [false, true] {
-                let DbusCmd::MemoryClose(ns, handles, force, reply) = rx.recv().unwrap() else {
-                    panic!("wrong command")
-                };
-                assert_eq!(ns, "token");
-                assert_eq!(handles.len(), 1);
-                assert_eq!(force, expected);
-                reply.send(false).unwrap();
+        let warning = w.clone();
+        let core = std::thread::spawn(move || {
+            let mut answers = Vec::new();
+            let mut forced = Vec::new();
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    DbusCmd::MemoryClose(w, handles, force, reply) => {
+                        assert!(Arc::ptr_eq(&w, &warning));
+                        assert_eq!(handles.len(), 1);
+                        forced.push(force);
+                        reply.send(false).unwrap();
+                    }
+                    DbusCmd::MemoryNews(_, News::Done(problem)) => answers.push(problem),
+                    other => panic!("wrong command {other:?}"),
+                }
             }
+            (answers, forced)
         });
-        assert_eq!(session.request("STOP 1", "token", &tx), "SENT");
-        assert_eq!(session.request("FORCE 1", "token", &tx), "ERR");
+        const NO: &str = "Could not stop it. Try again.";
+        let mut expected = Vec::new();
+        let mut press = |session: &Session, id, act, answer: Option<&'static str>| {
+            session.press(id, act, &tx);
+            expected.extend(answer);
+        };
+        // Not before the polite request, and never another row.
+        press(&session, 1, Act::Force, Some(NO));
+        press(&session, 2, Act::Stop, None);
+        // It is an own program, so no password is asked for.
+        press(&session, 1, Act::Ask, None);
+        press(&session, 1, Act::Stop, Some(""));
+        press(&session, 1, Act::Force, Some(NO));
         assert!(child.try_wait().unwrap().is_none());
         w.stopped.lock().unwrap().get_mut("test").unwrap().at -= Duration::from_secs(6);
         session.rows[0].1.members[0].start += 1;
-        assert_eq!(session.request("FORCE 1", "token", &tx), "ERR");
+        press(&session, 1, Act::Force, Some(NO));
         session.rows[0].1.members[0].start -= 1;
-        assert_eq!(session.request("FORCE 1", "token", &tx), "SENT");
+        press(&session, 1, Act::Force, Some(""));
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
-        worker.join().unwrap();
+        drop(tx);
+        assert_eq!(core.join().unwrap(), (expected, vec![false, true]));
     }
 
     #[test]

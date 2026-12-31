@@ -851,6 +851,7 @@ fn device_added(
         },
     );
     gamma_kick(state, node);
+    state.memory_prepare();
     refresh_phantom_map(state.udev.as_ref(), &mut state.displays);
     if hotplug && count > 0 {
         state.start_hotplug_pulse();
@@ -2168,7 +2169,11 @@ fn paint_surface(
         crate::barhide::track_pointer(state);
         state.slide_bars(view_output);
         crate::backdrop::snapshot_tick(state, renderer, view_output);
-        if let Some(watch) = crate::agent_watch::full_elements(state, renderer, view_output) {
+        if let Some(warning) = state.memory_elements(renderer, view_output) {
+            elements.extend(warning.into_iter().map(UdevOutputElements::Voice));
+            (elements, None)
+        } else if let Some(watch) = crate::agent_watch::full_elements(state, renderer, view_output)
+        {
             elements.extend(watch.into_iter().map(UdevOutputElements::Voice));
             (elements, None)
         } else {

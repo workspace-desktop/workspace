@@ -174,7 +174,7 @@ pub fn is_helper_invocation() -> bool {
 /// code.
 pub fn helper_main() -> i32 {
     // The first process the kernel kills under memory pressure: the Core's
-    // OOMScoreAdjust=-600 is inherited, and a helper is the cheapest process
+    // OOMScoreAdjust=-100 is inherited, and a helper is the cheapest process
     // to lose. Raising one's own score needs no privilege. This comes before
     // PR_SET_DUMPABLE: a non-dumpable process's /proc/self files belong to
     // root, and it can no longer open this one for writing. Best effort: a

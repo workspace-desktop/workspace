@@ -391,8 +391,10 @@ fn begin_portal_prompt(
     let mut it = line.split_whitespace();
     let kind = it.next().unwrap_or_default();
     let args: Vec<_> = it.collect();
-    let [t, b] = args[..] else {
-        return Err(format!("ERR {kind} expects base64 title and body"));
+    let (t, b, asker) = match args[..] {
+        [t, b] => (t, b, None),
+        [t, b, pid] if kind.starts_with("AUTH") => (t, b, pid.parse().ok()),
+        _ => return Err(format!("ERR {kind} expects base64 title and body")),
     };
     let (Ok(title), Ok(body)) = (b64_decode(t), b64_decode(b)) else {
         return Err(format!("ERR {kind} title/body must be valid base64 UTF-8"));
@@ -411,6 +413,7 @@ fn begin_portal_prompt(
             body,
             reply,
             mode,
+            asker,
         })
         .map_err(|_| "ERR compositor gone".to_string())?;
     Ok((rx, owner))
@@ -434,40 +437,6 @@ pub fn serve(
     channel: Channel,
     gone_token: Option<String>,
     locked: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> Option<u64> {
-    serve_with_memory(stream, cmd_tx, channel, gone_token, locked, None)
-}
-
-/// Reads a `DIALOG` line. The Flatpak app of the asking process is looked up
-/// here, away from the main thread.
-fn dialog_call(line: &str) -> Option<crate::dialogs::Call> {
-    use crate::dialogs::{Call, Process};
-    let mut words = line.split_whitespace().skip(1);
-    let id = words.next()?.parse().ok()?;
-    let dialog = Process::of(words.next()?.parse().ok()?)?;
-    let modal = words.next()? == "1";
-    let asker = words.next()?.parse().ok()?;
-    let title = match words.next().and_then(|w| w.strip_prefix("title:")) {
-        Some(title) => Some(b64_decode(title).ok()?),
-        None => None,
-    };
-    Some(Call {
-        id,
-        dialog,
-        title,
-        modal,
-        asker: Process::of(asker),
-        scope: crate::authz::process_flatpak_scope(asker),
-    })
-}
-
-pub(crate) fn serve_with_memory(
-    stream: UnixStream,
-    cmd_tx: Sender<DbusCmd>,
-    channel: Channel,
-    gone_token: Option<String>,
-    locked: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    mut memory: Option<crate::memory::apps::Session>,
 ) -> Option<u64> {
     let connection = NEXT_CONNECTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // A connection that can own a recording says when it ends, on every path, so a
@@ -657,20 +626,6 @@ pub(crate) fn serve_with_memory(
                     continue;
                 }
 
-                if channel == Channel::Modal && matches!(kind, "MEMORY" | "STOP" | "FORCE") {
-                    let (Some(session), Some(token)) = (&mut memory, &gone_token) else {
-                        break;
-                    };
-                    if locked.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    let reply = session.request(line, token, &cmd_tx);
-                    if writeln!(writer, "{reply}").is_err() {
-                        break;
-                    }
-                    continue;
-                }
-
                 // Recording: workspace-shot's channel, and tied to this connection. The stop
                 // control's channel may only stop it and ask how long it has run.
                 let rec_verb = match channel {
@@ -720,6 +675,29 @@ pub(crate) fn serve_with_memory(
             None
         }
     }
+}
+
+/// Reads a `DIALOG` line. The Flatpak app of the asking process is looked up
+/// here, away from the main thread.
+fn dialog_call(line: &str) -> Option<crate::dialogs::Call> {
+    use crate::dialogs::{Call, Process};
+    let mut words = line.split_whitespace().skip(1);
+    let id = words.next()?.parse().ok()?;
+    let dialog = Process::of(words.next()?.parse().ok()?)?;
+    let modal = words.next()? == "1";
+    let asker = words.next()?.parse().ok()?;
+    let title = match words.next().and_then(|w| w.strip_prefix("title:")) {
+        Some(title) => Some(b64_decode(title).ok()?),
+        None => None,
+    };
+    Some(Call {
+        id,
+        dialog,
+        title,
+        modal,
+        asker: Process::of(asker),
+        scope: crate::authz::process_flatpak_scope(asker),
+    })
 }
 
 #[cfg(test)]
@@ -1192,6 +1170,7 @@ mod tests {
         struct Driver {
             pending: Option<async_channel::Sender<String>>,
             mode: Option<PromptMode>,
+            asker: Option<u32>,
             cancelled: bool,
         }
 
@@ -1208,9 +1187,12 @@ mod tests {
             .insert_source(rx, |event, _, driver| {
                 if let Event::Msg(cmd) = event {
                     match cmd {
-                        DbusCmd::Confirm { reply, mode, .. } => {
+                        DbusCmd::Confirm {
+                            reply, mode, asker, ..
+                        } => {
                             driver.pending = Some(reply);
                             driver.mode = Some(mode);
+                            driver.asker = asker;
                         }
                         DbusCmd::CancelPrompt(owner) => {
                             driver.cancelled = true;
@@ -1229,10 +1211,11 @@ mod tests {
         let mut driver = Driver {
             pending: None,
             mode: None,
+            asker: None,
             cancelled: false,
         };
 
-        writeln!(client, "AUTH VGl0bGU= UGFzc3dvcmQ=").unwrap();
+        writeln!(client, "AUTH VGl0bGU= UGFzc3dvcmQ= 4321").unwrap();
         for _ in 0..20 {
             event_loop
                 .dispatch(Some(Duration::from_millis(10)), &mut driver)
@@ -1242,6 +1225,7 @@ mod tests {
             }
         }
         assert_eq!(driver.mode, Some(PromptMode::Secret));
+        assert_eq!(driver.asker, Some(4321));
 
         writeln!(client, "CANCEL_AUTH").unwrap();
         for _ in 0..20 {
