@@ -2,7 +2,7 @@
 import GLib from 'gi://GLib';
 import system from 'system';
 
-import { FIRST_PINS, firstApps } from '../first-apps.js';
+import { FIRST_FAVORITES, FIRST_PINS, firstApps } from '../first-apps.js';
 
 let failed = 0;
 const same = (name, got, want) => {
@@ -33,6 +33,8 @@ same('the first pins of a new dock', firstApps(FIRST_PINS, on({ ...GNOME, filesp
 same('a wanted app goes before the others of its kind', firstApps(['foot'], on({ foot: 'Foot', 'org.gnome.Console': 'Console' })), ['foot']);
 same('one app under two ids', firstApps(['steam', 'com.valvesoftware.Steam'], on({ steam: 'Steam', 'com.valvesoftware.Steam': 'Steam' })), ['steam']);
 same('an id with .desktop, and what is no id', firstApps(['steam.desktop', 'steam', '../x', '', 7, null], on({ steam: 'Steam', '../x': 'X' })), ['steam']);
+same('the favorites of a start menu on Mint', FIRST_FAVORITES.filter((id) => id in MINT),
+    ['firefox', 'nemo', 'org.x.velocitty', 'org.x.editor', 'org.gnome.Calculator']);
 same('nothing installed', firstApps(PRESET, on({})), []);
 
 print(failed ? `${failed} failed` : 'all passed');

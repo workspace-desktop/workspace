@@ -3,8 +3,9 @@
 // that is missing is replaced by another one of the same kind. Imports nothing, so
 // any process and any test can use it.
 
-const BROWSERS = ['firefox', 'firefox_firefox', 'org.mozilla.firefox', 'firefox-esr', 'chromium', 'google-chrome',
-    'brave-browser', 'vivaldi-stable', 'librewolf', 'zen', 'org.gnome.Epiphany', 'org.kde.falkon'];
+const BROWSERS = ['firefox', 'firefox_firefox', 'org.mozilla.firefox', 'firefox-esr', 'chromium', 'chromium-browser',
+    'google-chrome', 'com.google.Chrome', 'brave-browser', 'com.brave.Browser', 'vivaldi-stable', 'librewolf', 'zen',
+    'app.zen_browser.zen', 'org.gnome.Epiphany', 'org.kde.falkon'];
 const FILES = ['filespace', 'org.gnome.Nautilus', 'nemo', 'org.kde.dolphin', 'thunar', 'caja', 'pcmanfm-qt', 'pcmanfm',
     'io.elementary.files', 'com.system76.CosmicFiles'];
 const TERMINALS = ['org.gnome.Ptyxis', 'org.gnome.Console', 'org.gnome.Terminal', 'org.x.velocitty', 'org.kde.konsole',
@@ -19,7 +20,7 @@ const KINDS = [BROWSERS, FILES, TERMINALS, EDITORS, CALCULATORS];
 export const FIRST_PINS = ['firefox', 'filespace', 'org.gnome.TextEditor', 'org.gnome.Calculator', 'org.gnome.Console'];
 
 /** What a start menu without chosen favorites shows, as far as it is installed. */
-export const FIRST_FAVORITES = [...BROWSERS, ...FILES, ...TERMINALS, ...EDITORS, 'code', 'codium'];
+export const FIRST_FAVORITES = [...BROWSERS, ...FILES, ...TERMINALS, ...EDITORS, ...CALCULATORS, 'code', 'codium'];
 
 const bare = (id) => (id.endsWith('.desktop') ? id.slice(0, -8) : id);
 
