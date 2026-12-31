@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use smithay::reexports::calloop::{generic::Generic, Interest, Mode, PostAction};
@@ -31,10 +31,9 @@ fn shipped(name: &str) -> OsString {
     crate::state::component_path(&format!("workspace-theme/sounds/{name}.ogg"))
 }
 
-/// Play a file and return at once. Silence on any failure.
-fn play(file: &OsString) {
-    // One thread starts all players and waits for them. Starting, waiting or killing
-    // here could stall the display, most of all while memory is full.
+/// One thread starts all players and waits for them. Starting, waiting or killing on the
+/// main thread could stall the display, most of all while memory is full.
+fn player() -> MutexGuard<'static, Option<mpsc::Sender<OsString>>> {
     static PLAYERS: Mutex<Option<mpsc::Sender<OsString>>> = Mutex::new(None);
     let mut sender = PLAYERS.lock().unwrap_or_else(|e| e.into_inner());
     if sender.is_none() {
@@ -43,7 +42,17 @@ fn play(file: &OsString) {
         // Without room for a thread the next sound tries again.
         *sender = thread.spawn(move || players(rx)).ok().map(|_| tx);
     }
-    if let Some(sender) = &*sender {
+    sender
+}
+
+/// Make the thread at login. With a full memory, a new one can take ten seconds.
+pub(crate) fn prepare() {
+    drop(player());
+}
+
+/// Play a file and return at once. Silence on any failure.
+fn play(file: &OsString) {
+    if let Some(sender) = &*player() {
         let _ = sender.send(file.clone());
     }
 }
