@@ -38,7 +38,7 @@ import { desktopAppIcon, onAccentChange } from '../../../workspace-theme/accent-
 import { holdClicks } from '../../../workspace-theme/clicks.js';
 import { recentFiles as readRecentFiles } from '../../../workspace-theme/privacy.js';
 import { rankApps } from '../../../workspace-launcher/app-search.js';
-import { searchFieldsOfInfo } from '../../../workspace-launcher/apps.js';
+import { discoverApps } from '../../../workspace-launcher/apps.js';
 import { imagePixels } from '../../../workspace-settings/lib/image.js';
 
 const CATEGORIES = [
@@ -245,29 +245,14 @@ export function enable(ctx) {
     btn.update_property([Gtk.AccessibleProperty.LABEL], [word || 'Applications']);
 
     // ---- app inventory (rebuilt each open — installs are rare, opens are cheap) ----
-    let apps = []; // { info, name, lower, categories }
+    // The same list as in the launcher and the app grid, with the AppImages that have
+    // no entry in any menu. Those have no `info`, and Utilities lists them.
+    let apps = [];
     const rescan = () => {
-        apps = [];
-        for (const info of Gio.AppInfo.get_all()) {
-            try {
-                if (!info.should_show()) continue;
-                const name = info.get_display_name() || info.get_name() || '';
-                if (!name) continue;
-                const cats = (info.get_categories?.() || '').split(';').filter(Boolean);
-                let fields = null;
-                apps.push({
-                    info,
-                    name,
-                    // Built on the first search, not on every open.
-                    get search() {
-                        fields ??= searchFieldsOfInfo(info);
-                        return fields;
-                    },
-                    categories: cats,
-                });
-            } catch (e) { /* one broken .desktop must not empty the menu */ }
+        apps = discoverApps();
+        for (const a of apps) {
+            a.categories = a.info ? (a.info.get_categories?.() || '').split(';').filter(Boolean) : ['Utility'];
         }
-        apps.sort((a, b) => a.name.localeCompare(b.name));
     };
 
     const favoriteIds = () => {
@@ -279,7 +264,7 @@ export function enable(ctx) {
             const norm = id.endsWith('.desktop') ? id.slice(0, -8) : id;
             if (have.has(norm)) continue;
             have.add(norm);
-            if (apps.some((a) => a.info.get_id() === `${norm}.desktop`)) out.push(`${norm}.desktop`);
+            if (apps.some((a) => a.info?.get_id() === `${norm}.desktop`)) out.push(`${norm}.desktop`);
         }
         return out;
     };
@@ -288,27 +273,28 @@ export function enable(ctx) {
     const launch = (a, popover) => {
         popover?.popdown();
         try {
-            ctx.launchApp(a.info); // on the Core, in app.slice, see ctx.launchApp
+            if (a.info) ctx.launchApp(a.info); // on the Core, in app.slice, see ctx.launchApp
+            else a.launch();
         } catch (e) {
             ctx.logError(e, `app-menu: launch failed for ${a.name}`);
         }
     };
     const favoriteApps = () => favoriteIds()
-        .map((id) => apps.find((a) => a.info.get_id() === id))
+        .map((id) => apps.find((a) => a.info?.get_id() === id))
         .filter(Boolean);
     let openIcons = [];
     let stopAccent = null;
     const liveLists = new Set();
-    const setAppImage = (icon, info) => {
-        const gicon = desktopAppIcon(info);
+    const setAppImage = (icon, a) => {
+        const gicon = a.info ? desktopAppIcon(a.info) : a.icon;
         if (gicon) icon.set_from_gicon(gicon);
         else icon.set_from_icon_name('application-x-executable');
     };
     const appIconOf = (a, size) => {
         const icon = new Gtk.Image({ pixel_size: size });
-        setAppImage(icon, a.info);
+        setAppImage(icon, a);
         if (openIcons.length > 256) openIcons = openIcons.filter(({ icon: img }) => iconAttached(img));
-        openIcons.push({ icon, info: a.info });
+        openIcons.push({ icon, app: a });
         return icon;
     };
     // Cells rebuilt at every open connect with plain widget.connect, never
@@ -456,7 +442,7 @@ export function enable(ctx) {
             lab.set_lines?.(2);
             cv.append(lab);
             cell.set_child(cv);
-            cell.set_tooltip_text(a.info.get_description() || a.name);
+            cell.set_tooltip_text(a.info?.get_description() || a.name);
             cell.connect('clicked', () => launch(a, pop)); // see clear()
             return cell;
         };
@@ -566,11 +552,11 @@ export function enable(ctx) {
             item.set_activatable(!!entry.app);
             icon.set_visible(!!entry.app);
             if (entry.app) {
-                setAppImage(icon, entry.app.info);
-                boundItems.set(item, { icon, info: entry.app.info });
+                setAppImage(icon, entry.app);
+                boundItems.set(item, { icon, app: entry.app });
                 label.set_label(entry.app.name);
                 label.remove_css_class('start-letter');
-                rh.set_tooltip_text(entry.app.info.get_description() || entry.app.name);
+                rh.set_tooltip_text(entry.app.info?.get_description() || entry.app.name);
             } else {
                 boundItems.delete(item);
                 label.set_label(entry.letter);
@@ -582,7 +568,7 @@ export function enable(ctx) {
             boundItems.delete(item);
         });
         const refreshIcons = () => {
-            for (const { icon, info } of boundItems.values()) setAppImage(icon, info);
+            for (const { icon, app } of boundItems.values()) setAppImage(icon, app);
         };
         liveLists.add(refreshIcons);
         ctx.onCleanup(() => {
@@ -792,7 +778,7 @@ export function enable(ctx) {
             cv.append(appIconOf(a, 32));
             cv.append(new Gtk.Label({ label: a.name, max_width_chars: 10, ellipsize: 3 }));
             b.set_child(cv);
-            b.set_tooltip_text(a.info.get_description() || a.name);
+            b.set_tooltip_text(a.info?.get_description() || a.name);
             b.connect('clicked', () => launch(a, pop));
             return b;
         };
@@ -1179,7 +1165,7 @@ export function enable(ctx) {
                     const kept = [];
                     for (const entry of openIcons) {
                         if (!iconAttached(entry.icon)) continue;
-                        setAppImage(entry.icon, entry.info);
+                        setAppImage(entry.icon, entry.app);
                         kept.push(entry);
                     }
                     openIcons = kept;

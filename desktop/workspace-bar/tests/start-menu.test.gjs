@@ -28,6 +28,10 @@ for (const name of ['Alpha', 'Beta', 'Gamma']) {
     GLib.file_set_contents(GLib.build_filenamev([appsDir, `${name.toLowerCase()}.desktop`]),
         `[Desktop Entry]\nType=Application\nName=${name}\nExec=true\n`);
 }
+// An AppImage has no entry in any menu.
+const imagesDir = GLib.build_filenamev([GLib.get_home_dir(), 'Applications']);
+GLib.mkdir_with_parents(imagesDir, 0o700);
+GLib.file_set_contents(GLib.build_filenamev([imagesDir, 'Delta.AppImage']), '');
 const facePath = GLib.build_filenamev([GLib.get_home_dir(), '.face']);
 const clear = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, true, 8, 64, 64);
 clear.fill(0);
@@ -91,11 +95,14 @@ if (ownFace) {
 
 row('All apps').emit('clicked');
 await until('all apps come with their letters',
-    () => ['A', 'Alpha', 'B', 'Beta', 'G', 'Gamma'].every((t) => texts(pages.get_child_by_name('all')).includes(t)));
+    () => ['A', 'Alpha', 'B', 'Beta', 'D', 'Delta', 'G', 'Gamma'].every((t) => texts(pages.get_child_by_name('all')).includes(t)));
 row('Back').emit('clicked');
 check('and back', pages.get_visible_child_name() === 'pinned' && !!row('All apps'));
 
 const search = one((w) => w instanceof Gtk.SearchEntry);
+search.set_text('delta');
+await until('a search finds an AppImage', () => pages.get_visible_child_name() === 'all'
+    && texts(pages.get_child_by_name('all')).join() === 'Delta');
 search.set_text('beta');
 await until('a search lists its matches', () => pages.get_visible_child_name() === 'all'
     && texts(pages.get_child_by_name('all')).join() === 'Beta');

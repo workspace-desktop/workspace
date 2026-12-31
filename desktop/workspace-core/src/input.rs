@@ -2174,8 +2174,13 @@ fn base_keysym(
         .map_or(fallback, |s| s.raw())
 }
 
-fn picker_active(state: &WorkspaceCore) -> bool {
-    state.overview_showing() && !state.overview.app_grid && state.focused_layer.is_none()
+/// Whether plain keys go to the search of the overview. An open menu of the bar, such
+/// as the dash, keeps them, because it has the keyboard.
+pub(crate) fn picker_active(state: &WorkspaceCore) -> bool {
+    state.overview_showing()
+        && !state.overview.app_grid
+        && state.focused_layer.is_none()
+        && state.popup_grab.as_ref().is_none_or(|g| g.has_ended())
 }
 
 fn vt_request(pressed: bool, sym: u32, ctrl_alt: bool) -> Option<i32> {

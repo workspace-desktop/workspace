@@ -787,6 +787,31 @@ mod tests {
         }
 
         #[test]
+        fn a_menu_over_the_overview_gets_the_keys() {
+            let mut event_loop: EventLoop<CalloopData> = EventLoop::try_new().unwrap();
+            let display: Display<WorkspaceCore> = Display::new().unwrap();
+            let display_handle = display.handle();
+            let state = WorkspaceCore::new(&mut event_loop, display);
+            let mut data = CalloopData {
+                state,
+                display_handle,
+            };
+            let mut app = ClientConn::connect(&mut data);
+            pump(&mut event_loop, &mut data, &mut [&mut app]);
+            let (_surf, xdg, _top) = create_toplevel(&app);
+            pump(&mut event_loop, &mut data, &mut [&mut app]);
+
+            data.state.overview.showing = true;
+            assert!(crate::input::picker_active(&data.state));
+            let (_menu, _menu_xdg, popup) =
+                open_grabbed_popup(&mut event_loop, &mut data, &mut app, &xdg, &mut []);
+            assert!(!crate::input::picker_active(&data.state));
+            popup.destroy();
+            pump(&mut event_loop, &mut data, &mut [&mut app]);
+            assert!(crate::input::picker_active(&data.state));
+        }
+
+        #[test]
         fn click_dismiss_and_self_close_send_only_necessary_keyboard_enter_leave_events() {
             let mut event_loop: EventLoop<CalloopData> = EventLoop::try_new().unwrap();
             let display: Display<WorkspaceCore> = Display::new().unwrap();

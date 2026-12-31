@@ -25,6 +25,8 @@ import {
     filesLensItems, homeFilesItems, homeSections, isMedia, newestMatching, planSections, uniqueByUri,
 } from '../../dash-model.js';
 import { holdClicks } from '../../../workspace-theme/clicks.js';
+import { rankApps } from '../../../workspace-launcher/app-search.js';
+import { discoverApps } from '../../../workspace-launcher/apps.js';
 import { pathTip, wrapTip } from '../../../workspace-theme/tooltip.js';
 import { sizeDockButton } from '../../indicators.js';
 import { Thumbnails } from '../../thumbs.js';
@@ -162,23 +164,11 @@ export function enable(ctx) {
     btn.update_property([Gtk.AccessibleProperty.LABEL], ['Dash']);
 
     // ---- data ---------------------------------------------------------------------
-    let apps = []; // { info, name, lower, categories }
+    // The same list as in the launcher and the app grid, with the AppImages that have
+    // no entry in any menu. Those have no `info`.
+    let apps = [];
     const rescanApps = () => {
-        apps = [];
-        for (const info of Gio.AppInfo.get_all()) {
-            try {
-                if (!info.should_show()) continue;
-                const name = info.get_display_name() || info.get_name() || '';
-                if (!name) continue;
-                apps.push({
-                    info,
-                    name,
-                    lower: `${name} ${info.get_description() || ''}`.toLowerCase(),
-                    categories: info.get_categories?.() || '',
-                });
-            } catch (e) { /* skip a broken .desktop file */ }
-        }
-        apps.sort((a, b) => a.name.localeCompare(b.name));
+        apps = discoverApps();
     };
 
     // Recent files, newest first: { uri, name, mime }
@@ -319,7 +309,8 @@ export function enable(ctx) {
     const launchApp = (a) => {
         pop.popdown();
         try {
-            ctx.launchApp(a.info);
+            if (a.info) ctx.launchApp(a.info);
+            else a.launch();
         } catch (e) {
             ctx.logError(e, `dash: launch failed for ${a.name}`);
         }
@@ -367,16 +358,16 @@ export function enable(ctx) {
     };
     let openAppIcons = [];
     let stopAccent = null;
-    const applyAppIcon = (icon, info) => {
-        const gi = desktopAppIcon(info);
+    const applyAppIcon = (icon, a) => {
+        const gi = a.info ? desktopAppIcon(a.info) : a.icon;
         if (gi) icon.set_from_gicon(gi);
         else icon.set_from_icon_name('application-x-executable');
     };
     const appTile = (a) =>
         tile(a.name, (icon) => {
-            applyAppIcon(icon, a.info);
-            openAppIcons.push({ icon, info: a.info });
-        }, wrapTip(a.info.get_description() || a.name));
+            applyAppIcon(icon, a);
+            openAppIcons.push({ icon, app: a });
+        }, wrapTip(a.info?.get_description() || a.name));
     const fileTip = (uri) => {
         const path = Gio.File.new_for_uri(uri).get_path();
         return path ? pathTip(path, GLib.get_home_dir()) : wrapTip(GLib.uri_unescape_string(uri, null) || uri);
@@ -506,7 +497,10 @@ export function enable(ctx) {
     const sectionsFor = (lens, q) => {
         const sel = filtersFor(lens);
         const matchFile = (f) => !q || f.name.toLowerCase().includes(q);
-        const appHits = () => apps.filter((a) => (!q || a.lower.includes(q)) && (lens !== 'apps' || appPassesFilter(a.categories, sel)));
+        const appHits = () => {
+            const kept = lens === 'apps' ? apps.filter((a) => appPassesFilter(a.info?.get_categories?.() || '', sel)) : apps;
+            return q ? rankApps(kept, q) : kept;
+        };
         const media = (id) => {
             const { dir, mime } = MEDIA_LENS[id];
             return uniqueByUri(
@@ -809,7 +803,7 @@ export function enable(ctx) {
                 const kept = [];
                 for (const entry of openAppIcons) {
                     if (!entry.icon.is_ancestor(pop)) continue;
-                    applyAppIcon(entry.icon, entry.info);
+                    applyAppIcon(entry.icon, entry.app);
                     kept.push(entry);
                 }
                 openAppIcons = kept;
