@@ -481,7 +481,13 @@ done
 # Keeps the desktop in memory when another program fills it. The files for the system
 # manager that belong to it are in ROOT_FILES.
 MEMORY_CONF=60-workspace-desktop.conf
-install -D -m644 "$HERE/session/systemd/session.slice.d/$MEMORY_CONF" "$UNIT_DIR/session.slice.d/$MEMORY_CONF"
+# Whether someone switched the systemd file $1 off with a link to /dev/null. Then it stays off.
+switched_off() {
+    [ "$(stat -L -c %t:%T "$1" 2>/dev/null)" = 1:3 ] || return 1
+    echo "    $1 is switched off with a link to /dev/null, so it stays off"
+}
+switched_off "$UNIT_DIR/session.slice.d/$MEMORY_CONF" \
+    || install -D -m644 "$HERE/session/systemd/session.slice.d/$MEMORY_CONF" "$UNIT_DIR/session.slice.d/$MEMORY_CONF"
 # WORKSPACE_ROOT for the component units (so extensions/config resolve).
 mkdir -p "$UNIT_DIR/workspace-compositor.service.d" \
          "$UNIT_DIR/workspace-bar.service.d" \
@@ -564,11 +570,7 @@ root_todo=()   # the specs that differ
 root_after=()  # the commands that follow them, for $PENDING
 for spec in "${ROOT_FILES[@]}"; do
     src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
-    # An administrator switches a file of systemd off with a link to /dev/null. Leave it off.
-    if [[ "$dest" = /etc/systemd/* && "$(stat -L -c %t:%T "$dest" 2>/dev/null)" = 1:3 ]]; then
-        echo "    $dest is switched off with a link to /dev/null, so it stays off"
-        continue
-    fi
+    if [[ "$dest" = /etc/systemd/* ]] && switched_off "$dest"; then continue; fi
     # Content AND mode: a session script that lost its x bit is as broken as a stale one.
     if ! cmp -s "$src" "$dest" || [ "$(stat -c %a "$dest" 2>/dev/null)" != "$mode" ] \
        || [ "$(stat -c %u:%g "$dest" 2>/dev/null)" != "0:0" ]; then
@@ -637,7 +639,10 @@ else
         copy="${dest#/}"
         copy="$pending_files/${copy//\//-}"
         cp -- "$src" "$copy"
-        root_cmds+=("sudo install -D -o root -g root -m $mode $(printf '%q' "$copy") $(printf '%q' "$dest")")
+        # The script can run much later, and the file can be switched off by then.
+        off=
+        [[ "$dest" != /etc/systemd/* ]] || off="[ \"\$(stat -L -c %t:%T $(printf '%q' "$dest") 2>/dev/null)\" = 1:3 ] || "
+        root_cmds+=("${off}sudo install -D -o root -g root -m $mode $(printf '%q' "$copy") $(printf '%q' "$dest")")
     done
     root_cmds+=("${root_after[@]}")
     # A new private file renamed over the old one, never a write into it. Whatever is

@@ -154,7 +154,7 @@ for changed system files. The DNS resolver is installed but not enabled.
 | `/usr/lib/workspace/` | `workspace-resolver`, `workspace-resolver-ctl` and `workspace-tmp` |
 | `/usr/share/polkit-1/actions/` | `org.workspacedesktop.resolver.policy` and `org.workspacedesktop.tmp.policy`, which say who may change the resolver and `/tmp` |
 | `/etc/systemd/system/workspace-resolver.service` | Resolver system unit |
-| `/etc/systemd/system/user@.service.d/60-workspace-desktop.conf` | Makes Linux close the biggest program when the memory is full, and not the session first |
+| `/etc/systemd/system/user@.service.d/60-workspace-desktop.conf` | When the memory is full, Linux closes the session late instead of first |
 | `60-workspace-desktop.conf` in `/etc/systemd/system/user.slice.d/` and `/etc/systemd/system/user-.slice.d/` | The part of the memory protection that systemd needs in the groups above the session |
 | `$XDG_CONFIG_HOME/xdg-desktop-portal-wlr/Workspace` | Workspace screencast chooser config; defaults to `~/.config/...` |
 

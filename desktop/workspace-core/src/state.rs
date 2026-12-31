@@ -6498,7 +6498,8 @@ pub(crate) fn deny_core_dumps(command: &mut std::process::Command) {
 /// old one. An error only leaves the score as it is.
 ///
 /// The lock screen keeps the low score, because the session needs it and it opens nothing. So
-/// do tools that end at once, like the one that plays a sound.
+/// do tools that end at once, like the one that plays a sound. The test
+/// `every_start_sets_the_memory_score` has the whole list.
 pub(crate) fn usual_memory_score(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
     // SAFETY: `raise_low_score` makes only async-signal-safe calls.
@@ -7492,6 +7493,91 @@ mod helper_spawn_tests {
         // that the program starts and keeps what it had.
         assert!(score("-100") >= 0);
         assert_eq!(score("900"), 900);
+    }
+
+    /// A forgotten start gives the low score to a program and to everything it opens. So each
+    /// function that starts one calls `usual_memory_score`, or stands here with the reason.
+    #[test]
+    fn every_start_sets_the_memory_score() {
+        // The file, and the rest of the line after `Command::new(`.
+        const OTHERS: &[(&str, &str)] = &[
+            // The lock screen, which the session needs.
+            ("session_lock.rs", "path);"),
+            // They raise their own score.
+            ("agent/live.rs", "\"/usr/bin/systemd-run\");"),
+            ("iconhelper.rs", "exe);"),
+            ("live/launch.rs", "\"/usr/bin/bwrap\");"),
+            // The function that gets the command sets it.
+            ("magic/mod.rs", "crate::state::component_script("),
+            ("search_panel.rs", "\"gjs\");"),
+            ("search_panel.rs", "GSETTINGS);"),
+            ("voice/card.rs", "\"/usr/bin/gsettings\");"),
+            // The program that starts this helper sets it.
+            (
+                "main.rs",
+                "args.next().ok_or(io::ErrorKind::InvalidInput)?);",
+            ),
+            // They end at once and open nothing.
+            ("agent/x11.rs", "\"timeout\")"),
+            ("appsearch.rs", "\"systemd-run\")"),
+            ("live/controls/bus/guard.rs", "\"/usr/bin/gsettings\")"),
+            ("sounds.rs", "\"pw-play\")"),
+            ("sounds.rs", "\"paplay\")"),
+            ("state.rs", "\"timeout\")"),
+            ("usage.rs", "program)"),
+            ("voice/tools.rs", "\"/usr/bin/wpctl\");"),
+        ];
+        fn files(dir: &std::path::Path, all: &mut Vec<std::path::PathBuf>) {
+            for path in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+                let name = path.file_name().unwrap().to_string_lossy();
+                let tests = name.contains("test") || name == "regression" || name == "bin";
+                if path.is_dir() && !tests {
+                    files(&path, all);
+                } else if name.ends_with(".rs") && !tests {
+                    all.push(path);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all = Vec::new();
+        files(&src, &mut all);
+        let depth = |line: &str| line.len() - line.trim_start().len();
+        let function = |line: &str| {
+            let line = line.trim_start();
+            line.starts_with("fn ") || line.starts_with("pub") && line.contains(" fn ")
+        };
+        let mut found = 0;
+        let mut forgotten = Vec::new();
+        for path in all {
+            let code = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = code.lines().collect();
+            let file = path.strip_prefix(&src).unwrap().to_str().unwrap();
+            for (i, line) in lines.iter().enumerate() {
+                let Some((_, program)) = line.split_once("Command::new(") else {
+                    continue;
+                };
+                let around = |n: &usize| function(lines[*n]) && depth(lines[*n]) < depth(line);
+                let Some(first) = (0..i).rev().find(around) else {
+                    continue;
+                };
+                // Code of a module inside a file is a test, like a function marked as one.
+                let mut above = lines[..=first].iter().rev();
+                let outer = above.find(|l| l.starts_with(char::is_alphabetic));
+                let module = outer.is_some_and(|l| l.starts_with("mod ") || l.contains(" mod "));
+                if module || first > 0 && lines[first - 1].trim() == "#[test]" {
+                    continue;
+                }
+                found += 1;
+                let end = " ".repeat(depth(lines[first])) + "}";
+                let mut body = lines[i..].iter().take_while(|l| **l != end);
+                let sets = body.any(|l| l.contains("usual_memory_score("));
+                if !sets && !OTHERS.contains(&(file, program)) {
+                    forgotten.push(format!("{file}:{}: {}", i + 1, line.trim()));
+                }
+            }
+        }
+        assert!(found > 30, "only {found} starts found");
+        assert!(forgotten.is_empty(), "{forgotten:#?}");
     }
 
     #[test]

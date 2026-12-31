@@ -331,14 +331,30 @@ class InstallUpdateTests(unittest.TestCase):
         self.assert_memory_files()
         self.assertIn('when you restart the computer', result.stdout)
 
-    def test_a_switched_off_memory_file_stays_off(self):
-        off = next(iter(self.memory_files()))
+    def test_deferred_root_step_leaves_a_file_off_that_was_switched_off_since(self):
+        self.env['DENY_SUDO'] = '1'
+        self.run_script('install-systemd-session.sh')
+        self.env.pop('DENY_SUDO')
+        [off, *others] = self.memory_files()
         off.parent.mkdir(parents=True)
         off.symlink_to('/dev/null')
-        result = self.run_script('install-systemd-session.sh')
+        pending = self.home / '.local/share/workspace/pending-root-step.sh'
+        result = subprocess.run(['bash', str(pending)], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(off.is_symlink())
-        self.assertIn('stays off', result.stdout)
-        for path in list(self.memory_files())[1:]: self.assertTrue(path.is_file(), path)
+        for path in others: self.assertTrue(path.is_file(), path)
+
+    def test_a_switched_off_memory_file_stays_off(self):
+        # One of the system and the one of the user.
+        [first, *between, last] = self.memory_files()
+        for off in (first, last):
+            off.parent.mkdir(parents=True)
+            off.symlink_to('/dev/null')
+        result = self.run_script('install-systemd-session.sh')
+        for off in (first, last):
+            self.assertTrue(off.is_symlink(), off)
+        self.assertEqual(result.stdout.count('is switched off with a link to /dev/null'), 2)
+        for path in between: self.assertTrue(path.is_file(), path)
         # Nothing is left to do, so the next run asks for no password.
         self.clear_calls()
         self.run_script('install-systemd-session.sh', '--no-build')

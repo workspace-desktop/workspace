@@ -85,6 +85,8 @@ impl WorkspaceCore {
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
         crate::state::deny_core_dumps(&mut command);
         crate::state::apply_gjs_glibc_tunables(&mut command);
+        // It opens T3 Code when that is closed.
+        crate::state::usual_memory_score(&mut command);
         let (tx, rx) = calloop::channel::channel();
         let source = self.loop_handle.insert_source(rx, move |event, _, data| {
             if let Event::Msg(reply) = event {
