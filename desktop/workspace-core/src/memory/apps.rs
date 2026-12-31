@@ -877,8 +877,10 @@ impl Target {
                 .is_some_and(|(p, _)| p.program() == crate::authz::BRIDGE_NAME)
         };
         let mut owners: HashSet<u32> = open.iter().map(|v| v.pid).collect();
+        let mut silent = false;
         let x11 = if open.iter().any(|v| bridged(v.pid)) {
             let shown = super::x11::shown();
+            silent = shown.is_none();
             owners.extend(shown.iter().flatten().map(|w| w.pid));
             owners.retain(|pid| !bridged(*pid));
             if bridged(win.pid) {
@@ -901,13 +903,17 @@ impl Target {
             None
         };
         mark_opened(&mut all, |pid| owners.contains(&pid));
-        // One that closed its window goes on as an app of its own.
-        owners.extend(
-            all.values()
-                .filter(|(p, _)| p.had_window)
-                .map(|(p, _)| p.pid),
-        );
-        Self::find(x11.unwrap_or(win.pid), x11, &win.app_id, &all, &owners)
+        let target = Self::find(x11.unwrap_or(win.pid), x11, &win.app_id, &all, &owners)?;
+        Some(if silent { target.alone() } else { target })
+    }
+
+    /// For when the X11 server does not answer. What an app started in the unit of the bus
+    /// or the portal can then be another app with a window there, so it stays.
+    fn alone(mut self) -> Self {
+        if self.members.first().is_some_and(|p| p.opened) {
+            self.members.truncate(1);
+        }
+        self
     }
 
     /// `owners` are the processes that own a window.
@@ -1047,7 +1053,7 @@ fn lineage(q: &Identity, owner: &Identity, all: &Processes, owners: &HashSet<u32
         if q.pid == owner.pid {
             return Lineage::Child;
         }
-        if owners.contains(&q.pid) && q.exe != owner.exe {
+        if q.had_window || owners.contains(&q.pid) && q.exe != owner.exe {
             return Lineage::Other;
         }
         let parent = all.get(&q.parent).map(|(p, _)| p);
@@ -2213,9 +2219,13 @@ mod tests {
             run(820060, 1, "helper", "other.service"),
             // A document that was opened in the file manager.
             run(820070, 820030, "soffice.bin", bus),
+            // One app starts another, and both are the same program.
+            run(820080, 820020, "python3", bus),
+            run(820081, 820080, "python3", bus),
+            run(820082, 820080, "python3", bus),
         ]);
         let needed = [820052, 820053, 820054, 820060];
-        let windows: HashMap<u32, String> = [820010, 820030, 820040, 820070]
+        let windows: HashMap<u32, String> = [820010, 820030, 820040, 820070, 820080, 820081]
             .into_iter()
             .chain(needed)
             .map(|pid| (pid, String::new()))
@@ -2231,7 +2241,9 @@ mod tests {
         };
         assert!(free(&all).is_empty());
         mark_opened(&mut all, |pid| windows.contains_key(&pid));
-        let apps = [820010, 820011, 820030, 820040, 820041, 820042, 820070];
+        let apps = [
+            820010, 820011, 820030, 820040, 820041, 820042, 820070, 820080, 820081, 820082,
+        ];
         assert_eq!(free(&all), apps);
 
         let rows = |all: &Processes, windows: &HashMap<u32, String>| {
@@ -2250,17 +2262,23 @@ mod tests {
             vec![820040, 820041],
             vec![820042],
             vec![820070],
+            vec![820080, 820082],
+            vec![820081],
         ];
         assert_eq!(rows(&all, &windows), want);
 
-        let owners = windows.keys().copied().collect();
-        let close = |pid| Target::find(pid, None, "", &all, &owners).unwrap();
-        let firefox = close(820010);
-        assert_eq!(firefox.reason, "");
-        let pids: Vec<_> = firefox.members.iter().map(|p| p.pid).collect();
-        assert_eq!(pids, [820010, 820011]);
+        let close = |all: &Processes, pid| {
+            let owners = windows.keys().copied().collect();
+            Target::find(pid, None, "", all, &owners).unwrap()
+        };
+        let ends = |t: Target| t.members.iter().map(|p| p.pid).collect::<Vec<_>>();
+        assert_eq!(close(&all, 820010).reason, "");
+        assert_eq!(ends(close(&all, 820010)), [820010, 820011]);
+        assert_eq!(ends(close(&all, 820010).alone()), [820010]);
+        assert_eq!(ends(close(&all, 820030)), [820030]);
+        assert_eq!(ends(close(&all, 820080)), [820080, 820082]);
         for pid in needed {
-            assert_eq!(close(pid).reason, "Your computer needs this");
+            assert_eq!(close(&all, pid).reason, "Your computer needs this");
         }
 
         // The windows are gone, the apps are not, and one starts another process. Every
@@ -2271,6 +2289,11 @@ mod tests {
         let mut want = want.to_vec();
         want[0].push(820012);
         assert_eq!(rows(&all, &HashMap::new()), want);
+        // Force close does not take an app along that was started here and has no window now.
+        for (pid, want) in [(820030, vec![820030]), (820080, vec![820080, 820082])] {
+            let target = Target::find(pid, None, "", &all, &HashSet::from([pid]));
+            assert_eq!(ends(target.unwrap()), want);
+        }
         let known = |pid: u32| opened().get(&(pid, pid.into())).copied();
         assert_eq!(known(820070), Some(true));
         assert_eq!(known(820012), Some(false));
