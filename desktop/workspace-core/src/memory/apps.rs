@@ -6,13 +6,13 @@ use calloop::channel::Sender;
 use smithay::reexports::rustix::process::{
     geteuid, pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 struct Identity {
     pid: u32,
     start: u64,
@@ -23,6 +23,17 @@ struct Identity {
     shell: bool,
     /// An app that another app asked for, see [`mark_opened`].
     opened: bool,
+    /// Such an app that has a window of its own, or had one.
+    had_window: bool,
+}
+
+/// The same process with the same rights. What [`mark_opened`] found out about it since
+/// then makes it no other one.
+impl PartialEq for Identity {
+    fn eq(&self, other: &Self) -> bool {
+        let key = |p: &Self| (p.pid, p.start, p.parent, p.uid, p.shell);
+        key(self) == key(other) && self.unit == other.unit && self.exe == other.exe
+    }
 }
 
 fn field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
@@ -80,9 +91,10 @@ fn starter(unit: &str) -> bool {
         .any(|name| unit.ends_with(name))
 }
 
-/// The apps that [`mark_opened`] found, as the number and the start of each process.
-fn opened() -> MutexGuard<'static, BTreeSet<(u32, u64)>> {
-    static KNOWN: Mutex<BTreeSet<(u32, u64)>> = Mutex::new(BTreeSet::new());
+/// The apps that [`mark_opened`] found, as the number and the start of each process, and
+/// whether it had a window of its own.
+fn opened() -> MutexGuard<'static, BTreeMap<(u32, u64), bool>> {
+    static KNOWN: Mutex<BTreeMap<(u32, u64), bool>> = Mutex::new(BTreeMap::new());
     KNOWN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -113,17 +125,19 @@ fn mark_opened(all: &mut Processes, windowed: impl Fn(u32) -> bool) {
     let found: Vec<_> = all
         .values()
         .map(|(p, _)| p)
-        .filter(|p| !p.opened && starter(&p.unit) && app(p) && from_app(p))
-        .map(|p| (p.pid, p.start))
+        .filter(|p| starter(&p.unit) && app(p))
+        .map(|p| (p, p.had_window || windowed(p.pid)))
+        .filter(|(p, window)| p.had_window != *window || !p.opened && from_app(p))
+        .map(|(p, window)| (p.pid, p.start, window))
         .collect();
     let mut known = opened();
     if known.len() > 1024 {
-        known.retain(|(pid, start)| all.get(pid).is_some_and(|(p, _)| p.start == *start));
+        known.retain(|(pid, start), _| all.get(pid).is_some_and(|(p, _)| p.start == *start));
     }
-    for (pid, start) in found {
-        known.insert((pid, start));
+    for (pid, start, window) in found {
+        *known.entry((pid, start)).or_default() |= window;
         if let Some((p, _)) = all.get_mut(&pid) {
-            p.opened = true;
+            (p.opened, p.had_window) = (true, window);
         }
     }
 }
@@ -186,13 +200,17 @@ impl Identity {
             let kb = field(&status, name).and_then(|s| s.parse::<u64>().ok());
             kb.unwrap_or(0).saturating_mul(1024)
         });
+        let known = starter(&unit)
+            .then(|| opened().get(&(pid, start)).copied())
+            .flatten();
         Some((
             Self {
                 pid,
                 start,
                 parent,
                 uid,
-                opened: starter(&unit) && opened().contains(&(pid, start)),
+                opened: known.is_some(),
+                had_window: known == Some(true),
                 unit,
                 exe,
                 shell,
@@ -203,6 +221,15 @@ impl Identity {
 
     fn program(&self) -> &str {
         self.exe.rsplit('/').next().unwrap_or("")
+    }
+
+    /// The name without what NixOS adds. It puts a script with the name of the program in
+    /// front of many of them, and calls the program ".kwalletd6-wrapped".
+    fn plain_program(&self) -> &str {
+        let name = self.program();
+        name.strip_prefix('.')
+            .and_then(|s| s.trim_end_matches('_').strip_suffix("-wrapped"))
+            .unwrap_or(name)
     }
 
     fn desktop(&self) -> bool {
@@ -274,7 +301,7 @@ impl Identity {
     }
 
     fn vital(&self) -> bool {
-        let name = self.program();
+        let name = self.plain_program();
         let unit = self.unit.rsplit('/').next().unwrap_or("");
         // Many apps start this way, such as "dbus-:1.2-org.gnome.Nautilus@0.service".
         let by_bus = unit.starts_with("dbus-:") || self.opened;
@@ -284,10 +311,10 @@ impl Identity {
                 name,
                 "xdg-dbus-proxy" | "systemd-inhibit" | "dbus-run-session"
             );
-        matches!(
-            name,
-            "workspace-core" | "workspace-lock" | crate::authz::BRIDGE_NAME
-        ) || self.desktop()
+        matches!(name, "workspace-core" | "workspace-lock")
+            // The build for NixOS has the wrapped name in this constant.
+            || self.program() == crate::authz::BRIDGE_NAME
+            || self.desktop()
             || [
                 "systemd",
                 "dbus-",
@@ -310,7 +337,13 @@ impl Identity {
                 "gnome-session",
                 "at-spi",
                 "gvfs",
+                // These ask for passwords. The bus can start them in its own unit.
                 "pinentry",
+                "gcr-prompter",
+                "gcr-ssh",
+                "gcr4-ssh",
+                "ksecretd",
+                "kiod",
             ]
             .iter()
             .any(|s| !helper && name.starts_with(s) || unit.starts_with(s) && !by_bus)
@@ -501,7 +534,8 @@ fn group(p: &Identity, all: &Processes, windows: &HashMap<u32, String>) -> Strin
     }
     let mut root = p;
     for _ in 0..48 {
-        if windows.contains_key(&root.pid) {
+        // An app that another one started stays a row of its own when its window closes.
+        if windows.contains_key(&root.pid) || root.had_window {
             break;
         }
         let Some((parent, _)) = all.get(&root.parent) else {
@@ -867,6 +901,12 @@ impl Target {
             None
         };
         mark_opened(&mut all, |pid| owners.contains(&pid));
+        // One that closed its window goes on as an app of its own.
+        owners.extend(
+            all.values()
+                .filter(|(p, _)| p.had_window)
+                .map(|(p, _)| p.pid),
+        );
         Self::find(x11.unwrap_or(win.pid), x11, &win.app_id, &all, &owners)
     }
 
@@ -2106,6 +2146,9 @@ mod tests {
             "pipewire",
             "wireplumber",
             "xdg-desktop-portal",
+            ".xdg-desktop-portal-gtk-wrapped",
+            "gcr-prompter",
+            "gcr4-ssh-askpass",
             "sddm",
             "gnome-keyring-daemon",
             "dbus-broker",
@@ -2140,7 +2183,7 @@ mod tests {
         assert!(other.pin().is_none());
     }
 
-    /// Taken from a click on a link in Fedora, and from "Show in Files" in Debian.
+    /// Taken from a click on a link in Fedora, and from "Show in Files" in Ubuntu.
     #[test]
     fn an_app_that_another_app_asked_for_can_be_stopped() {
         let slice = "/user.slice/user-1000.slice/user@1000.service/session.slice";
@@ -2165,11 +2208,18 @@ mod tests {
             run(820051, 820020, "gnome-keyring-daemon", bus),
             // It has a window too, but the session needs it.
             run(820052, 820020, "xdg-desktop-portal-gtk", bus),
+            run(820053, 820020, "gcr-prompter", bus),
+            run(820054, 820020, "ksecretd", bus),
             run(820060, 1, "helper", "other.service"),
+            // A document that was opened in the file manager.
+            run(820070, 820030, "soffice.bin", bus),
         ]);
-        let windows: HashMap<u32, String> = [820010, 820030, 820040, 820052, 820060]
+        let needed = [820052, 820053, 820054, 820060];
+        let windows: HashMap<u32, String> = [820010, 820030, 820040, 820070]
+            .into_iter()
+            .chain(needed)
             .map(|pid| (pid, String::new()))
-            .into();
+            .collect();
         let free = |all: &Processes| {
             let mut free: Vec<_> = all
                 .values()
@@ -2181,17 +2231,27 @@ mod tests {
         };
         assert!(free(&all).is_empty());
         mark_opened(&mut all, |pid| windows.contains_key(&pid));
-        let apps = [820010, 820011, 820030, 820040, 820041, 820042];
+        let apps = [820010, 820011, 820030, 820040, 820041, 820042, 820070];
         assert_eq!(free(&all), apps);
 
-        let mut rows: Vec<_> = grouped(&all, &windows, Some(&HashSet::new()), 0)
-            .into_iter()
-            .filter(|a| a.reason.is_empty())
-            .map(|a| a.members.iter().map(|p| p.pid).collect::<Vec<_>>())
-            .collect();
-        rows.sort();
-        let want = [vec![820010, 820011], vec![820030], vec![820040, 820041]];
-        assert_eq!(rows[..3], want);
+        let rows = |all: &Processes, windows: &HashMap<u32, String>| {
+            let mut rows = BTreeMap::<String, Vec<u32>>::new();
+            for (p, _) in all.values().filter(|(p, _)| !p.protected()) {
+                rows.entry(group(p, all, windows)).or_default().push(p.pid);
+            }
+            let mut rows: Vec<_> = rows.into_values().collect();
+            rows.iter_mut().for_each(|r| r.sort());
+            rows.sort();
+            rows
+        };
+        let want = [
+            vec![820010, 820011],
+            vec![820030],
+            vec![820040, 820041],
+            vec![820042],
+            vec![820070],
+        ];
+        assert_eq!(rows(&all, &windows), want);
 
         let owners = windows.keys().copied().collect();
         let close = |pid| Target::find(pid, None, "", &all, &owners).unwrap();
@@ -2199,16 +2259,24 @@ mod tests {
         assert_eq!(firefox.reason, "");
         let pids: Vec<_> = firefox.members.iter().map(|p| p.pid).collect();
         assert_eq!(pids, [820010, 820011]);
-        for pid in [820052, 820060] {
+        for pid in needed {
             assert_eq!(close(pid).reason, "Your computer needs this");
         }
 
-        // The window is gone, the app is not, and it starts one more process.
+        // The windows are gone, the apps are not, and one starts another process. Every
+        // app keeps its row, so "Force stop" still finds what "Stop" asked to close.
         all.extend([run(820012, 820010, "firefox-content", portal)]);
         mark_opened(&mut all, |_| false);
-        assert!(all[&820010].0.opened && all[&820012].0.opened);
         assert_eq!(free(&all).len(), apps.len() + 1);
-        assert!(opened().contains(&(820012, 820012)));
+        let mut want = want.to_vec();
+        want[0].push(820012);
+        assert_eq!(rows(&all, &HashMap::new()), want);
+        let known = |pid: u32| opened().get(&(pid, pid.into())).copied();
+        assert_eq!(known(820070), Some(true));
+        assert_eq!(known(820012), Some(false));
+        assert!(needed.iter().all(|pid| known(*pid).is_none()));
+        // What is known about a process by now does not make it another one.
+        assert!(all[&820012].0 == run(820012, 820010, "firefox-content", portal).1 .0);
     }
 
     #[test]
