@@ -3,6 +3,7 @@
 //! for the list or for the password that another program needs. The Core draws the
 //! warning itself (`panel`, `screen`), so nothing has to start when memory is full.
 pub(crate) mod apps;
+pub(crate) mod code;
 mod panel;
 mod screen;
 mod typed;

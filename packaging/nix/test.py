@@ -133,6 +133,13 @@ with subtest("a full memory does not end the desktop first"):
         group += f"/{part}"
         kept = machine.succeed(f"cat {group}/memory.min").strip()
         assert kept == str(512 * 1024 * 1024), f"{group}: {kept}"
+    # It keeps the code of its libraries too. Those can count for the login screen.
+    kept = "grep VmLck /proc/$(pgrep -u alice -x workspace-core | head -n 1)/status"
+    locked = int(machine.succeed(kept).split()[1])
+    assert locked > 50000, f"{locked} kB"
+    # The programs that it starts keep the usual limit.
+    limit = "grep 'locked memory' /proc/$(pgrep -u alice -x workspace-core | head -n 1)/limits"
+    assert machine.succeed(limit).split()[3:5] == ["8388608", str(1 << 30)]
 
 with subtest("the launcher starts a terminal and an X11 app"):
     launch("foot", "foot")

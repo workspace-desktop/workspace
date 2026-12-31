@@ -172,7 +172,10 @@ across users on the machine.
 
 The four `60-workspace-desktop.conf` files take full effect after a restart of the computer.
 The three in `/etc` apply to every user and every desktop. They protect up to 512 MB for all
-users together, and only memory that is in use. To switch one off, replace it with a link to
+users together, and only memory that is in use. The one for `user@.service` also lets a
+program ask to lock up to 1 GB of memory instead of 8 MB. The compositor does that for the
+code of its libraries. A `memlock` line in `limits.conf` wins over it, and
+`DefaultLimitMEMLOCK` in `system.conf` does not. To switch one off, replace it with a link to
 `/dev/null`. The installer leaves such a link alone.
 
 Log out and select **Workspace (systemd)** in the display manager. Do not start

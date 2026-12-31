@@ -19,7 +19,7 @@ done
 # What the files say, without the comments.
 slice='[Slice] MemoryMin=512M'
 declare -A want=(
-    [system/user@.service.d]='[Service] OOMScoreAdjust=-100 MemoryMin=512M'
+    [system/user@.service.d]='[Service] OOMScoreAdjust=-100 MemoryMin=512M LimitMEMLOCK=8M:1G'
     [system/user.slice.d]="$slice"
     [system/user-.slice.d]="$slice"
     [user/session.slice.d]="$slice"

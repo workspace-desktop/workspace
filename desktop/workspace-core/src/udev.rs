@@ -852,6 +852,9 @@ fn device_added(
     );
     gamma_kick(state, node);
     state.memory_prepare();
+    // The driver of this card is loaded now.
+    crate::memory::code::keep();
+    crate::sounds::prepare();
     refresh_phantom_map(state.udev.as_ref(), &mut state.displays);
     if hotplug && count > 0 {
         state.start_hotplug_pulse();
