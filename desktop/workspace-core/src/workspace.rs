@@ -1275,7 +1275,7 @@ impl WorkspaceCore {
                 });
             }
             for id in incoming {
-                self.note_incoming_id(idx, id);
+                self.workspaces[idx].note_incoming(id);
             }
             // No arrange now: activate_workspace arranges the target on entry.
         }
@@ -2825,18 +2825,7 @@ impl WorkspaceCore {
     /// layout that places arrivals (Chill) does so on activation.
     fn note_incoming(&mut self, target: usize, window: &smithay::desktop::Window) {
         if let Some(id) = layout::window_state(window).map(|s| s.id) {
-            self.note_incoming_id(target, id);
-        }
-    }
-
-    fn note_incoming_id(&mut self, target: usize, id: layout::WinId) {
-        let layouts = &mut self.workspaces[target].layouts;
-        // One that has not drawn yet opens there: the layout of its screen waits for it already.
-        if layouts.values().any(|l| l.awaits_placement(id)) {
-            return;
-        }
-        for l in layouts.values_mut() {
-            l.note_incoming(id);
+            self.workspaces[target].note_incoming(id);
         }
     }
 

@@ -1312,10 +1312,28 @@ impl Workspace {
     }
 
     /// Drop layouts for outputs that no longer exist (monitor unplugged). Keeping
-    /// them would leak one layout per connector name ever seen.
+    /// them would leak one layout per connector name ever seen. The windows they still had to
+    /// place are on another screen by now, whose layout does that.
     pub fn retain_outputs(&mut self, live: &std::collections::HashSet<String>) {
+        let gone = self
+            .layouts
+            .iter()
+            .filter(|(name, _)| !live.contains(*name));
+        let unplaced: Vec<WinId> = gone.flat_map(|(_, l)| l.incoming()).collect();
         self.layouts.retain(|name, _| live.contains(name));
         self.kinds.retain(|name, _| live.contains(name));
+        unplaced.into_iter().for_each(|id| self.note_incoming(id));
+    }
+
+    /// Say that window `id` is new here ([`Layout::note_incoming`]). The layout of its screen
+    /// places it. One that has not drawn yet opens here, and that layout waits for it already.
+    pub fn note_incoming(&mut self, id: WinId) {
+        if self.layouts.values().any(|l| l.awaits_placement(id)) {
+            return;
+        }
+        for layout in self.layouts.values_mut() {
+            layout.note_incoming(id);
+        }
     }
 }
 
@@ -2140,17 +2158,18 @@ pub fn fit_within(size: Size<i32, Logical>, area: Size<i32, Logical>) -> Size<i3
 }
 
 /// The size a window that opens with `size` gets on a screen with this `room`, and never less
-/// than `least`, the smallest one its app draws. Pure.
+/// than `least`, the smallest one its app allows. An app that draws less than that by itself is
+/// left alone. Pure.
 fn opening_size(
     size: Size<i32, Logical>,
     least: Size<i32, Logical>,
     room: Size<i32, Logical>,
 ) -> Size<i32, Logical> {
+    if size.w < least.w || size.h < least.h {
+        return size;
+    }
     let fitted = fit_within(size, room);
-    Size::from((
-        fitted.w.max(least.w).min(size.w),
-        fitted.h.max(least.h).min(size.h),
-    ))
+    Size::from((fitted.w.max(least.w), fitted.h.max(least.h)))
 }
 
 /// Ask `window`, which just opened with `size`, to fit into `room`, and return the size it is
@@ -2424,6 +2443,8 @@ mod partition_tests {
             size(640, 480),
             "it is never made larger"
         );
+        let narrow = size(600, 900);
+        assert_eq!(opening_size(narrow, size(700, 400), laptop), narrow);
     }
 
     #[test]

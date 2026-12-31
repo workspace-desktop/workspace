@@ -2028,3 +2028,28 @@ fn a_very_wide_window_that_opens_on_another_workspace_fits_its_own_screen() {
         assert!(rect(0, 0, 1280, 800).contains_rect(now), "{now:?}");
     }
 }
+
+/// The screen it opens on goes before anybody sees it. The one that is left places it.
+#[test]
+fn a_window_that_opens_out_of_sight_gets_a_place_when_its_screen_goes() {
+    for moved in [false, true] {
+        let mut desk = Desk::new("chill");
+        desk.point((1920.0, 400.0));
+        let (slot, window) = desk.create();
+        if moved {
+            desk.state().move_window_to_workspace(&window, 1);
+        } else {
+            desk.state().activate_workspace(1);
+        }
+        desk.draw_as(slot, (1200, 900));
+        desk.screen_goes("DP-2", Some("DP-1"));
+        desk.state().activate_workspace(u32::from(moved));
+        desk.pump();
+        desk.draw(slot);
+        desk.glide();
+        let now = desk.data.state.space.element_geometry(&window).unwrap();
+        // In the middle, and as tall as the screen.
+        assert_eq!(now.loc.x, 40, "moved {moved}");
+        assert_eq!(now.size, (1200, 800).into(), "moved {moved}");
+    }
+}
