@@ -1,27 +1,32 @@
-//! Low memory warnings. The monitor never walks /proc. Only the private
-//! control thread of a memory prompt can list apps or request a close.
+//! Low memory warnings. One thread watches how much is free. While the warning is up
+//! one lists the apps, and two end those that the user stops, so a press never waits
+//! for the list or for the password that another program needs. The Core draws the
+//! warning itself (`panel`, `screen`), so nothing has to start when memory is full.
 pub(crate) mod apps;
+mod panel;
+mod screen;
+mod typed;
 mod watch;
 mod x11;
 
-use crate::bus::{DbusCmd, PromptMode};
+use crate::bus::DbusCmd;
 use crate::state::WorkspaceCore;
 use calloop::channel::Sender;
-use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
+use smithay::backend::renderer::element::solid::SolidColorBuffer;
 use smithay::reexports::wayland_server::Resource;
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub(crate) const SILENCE: Duration = Duration::from_secs(10);
 pub(crate) use apps::Target;
+pub(crate) use screen::{Asker, News};
 use watch::Source;
 pub(crate) use x11::{classes_of as x11_classes, Marked};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind {
     Gpu,
     Ram,
@@ -29,9 +34,6 @@ enum Kind {
 
 #[derive(Debug)]
 pub struct Warning {
-    born: Instant,
-    heartbeat: AtomicU64,
-    fallback: AtomicBool,
     delivered: AtomicBool,
     worse_at: AtomicU64,
     kind: Kind,
@@ -39,36 +41,21 @@ pub struct Warning {
     used: AtomicU64,
     active: AtomicBool,
     end: (async_channel::Sender<()>, async_channel::Receiver<()>),
-    background: AtomicU32,
     stopped: Mutex<HashMap<String, apps::Stopped>>,
 }
 
 impl Warning {
     fn new(r: watch::Reading) -> Self {
         Self {
-            born: Instant::now(),
-            heartbeat: 0.into(),
-            fallback: false.into(),
             delivered: false.into(),
             worse_at: 0.into(),
             kind: r.kind,
             total: r.total,
             used: r.used.into(),
             active: true.into(),
-            background: 0.into(),
             end: async_channel::bounded(1),
             stopped: Mutex::default(),
         }
-    }
-
-    fn touch(&self) {
-        self.heartbeat
-            .store(self.born.elapsed().as_millis() as u64, Ordering::Release);
-    }
-
-    fn remaining(&self, now: Instant) -> Duration {
-        let last = Duration::from_millis(self.heartbeat.load(Ordering::Acquire));
-        SILENCE.saturating_sub(now.duration_since(self.born).saturating_sub(last))
     }
 
     fn free(&self) -> u64 {
@@ -83,18 +70,20 @@ impl Warning {
 #[derive(Default)]
 pub(crate) struct Monitor {
     limits: Limits,
-    // Keep the receiver alive so CancelPrompt can upgrade the sender on lock.
-    reply: Option<async_channel::Receiver<String>>,
     source: Option<Source>,
     enabled: bool,
     worker: Option<UnixStream>,
     awake: bool,
     pending: Option<Arc<Warning>>,
-    pub session: Option<apps::Session>,
-    pub token: Option<String>,
-    /// By screen: size and colour differ, and one that changes is drawn again.
+    lister: Option<screen::Lister>,
+    screen: Option<screen::Screen>,
+    /// How many times the user pressed a button in a list.
+    presses: u64,
+    /// The displays that have the textures for the warning.
+    ready: Vec<panel::Ready>,
+    /// By screen: the sizes differ, and one that changes is drawn again.
     dim: HashMap<String, SolidColorBuffer>,
-    pub current: Option<Arc<Warning>>,
+    back: Option<SolidColorBuffer>,
 }
 
 impl Monitor {
@@ -110,7 +99,12 @@ impl Monitor {
         device: Option<(std::path::PathBuf, smithay::backend::drm::WeakDrmDeviceFd)>,
         tx: Option<&Sender<DbusCmd>>,
     ) {
-        self.source = Some(Source::Primary(device));
+        let source = Source::Primary(device);
+        if let Some(lister) = &self.lister {
+            let _ = lister.asks.send(apps::Ask::Source(source.clone()));
+        }
+        self.source = Some(source);
+        self.ready.clear();
         if self.enabled {
             self.worker = None;
             self.start(tx);
@@ -170,26 +164,41 @@ enum Route {
     Prompt,
     Quiet,
     Skip,
+    /// The last one opened moments ago. Look again after this time.
+    Later(Duration),
 }
 
+/// How long after one screen the next may open by itself. A runaway program can
+/// fill the memory again in seconds. Graphics memory moves up and down in games.
+fn pause(kind: Kind) -> Duration {
+    Duration::from_secs(match kind {
+        Kind::Ram => 5,
+        Kind::Gpu => 60,
+    })
+}
+
+/// For each kind of memory: to keep everything running on a full graphics card
+/// says nothing about normal memory.
 #[derive(Default)]
 struct Limits {
-    last_open: Option<Instant>,
-    kept: Option<(Instant, u64)>,
+    last_open: HashMap<Kind, Instant>,
+    /// When, and how much was free then, in parts of 10000.
+    kept: HashMap<Kind, (Instant, u64)>,
 }
 
 impl Limits {
-    // An interrupted prompt can return as a notification. A worsening
-    // shortage during a dismissal still goes through the quiet limit.
-    fn resume_notice(&self, w: &Warning) -> bool {
-        self.kept.is_none() && w.delivered.load(Ordering::Acquire) && w.live()
+    /// The user waits for an app to close. The warning returns if half of what
+    /// is still free is used up meanwhile.
+    fn aside(&mut self, w: &Warning) {
+        w.worse_at.store(w.total - w.free() / 2, Ordering::Release);
     }
 
     fn keep(&mut self, w: &Warning, now: Instant) {
-        // A further loss of half the remaining headroom warrants one
-        // silent notice, even if the original shortage never cleared.
+        // Half of what is left now is worth another message, also if the
+        // shortage never ended.
         let free = w.free();
-        self.kept = Some((now, free.saturating_mul(10000) / w.total));
+        let left = free.saturating_mul(10000) / w.total;
+        self.kept.insert(w.kind, (now, left));
         if free > 0 {
             w.worse_at.store(w.total - free / 2, Ordering::Release);
         }
@@ -206,10 +215,17 @@ impl Limits {
         if locked {
             return Route::Wait;
         }
-        if let Some((at, left)) = self.kept {
+        if let Some((at, left)) = self.kept.get(&w.kind).copied() {
             if now.duration_since(at) < Duration::from_secs(600) {
-                if left > 0 && w.free().saturating_mul(10000) / w.total <= left / 2 {
-                    self.kept = Some((at, 0));
+                let now_left = w.free().saturating_mul(10000) / w.total;
+                if left > 0 && now_left <= left / 2 {
+                    // Normal memory that goes on filling up ends in closed
+                    // apps, so that needs the user again.
+                    if w.kind == Kind::Ram {
+                        self.kept.remove(&w.kind);
+                        return Route::Prompt;
+                    }
+                    self.kept.insert(w.kind, (at, 0));
                     return Route::Quiet;
                 }
                 if left > 0 {
@@ -218,15 +234,17 @@ impl Limits {
                 }
                 return Route::Skip;
             }
-            self.kept = None;
+            self.kept.remove(&w.kind);
         }
-        // A user can reopen after the five-second polite close interval.
-        if self.last_open.is_some_and(|t| {
-            now.duration_since(t) < Duration::from_secs(if requested { 4 } else { 60 })
-        }) {
-            return Route::Skip;
+        if let Some(at) = self.last_open.get(&w.kind).filter(|_| !requested) {
+            let wait = pause(w.kind).saturating_sub(now.duration_since(*at));
+            if !wait.is_zero() {
+                return Route::Later(wait);
+            }
         }
-        if fullscreen && !requested {
+        // A game uses all graphics memory it can get, and runs on. Normal
+        // memory that is full stops the game too.
+        if fullscreen && !requested && w.kind == Kind::Gpu {
             Route::Notify
         } else {
             Route::Prompt
@@ -234,30 +252,28 @@ impl Limits {
     }
 }
 
-impl Monitor {
-    pub fn keep(&mut self, token: &str) {
-        if self.token.as_deref() == Some(token) {
-            if let Some(w) = &self.current {
-                self.limits.keep(w, Instant::now());
-                // The user has answered: no notice after the prompt.
-                w.fallback.store(true, Ordering::Release);
-            }
-        }
-    }
-
-    pub fn remaining(&self, token: &str) -> Option<Duration> {
-        (self.token.as_deref() == Some(token))
-            .then(|| self.current.as_ref().map(|w| w.remaining(Instant::now())))
-            .flatten()
-    }
-}
-
 impl WorkspaceCore {
+    /// Set everything aside that the warning needs. Runs at login, not when
+    /// memory is full.
+    pub(crate) fn memory_prepare(&mut self) {
+        let memory = &self.memory;
+        if !memory.enabled || memory.lister.is_some() {
+            return;
+        }
+        let (Some(source), Some(tx)) = (memory.source.clone(), self.dbus_cmd_tx.clone()) else {
+            return;
+        };
+        self.memory.lister = screen::lister(source, self.shared.clone(), tx, &self.text_renderer);
+    }
+
     pub(crate) fn memory_activity(&mut self, active: bool) {
         if self.locked() {
-            if let Some(w) = &self.memory.current {
-                // Resume an interrupted prompt through a notification.
-                self.memory.pending = Some(w.clone());
+            // It comes back after the unlock.
+            if let Some(w) = self.memory.screen.as_ref().map(|s| s.warning().clone()) {
+                w.delivered.store(false, Ordering::Release);
+                self.memory.limits.last_open.clear();
+                self.memory.pending = Some(w);
+                self.memory_shut();
             }
         }
         let active = active && !self.locked();
@@ -277,13 +293,7 @@ impl WorkspaceCore {
         self.memory.awake = active;
         if active {
             if let Some(w) = self.memory.pending.take() {
-                if self.memory.limits.resume_notice(&w) {
-                    if let Some(tx) = self.dbus_cmd_tx.clone() {
-                        self.memory_notice(w, tx, false);
-                    }
-                } else {
-                    self.memory_warning(w, false);
-                }
+                self.memory_warning(w, false);
             }
         }
     }
@@ -291,6 +301,16 @@ impl WorkspaceCore {
     pub(crate) fn memory_warning(&mut self, w: Arc<Warning>, requested: bool) {
         if !self.memory.enabled || !w.live() {
             return;
+        }
+        if let Some(open) = &self.memory.screen {
+            if Arc::ptr_eq(open.warning(), &w) {
+                return;
+            }
+            // Normal memory comes first: without it nothing runs on.
+            if open.warning().live() && w.kind == Kind::Gpu {
+                self.memory_later(pause(Kind::Ram), |state| state.memory_warning(w, false));
+                return;
+            }
         }
         let Some(tx) = self.dbus_cmd_tx.clone() else {
             return;
@@ -304,12 +324,12 @@ impl WorkspaceCore {
             fullscreen,
             requested,
         );
-        // A worsening episode may send a silent update. Only a new
-        // episode can open another automatic prompt after the cooldown.
+        // Each time graphics memory runs low it says so once. For normal memory
+        // a second message means that it got worse.
         if !requested
-            && route != Route::Wait
+            && w.kind == Kind::Gpu
+            && !matches!(route, Route::Wait | Route::Quiet | Route::Later(_))
             && w.delivered.swap(true, Ordering::AcqRel)
-            && route != Route::Quiet
         {
             return;
         }
@@ -317,32 +337,15 @@ impl WorkspaceCore {
             Route::Wait => self.memory.pending = Some(w),
             Route::Quiet => self.memory_notice(w, tx, true),
             Route::Skip => {}
-            Route::Notify => self.memory_notice(w, tx, false),
-            Route::Prompt if self.pending_confirm.is_some() || self.agent_watch.is_some() => {
-                if !requested {
-                    self.memory_notice(w, tx, false)
-                }
+            Route::Later(wait) => {
+                self.memory_later(wait, move |state| state.memory_warning(w, false));
             }
+            Route::Notify => self.memory_notice(w, tx, false),
             Route::Prompt => {
-                let Some(source) = self.memory.source.clone() else {
-                    return;
-                };
-                self.memory.limits.last_open = Some(now);
-                w.touch();
-                self.memory.session = Some(apps::Session::new(
-                    w.clone(),
-                    self.shared.clone(),
-                    source,
-                    self.alerts_are_silent(),
-                ));
-                let (reply, rx) = async_channel::bounded(1);
-                self.memory.reply = Some(rx);
-                self.spawn_prompt_ui("", "", reply, PromptMode::Memory);
-                if self.memory.session.take().is_some() {
-                    self.memory.reply = None;
-                    self.memory_fallback(w);
-                } else {
-                    self.warning_sound();
+                self.memory_shut();
+                self.memory.limits.last_open.insert(w.kind, now);
+                if !self.memory_open(w.clone()) {
+                    self.memory_notice(w, tx, false);
                 }
             }
         }
@@ -361,47 +364,19 @@ impl WorkspaceCore {
         );
     }
 
-    fn memory_fallback(&self, w: Arc<Warning>) {
-        if !self.locked()
-            && self.memory.enabled
-            && w.live()
-            && !w.fallback.swap(true, Ordering::AcqRel)
-        {
-            if let Some(tx) = self.dbus_cmd_tx.clone() {
-                self.memory_notice(w, tx, false);
-            }
-        }
-    }
-
-    pub(crate) fn memory_finished(&mut self, token: &str, shown: bool) {
-        if self.memory.token.as_deref() != Some(token) {
-            return;
-        }
-        self.memory.token = None;
-        self.memory.reply = None;
-        self.memory.dim.clear();
-        if let Some(w) = self.memory.current.take() {
-            if !shown {
-                self.memory_fallback(w);
-            }
-        }
-    }
-
-    // Only the reader of this particular modal can ask. A request never
-    // contains an app-supplied window id or a process id from the UI.
+    /// Ask the windows of these processes to close, as their close button does.
+    /// Only the listing thread sends this, and only while its warning is up.
     pub(crate) fn memory_close(
         &mut self,
-        token: String,
+        warning: Arc<Warning>,
         pids: Vec<(u32, Arc<std::os::fd::OwnedFd>)>,
         force: bool,
         reply: std::sync::mpsc::Sender<bool>,
     ) {
+        let current = self.memory.screen.as_ref().map(|s| s.warning());
         if !self.memory.enabled
             || self.locked()
-            || self.modal_ns.as_ref() != Some(&token)
-            || self.memory.token.as_ref() != Some(&token)
-            || !self.memory.current.as_ref().is_some_and(|w| w.live())
-            || !self.modal.as_ref().is_some_and(|s| s.is_alive())
+            || !current.is_some_and(|w| Arc::ptr_eq(w, &warning) && w.live())
         {
             return;
         }
@@ -434,46 +409,6 @@ impl WorkspaceCore {
             }
         }
         let _ = reply.send(closed);
-    }
-
-    pub(crate) fn memory_dim(
-        &mut self,
-        output: &smithay::output::Output,
-    ) -> Option<SolidColorRenderElement> {
-        if self.memory.token.is_none() || self.memory.token != self.modal_ns {
-            return None;
-        }
-        let modal = self.modal.as_ref()?;
-        let primary = smithay::desktop::layer_map_for_output(output)
-            .layer_for_surface(modal, smithay::desktop::WindowSurfaceType::TOPLEVEL)
-            .is_some();
-        let size = self.space.output_geometry(output)?.size;
-        // Only the central panel needs a client buffer, even on a 4K screen.
-        let color = if primary {
-            let [_, r, g, b] = self
-                .memory
-                .current
-                .as_ref()?
-                .background
-                .load(Ordering::Acquire)
-                .to_be_bytes();
-            [r as f32 / 255., g as f32 / 255., b as f32 / 255., 1.]
-        } else {
-            [0.0, 0.0, 0.0, 0.65]
-        };
-        let dim = self
-            .memory
-            .dim
-            .entry(output.name())
-            .or_insert_with(|| SolidColorBuffer::new(size, color));
-        dim.update(size, color);
-        Some(SolidColorRenderElement::from_buffer(
-            dim,
-            (0, 0),
-            output.current_scale().fractional_scale(),
-            1.0,
-            smithay::backend::renderer::element::Kind::Unspecified,
-        ))
     }
 }
 
@@ -656,88 +591,91 @@ mod tests {
         assert!(!state.memory.awake());
     }
 
+    fn warning(kind: Kind, used: u64) -> Warning {
+        Warning::new(watch::Reading {
+            kind,
+            total: 100,
+            used,
+        })
+    }
+
     #[test]
-    fn keep_survives_recovery_and_limits_even_a_different_shortage() {
+    fn after_keep_only_a_worse_shortage_comes_back() {
         let now = Instant::now();
         let mut limits = Limits::default();
-        let warning = |kind, used| {
-            Warning::new(watch::Reading {
-                kind,
-                total: 100,
-                used,
-            })
-        };
-        let first = warning(Kind::Gpu, 92);
-        limits.keep(&first, now);
-        let mut route = |seconds, used| {
+        limits.keep(&warning(Kind::Gpu, 92), now);
+        let mut route = |seconds, kind, used| {
             limits.route(
-                &warning(Kind::Ram, used),
+                &warning(kind, used),
                 now + Duration::from_secs(seconds),
                 false,
                 false,
                 false,
             )
         };
-        assert_eq!(route(5, 92), Route::Skip);
-        assert_eq!(route(10, 96), Route::Quiet);
-        assert_eq!(route(599, 99), Route::Skip);
-        assert_eq!(route(600, 99), Route::Prompt);
-        let mut limits = Limits {
-            last_open: Some(now),
-            ..Default::default()
-        };
-        assert_eq!(limits.route(&first, now, false, false, true), Route::Skip);
-        assert_eq!(
-            limits.route(&first, now + Duration::from_secs(5), false, false, true),
-            Route::Prompt
-        );
-        assert_eq!(
-            limits.route(&first, now + Duration::from_secs(20), false, false, false),
-            Route::Skip
-        );
+        // That says nothing about normal memory.
+        assert_eq!(route(5, Kind::Ram, 92), Route::Prompt);
+        assert_eq!(route(5, Kind::Gpu, 92), Route::Skip);
+        // Graphics memory says it once, in a notice.
+        assert_eq!(route(10, Kind::Gpu, 96), Route::Quiet);
+        assert_eq!(route(599, Kind::Gpu, 99), Route::Skip);
+        assert_eq!(route(600, Kind::Gpu, 99), Route::Prompt);
+        // Normal memory opens the screen again, as often as half is used up.
+        let first = warning(Kind::Ram, 92);
+        limits.keep(&first, now);
+        assert_eq!(first.worse_at.load(Ordering::Acquire), 96);
+        // Also over a game.
+        let mut route = |used| limits.route(&warning(Kind::Ram, used), now, false, true, false);
+        assert_eq!(route(95), Route::Skip);
+        assert_eq!(route(96), Route::Prompt);
     }
 
     #[test]
-    fn only_a_current_memory_prompt_gets_a_rolling_deadline() {
-        let w = Arc::new(Warning::new(watch::Reading {
-            kind: Kind::Ram,
-            total: 100,
-            used: 95,
-        }));
-        let mut monitor = Monitor {
-            token: Some("one".into()),
-            current: Some(w.clone()),
-            ..Default::default()
-        };
-        assert_eq!(monitor.remaining("other"), None);
-        assert_eq!(w.remaining(w.born + SILENCE), Duration::ZERO);
-        w.heartbeat.store(8500, Ordering::Release);
-        assert_eq!(w.remaining(w.born + SILENCE), Duration::from_millis(8500));
-        // Neither does a notice follow the answer to it.
-        monitor.keep("other");
-        assert!(!w.fallback.load(Ordering::Acquire));
-        monitor.keep("one");
-        assert!(w.fallback.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn unlock_never_promotes_a_quiet_update_to_a_critical_notice() {
-        let w = Warning::new(watch::Reading {
-            kind: Kind::Gpu,
-            total: 100,
-            used: 92,
-        });
-        let mut limits = Limits::default();
-        w.delivered.store(true, Ordering::Release);
-        assert!(limits.resume_notice(&w));
+    fn a_second_screen_waits_for_a_moment() {
         let now = Instant::now();
+        let mut limits = Limits {
+            last_open: [Kind::Ram, Kind::Gpu].map(|kind| (kind, now)).into(),
+            ..Default::default()
+        };
+        let mut route = |kind, seconds, requested| {
+            limits.route(
+                &warning(kind, 92),
+                now + Duration::from_secs(seconds),
+                false,
+                false,
+                requested,
+            )
+        };
+        let later = |seconds| Route::Later(Duration::from_secs(seconds));
+        assert_eq!(route(Kind::Ram, 1, false), later(4));
+        assert_eq!(route(Kind::Ram, 5, false), Route::Prompt);
+        assert_eq!(route(Kind::Gpu, 5, false), later(55));
+        // A click on the notification opens it at once.
+        assert_eq!(route(Kind::Gpu, 5, true), Route::Prompt);
+    }
+
+    #[test]
+    fn a_warning_waits_behind_the_lock_and_returns_after_it() {
+        let mut limits = Limits::default();
+        let now = Instant::now();
+        let w = warning(Kind::Ram, 92);
+        assert_eq!(limits.route(&w, now, true, false, false), Route::Wait);
         limits.keep(&w, now);
         w.used.store(98, Ordering::Release);
         assert_eq!(limits.route(&w, now, true, false, false), Route::Wait);
-        assert!(!limits.resume_notice(&w));
-        assert_eq!(limits.route(&w, now, false, false, false), Route::Quiet);
-        assert!(!limits.resume_notice(&w));
-        assert_eq!(limits.route(&w, now, false, false, false), Route::Skip);
+        assert_eq!(limits.route(&w, now, false, false, false), Route::Prompt);
+    }
+
+    #[test]
+    fn a_full_memory_shows_up_over_fullscreen_apps_too() {
+        let mut limits = Limits::default();
+        let now = Instant::now();
+        for (kind, route) in [(Kind::Ram, Route::Prompt), (Kind::Gpu, Route::Notify)] {
+            assert_eq!(
+                limits.route(&warning(kind, 92), now, false, true, false),
+                route
+            );
+        }
     }
 
     #[test]

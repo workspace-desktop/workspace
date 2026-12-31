@@ -851,6 +851,7 @@ fn device_added(
         },
     );
     gamma_kick(state, node);
+    state.memory_prepare();
     refresh_phantom_map(state.udev.as_ref(), &mut state.displays);
     if hotplug && count > 0 {
         state.start_hotplug_pulse();
@@ -2168,7 +2169,11 @@ fn paint_surface(
         crate::barhide::track_pointer(state);
         state.slide_bars(view_output);
         crate::backdrop::snapshot_tick(state, renderer, view_output);
-        if let Some(watch) = crate::agent_watch::full_elements(state, renderer, view_output) {
+        if let Some(warning) = state.memory_elements(renderer, view_output) {
+            elements.extend(warning.into_iter().map(UdevOutputElements::Voice));
+            (elements, None)
+        } else if let Some(watch) = crate::agent_watch::full_elements(state, renderer, view_output)
+        {
             elements.extend(watch.into_iter().map(UdevOutputElements::Voice));
             (elements, None)
         } else {
@@ -2571,6 +2576,10 @@ fn paint_surface(
                 &state.loop_handle,
             );
         }
+        if !protected {
+            state.memory.submitted(output);
+            state.memory.presented(output, &state.loop_handle);
+        }
         state.perf.record_skip();
         // Nothing to flip, but blur work may still have run: it counts, by its
         // sync point when the chain ran, else by its compose time (below,
@@ -2672,6 +2681,7 @@ fn paint_surface(
             state
                 .voice
                 .submitted(output, voice_indicator, frame_started);
+            state.memory.submitted(output);
         }
         state.perf.record_frame(frame_started.elapsed());
         // A self-paced surface gets no real flip events to time; its compose time
@@ -2759,6 +2769,7 @@ fn paint_surface(
                             surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                             surface.vblank_streak = 0; // the real event didn't come
                             let shown = surface.flip_queued_at;
+                            data.state.memory.presented(&surface.output, &data.state.loop_handle);
                             mark_presented(backend, crtc, shown, &data.state.loop_handle);
                         } else {
                             surface.watchdog_streak += 1;
@@ -3562,6 +3573,14 @@ fn monotonic_usec() -> u64 {
     (ts.tv_sec as u64).saturating_mul(1_000_000) + ts.tv_nsec as u64 / 1000
 }
 
+/// When an input event with this stamp happened. The event loop can get to it much later,
+/// most of all while memory is full.
+pub(crate) fn happened(event_usec: u64) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    let ago = std::time::Duration::from_micros(monotonic_usec().saturating_sub(event_usec));
+    now.checked_sub(ago).unwrap_or(now)
+}
+
 /// Whether an input event stamped `event_usec` happened while some screen
 /// still showed a frame from before a GPU loss, so what the user saw did not
 /// match where the input would go. Such input reaches no client. The stamp
@@ -3765,6 +3784,7 @@ fn on_vblank(
                 Ok(Some(frame)) => {
                     surface.lock_cover.presented(frame, timestamp_valid);
                     presented = Some(surface.flip_queued_at);
+                    state.memory.presented(&surface.output, &state.loop_handle);
                 }
                 Ok(None) => (),
                 Err(e) => tracing::warn!(error = %e, "udev: frame_submitted failed"),

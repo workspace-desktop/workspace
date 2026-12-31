@@ -32,7 +32,7 @@ const BODY = GLib.getenv('WORKSPACE_PROMPT_BODY') || 'Are you sure?';
 // 'confirm' (Cancel/Confirm), 'info' (Dismiss), 'password' (masked PAM response), or
 // 'text' (PAM echo-on response). Input leaves only over the private control fd.
 const requestedMode = GLib.getenv('WORKSPACE_PROMPT_MODE');
-const MODE = ['info', 'password', 'text', 'voice', 'memory'].includes(requestedMode) ? requestedMode : 'confirm';
+const MODE = ['info', 'password', 'text', 'voice'].includes(requestedMode) ? requestedMode : 'confirm';
 
 // ---- private control channel (same fd-passing as workspace-shot) ----------------------------
 // The Core hands us a SECRET, per-spawn layer-surface namespace over this fd as its first
@@ -85,10 +85,9 @@ function controlSend(line) {
     }
 }
 
-const memory = MODE === 'memory' ? await import('./memory.js') : null;
 const app = new Gtk.Application({
     application_id: 'org.workspacedesktop.Prompt',
-    flags: memory ? Gio.ApplicationFlags.NON_UNIQUE : Gio.ApplicationFlags.DEFAULT_FLAGS,
+    flags: Gio.ApplicationFlags.DEFAULT_FLAGS,
 });
 let win = null;
 let decided = false;
@@ -181,16 +180,11 @@ app.connect('activate', () => {
     LayerShell.init_for_window(win);
     LayerShell.set_namespace(win, ns);
     LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
-    for (const e of memory ? [] : ['TOP', 'BOTTOM', 'LEFT', 'RIGHT']) {
+    for (const e of ['TOP', 'BOTTOM', 'LEFT', 'RIGHT']) {
         LayerShell.set_anchor(win, LayerShell.Edge[e], true);
     }
     LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE);
     LayerShell.set_exclusive_zone(win, -1);
-
-    if (memory) {
-        memory.show(win, controlIn, controlSend, (keep) => finish(keep ? 'cancel' : 'timeout'), ns);
-        return;
-    }
 
     // Full-screen dimmed scrim (the CSS paints it) with a centered card.
     const scrim = new Gtk.Box({

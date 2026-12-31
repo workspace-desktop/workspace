@@ -114,7 +114,7 @@ impl WorkspaceCore {
     pub(crate) fn force_close_start(&mut self, reply: Option<async_channel::Sender<String>>) {
         if self.locked()
             || self.modal.as_ref().is_some_and(|s| s.alive())
-            || self.agent_watch.is_some()
+            || self.panel_shows()
             || self.shutdown_fade_started.is_some()
         {
             return;

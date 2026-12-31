@@ -807,24 +807,3 @@ export class Downloads {
             : 'Ollama stopped during the download. Start it, then continue.';
     }
 }
-
-// The Core has verified the system service owns memory. Never take its
-// address or a model name from an app, a window title or the shell config.
-export async function unload(origin = 'http://127.0.0.1:11434') {
-    const end = GLib.get_monotonic_time() + 5000000;
-    const list = await api(origin, '/api/ps', { timeoutMs: 2000 });
-    if (list.status !== 200) return false;
-    let models;
-    try { models = JSON.parse(list.body).models; } catch { return false; }
-    if (!Array.isArray(models) || models.length > 32) return false;
-    for (const entry of models) {
-        const model = entry?.name ?? entry?.model;
-        const timeoutMs = Math.floor((end - GLib.get_monotonic_time()) / 1000);
-        if (typeof model !== 'string' || !model || model.length > 256 || timeoutMs <= 0) return false;
-        const response = await api(origin, '/api/generate', {
-            method: 'POST', body: { model, keep_alive: 0, stream: false }, timeoutMs,
-        });
-        if (response.status !== 200) return false;
-    }
-    return true;
-}

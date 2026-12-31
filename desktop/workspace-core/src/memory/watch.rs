@@ -1,8 +1,10 @@
-//! One sleeping worker. Only the primary DRM card is sampled. A PSI event
-//! wakes the RAM check, except on kernels that deny unprivileged triggers.
+//! One sleeping worker. Only the primary DRM card is sampled. RAM is read every
+//! two seconds or less, and more often the faster it fills. A PSI event wakes the
+//! check at once, except on kernels that deny unprivileged triggers.
 use super::{Kind, Warning};
 use crate::bus::DbusCmd;
 use calloop::channel::Sender;
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -14,6 +16,12 @@ use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 const PRESSURE: &str = "/proc/pressure/memory";
+/// Warn when little is left and RAM would be full within this time at the speed it
+/// fills now. That is the time to read the list and stop something.
+const SOON: Duration = Duration::from_secs(8);
+
+/// The time between two readings while the warning is on the screen.
+const LIVE_MS: i32 = 500;
 
 #[derive(Clone, Debug)]
 pub enum Source {
@@ -40,6 +48,11 @@ impl Reading {
         self.total.saturating_sub(self.used)
     }
 
+    /// The warning ends with this much room.
+    fn enough(self) -> u64 {
+        self.reserve() * 3 / 2
+    }
+
     fn next_ms(self) -> i32 {
         if self.free() <= self.reserve() * 2 {
             250
@@ -51,6 +64,60 @@ impl Reading {
     }
 }
 
+/// How fast RAM fills, from the readings of the last two seconds.
+#[derive(Default)]
+struct Fall(VecDeque<(Instant, u64)>);
+
+impl Fall {
+    /// The time until it is full at this speed. None while it does not fill, or
+    /// is not known long enough to say.
+    fn left(&mut self, r: Reading, now: Instant) -> Option<Duration> {
+        let last = self.0.back().copied();
+        self.0.push_back((now, r.free()));
+        while self.0.len() > 2 && now.duration_since(self.0[1].0) >= Duration::from_secs(2) {
+            self.0.pop_front();
+        }
+        let (then, before) = self.0[0];
+        let took = now.duration_since(then);
+        if took < Duration::from_millis(500) {
+            return None;
+        }
+        let lost = before.checked_sub(r.free()).filter(|lost| *lost > 0)? as f64;
+        // A program that has loaded everything still changes a little. Only a loss
+        // at a similar speed since the last reading counts.
+        let (at, free) = last?;
+        let latest = free.checked_sub(r.free())? as f64 * took.as_secs_f64();
+        if latest * 4. < lost * now.duration_since(at).as_secs_f64() {
+            return None;
+        }
+        Some(took.mul_f64(r.free() as f64 / lost))
+    }
+}
+
+/// When to read RAM again, in milliseconds.
+fn ram_ms(r: Reading, left: Option<Duration>) -> i32 {
+    let calm = if r.free() > r.total / 2 {
+        2000
+    } else if r.free() > r.total / 5 {
+        1000
+    } else {
+        500
+    };
+    // 5 GiB/s is about as fast as programs can fill it. Even then it is not full
+    // before the next reading.
+    let calm = calm.min((r.free() / (5 * MIB)).clamp(250, 2000) as i32);
+    left.map_or(calm, |left| {
+        calm.min((left.as_millis() / 8).clamp(250, 2000) as i32)
+    })
+}
+
+/// A program that loads something big also fills RAM quickly, and nobody knows when it
+/// is done. If it leaves more than this, the warning would say "There is enough room
+/// again" right after.
+fn soon(r: Reading, left: Option<Duration>) -> bool {
+    r.free() <= r.enough() && left.is_some_and(|left| left <= SOON)
+}
+
 #[derive(Default)]
 struct Episode {
     since: Option<Instant>,
@@ -59,8 +126,18 @@ struct Episode {
 }
 
 impl Episode {
-    fn sample(&mut self, r: Reading, pressure: bool, now: Instant) -> Option<Arc<Warning>> {
+    /// `pressure` says that programs already wait for memory, `soon` that it is
+    /// full in a moment.
+    fn sample(
+        &mut self,
+        r: Reading,
+        pressure: bool,
+        soon: bool,
+        now: Instant,
+    ) -> Option<Arc<Warning>> {
         let low = r.free() <= r.reserve();
+        // While it still fills, every moment counts.
+        let wait = if soon { 0 } else { 500 };
         if let Some(w) = &self.warning {
             w.used.store(r.used, Ordering::Release);
             let threshold = w.worse_at.load(Ordering::Acquire);
@@ -72,16 +149,19 @@ impl Episode {
             {
                 return Some(w.clone());
             }
-            if r.free() >= r.reserve() * 3 / 2 {
-                if now.duration_since(*self.clear.get_or_insert(now)) >= Duration::from_secs(2) {
+            if r.free() >= r.enough() && !soon {
+                // A third is so much that it can't be a short dip.
+                let wait = if r.free() > r.total / 3 { 0 } else { 2 };
+                if now.duration_since(*self.clear.get_or_insert(now)) >= Duration::from_secs(wait) {
                     *self = Self::default();
                 }
             } else {
                 self.clear = None;
             }
-        } else if !low || !pressure {
+        } else if !(low && pressure || soon) {
             self.since = None;
-        } else if now.duration_since(*self.since.get_or_insert(now)) >= Duration::from_millis(500) {
+        } else if now.duration_since(*self.since.get_or_insert(now)) >= Duration::from_millis(wait)
+        {
             let warning = Arc::new(Warning::new(r));
             self.warning = Some(warning.clone());
             return Some(warning);
@@ -210,6 +290,7 @@ pub fn run(mut wake: UnixStream, source: Source, tx: Sender<DbusCmd>) {
     let mut normal = Episode::default();
     let mut paused = true;
     let mut trigger = None;
+    let mut fall = Fall::default();
     let mut previous = None;
     let mut previous_at = Instant::now();
     let mut pressure_until = Instant::now();
@@ -245,6 +326,8 @@ pub fn run(mut wake: UnixStream, source: Source, tx: Sender<DbusCmd>) {
                 trigger = None;
                 graphics.since = None;
                 normal.since = None;
+                // Readings from before the pause say nothing about later.
+                fall = Fall::default();
                 continue;
             }
             if !fake {
@@ -261,8 +344,8 @@ pub fn run(mut wake: UnixStream, source: Source, tx: Sender<DbusCmd>) {
             trigger = None;
             previous = some_us();
         }
-        let emit = |episode: &mut Episode, reading: Reading, pressure| {
-            if let Some(w) = episode.sample(reading, pressure, now) {
+        let emit = |episode: &mut Episode, reading: Reading, pressure, soon| {
+            if let Some(w) = episode.sample(reading, pressure, soon, now) {
                 let _ = tx.send(DbusCmd::MemoryWarning(w, false));
             }
         };
@@ -285,7 +368,7 @@ pub fn run(mut wake: UnixStream, source: Source, tx: Sender<DbusCmd>) {
                 } else {
                     0
                 };
-                emit(episode, Reading { kind, total, used }, true);
+                emit(episode, Reading { kind, total, used }, true, false);
             }
             continue;
         }
@@ -300,43 +383,39 @@ pub fn run(mut wake: UnixStream, source: Source, tx: Sender<DbusCmd>) {
         if let Some(path) = &card {
             if let Some(r) = gpu(path) {
                 timeout = if graphics.warning.is_some() {
-                    1000
+                    LIVE_MS
                 } else {
                     r.next_ms()
                 };
-                emit(&mut graphics, r, true);
+                emit(&mut graphics, r, true, false);
             } else {
                 card = None;
                 graphics = Episode::default();
             }
         }
         let mut pressure = poll[1].revents & libc::POLLPRI != 0;
-        if trigger.is_none() {
-            if now.duration_since(previous_at) >= Duration::from_secs(2) {
-                let current = some_us();
-                pressure |= current
-                    .zip(previous)
-                    .is_some_and(|(us, last)| us.saturating_sub(last) >= 100_000);
-                previous = current;
-                previous_at = now;
-            }
-            if previous.is_some() && timeout < 0 {
-                timeout = 2000;
-            }
+        if trigger.is_none() && now.duration_since(previous_at) >= Duration::from_secs(2) {
+            let current = some_us();
+            pressure |= current
+                .zip(previous)
+                .is_some_and(|(us, last)| us.saturating_sub(last) >= 100_000);
+            previous = current;
+            previous_at = now;
         }
         if pressure {
             pressure_until = now + Duration::from_secs(2);
         }
-        if pressure || normal.since.is_some() || normal.warning.is_some() {
-            if let Some(r) = ram() {
-                emit(&mut normal, r, now < pressure_until);
+        let mut delay = 2000;
+        if let Some(r) = ram() {
+            let left = fall.left(r, now);
+            emit(&mut normal, r, now < pressure_until, soon(r, left));
+            delay = ram_ms(r, left);
+            if normal.warning.is_some() {
+                delay = delay.min(LIVE_MS);
             }
-            if normal.since.is_some() || normal.warning.is_some() {
-                let delay = if normal.warning.is_some() { 1000 } else { 500 };
-                if timeout < 0 || timeout > delay {
-                    timeout = delay;
-                }
-            }
+        }
+        if timeout < 0 || timeout > delay {
+            timeout = delay;
         }
     }
 }
@@ -379,11 +458,15 @@ mod tests {
             used: 7900 * MIB,
         };
         let ok = Reading {
+            used: 6 << 30,
+            ..low
+        };
+        let plenty = Reading {
             used: 5 << 30,
             ..low
         };
         let start = Instant::now();
-        let mut sample = |ms, r, psi| e.sample(r, psi, start + Duration::from_millis(ms));
+        let mut sample = |ms, r, psi| e.sample(r, psi, false, start + Duration::from_millis(ms));
         assert!(sample(0, low, true).is_none());
         assert!(sample(250, ok, true).is_none());
         assert!(sample(500, low, false).is_none());
@@ -398,6 +481,96 @@ mod tests {
         sample(13000, ok, true);
         assert!(!w.active.load(Ordering::Acquire));
         sample(14000, low, true);
-        assert!(sample(14500, low, true).is_some());
+        let w = sample(14500, low, true).unwrap();
+        sample(15000, plenty, true);
+        assert!(!w.active.load(Ordering::Acquire));
+    }
+
+    /// Readings of a computer with `total` GB, in which `speed` GB/s disappear
+    /// from `free` GB on, until the warning. Returns how much was left then.
+    fn fill(total: u64, mut free: f64, speed: f64, end: f64) -> Option<f64> {
+        let (mut fall, mut e) = (Fall::default(), Episode::default());
+        let mut now = Instant::now();
+        let mut still = 0;
+        while free > 0. && still < 20 {
+            let r = Reading {
+                kind: Kind::Ram,
+                total: total << 30,
+                used: (total << 30) - (free * (1u64 << 30) as f64) as u64,
+            };
+            let left = fall.left(r, now);
+            // No program waits for memory yet.
+            if e.sample(r, false, soon(r, left), now).is_some() {
+                return Some(free);
+            }
+            let next = ram_ms(r, left);
+            now += Duration::from_millis(next as u64);
+            free -= speed * f64::from(next) / 1000.;
+            if free < end {
+                // Every program changes a little all the time.
+                still += 1;
+                free = end - 0.0005 * f64::from(still);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_runaway_program_gives_a_warning_before_memory_is_full() {
+        // Small and big computers, slow and fast programs.
+        for (total, free, speed) in [
+            (6, 5., 0.3),
+            (8, 6., 1.),
+            (16, 12., 1.),
+            (64, 50., 0.5),
+            (64, 50., 3.),
+        ] {
+            let left = fill(total, free, speed, 0.).expect("no warning");
+            assert!(left / speed >= 0.7, "{total} GB: {left} GB at {speed} GB/s");
+            assert!(left / speed <= 8., "{total} GB: {left} GB at {speed} GB/s");
+        }
+        // Five scripts filled a test machine in 1.2 seconds.
+        assert!(fill(6, 5., 4.5, 0.).is_some());
+    }
+    #[test]
+    fn loading_something_big_is_no_reason_to_warn() {
+        let (mut fall, mut e) = (Fall::default(), Episode::default());
+        let start = Instant::now();
+        // 1 GB/s until 15 GB of 64 are left, then nothing more.
+        for step in 0..80 {
+            let r = Reading {
+                kind: Kind::Ram,
+                total: 64 << 30,
+                used: (30 * 1024 + 512 * step.min(38)) * MIB,
+            };
+            let now = start + Duration::from_millis(500 * step);
+            let left = fall.left(r, now);
+            assert!(e.sample(r, false, soon(r, left), now).is_none());
+            assert_eq!(left.is_some(), (1..=38).contains(&step));
+        }
+    }
+    #[test]
+    fn a_load_that_ends_with_enough_room_gives_no_warning() {
+        for (total, free, speed, end) in [
+            // A game, a virtual machine and a build on a small computer.
+            (8, 5.5, 0.5, 2.),
+            (8, 5.5, 1., 1.5),
+            (8, 5.5, 2., 1.1),
+            (8, 4., 0.5, 2.),
+            (8, 2.8, 0.5, 1.8),
+            (8, 2.8, 0.9, 1.9),
+            (8, 2.8, 0.3, 1.2),
+            (8, 2., 0.2, 1.1),
+            (16, 9., 1., 3.),
+            (16, 6., 1.5, 3.),
+            (16, 8., 0.5, 2.1),
+            // A language model on a big one.
+            (64, 30., 1., 9.),
+            (64, 20., 3., 9.),
+            (64, 20., 1., 7.),
+        ] {
+            let at = fill(total, free, speed, end);
+            assert_eq!(at, None, "{total} GB, {free} to {end} GB at {speed} GB/s");
+        }
     }
 }

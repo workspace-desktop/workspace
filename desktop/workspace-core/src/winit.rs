@@ -44,6 +44,7 @@ pub fn init_winit(
     state.shared.set_stats_json(state.perf.stats_json());
     state.arm_hud_timer();
     state.memory.nested();
+    state.memory_prepare();
     state.arm_layout_config_watch();
     state.start_fake_gamepad();
     // Nested runs on the host GPU (no auto-detection here), but the env
@@ -309,6 +310,8 @@ pub fn init_winit(
                                     .into_iter()
                                     .map(WinitSceneElements::Overview)
                                     .collect()
+                            } else if let Some(warning) = state.memory_elements(renderer, &output) {
+                                warning.into_iter().map(WinitSceneElements::Chrome).collect()
                             } else if let Some(watch) = crate::agent_watch::full_elements(state, renderer, &output) {
                                 watch.into_iter().map(WinitSceneElements::Chrome).collect()
                             } else {
@@ -487,6 +490,8 @@ pub fn init_winit(
                     // Diagnostics: painted-and-presented frames time the full
                     // compose+submit; a clean no-damage pass counts as a skip.
                     if rendered && !submit_failed {
+                        state.memory.submitted(&output);
+                        state.memory.presented(&output, &state.loop_handle);
                         if had_damage {
                             state.voice.submitted(&output, voice_indicator, frame_started);
                             // Wakes copy_with_damage requests held for this output.
@@ -494,7 +499,7 @@ pub fn init_winit(
                             state.screencopy_output_damaged(&output);
                             let elapsed = frame_started.elapsed();
                             state.perf.record_frame(elapsed);
-                            if cfg!(debug_assertions) && state.memory.token.is_some() {
+                            if cfg!(debug_assertions) && state.memory_shows() {
                                 tracing::info!(micros = elapsed.as_micros(), "nested memory frame");
                             }
                             let refresh = output.current_mode().map_or(60_000, |m| m.refresh);

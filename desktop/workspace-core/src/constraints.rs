@@ -409,7 +409,7 @@ impl WorkspaceCore {
 
     /// Is a shell view open that ends every constraint?
     fn constraint_shell_busy(&self) -> bool {
-        self.agent_watch.is_some()
+        self.panel_shows()
             || self.overview_render_active()
             || self.overview.drag.is_some()
             || self.switcher.is_open()

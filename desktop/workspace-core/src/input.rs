@@ -482,7 +482,8 @@ impl WorkspaceCore {
         }
         let locked = self.locked();
         // Smithay logs keycodes and symbols at trace level.
-        let _quiet = locked.then(|| tracing::dispatcher::set_default(&tracing::Dispatch::none()));
+        let secret = locked || self.memory_asks();
+        let _quiet = secret.then(|| tracing::dispatcher::set_default(&tracing::Dispatch::none()));
         let keyboard = self.seat.get_keyboard().unwrap();
         use crate::shortcuts::{Action, Builtin};
         use smithay::reexports::wayland_server::Resource;
@@ -494,6 +495,7 @@ impl WorkspaceCore {
         let mut phys = PhysKey::new(key_code, device_id);
         let mut dispatch = None;
         let mut watch_key = None;
+        let mut memory_key = None;
         let mut control_key = false;
         let mut enter = false;
         let mut lock_requested = false;
@@ -596,10 +598,19 @@ impl WorkspaceCore {
                     // A modifier's release goes out, straight to the client:
                     // Smithay counted its press as held, and only a release
                     // the client receives carries the modifier state that
-                    // clears it. No shell chord runs on it.
-                    if modified_sym.is_modifier_key() {
+                    // clears it. No shell chord runs on it. While the memory
+                    // warning is up it may belong to a password, and the state
+                    // goes out when that closes.
+                    if modified_sym.is_modifier_key() && !state.memory_shows() {
                         return FilterResult::Forward;
                     }
+                    return FilterResult::Intercept(());
+                }
+                if pressed && state.memory_shows() {
+                    state.frozen_keys.insert(phys.take_owned());
+                    let letter = char::from_u32(xkb::keysym_to_utf32(modified_sym))
+                        .filter(|_| !(mods.ctrl || mods.alt || mods.logo));
+                    memory_key = Some((raw_sym, letter));
                     return FilterResult::Intercept(());
                 }
                 // Consume releases for keys the Alt+Tab switcher
@@ -867,6 +878,9 @@ impl WorkspaceCore {
         if let Some(sym) = watch_key {
             self.agent_key(sym);
         }
+        if let Some((sym, letter)) = memory_key {
+            self.memory_key(sym, letter, crate::udev::happened(event_usec));
+        }
         if control_key {
             self.agent_control_key(key_code, true);
         }
@@ -929,6 +943,10 @@ impl WorkspaceCore {
     }
 
     fn dispatch_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        if self.memory_shows() && !matches!(&event, InputEvent::Keyboard { .. }) {
+            self.memory_input(event);
+            return;
+        }
         if self.agent_watch.is_some() && !matches!(&event, InputEvent::Keyboard { .. }) {
             let Some(pointer) = self.seat.get_pointer() else {
                 return;

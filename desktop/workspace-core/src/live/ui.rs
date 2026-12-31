@@ -163,7 +163,7 @@ impl WorkspaceCore {
     }
 
     pub(super) fn live_visible(&self) -> bool {
-        self.live_unobstructed() && self.agent_watch.is_none()
+        self.live_unobstructed() && !self.panel_shows()
     }
 
     pub(super) fn live_unobstructed(&self) -> bool {

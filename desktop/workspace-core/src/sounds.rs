@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 use smithay::reexports::calloop::{generic::Generic, Interest, Mode, PostAction};
@@ -33,7 +33,23 @@ fn shipped(name: &str) -> OsString {
 
 /// Play a file and return at once. Silence on any failure.
 fn play(file: &OsString) {
-    let Some(player) = Command::new("pw-play")
+    // One thread starts all players and waits for them. Starting, waiting or killing
+    // here could stall the display, most of all while memory is full.
+    static PLAYERS: Mutex<Option<mpsc::Sender<OsString>>> = Mutex::new(None);
+    let mut sender = PLAYERS.lock().unwrap_or_else(|e| e.into_inner());
+    if sender.is_none() {
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::Builder::new().name("sounds".into());
+        // Without room for a thread the next sound tries again.
+        *sender = thread.spawn(move || players(rx)).ok().map(|_| tx);
+    }
+    if let Some(sender) = &*sender {
+        let _ = sender.send(file.clone());
+    }
+}
+
+fn start(file: &OsString) -> Option<Child> {
+    Command::new("pw-play")
         .arg("--media-role=Notification")
         .arg(file)
         .stdout(Stdio::null())
@@ -46,22 +62,9 @@ fn play(file: &OsString) {
                 .spawn()
         })
         .ok()
-    else {
-        return;
-    };
-    // One thread waits for all players. Waiting or killing here could stall
-    // the display.
-    static REAPER: OnceLock<mpsc::Sender<Child>> = OnceLock::new();
-    let _ = REAPER
-        .get_or_init(|| {
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || reap(rx));
-            tx
-        })
-        .send(player);
 }
 
-fn reap(rx: mpsc::Receiver<Child>) {
+fn players(rx: mpsc::Receiver<OsString>) {
     let mut live: Vec<(Child, Instant)> = Vec::new();
     loop {
         // With nothing playing, sleep until the next sound.
@@ -71,7 +74,7 @@ fn reap(rx: mpsc::Receiver<Child>) {
             rx.recv_timeout(Duration::from_millis(500))
         };
         match next {
-            Ok(child) => live.push((child, Instant::now())),
+            Ok(file) => live.extend(start(&file).map(|child| (child, Instant::now()))),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }

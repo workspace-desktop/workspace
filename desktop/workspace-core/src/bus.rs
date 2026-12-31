@@ -45,7 +45,6 @@ pub const DIAGNOSTICS_PATH: &str = "/org/workspacedesktop/Diagnostics";
 /// Which trusted system-modal UI the Core should spawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptMode {
-    Memory,
     Confirm,
     Info,
     Secret,
@@ -61,11 +60,13 @@ pub type BarPlace = (String, i32, i32, i32, i32);
 pub enum DbusCmd {
     MemoryWarning(std::sync::Arc<crate::memory::Warning>, bool),
     MemoryClose(
-        String,
+        Arc<crate::memory::Warning>,
         Vec<(u32, Arc<std::os::fd::OwnedFd>)>,
         bool,
         std::sync::mpsc::Sender<bool>,
     ),
+    MemoryNews(Arc<crate::memory::Warning>, crate::memory::News),
+    MemoryReady,
     AgentsChanged,
     AgentFrame,
     AgentWatch(
@@ -147,6 +148,8 @@ pub enum DbusCmd {
         body: String,
         reply: async_channel::Sender<String>,
         mode: PromptMode,
+        /// The process that polkit asks for a password for.
+        asker: Option<u32>,
     },
     /// Cancel the trusted prompt that answers the request holding this reply channel.
     /// Reachable only from the portal's inherited capability channel, used for polkit's
@@ -1268,6 +1271,7 @@ impl Core1 {
                     body: format!("This takes {name} off the list \"{group}\". Voice can then see it after it asks you once per login. If it may use your apps, it can also click and type there."),
                     reply,
                     mode: PromptMode::Confirm,
+                    asker: None,
                 })
                 .map_err(to_fdo)?;
             if rx.recv().await.ok().as_deref() != Some("confirm") {
@@ -1517,6 +1521,7 @@ impl Core1 {
                 body: body.to_string(),
                 reply,
                 mode: PromptMode::Confirm,
+                asker: None,
             })
             .map_err(to_fdo)?;
         // Sender dropped without a value (Core torn down) → treat as cancel.

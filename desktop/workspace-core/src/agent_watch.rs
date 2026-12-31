@@ -238,6 +238,7 @@ impl WorkspaceCore {
         if self.locked()
             || self.idle.blanked()
             || self.shutdown_fade_started.is_some()
+            || self.memory_shows()
             || self.modal.is_some()
             || self.intro.covers()
             || self.rio.phase.is_some()

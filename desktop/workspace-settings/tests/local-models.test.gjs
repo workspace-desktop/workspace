@@ -12,7 +12,7 @@ for (const [key, value] of [['WORKSPACE_CONFIG', config], ['WORKSPACE_ROOT', `${
     ['XDG_CONFIG_HOME', dir], ['XDG_STATE_HOME', dir], ['XDG_CACHE_HOME', dir], ['HOME', dir], ['GTK_A11Y', 'none'],
     ['GDK_BACKEND', 'broadway'], ['BROADWAY_DISPLAY', ':72'], ...(widgets ? [] : [['XDG_RUNTIME_DIR', dir]])]) GLib.setenv(key, value, true);
 
-const { Downloads, Stop, api, unload, ask, lookUp, modelsFolder, installCommand, freeSpace, HOSTS } = await import('../lib/ollama.js');
+const { Downloads, Stop, api, ask, lookUp, modelsFolder, installCommand, freeSpace, HOSTS } = await import('../lib/ollama.js');
 const { bytesPart } = await import('../../workspace-theme/bytes.js');
 const { fakeServer, fakeOllama, sample, sleep, until, GB } = await import('./fake-models.js');
 const read = (p) => JSON.parse(new TextDecoder().decode(GLib.file_get_contents(p)[1]));
@@ -48,14 +48,6 @@ const steps = (total, parts, ms = 20, from = 0) => async (c, name, state) => {
 };
 
 async function requests() {
-    const local = fakeOllama({ loaded: MODELS.slice(0, 2) });
-    try {
-        check(await unload(local.url), 'unload the running models');
-        check(local.state.loaded.length === 0 && local.paths().join(',') === 'GET /api/ps,POST /api/generate,POST /api/generate'
-            && local.requests.slice(1).every(r => r.body.keep_alive === 0), 'only unload what was running');
-        local.state.fail['/api/ps'] = 503;
-        check(!await unload(local.url), 'an unavailable server fails without a write');
-    } finally { local.stop(); }
     const seen = [];
     const server = fakeServer((r, c) => {
         seen.push(r);

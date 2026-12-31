@@ -629,7 +629,7 @@ impl WorkspaceCore {
 
     fn magic_blocked(&self) -> bool {
         self.locked()
-            || self.agent_watch.is_some()
+            || self.panel_shows()
             || self.shutdown_requested
             || self.shutdown_fade_started.is_some()
             || self.constraints.active.is_some()

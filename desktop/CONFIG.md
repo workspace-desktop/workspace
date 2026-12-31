@@ -1769,13 +1769,13 @@ Settings under Notifications to stop both memory checks. The Core pauses
 them when the session locks, dims or switches away, or after a minute
 without input unless an app is keeping the screen awake.
 
-* For RAM, the Core waits for tasks to spend at least 100 ms stalled on
-  memory in two seconds. It uses a Linux PSI trigger, or checks the PSI
-  counter if the kernel denies the trigger. If the kernel has pressure
-  information disabled, Workspace cannot monitor RAM. With PSI available,
-  the Core checks whether
-  `MemAvailable` is below one twelfth of RAM, with the warning threshold
-  limited to 512 MiB through 4 GiB. A large file cache alone won't trigger it.
+* For RAM, the Core reads `/proc/meminfo` at least every two seconds, and up to
+  four times a second while memory fills. Its limit is one twelfth of the RAM,
+  between 512 MiB and 4 GiB. It warns when less than that is free and programs
+  already wait for memory. For that it uses a Linux PSI trigger, or the PSI counter
+  if the kernel denies the trigger. When memory fills quickly, it warns earlier:
+  with less than one and a half times the limit free if the rest lasts eight seconds or
+  less at the current speed. A large file cache alone won't cause a warning.
 * For graphics memory, the Core reads `mem_info_vram_total` and
   `mem_info_vram_used` on the primary discrete AMD card. Integrated
   AMD graphics share RAM, so the Core skips them. It checks the AMD
@@ -1786,26 +1786,40 @@ without input unless an app is keeping the screen awake.
   That leaves about 410 MiB on a 4 GiB card and 2.4 GiB on a 24 GiB card.
   A single large allocation can still fill a card between checks.
 
-The limits leave room for the desktop and open apps. A shortage must
-last half a second. Escape or "Keep everything running" dismisses it.
-After a dismissal, the Core waits at least ten minutes before showing
-another prompt. If the percentage of memory left drops by half during
-that time, it can send one silent notification. A new shortage starts
-only after free memory reaches 1.5 times the warning threshold for two
-seconds and then falls again. During full screen, choose
-"Review apps" in the notification to open the prompt.
+A shortage must last half a second, unless memory still fills quickly. Then the
+warning fills one screen, and the others turn dark. The Core draws it
+and loads what it needs at login, so nothing has to start while memory is full. The sound
+plays once the warning is visible. An open dialog closes as if you had pressed Cancel, and
+no other dialog opens while the warning is up. In full screen, only a RAM shortage opens it. A game may use all
+graphics memory, so that case sends a notification with "Review apps".
 
-Only the open prompt looks up apps. It estimates each app's use from
-anonymous resident RAM or private graphics buffers and compute allocations.
-"Other apps" includes memory the kernel can't attribute to a single app.
-Stop asks an app to close and lets you answer its save dialog. If it stays
-open, choose "Review apps" to see Force stop. Force stop discards
-unsaved work. For X11 windows the Core uses XRes to identify the app
-and requests a normal window close. If it cannot check ownership, close
-the app in its own window.
+The list has up to five programs and the rest. Programs with less than one
+percent of the memory are left out. An app with all its helpers is one row, and
+so is a container. The Core estimates the use from anonymous resident RAM and
+the program's share of compressed swap, or from private graphics buffers and
+compute allocations. "Everything else" includes memory the kernel can't attribute to a
+program.
 
-The prompt ignores typing until you pause. Use Tab or the arrow keys
-to choose a button, then press Enter or Space.
+* Stop asks an app to close and lets you answer its save dialog. A program
+  without a window gets the signal `TERM`. If it is still there after three
+  seconds, the button becomes "Force stop", which discards unsaved work.
+* Stop with three dots is for a program of another user, such as one that runs
+  as root or in a container. It asks for your password. Then a few lines of shell
+  script run through `pkexec` and send `KILL` to each process that is still the same
+  one.
+* Parts of the system and the desktop have no button.
+
+If Linux closes a program because memory ran out, the warning says so, with the name
+if the largest process of a program in the list is gone.
+Escape or "Keep everything running" dismisses the warning for ten minutes. It
+comes back earlier when half of the RAM that was still free is used up too. For
+graphics memory you get one silent notification instead. The warning ignores
+typing until you pause. Use Tab or the arrow keys to choose a button, then
+press Enter or Space.
+
+The desktop keeps up to 512 MB of its own memory while others fill the rest,
+and Linux closes other programs before it. Four small systemd files do that:
+see [Running as a session](RUNNING-AS-A-SESSION.md).
 
 ## Screenshots (`screenshots`)
 

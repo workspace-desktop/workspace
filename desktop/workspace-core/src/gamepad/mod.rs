@@ -1038,7 +1038,7 @@ impl WorkspaceCore {
         if self.locked()
             || self.modal.as_ref().is_some_and(|s| s.alive())
             || self.switcher.is_open()
-            || self.agent_watch.is_some()
+            || self.panel_shows()
             || self.voice.held()
             || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
         {

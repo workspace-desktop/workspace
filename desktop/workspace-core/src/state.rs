@@ -1348,9 +1348,12 @@ impl WorkspaceCore {
                     }
                     match cmd {
                         DbusCmd::MemoryWarning(w, review) => data.state.memory_warning(w, review),
-                        DbusCmd::MemoryClose(ns, pids, force, reply) => {
-                            data.state.memory_close(ns, pids, force, reply)
+                        DbusCmd::MemoryClose(w, pids, force, reply) => {
+                            data.state.memory_close(w, pids, force, reply)
                         }
+                        DbusCmd::MemoryNews(w, news) => data.state.memory_news(w, news),
+                        // The next frame uploads the parts of the warning.
+                        DbusCmd::MemoryReady => data.state.queue_redraw(),
                         DbusCmd::AgentsChanged => {
                             if let Some(tx) = &data.state.bus_signal_tx {
                                 let _ = tx.send(BusSignal::AgentsChanged);
@@ -1434,7 +1437,8 @@ impl WorkspaceCore {
                             body,
                             reply,
                             mode,
-                        } => data.state.spawn_prompt_ui(&title, &body, reply, mode),
+                            asker,
+                        } => data.state.answer_prompt(&title, &body, reply, mode, asker),
                         DbusCmd::CancelPrompt(owner) => data.state.cancel_prompt(&owner),
                         DbusCmd::ModalResult { choice, ns } => {
                             data.state.deliver_modal_result(choice, ns)
@@ -2169,7 +2173,7 @@ impl WorkspaceCore {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        if self.locked() || self.agent_watch.is_some() {
+        if self.locked() || self.panel_shows() {
             return None;
         }
         // A system modal captures ALL pointer input: nothing behind it is clickable.
@@ -2310,9 +2314,6 @@ impl WorkspaceCore {
                     TimeoutAction::ToDuration(again)
                 }
             });
-        if self.memory.token.as_ref() == Some(&token) {
-            self.yield_memory_prompt();
-        }
         if matches!(&self.pending_confirm, Some((_, expected)) if *expected == token) {
             if let Some((reply, _)) = self.pending_confirm.take() {
                 let _ = reply.try_send("cancel".to_string());
@@ -2348,7 +2349,9 @@ impl WorkspaceCore {
         // Kill but DO NOT wait() here (see `kill_prompt_reap_later`).
         self.kill_prompt_reap_later();
         self.clear_modal_state();
+        let memory = self.memory_shows();
         self.modal = None;
+        self.memory_swap(memory);
         self.modal_claimed = false;
         self.queue_redraw();
     }
@@ -2375,9 +2378,6 @@ impl WorkspaceCore {
             None => return,
         }
         let (reply, _) = self.pending_confirm.take().expect("checked Some above");
-        if self.modal_claimed && choice == "cancel" {
-            self.memory.keep(&ns);
-        }
         let answer = if !self.modal_claimed {
             tracing::warn!("RESULT from a prompt that never held the modal; denying as cancel");
             "cancel".to_string()
@@ -2476,11 +2476,40 @@ impl WorkspaceCore {
         }
     }
 
+    /// End a click or a drag in progress. Its client gets the release that
+    /// belongs to the press, or it would go on dragging.
+    pub(crate) fn end_held_button(&mut self) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let Some(start_data) = pointer.grab_start_data() else {
+            return;
+        };
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        let time = self.start_time.elapsed().as_millis() as u32;
+        // This release ends the grab, it is not a drop: a Chill move
+        // must not push neighbours aside for it.
+        self.ending_grab = true;
+        pointer.button(
+            self,
+            &smithay::input::pointer::ButtonEvent {
+                button: start_data.button,
+                state: smithay::backend::input::ButtonState::Released,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(self);
+        pointer.unset_grab(self, serial, time);
+        self.ending_grab = false;
+    }
+
     /// Set/clear `self.modal` and move the keyboard grab accordingly. The role is what
     /// `pointer_surface_under` and `refresh_layer_keyboard_focus` consult to force all
     /// input to the modal (or, on clear, hand focus back).
     pub(crate) fn apply_modal(&mut self, surface: Option<WlSurface>) {
         let had = self.modal.is_some();
+        let memory = self.memory_shows();
         // A RE-grant of the surface already holding the role is not a transition:
         // running the grab-revocation below again would needlessly drop a popup or
         // drag INSIDE the modal. Only a real change (None -> modal, or a different
@@ -2515,27 +2544,7 @@ impl WorkspaceCore {
             // instead of sliding or changing the overview behind the prompt, and
             // an app's gesture gets a cancelled end.
             self.gesture_abort();
-            if let Some(pointer) = self.seat.get_pointer() {
-                if let Some(start_data) = pointer.grab_start_data() {
-                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                    let time = self.start_time.elapsed().as_millis() as u32;
-                    // This release ends the grab, it is not a drop: a Chill move
-                    // must not push neighbours aside for it.
-                    self.ending_grab = true;
-                    pointer.button(
-                        self,
-                        &smithay::input::pointer::ButtonEvent {
-                            button: start_data.button,
-                            state: smithay::backend::input::ButtonState::Released,
-                            serial,
-                            time,
-                        },
-                    );
-                    pointer.frame(self);
-                    pointer.unset_grab(self, serial, time);
-                    self.ending_grab = false;
-                }
-            }
+            self.end_held_button();
             if let Some(keyboard) = self.seat.get_keyboard() {
                 keyboard.unset_grab(self);
             }
@@ -2543,6 +2552,7 @@ impl WorkspaceCore {
             // released" state reads as tearing-down, not still-in-flight.
             self.modal_claimed = true;
         }
+        self.memory_swap(memory);
         tracing::info!(active = self.modal.is_some(), "modal role updated");
         if let Some(keyboard) = self.seat.get_keyboard() {
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
@@ -2556,10 +2566,10 @@ impl WorkspaceCore {
                 // Grab the keyboard for the modal — focus can't be stolen while it's up.
                 keyboard.set_focus(self, Some(modal), serial);
             } else if had {
-                // A modal granted during a GPU freeze took FreezeGrab with it.
-                // Put it back first, so the focus change below waits for the
-                // thaw like any other made while the screen is frozen.
-                if crate::udev::frozen_now(self) {
+                // A modal granted during a GPU freeze or behind a panel of the Core
+                // took FreezeGrab with it. Put it back first, so the focus change
+                // below waits like any other made while the screen is frozen.
+                if crate::udev::frozen_now(self) || self.panel_shows() {
                     self.start_input_freeze();
                 }
                 // Cleared: hand focus back to whatever should have it now.
@@ -4524,26 +4534,24 @@ impl WorkspaceCore {
         reply: async_channel::Sender<String>,
         mode: crate::bus::PromptMode,
     ) {
-        self.interrupt_voice();
-        self.spawn_prompt(title, body, reply, mode, false);
+        self.answer_prompt(title, body, reply, mode, None);
     }
 
-    fn yield_memory_prompt(&mut self) {
-        let Some(token) = self.memory.token.clone() else {
+    /// Like [`Self::spawn_prompt_ui`]. A password for the low memory screen, which
+    /// it knows by `asker`, is asked for on that screen.
+    pub(crate) fn answer_prompt(
+        &mut self,
+        title: &str,
+        body: &str,
+        reply: async_channel::Sender<String>,
+        mode: crate::bus::PromptMode,
+        asker: Option<u32>,
+    ) {
+        self.interrupt_voice();
+        let Some(reply) = self.memory_question(title, body, mode, asker, reply) else {
             return;
         };
-        if self
-            .pending_confirm
-            .as_ref()
-            .is_some_and(|(_, ns)| *ns != token)
-        {
-            return;
-        }
-        self.pending_confirm = None;
-        self.kill_prompt_reap_later();
-        self.clear_modal_state();
-        // The other prompt took its place, so leave a notification behind.
-        self.memory_finished(&token, false);
+        self.spawn_prompt(title, body, reply, mode, false);
     }
 
     pub(crate) fn spawn_prompt(
@@ -4554,8 +4562,9 @@ impl WorkspaceCore {
         mode: crate::bus::PromptMode,
         voice: bool,
     ) {
-        if mode != crate::bus::PromptMode::Memory {
-            self.yield_memory_prompt();
+        if !self.memory_lets_dialogs_open() {
+            let _ = reply.try_send("cancel".to_string());
+            return;
         }
         // One system modal at a time. The role is claimed ASYNCHRONOUSLY (the child sends
         // `MODAL` back over the socket), so gating on `self.modal`/`pending_modal` alone
@@ -4635,9 +4644,6 @@ impl WorkspaceCore {
         command.env("WORKSPACE_PROMPT_BODY", body);
         // Set the mode explicitly — never inherit it from the compositor's ambient env.
         match mode {
-            crate::bus::PromptMode::Memory => {
-                command.env("WORKSPACE_PROMPT_MODE", "memory");
-            }
             crate::bus::PromptMode::Confirm => {
                 command.env_remove("WORKSPACE_PROMPT_MODE");
             }
@@ -4658,10 +4664,7 @@ impl WorkspaceCore {
         if voice {
             command.env("WORKSPACE_PROMPT_MODE", "voice");
         }
-        if voice
-            || mode == crate::bus::PromptMode::Memory
-            || !crate::bus::dev_hatch("WORKSPACE_DEV_PROMPT_AUTO")
-        {
+        if voice || !crate::bus::dev_hatch("WORKSPACE_DEV_PROMPT_AUTO") {
             command.env_remove("WORKSPACE_PROMPT_AUTO");
         }
         // workspace-prompt is useless without the control fd (it refuses to show a spoofable
@@ -4674,7 +4677,7 @@ impl WorkspaceCore {
         };
         match command.spawn() {
             Ok(child) => {
-                if voice || mode == crate::bus::PromptMode::Memory {
+                if voice {
                     self.watch_child_exit(child.id());
                 }
                 self.prompt_child = Some(child);
@@ -4704,40 +4707,18 @@ impl WorkspaceCore {
                         // The awaiting caller gets its answer via a token-matched `RESULT`
                         // (or `cancel` via PromptGone if the prompt dies without one).
                         self.pending_confirm = Some((reply, token.clone()));
-                        self.memory.current =
-                            self.memory.session.as_ref().map(|s| s.warning.clone());
-                        self.memory.token = self.memory.session.as_ref().map(|_| token.clone());
-                        crate::control::serve_with_memory(
+                        crate::control::serve(
                             core_end,
                             tx,
                             crate::control::Channel::Modal,
                             Some(token.clone()),
                             self.shared.session_locked.clone(),
-                            self.memory.session.take(),
                         );
-                        // Only the memory UI reports progress every 1.5 seconds.
-                        let memory = mode == crate::bus::PromptMode::Memory;
-                        let delay = if memory {
-                            crate::memory::SILENCE
-                        } else {
-                            Duration::from_secs(150)
-                        };
                         let deadline_token = token.clone();
-                        let deadline = Timer::from_duration(delay);
+                        let deadline = Timer::from_duration(Duration::from_secs(150));
                         if self
                             .loop_handle
                             .insert_source(deadline, move |_, _, data| {
-                                if memory {
-                                    let Some(left) = data.state.memory.remaining(&deadline_token)
-                                    else {
-                                        return TimeoutAction::Drop;
-                                    };
-                                    if !left.is_zero() {
-                                        return TimeoutAction::ToDuration(left);
-                                    }
-                                    data.state
-                                        .memory_finished(&deadline_token, data.state.modal_claimed);
-                                }
                                 data.state.enforce_prompt_deadline(deadline_token.clone());
                                 TimeoutAction::Drop
                             })
@@ -4768,6 +4749,9 @@ impl WorkspaceCore {
     /// AUTH refused because the bar's confirm was up, racing its CANCEL_AUTH) or for
     /// some other request leaves the current prompt alone.
     pub fn cancel_prompt(&mut self, owner: &async_channel::WeakSender<String>) {
+        if self.memory_question_over(owner) {
+            return;
+        }
         if !cancel_owns_pending(self.pending_confirm.as_ref().map(|(r, _)| r), owner) {
             tracing::debug!("prompt cancel does not match the pending request; ignoring");
             return;
@@ -5607,6 +5591,7 @@ exit 0"#;
         let (cfg, windows, blur, agents, accent) = crate::cfgwatch::batch_reads(|| {
             crate::cfgwatch::with_document(|doc| {
                 self.memory.configure(doc, self.dbus_cmd_tx.as_ref());
+                self.memory_prepare();
                 self.reload_idle(doc);
                 self.reload_usage(doc);
                 self.reload_live(doc);
@@ -5617,6 +5602,8 @@ exit 0"#;
                 });
             });
             self.reload_voice();
+            // The memory warning needs this at once, and a file can take seconds then.
+            self.alerts_are_silent();
             self.shortcuts = crate::shortcuts::table();
             let cfg = layout_config();
             // Read now as well, so a failed read of any is retried below.
@@ -7507,6 +7494,8 @@ mod helper_spawn_tests {
             ("agent/live.rs", "\"/usr/bin/systemd-run\");"),
             ("iconhelper.rs", "exe);"),
             ("live/launch.rs", "\"/usr/bin/bwrap\");"),
+            // It asks for the password while memory is full, so it has to stay.
+            ("memory/apps.rs", "\"/usr/bin/pkexec\")"),
             // The function that gets the command sets it.
             ("magic/mod.rs", "crate::state::component_script("),
             ("search_panel.rs", "\"gjs\");"),
