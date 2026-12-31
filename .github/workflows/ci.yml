@@ -11,6 +11,12 @@
 # GITHUB_PATH).
 # --init clears away dead processes. Without it, code that waits for a group of
 # processes to end waits for its time limit.
+#
+# Three jobs keep the packages apt downloads in the Actions cache, because the Ubuntu
+# mirror sends them at about 8 MB/s. apt checks every kept package against the signed
+# index and downloads it again when it differs. They save before any repository code
+# runs. workspace-core also keeps its compiled Rust dependencies, and only runs that
+# do not come from a pull request save those. The checks of a release use no cache.
 name: CI
 
 on:
@@ -104,14 +110,41 @@ jobs:
       CARGO_TARGET_DIR: /ci-target
     timeout-minutes: 90
     steps:
+      # actions/cache compresses with zstd when it finds it, so it comes before the
+      # restore. Restore and save have to use the same compression. The image deletes
+      # downloaded packages after each install unless docker-clean goes.
+      - name: Package index and zstd
+        run: |
+          rm -f /etc/apt/apt.conf.d/docker-clean
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends zstd
+
+      - name: Restore downloaded packages
+        id: apt-cache
+        if: ${{ !inputs.source_sha }}
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: /var/cache/apt/archives/*.deb
+          key: apt-core-${{ github.sha }}
+          restore-keys: apt-core-
+
       - name: System libraries the compositor links
         run: |
-          apt-get -o Acquire::Retries=5 update
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config \
             libwayland-dev libxkbcommon-dev libpixman-1-dev \
             libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev libsqlite3-dev \
             fonts-dejavu-core python3 dbus-daemon libpipewire-0.3-dev libclang-dev
+          # autoclean deletes packages the mirror no longer has, so the cache stays small.
+          apt-get autoclean
+          echo "APT_CACHE_KEY=apt-core-$(ls /var/cache/apt/archives | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
+
+      - name: Save downloaded packages
+        if: ${{ !inputs.source_sha && steps.apt-cache.outputs.cache-matched-key != env.APT_CACHE_KEY }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: /var/cache/apt/archives/*.deb
+          key: ${{ env.APT_CACHE_KEY }}
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -144,6 +177,22 @@ jobs:
           install -d -o "${owner%:*}" -g "${owner#*:}" /ci-cargo /ci-target
           echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/ci-cargo" >> "$GITHUB_ENV"
 
+      # Compiling the dependencies takes about two minutes. After a change of a lock file
+      # the job starts from the newest entry of the same toolchain, and cargo builds what
+      # differs. A new toolchain starts empty. The files keep their owner, uid 65532.
+      - name: Restore Rust dependencies
+        id: cargo-cache
+        if: ${{ !inputs.source_sha }}
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            /ci-cargo/registry/index
+            /ci-cargo/registry/cache
+            /ci-cargo/git/db
+            /ci-target
+          key: cargo-core-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('desktop/*/Cargo.lock') }}
+          restore-keys: cargo-core-${{ env.RUST_TOOLCHAIN }}-
+
       - name: Voice crates
         run: |
           # A login gives every user such a folder. Tests take a lock in it.
@@ -172,6 +221,18 @@ jobs:
             $AS_RUNNER cargo clippy --all-targets --locked --manifest-path "desktop/$crate/Cargo.toml" -- -D warnings
           done
 
+      # Code from a pull request has run in these folders, so its runs do not save them.
+      - name: Save Rust dependencies
+        if: ${{ !inputs.source_sha && github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            /ci-cargo/registry/index
+            /ci-cargo/registry/cache
+            /ci-cargo/git/db
+            /ci-target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
   resolver:
     name: workspace-resolver · test + clippy
     runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
@@ -182,10 +243,34 @@ jobs:
       CARGO_TARGET_DIR: /ci-target
     timeout-minutes: 30
     steps:
+      # The steps up to "Save downloaded packages" work as in workspace-core.
+      - name: Package index and zstd
+        run: |
+          rm -f /etc/apt/apt.conf.d/docker-clean
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends zstd
+
+      - name: Restore downloaded packages
+        id: apt-cache
+        if: ${{ !inputs.source_sha }}
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: /var/cache/apt/archives/*.deb
+          key: apt-resolver-${{ github.sha }}
+          restore-keys: apt-resolver-
+
       - name: Tools rustup and the build need
         run: |
-          apt-get -o Acquire::Retries=5 update
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl git build-essential
+          apt-get autoclean
+          echo "APT_CACHE_KEY=apt-resolver-$(ls /var/cache/apt/archives | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
+
+      - name: Save downloaded packages
+        if: ${{ !inputs.source_sha && steps.apt-cache.outputs.cache-matched-key != env.APT_CACHE_KEY }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: /var/cache/apt/archives/*.deb
+          key: ${{ env.APT_CACHE_KEY }}
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -477,10 +562,35 @@ jobs:
       options: --init --security-opt=no-new-privileges
     timeout-minutes: 10
     steps:
+      # The steps up to "Save downloaded packages" work as in workspace-core. The
+      # fixtures need zstd too.
+      - name: Package index and zstd
+        run: |
+          rm -f /etc/apt/apt.conf.d/docker-clean
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends zstd
+
+      - name: Restore downloaded packages
+        id: apt-cache
+        if: ${{ !inputs.source_sha }}
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: /var/cache/apt/archives/*.deb
+          key: apt-install-${{ github.sha }}
+          restore-keys: apt-install-
+
       - name: Fixture dependencies
         run: |
-          apt-get -o Acquire::Retries=5 update
-          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl python3 git zstd
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl python3 git
+          apt-get autoclean
+          echo "APT_CACHE_KEY=apt-install-$(ls /var/cache/apt/archives | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
+
+      - name: Save downloaded packages
+        if: ${{ !inputs.source_sha && steps.apt-cache.outputs.cache-matched-key != env.APT_CACHE_KEY }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: /var/cache/apt/archives/*.deb
+          key: ${{ env.APT_CACHE_KEY }}
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
