@@ -451,6 +451,17 @@ if [ "$_x11_reserved" = 0 ] && [ "$_display_cleared" = 0 ] && ! unpublish_displa
 fi
 unset _x11_reserved
 
+# The login opens the password store (gnome-keyring), and the store ends after two
+# minutes if nobody takes it over. GNOME does that with an autostart entry that only
+# counts for GNOME. Without it, the first app that needs a saved password later than
+# that asks for the login password again. Where systemd has a socket for the store, it
+# stays on its own.
+if [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/keyring/control" ] \
+    && command -v gnome-keyring-daemon >/dev/null 2>&1 \
+    && ! systemctl --user is-active --quiet gnome-keyring-daemon.socket 2>/dev/null; then
+    timeout 10 gnome-keyring-daemon --start --components=secrets </dev/null >/dev/null 2>&1 &
+fi
+
 # The compositor runs in a user service outside the login scope. Give it
 # this session's id for logind Lock signals after any previous session ends.
 if [ -n "${XDG_SESSION_ID:-}" ]; then
