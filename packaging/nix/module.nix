@@ -1,6 +1,6 @@
 # programs.workspace-desktop for NixOS. What the package cannot do itself: users have no
 # say in /etc, setuid programs or system services, so the configuration switches them on.
-build:
+{ build, wallpapers }:
 {
   config,
   lib,
@@ -41,6 +41,15 @@ in
       defaultText = lib.literalMD "this flake's package, built with the nixpkgs of the system";
       description = "The Workspace package to use.";
     };
+
+    wallpapers = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Whether to install the photos of Workspace. Without them the desktop shows a gradient
+        in the accent color until the user picks a picture.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -56,6 +65,11 @@ in
     environment.systemPackages = [
       cfg.package
     ]
+    ++ lib.optional cfg.wallpapers (
+      pkgs.runCommand "workspace-wallpapers" { meta.license = lib.licenses.cc-by-40; } ''
+        bash ${wallpapers}/packaging/stage.sh $out ""
+      ''
+    )
     ++ (with pkgs; [
       # Programs the shell starts by their name.
       bubblewrap

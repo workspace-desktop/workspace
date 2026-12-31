@@ -13,8 +13,8 @@ its commands and asks before it runs them.
 Fedora 44:
 
 ```sh
-sudo dnf config-manager addrepo --from-repofile=https://workspacedesktop.org/packages/workspace-fedora.repo
-sudo dnf install workspace-desktop filespace
+sudo dnf config-manager addrepo --overwrite --from-repofile=https://workspacedesktop.org/packages/workspace-fedora.repo
+sudo dnf install --refresh workspace-desktop filespace
 ```
 
 openSUSE Tumbleweed, or Leap 16.1 with `workspace-leap.repo` in the first line:
@@ -46,7 +46,7 @@ Arch and CachyOS:
 ```sh
 curl -fsS https://workspacedesktop.org/packages/workspace.asc | sudo pacman-key --add -
 sudo pacman-key --lsign-key 640851E3AA19FBF54DA4DFDF39A4B71B221B4E0B
-printf "\n[workspace-desktop]\nServer = https://workspacedesktop.org/packages/arch\n" | sudo tee -a /etc/pacman.conf
+grep -qF "[workspace-desktop]" /etc/pacman.conf || printf "\n[workspace-desktop]\nServer = https://workspacedesktop.org/packages/arch\n" | sudo tee -a /etc/pacman.conf
 sudo pacman -Syu workspace-desktop workspace-wallpapers filespace
 ```
 
@@ -105,6 +105,8 @@ The module adds no login screen, so keep the one you have. It switches on what t
 under "Extras" lists, except `ddcutil` and NetworkManager. The network pages in Settings
 need `networking.networkmanager.enable = true;`, which most configurations already have.
 There is no binary cache yet, so your computer builds Workspace itself.
+
+The photos come with the module. `programs.workspace-desktop.wallpapers = false;` leaves them out.
 
 Our file manager has a flake of its own. `nix run github:workspace-desktop/filespace` starts it.
 

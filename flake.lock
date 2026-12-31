@@ -18,7 +18,24 @@
     },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "wallpapers": "wallpapers"
+      }
+    },
+    "wallpapers": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798662935,
+        "narHash": "sha256-2geUwWug9fwhRPVLhpJ/S2/xeO2DOE7DJSIzAduYXiI=",
+        "owner": "workspace-desktop",
+        "repo": "wallpapers",
+        "rev": "8770d455e9adf3174a165a5c8821104e2130c385",
+        "type": "github"
+      },
+      "original": {
+        "owner": "workspace-desktop",
+        "repo": "wallpapers",
+        "type": "github"
       }
     }
   },
