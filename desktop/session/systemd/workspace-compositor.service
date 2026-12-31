@@ -44,6 +44,8 @@ Environment=WAYLAND_DISPLAY=wayland-0
 Environment=WORKSPACE_BACKEND=tty
 # Tell the compositor to launch apps into app.slice so they survive a restart.
 Environment=WORKSPACE_APP_SLICE=1
+# For the apps started from here, see workspace-bar.service.
+MemoryPressureWatch=skip
 ExecStart=%h/.local/lib/workspace/workspace-core --tty
 # "Exit Workspace" exits 42 (the quit contract) — a clean stop. Any other exit
 # is a crash; the SESSION SCRIPT (not systemd Restart=) relaunches it, so it can

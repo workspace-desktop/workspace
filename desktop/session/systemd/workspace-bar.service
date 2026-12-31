@@ -31,6 +31,10 @@ Environment=GDK_BACKEND=wayland
 # Apps opened from this component (e.g. desktop icons, pinned apps) launch
 # into app.slice so they survive a compositor crash instead of dying with us.
 Environment=WORKSPACE_APP_SLICE=1
+# Without this, systemd names this unit's memory.pressure file in a variable, and every
+# app started from here inherits it. When the unit restarts, the file is gone, and GLib
+# in those apps then uses a whole processor core until they close.
+MemoryPressureWatch=skip
 # gtk4-layer-shell must be preloaded before libwayland (the bar/wallpaper/notifs
 # are layer-shell clients); the wrapper resolves the soname per-distro.
 ExecStart=%h/.local/lib/workspace/run-gjs.sh %h/.local/lib/workspace/workspace-bar/bar.js

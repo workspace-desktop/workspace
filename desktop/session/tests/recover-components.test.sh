@@ -74,5 +74,10 @@ for condition in LOAD=not-found LOAD=masked BACKEND=activating BACKEND=deactivat
     recover BACKEND=inactive "$condition"
     nocheck "skip backend recovery with $condition" "start.*$portal" "$CALLS"
 done
+# Apps must not inherit the memory.pressure file of the unit that starts them. A restart
+# removes it, and GLib in the app then uses a whole processor core.
+for unit in $(grep -l '^Environment=WORKSPACE_APP_SLICE=1$' "$HERE"/../systemd/*.service); do
+    check "$(basename "$unit") keeps its memory file to itself" '^MemoryPressureWatch=skip$' "$unit"
+done
 [ "$fail" = 0 ] && echo "recover-components.test.sh: all passed"
 exit $fail
