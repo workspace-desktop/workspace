@@ -128,6 +128,24 @@ class WorkflowCommandTests(unittest.TestCase):
                 self.assertEqual(step.get('with', {}).get('ref'),
                                  '${{ inputs.source_sha || github.sha }}')
 
+    def test_planned_jobs_run_without_a_plan_and_save_last(self):
+        # A skipped required check passes, so a job must run when the plan job failed.
+        select = next(step for step in self.ci_jobs['plan']['steps']
+                      if step.get('uses', '').startswith('useblacksmith/select@'))
+        planned = yaml.safe_load(select['with']['jobs'])
+        needing = {job for job, config in self.ci_jobs.items() if config.get('needs') == 'plan'}
+        self.assertEqual(set(planned), needing)
+        for job in planned:
+            with self.subTest(job=job):
+                config = self.ci_jobs[job]
+                self.assertEqual(config.get('if'), "${{ !cancelled() && !contains(fromJSON("
+                                 f"needs.plan.outputs.skip || '[]'), '{job}') }}}}")
+                self.assertTrue(planned[job])
+                last = config['steps'][-1]
+                self.assertTrue(last.get('uses', '').startswith('useblacksmith/select@'))
+                self.assertEqual(last.get('with'), {'mode': 'save',
+                                                    'plan': '${{ needs.plan.outputs.plan }}'})
+
     def test_pr_target_commands(self):
         cases = [
             ('develop', 'feature/test', 'outside/fork', 0),

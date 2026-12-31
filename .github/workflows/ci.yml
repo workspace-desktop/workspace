@@ -59,8 +59,71 @@ defaults:
     shell: bash
 
 jobs:
+  # Finds the jobs that an earlier run passed on the same files, so they do not start.
+  # useblacksmith/select hashes the files each list below names, plus this workflow file,
+  # and compares them with the record that a job saves when it passes. A pull request
+  # also matches the records of its base branch. It skips only on Blacksmith machines,
+  # on push and pull_request, in a first attempt. A release calls this workflow, and a
+  # plan in a called workflow skips nothing, so the checks of a release always run.
+  # It runs no repository code, only git on the checkout.
+  plan:
+    name: select jobs to run
+    runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.select.outputs.skip }}
+      plan: ${{ steps.select.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      # A list names every file the job reads. workspace-core and the GJS tests read
+      # each other's files, so both take all of desktop. packaging/licenses.py also
+      # reads every font and sound in the repository.
+      - id: select
+        uses: useblacksmith/select@714c5baa5034b02bff2189bc7d34107d56c60498 # v1.0.0
+        with:
+          mode: plan
+          jobs: |
+            release-tools:
+              - .github/scripts/**
+              - .github/workflows/nightly.yml
+              - .github/workflows/pr-target.yml
+            core:
+              - desktop/**
+              - packaging/licenses.py
+              - packaging/licenses/**
+              - LICENSES.md
+              - '**/*.ttf'
+              - '**/*.otf'
+              - '**/*.woff'
+              - '**/*.woff2'
+              - '**/*.ogg'
+              - '**/*.oga'
+              - '**/*.opus'
+              - '**/*.wav'
+              - '**/*.flac'
+              - '**/*.mp3'
+            resolver:
+              - desktop/workspace-resolver/**
+            components:
+              - desktop/**
+            deny:
+              - deny.toml
+              - desktop/*/Cargo.toml
+              - desktop/*/Cargo.lock
+              - desktop/*/.cargo/**
+              - desktop/*/rust-toolchain*
+
+  # A job that the plan skips reports as skipped, and a skipped required check passes.
+  # So a job runs when the plan failed or gave no answer, and the skip list falls back
+  # to an empty one. Each planned job saves its record as its last step, so only when
+  # every step before it passed.
   release-tools:
     name: release workflow tests
+    needs: plan
+    if: ${{ !cancelled() && !contains(fromJSON(needs.plan.outputs.skip || '[]'), 'release-tools') }}
     runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
@@ -93,9 +156,15 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
           echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
       - run: $AS_RUNNER /usr/bin/python3 -B -m unittest discover -s .github/scripts/tests -p 'test_release_flow.py' -v
+      - uses: useblacksmith/select@714c5baa5034b02bff2189bc7d34107d56c60498 # v1.0.0
+        with:
+          mode: save
+          plan: ${{ needs.plan.outputs.plan }}
 
   core:
     name: workspace-core · test + clippy
+    needs: plan
+    if: ${{ !cancelled() && !contains(fromJSON(needs.plan.outputs.skip || '[]'), 'core') }}
     runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
@@ -172,8 +241,15 @@ jobs:
             $AS_RUNNER cargo clippy --all-targets --locked --manifest-path "desktop/$crate/Cargo.toml" -- -D warnings
           done
 
+      - uses: useblacksmith/select@714c5baa5034b02bff2189bc7d34107d56c60498 # v1.0.0
+        with:
+          mode: save
+          plan: ${{ needs.plan.outputs.plan }}
+
   resolver:
     name: workspace-resolver · test + clippy
+    needs: plan
+    if: ${{ !cancelled() && !contains(fromJSON(needs.plan.outputs.skip || '[]'), 'resolver') }}
     runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
@@ -224,8 +300,15 @@ jobs:
         working-directory: desktop/workspace-resolver
         run: $AS_RUNNER cargo clippy --all-targets --locked -- -D warnings
 
+      - uses: useblacksmith/select@714c5baa5034b02bff2189bc7d34107d56c60498 # v1.0.0
+        with:
+          mode: save
+          plan: ${{ needs.plan.outputs.plan }}
+
   components:
     name: GJS components · headless tests
+    needs: plan
+    if: ${{ !cancelled() && !contains(fromJSON(needs.plan.outputs.skip || '[]'), 'components') }}
     runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
     container:
       # The oldest versions of GTK, GLib and GJS that a supported system has.
@@ -469,6 +552,11 @@ jobs:
           $AS_RUNNER dbus-run-session -- bash desktop/workspace-setup/tests/undo.test.sh
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-tour/tests/world.test.gjs
 
+      - uses: useblacksmith/select@714c5baa5034b02bff2189bc7d34107d56c60498 # v1.0.0
+        with:
+          mode: save
+          plan: ${{ needs.plan.outputs.plan }}
+
   install-package:
     name: Installer and nightly packaging fixtures
     runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
@@ -537,8 +625,13 @@ jobs:
   # container and goes away with it.
   # One job checks every crate. A check takes about a second, and a machine for each
   # crate spent almost all of its time on setup. A failure does not stop the others.
+  # The plan skips this job only when an earlier run of it passed on the same Cargo
+  # files. A skipped run does not read the latest advisories. The release checks
+  # always run it.
   deny:
     name: cargo-deny
+    needs: plan
+    if: ${{ !cancelled() && !contains(fromJSON(needs.plan.outputs.skip || '[]'), 'deny') }}
     runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
@@ -608,3 +701,8 @@ jobs:
           if [ "${#failed[@]}" -gt 0 ]; then
             echo "::error::cargo-deny failed for ${failed[*]}"; exit 1
           fi
+
+      - uses: useblacksmith/select@714c5baa5034b02bff2189bc7d34107d56c60498 # v1.0.0
+        with:
+          mode: save
+          plan: ${{ needs.plan.outputs.plan }}

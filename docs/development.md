@@ -133,6 +133,12 @@ CI also runs cargo-deny for each crate against the root `deny.toml`. With cargo-
 installed, use `(cd desktop/workspace-core && cargo deny --config ../../deny.toml check)` and
 the equivalent command in `desktop/workspace-resolver`.
 
+CI skips a job that an earlier run passed on the same files. The first job, "select jobs
+to run", compares the files in that job's list in `ci.yml` and the workflow file itself
+with the record the passing run saved. A test that reads a file outside its job's list
+needs that file in the list. Otherwise a change to the file does not run the test again.
+A re-run of a job always runs it, and the checks of a release run every job.
+
 ## Running and debugging
 
 ```sh
