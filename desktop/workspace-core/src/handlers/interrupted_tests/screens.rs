@@ -1753,8 +1753,117 @@ fn a_window_that_opens_too_large_is_asked_to_fit() {
         desk.draw_as(fixed, (1000, 900));
         for (slot, window, size) in [(slot, window, (400, 300)), (fixed, large, (1000, 900))] {
             let asked = desk.app.sizes.get(&slot).copied().unwrap_or_default();
-            assert!(asked == (0, 0) || asked == size, "{mode}: {asked:?}");
+            assert_eq!(asked, (0, 0), "{mode}");
             assert_eq!(window.geometry().size, size.into(), "{mode}");
         }
+    }
+}
+
+/// It is drawn for the first time while the user drags another window, or while its workspace
+/// is hidden, and is placed after that.
+#[test]
+fn a_window_that_opens_out_of_turn_is_asked_to_fit() {
+    for mode in ["chill", "floating"] {
+        for hidden in [true, false] {
+            let mut desk = Desk::new(mode);
+            let (_, other) = desk.open();
+            let (slot, window) = desk.create();
+            if hidden {
+                desk.state().activate_workspace(1);
+                desk.draw_as(slot, (1200, 900));
+                desk.state().activate_workspace(0);
+            } else {
+                desk.drag(&other, (300.0, 300.0));
+                desk.draw_as(slot, (1200, 900));
+                desk.button(ButtonState::Released);
+            }
+            desk.pump();
+            desk.glide();
+            desk.pump();
+            desk.draw(slot);
+            desk.glide();
+            let now = desk.data.state.space.element_geometry(&window).unwrap();
+            assert_eq!(now.size.w, 1200, "{mode}, hidden: {hidden}");
+            let screen = rect(0, 0, 1280, 800);
+            assert!(
+                screen.contains_rect(now),
+                "{mode}, hidden: {hidden}: {now:?}"
+            );
+        }
+    }
+}
+
+/// Its app draws it as large as the screen once more after the user has ended that.
+#[test]
+fn a_window_that_opens_maximised_gets_the_size_of_its_app_after_that() {
+    for mode in ["chill", "floating"] {
+        let mut desk = Desk::new(mode);
+        let (slot, window) = desk.create();
+        desk.windows[slot].2.set_maximized();
+        desk.pump();
+        desk.draw(slot);
+        let full = desk.app.sizes[&slot];
+        assert_eq!(full, (1280, 800), "{mode}");
+        desk.windows[slot].2.unset_maximized();
+        desk.pump();
+        desk.draw_as(slot, full);
+        desk.glide();
+        desk.pump();
+        assert_eq!(desk.app.sizes[&slot], (0, 0), "{mode}");
+        desk.draw(slot);
+        assert_eq!(window.geometry().size, (300, 200).into(), "{mode}");
+    }
+}
+
+/// The user has made it higher than the screen. It is no new window when it comes back.
+#[test]
+fn a_window_that_comes_back_keeps_a_size_larger_than_the_screen() {
+    for mode in ["chill", "floating"] {
+        let mut desk = Desk::new(mode);
+        let (slot, window) = desk.open();
+        desk.ask(&window, (400, 900));
+        desk.draw(slot);
+        desk.glide();
+        desk.windows[slot].2.set_maximized();
+        desk.pump();
+        desk.draw(slot);
+        let id = u32::try_from(window_state(&window).unwrap().id).unwrap();
+        assert!(desk.state().minimize_window(&window), "{mode}");
+        assert!(desk.state().restore_window_by_id(id), "{mode}");
+        desk.pump();
+        desk.windows[slot].2.unset_maximized();
+        for _ in 0..2 {
+            desk.pump();
+            desk.draw(slot);
+            desk.glide();
+        }
+        assert_eq!(window.geometry().size, (400, 900).into(), "{mode}");
+    }
+}
+
+/// The size it was asked for is for its first picture. What its app makes of the window after
+/// that stays when the keyboard goes to another one.
+#[test]
+fn a_window_that_was_asked_to_fit_can_take_another_size() {
+    for mode in ["chill", "floating"] {
+        let mut desk = Desk::new(mode);
+        let (_, other) = desk.open();
+        let (slot, window) = desk.create();
+        desk.draw_as(slot, (1200, 900));
+        let fitted = desk.app.sizes[&slot];
+        assert!(fitted.1 <= 800, "{mode}: {fitted:?}");
+        desk.draw(slot);
+        let focus = |desk: &mut Desk, window: &Window| {
+            let id = window_state(window).unwrap().id;
+            desk.state().focus_window_by_id(id as u32);
+            desk.pump();
+        };
+        focus(&mut desk, &other);
+        assert_eq!(desk.app.sizes[&slot], fitted, "{mode}");
+        focus(&mut desk, &window);
+        desk.draw_as(slot, (600, 500));
+        focus(&mut desk, &other);
+        desk.draw(slot);
+        assert_ne!(desk.app.sizes[&slot], fitted, "{mode}");
     }
 }

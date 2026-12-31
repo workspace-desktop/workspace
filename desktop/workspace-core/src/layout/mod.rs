@@ -2155,24 +2155,54 @@ fn opening_size(
 
 /// Ask `window`, which just opened with `size`, to fit into `room`, and return the size it is
 /// about to have. Many apps pick their first size without looking at the screen, and on a small
-/// one the lower end of the window would be out of reach.
+/// one the lower end of the window would be out of reach. A window is asked once at most. One
+/// that opened maximised can still have that size, so it is left to its app.
 pub(crate) fn fit_opened(
     window: &Window,
     size: Size<i32, Logical>,
     room: Size<i32, Logical>,
 ) -> Size<i32, Logical> {
+    let first = window.user_data().insert_if_missing(OpeningSize::default);
     let fitted = opening_size(size, crate::snap::min_size_of(window), room);
-    if fitted == size || fitted.w <= 0 || fitted.h <= 0 {
+    let nothing = fitted == size || fitted.w <= 0 || fitted.h <= 0;
+    if !first || nothing || chill::has_filled(window) {
         return size;
     }
-    if let Some(toplevel) = window.toplevel() {
-        toplevel.with_pending_state(|state| {
-            set_tiled_states(state, false); // a float owns its size
-            state.size = Some(fitted);
-        });
-        toplevel.send_pending_configure();
+    let Some(toplevel) = window.toplevel() else {
+        return size;
+    };
+    toplevel.with_pending_state(|state| {
+        set_tiled_states(state, false); // a float owns its size
+        state.size = Some(fitted);
+    });
+    toplevel.send_pending_configure();
+    if let Some(asked) = window.user_data().get::<OpeningSize>() {
+        asked.0.set(Some(fitted));
     }
     fitted
+}
+
+/// The size that [`fit_opened`] asked the app of a window for, while that holds.
+#[derive(Default)]
+struct OpeningSize(std::cell::Cell<Option<Size<i32, Logical>>>);
+
+/// The app of `window` has committed. Once it draws another size than [`fit_opened`] asked for,
+/// that is its own choice, as in any other window: the next configure does not take it back.
+pub(crate) fn forget_opening_size(window: &Window) {
+    let Some(asked) = window.user_data().get::<OpeningSize>() else {
+        return;
+    };
+    let (Some(size), Some(toplevel)) = (asked.0.get(), window.toplevel()) else {
+        return;
+    };
+    if asked_size(window) == Some(size) {
+        let answered = toplevel.current_state().size == Some(size);
+        if !answered || window.geometry().size == size {
+            return;
+        }
+        toplevel.with_pending_state(|state| state.size = None);
+    }
+    asked.0.set(None);
 }
 
 /// `loc` moved the shortest way so that a window of `size` at it lies inside `area`
