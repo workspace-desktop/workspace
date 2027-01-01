@@ -1556,8 +1556,8 @@ pub(crate) fn lookup_window_look(app_id: &str) -> (Option<WindowAppInfo>, Option
 }
 
 /// [`lookup_window_app`] for the compositor's thread, and for the warning that memory is
-/// full: it never touches the filesystem. It answers from the last index. One that is old
-/// or missing gets built in the background for the next question.
+/// full and force close: it never touches the filesystem. It answers from the last index.
+/// One that is old or missing gets built in the background for the next question.
 pub(crate) fn known_window_app(app_id: &str) -> Option<WindowAppInfo> {
     let mut apps = window_apps();
     if apps.fresh().is_none() && !apps.building {
@@ -1572,6 +1572,15 @@ pub(crate) fn known_window_app(app_id: &str) -> Option<WindowAppInfo> {
     let idx = apps.last.as_ref().map(|(_, idx)| idx.clone());
     drop(apps);
     idx?.lookup(app_id)
+}
+
+/// A window with this app id opened. If the last index does not have the app, it is newer
+/// than that. Then a new index gets built in the background, for [`known_window_app`].
+pub(crate) fn window_opened(app_id: &str) {
+    let idx = window_apps().last.as_ref().map(|(_, idx)| idx.clone());
+    if !app_id.is_empty() && idx.is_none_or(|idx| idx.lookup(app_id).is_none()) {
+        let _ = known_window_app(app_id);
+    }
 }
 
 /// Why an `Exec` line was refused. A refused entry does not launch; nothing
@@ -2301,6 +2310,42 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(name().as_deref(), Some("Notes"));
+
+        // An app that is installed later: only a window of it has the folders read again.
+        let dir = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        std::fs::write(
+            dir.join("applications/org.example.Paint.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Paint\nExec=true\n",
+        )
+        .unwrap();
+        let old = std::time::Instant::now().checked_sub(WINDOW_APP_REFRESH);
+        window_apps().last.as_mut().unwrap().0 = old.unwrap();
+        let shared = crate::bus::SharedState::new(0, 1);
+        let window = |id, app_id: &str| crate::bus::WinRecord {
+            id,
+            title: String::new(),
+            app_id: app_id.into(),
+            workspace: 0,
+            focused: false,
+            geometry: (0, 0, 200, 100),
+            pid: 0,
+            output: String::new(),
+            states: vec![],
+        };
+        let notes = window(1, "org.example.Notes");
+        shared.update_windows(vec![notes.clone(), window(2, "")], 1);
+        assert!(!window_apps().building, "it knows the app already");
+        shared.update_windows(vec![notes, window(2, "org.example.Paint")], 2);
+        let paint = || {
+            let apps = window_apps();
+            let (_, idx) = apps.last.as_ref()?;
+            idx.lookup("org.example.Paint")
+        };
+        let start = std::time::Instant::now();
+        while paint().is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

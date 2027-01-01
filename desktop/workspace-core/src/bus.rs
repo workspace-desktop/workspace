@@ -870,6 +870,13 @@ impl SharedState {
                 if *cur == next {
                     false
                 } else {
+                    let opened = |w: &&WinRecord| {
+                        let same = |old: &WinRecord| old.id == w.id && old.app_id == w.app_id;
+                        !cur.iter().any(same)
+                    };
+                    for w in next.iter().filter(opened) {
+                        crate::appsearch::window_opened(&w.app_id);
+                    }
                     *cur = next;
                     true
                 }
