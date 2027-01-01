@@ -478,19 +478,17 @@ struct App {
     /// The bytes, the number and the program of its largest process. That gives a
     /// container its name.
     largest: (u64, u32, String),
+    /// What its name comes from: the app id of its window, if it has one, and its program.
+    /// What is named after its largest process has that one here.
+    from: (String, String),
 }
 
 impl App {
     /// Whether `old`, a row of the last list, is the same one. The key has the first
-    /// process. If that one still runs the same program, the app only got a better name: a
-    /// start script can become another program. What needs a password and a container have
-    /// the name of their largest process, and that can be another program now.
+    /// process. The name itself can change: a new reading of the installed apps can have a
+    /// better one. But if it comes from something else now, this can be another program.
     fn is(&self, old: &Self) -> bool {
-        let by_size = |app: &Self| app.ask || app.members.iter().any(|p| p.container().is_some());
-        let program = |app: &Self| app.members.first().map(|p| p.exe.clone());
-        self.key == old.key
-            && (self.name == old.name
-                || !by_size(self) && !by_size(old) && program(self) == program(old))
+        self.key == old.key && self.from == old.from
     }
 
     /// Whether "Stop" may end it without a word, because it has no window that could
@@ -611,10 +609,12 @@ fn grouped(
                 .iter()
                 .any(|p| x11.is_some_and(|ids| ids.contains(&p.pid)));
             app.key = format!("{key}:{}:{}", root.pid, root.start);
-            let named = |p: &Identity| {
+            let from = |p: &Identity| -> (String, String) {
                 let id = windows.get(&p.pid).map(String::as_str);
-                app_name(id.unwrap_or(p.program()), p.program())
+                (id.unwrap_or(p.program()).into(), p.program().into())
             };
+            let named = |(id, program): (String, String)| app_name(&id, &program);
+            let largest = (app.largest.2.clone(), app.largest.2.clone());
             app.ask = app.members.iter().any(Identity::foreign);
             // Whose window started it: "opencode" alone says little.
             let starter = (!app.windowed)
@@ -624,8 +624,8 @@ fn grouped(
                         .find_map(|p| ancestor_window(p, all, windows))
                 })
                 .flatten()
-                .map(named);
-            app.name = named(root);
+                .map(|p| named(from(p)));
+            app.from = from(root);
             if key == "desktop" {
                 app.name = "Workspace".into();
                 app.reason = "Your desktop";
@@ -640,18 +640,18 @@ fn grouped(
             {
                 app.reason = "Your computer needs this";
             } else if root.container().is_some() {
-                app.name = app_name(&app.largest.2, &app.largest.2);
+                app.from = largest;
                 app.note = if app.ask {
                     "Stops the whole container, needs your password".into()
                 } else {
                     "Stops the whole container".into()
                 };
             } else if app.ask && root.service().is_some() {
-                app.name = app_name(&app.largest.2, &app.largest.2);
+                app.from = largest;
                 app.note = "Stops the whole service, needs your password".into();
             } else if app.ask {
                 // The first one is often "sudo".
-                app.name = app_name(&app.largest.2, &app.largest.2);
+                app.from = largest;
                 app.note = if root.uid == 0 {
                     "Runs as administrator, needs your password".into()
                 } else {
@@ -669,6 +669,9 @@ fn grouped(
             } else if !app.windowed && x11.is_none() {
                 // Nobody could say whether it has a window of the X11 kind.
                 app.note = "Unsaved changes may be lost".into();
+            }
+            if app.name.is_empty() {
+                app.name = named(app.from.clone());
             }
             app
         })
@@ -1913,28 +1916,37 @@ mod tests {
     #[test]
     fn a_better_name_does_not_lose_a_press() {
         let mut s = session(Kind::Ram);
-        let mut row = |name: &str, exe: &str, ask, unit: &str| {
-            let app = App {
-                key: "a".into(),
-                name: name.into(),
-                ask,
-                members: vec![app(820_070, exe, unit)],
-                ..App::default()
-            };
-            s.rows = Arc::new(s.place(vec![app]));
+        let mut row = |name: &str, all: &[(u32, &str, u64)], window: Option<&str>, scope: &str| {
+            let all = all.iter().map(|&(pid, exe, bytes)| {
+                let (pid, (p, _)) = process(pid, 820_000, exe, scope);
+                (pid, (p, bytes))
+            });
+            let windows = window.map(|id| (820_070, id.into())).into_iter().collect();
+            let mut apps = grouped(&all.collect(), &windows, Some(&Default::default()), 0);
+            assert_eq!(apps.len(), 1);
+            apps[0].name = name.into();
+            s.rows = Arc::new(s.place(apps));
             s.rows[0].0
         };
-        let id = row("firefox", "x", false, "");
-        assert_eq!(row("Firefox", "x", false, ""), id);
-        // The same process, but it runs another program now.
-        assert_ne!(row("Backup", "y", false, ""), id);
-        // Another program can be the largest one there now.
-        for (ask, unit) in [(true, ""), (false, "/user.slice/libpod-1.scope")] {
-            let id = row("python3", "x", ask, unit);
-            let other = row("postgres", "x", ask, unit);
-            assert_ne!(other, id);
-            assert_ne!(row("sh", "x", false, ""), other);
-        }
+        let scope = "app-org.example.Notes-820070.scope";
+        let python = [(820_070, "python3.14", 1)];
+        let id = row("Notes", &python, Some("org.example.Notes"), scope);
+        let better = row("My notes", &python, Some("org.example.Notes"), scope);
+        assert_eq!(better, id);
+        // The same process without its window could not ask about unsaved work.
+        let hidden = row("python", &python, None, scope);
+        assert_ne!(hidden, id);
+        // A start script became another program, or runs another app.
+        let backup = row("Backup", &[(820_070, "backup", 1)], None, scope);
+        assert_ne!(backup, hidden);
+        let shown = row("Paint", &python, Some("org.example.Paint"), scope);
+        assert_ne!(shown, id);
+        // A container is named after its largest process.
+        let pod = "libpod-820070.scope";
+        let two = |a, b| [(820_070, "python3.14", a), (820_071, "postgres", b)];
+        let id = row("python", &two(2, 1), None, pod);
+        assert_eq!(row("Python", &two(2, 1), None, pod), id);
+        assert_ne!(row("postgres", &two(1, 2), None, pod), id);
     }
 
     #[test]

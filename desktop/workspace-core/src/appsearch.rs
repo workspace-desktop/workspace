@@ -1562,17 +1562,22 @@ pub(crate) fn lookup_window_look(app_id: &str) -> (Option<WindowAppInfo>, Option
 /// One that is old or missing gets built in the background for the next question.
 pub(crate) fn known_window_app(app_id: &str) -> Option<WindowAppInfo> {
     let mut apps = window_apps();
-    if apps.fresh().is_none() && !apps.building {
-        apps.building = std::thread::Builder::new()
+    let idx = apps.last.as_ref().map(|(_, idx)| idx.clone());
+    let build = apps.fresh().is_none() && !apps.building;
+    apps.building |= build;
+    drop(apps);
+    // After the lock: while memory is full, the start of a thread can take a while.
+    if build
+        && std::thread::Builder::new()
             .name("window-apps".into())
             .spawn(|| {
                 let _ = std::panic::catch_unwind(window_app_index);
                 window_apps().building = false;
             })
-            .is_ok();
+            .is_err()
+    {
+        window_apps().building = false;
     }
-    let idx = apps.last.as_ref().map(|(_, idx)| idx.clone());
-    drop(apps);
     idx?.lookup(app_id)
 }
 
