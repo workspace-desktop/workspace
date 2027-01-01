@@ -1529,7 +1529,9 @@ fn window_app_index() -> std::sync::Arc<WindowAppIndex> {
         return idx.clone();
     }
     let idx = std::sync::Arc::new(WindowAppIndex::from_dirs(&app_dirs(), &locale_keys()));
-    window_apps().last = Some((std::time::Instant::now(), idx.clone()));
+    let now = std::time::Instant::now();
+    // The old one goes after the lock.
+    let _old = window_apps().last.replace((now, idx.clone()));
     idx
 }
 
@@ -1555,23 +1557,47 @@ pub(crate) fn lookup_window_look(app_id: &str) -> (Option<WindowAppInfo>, Option
     window_app_index().look(app_id)
 }
 
-/// [`lookup_window_app`] for the compositor's thread: it never touches the filesystem.
-/// It answers from the last index. One that is old or missing gets built in the
-/// background for the next question.
+/// [`lookup_window_app`] for the compositor's thread, and for the warning that memory is
+/// full and force close: it never touches the filesystem. It answers from the last index.
+/// One that is old or missing gets built in the background for the next question.
 pub(crate) fn known_window_app(app_id: &str) -> Option<WindowAppInfo> {
     let mut apps = window_apps();
-    if apps.fresh().is_none() && !apps.building {
-        apps.building = std::thread::Builder::new()
+    let idx = apps.last.as_ref().map(|(_, idx)| idx.clone());
+    let build = apps.fresh().is_none() && !apps.building;
+    apps.building |= build;
+    drop(apps);
+    // After the lock: while memory is full, the start of a thread can take a while.
+    if build
+        && std::thread::Builder::new()
             .name("window-apps".into())
             .spawn(|| {
                 let _ = std::panic::catch_unwind(window_app_index);
                 window_apps().building = false;
             })
-            .is_ok();
+            .is_err()
+    {
+        window_apps().building = false;
     }
-    let idx = apps.last.as_ref().map(|(_, idx)| idx.clone());
-    drop(apps);
     idx?.lookup(app_id)
+}
+
+/// A window with this app id opened. If the last index does not have the app, it may have
+/// been installed since. Then a new index gets built in the background for
+/// [`known_window_app`], unless the last one is less than [`WINDOW_APP_REFRESH`] old.
+pub(crate) fn window_opened(app_id: &str) {
+    if app_id.is_empty() {
+        return;
+    }
+    let idx = {
+        let apps = window_apps();
+        if apps.building || apps.fresh().is_some() {
+            return;
+        }
+        apps.last.as_ref().map(|(_, idx)| idx.clone())
+    };
+    if idx.is_none_or(|idx| idx.lookup(app_id).is_none()) {
+        let _ = known_window_app("");
+    }
 }
 
 /// Why an `Exec` line was refused. A refused entry does not launch; nothing
@@ -2301,6 +2327,67 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(name().as_deref(), Some("Notes"));
+
+        // An app that is installed later: only a window of it has the folders read again.
+        let dir = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        std::fs::write(
+            dir.join("applications/org.example.Paint.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Paint\nExec=true\n",
+        )
+        .unwrap();
+        let old = std::time::Instant::now()
+            .checked_sub(WINDOW_APP_REFRESH)
+            .unwrap();
+        window_apps().last.as_mut().unwrap().0 = old;
+        let shared = crate::bus::SharedState::new(0, 1);
+        let window = |id, app_id: &str| crate::bus::WinRecord {
+            id,
+            title: String::new(),
+            app_id: app_id.into(),
+            workspace: 0,
+            focused: false,
+            geometry: (0, 0, 200, 100),
+            pid: 0,
+            output: String::new(),
+            states: vec![],
+        };
+        let notes = window(1, "org.example.Notes");
+        shared.update_windows(vec![notes.clone(), window(2, "")], 1);
+        let read_again = {
+            let apps = window_apps();
+            apps.building || apps.last.as_ref().unwrap().0 != old
+        };
+        assert!(!read_again, "it knows the app already");
+        // The window list is free while this waits: the memory warning needs it for its buttons.
+        let (sender, listed) = std::sync::mpsc::channel();
+        let free = std::thread::scope(|s| {
+            let apps = window_apps();
+            s.spawn(|| shared.update_windows(vec![notes, window(2, "org.example.Paint")], 2));
+            s.spawn(|| {
+                while !shared
+                    .windows_snapshot()
+                    .iter()
+                    .any(|w| w.app_id.ends_with("Paint"))
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let _ = sender.send(());
+            });
+            let free = listed.recv_timeout(std::time::Duration::from_secs(10));
+            drop(apps);
+            free
+        });
+        assert!(free.is_ok(), "the window list was locked meanwhile");
+        let paint = || {
+            let apps = window_apps();
+            let (_, idx) = apps.last.as_ref()?;
+            idx.lookup("org.example.Paint")
+        };
+        let start = std::time::Instant::now();
+        while paint().is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

@@ -575,9 +575,19 @@ struct App {
     /// The bytes, the number and the program of its largest process. That gives a
     /// container its name.
     largest: (u64, u32, String),
+    /// What its name comes from: the app id of its window, if it has one, and its program.
+    /// What is named after its largest process has that one here.
+    from: (String, String),
 }
 
 impl App {
+    /// Whether `old`, a row of the last list, is the same one. The key has the first
+    /// process. The name itself can change: a new reading of the installed apps can have a
+    /// better one. But if it comes from something else now, this can be another program.
+    fn is(&self, old: &Self) -> bool {
+        self.key == old.key && self.from == old.from
+    }
+
     /// Whether "Stop" may end it without a word, because it has no window that could
     /// ask about unsaved work. `owners` are the processes with an X11 window now. The
     /// inner None means that the X11 server gave no answer in time. It can have opened a
@@ -702,10 +712,12 @@ fn grouped(
                 .iter()
                 .any(|p| x11.is_some_and(|ids| ids.contains(&p.pid)));
             app.key = format!("{key}:{}:{}", root.pid, root.start);
-            let named = |p: &Identity| {
+            let from = |p: &Identity| -> (String, String) {
                 let id = windows.get(&p.pid).map(String::as_str);
-                app_name(id.unwrap_or(p.program()), p.program())
+                (id.unwrap_or(p.program()).into(), p.program().into())
             };
+            let named = |(id, program): (String, String)| app_name(&id, &program);
+            let largest = (app.largest.2.clone(), app.largest.2.clone());
             app.ask = app.members.iter().any(Identity::foreign);
             // Whose window started it: "opencode" alone says little.
             let starter = (!app.windowed)
@@ -715,8 +727,8 @@ fn grouped(
                         .find_map(|p| ancestor_window(p, all, windows))
                 })
                 .flatten()
-                .map(named);
-            app.name = named(root);
+                .map(|p| named(from(p)));
+            app.from = from(root);
             if key == "desktop" {
                 app.name = "Workspace".into();
                 app.reason = "Your desktop";
@@ -731,18 +743,18 @@ fn grouped(
             {
                 app.reason = "Your computer needs this";
             } else if root.container().is_some() {
-                app.name = app_name(&app.largest.2, &app.largest.2);
+                app.from = largest;
                 app.note = if app.ask {
                     "Stops the whole container, needs your password".into()
                 } else {
                     "Stops the whole container".into()
                 };
             } else if app.ask && root.service().is_some() {
-                app.name = app_name(&app.largest.2, &app.largest.2);
+                app.from = largest;
                 app.note = "Stops the whole service, needs your password".into();
             } else if app.ask {
                 // The first one is often "sudo".
-                app.name = app_name(&app.largest.2, &app.largest.2);
+                app.from = largest;
                 app.note = if root.uid == 0 {
                     "Runs as administrator, needs your password".into()
                 } else {
@@ -760,6 +772,9 @@ fn grouped(
             } else if !app.windowed && x11.is_none() {
                 // Nobody could say whether it has a window of the X11 kind.
                 app.note = "Unsaved changes may be lost".into();
+            }
+            if app.name.is_empty() {
+                app.name = named(app.from.clone());
             }
             app
         })
@@ -821,13 +836,15 @@ fn fixture(kind: Kind, windows: &HashMap<u32, String>) -> Vec<App> {
     apps
 }
 
-/// What to call the app of a window. `program` is for one without an app id.
+/// What to call the app of a window. `program` is for one without an app id. This must not
+/// wait for the disk: while memory is full, to read the folders with the apps took up to
+/// ten seconds, and the warning had no buttons until then.
 fn app_name(app_id: &str, program: &str) -> String {
     let plain = |s: &str| s.strip_suffix(".exe").unwrap_or(s).to_owned();
     let id = plain(app_id);
     let short = id.rsplit('.').next().unwrap_or("");
     label(
-        &crate::appsearch::lookup_window_app(&id)
+        &crate::appsearch::known_window_app(&id)
             .map(|a| a.name)
             .unwrap_or_else(|| {
                 // The end of "python3.14" is no name.
@@ -1411,10 +1428,7 @@ impl List {
         slots.resize_with(apps.len().min(ROWS - 1), || None);
         let mut new = Vec::new();
         for app in apps.into_iter().take(ROWS - 1) {
-            let old = self
-                .rows
-                .iter()
-                .position(|(_, a)| a.key == app.key && a.name == app.name);
+            let old = self.rows.iter().position(|(_, a)| app.is(a));
             match old {
                 Some(i) if i < slots.len() => slots[i] = Some((self.rows[i].0, app)),
                 Some(i) => new.push((self.rows[i].0, app)),
@@ -2019,6 +2033,42 @@ mod tests {
     }
 
     #[test]
+    fn a_better_name_does_not_lose_a_press() {
+        let mut s = session(Kind::Ram);
+        let mut row = |name: &str, all: &[(u32, &str, u64)], window: Option<&str>, scope: &str| {
+            let all = all.iter().map(|&(pid, exe, bytes)| {
+                let (pid, (p, _)) = process(pid, 820_000, exe, scope);
+                (pid, (p, bytes))
+            });
+            let windows = window.map(|id| (820_070, id.into())).into_iter().collect();
+            let mut apps = grouped(&all.collect(), &windows, Some(&Default::default()), 0);
+            assert_eq!(apps.len(), 1);
+            apps[0].name = name.into();
+            s.rows = Arc::new(s.place(apps));
+            s.rows[0].0
+        };
+        let scope = "app-org.example.Notes-820070.scope";
+        let python = [(820_070, "python3.14", 1)];
+        let id = row("Notes", &python, Some("org.example.Notes"), scope);
+        let better = row("My notes", &python, Some("org.example.Notes"), scope);
+        assert_eq!(better, id);
+        // The same process without its window could not ask about unsaved work.
+        let hidden = row("python", &python, None, scope);
+        assert_ne!(hidden, id);
+        // A start script became another program, or runs another app.
+        let backup = row("Backup", &[(820_070, "backup", 1)], None, scope);
+        assert_ne!(backup, hidden);
+        let shown = row("Paint", &python, Some("org.example.Paint"), scope);
+        assert_ne!(shown, id);
+        // A container is named after its largest process.
+        let pod = "libpod-820070.scope";
+        let two = |a, b| [(820_070, "python3.14", a), (820_071, "postgres", b)];
+        let id = row("python", &two(2, 1), None, pod);
+        assert_eq!(row("Python", &two(2, 1), None, pod), id);
+        assert_ne!(row("postgres", &two(1, 2), None, pod), id);
+    }
+
+    #[test]
     fn the_screen_names_what_linux_closed_but_not_what_the_user_stopped() {
         let mut s = session(Kind::Ram);
         let row = |name: &str, bytes| {
@@ -2397,6 +2447,42 @@ mod tests {
         assert_eq!(app_name("python3.14", "python3.14"), "python3.14");
         assert_eq!(app_name("org.example.Paint", "paint"), "Paint");
         assert_eq!(app_name("opencode.exe", "opencode.exe"), "opencode");
+    }
+
+    #[test]
+    fn a_name_in_the_warning_never_waits_for_files() {
+        // In a process of its own: it has one index, and one set of folders.
+        const CHILD: &str = "WORKSPACE_WARNING_NAMES_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("warning-names-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("applications")).unwrap();
+            std::fs::write(
+                dir.join("applications/org.example.Notes.desktop"),
+                "[Desktop Entry]\nType=Application\nName=My notes\nExec=true\n",
+            )
+            .unwrap();
+            let name = concat!(
+                module_path!(),
+                "::a_name_in_the_warning_never_waits_for_files"
+            );
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.split_once("::").unwrap().1])
+                .env(CHILD, "1")
+                .env("XDG_DATA_HOME", &dir)
+                .env("XDG_DATA_DIRS", dir.join("none"))
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(status.success());
+            return;
+        }
+        let name = || app_name("org.example.Notes", "notes");
+        assert_eq!(name(), "Notes", "the first question read the folders");
+        let start = Instant::now();
+        while name() != "My notes" {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

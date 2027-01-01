@@ -1188,6 +1188,8 @@ pub(super) fn lister(
                 .unwrap_or_else(|e| e.into_inner())
                 .get_or_insert(made);
             let _ = tx.send(DbusCmd::MemoryReady);
+            // Have the names of the apps ready before the first warning.
+            let _ = crate::appsearch::known_window_app("");
             apps::serve(inbox, shared, source, board, tx);
         })
         .ok()?;
