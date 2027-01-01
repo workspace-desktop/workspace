@@ -9,10 +9,10 @@ use smithay::reexports::rustix::process::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 struct Identity {
     pid: u32,
     start: u64,
@@ -21,6 +21,19 @@ struct Identity {
     unit: String,
     exe: String,
     shell: bool,
+    /// An app that another app asked for, see [`mark_opened`].
+    opened: bool,
+    /// Such an app that has a window of its own, or had one.
+    had_window: bool,
+}
+
+/// The same process with the same rights. What [`mark_opened`] found out about it since
+/// then makes it no other one.
+impl PartialEq for Identity {
+    fn eq(&self, other: &Self) -> bool {
+        let key = |p: &Self| (p.pid, p.start, p.parent, p.uid, p.shell);
+        key(self) == key(other) && self.unit == other.unit && self.exe == other.exe
+    }
 }
 
 fn field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
@@ -67,6 +80,66 @@ fn script_of_the_desktop(pid: u32, start: u64, unit: &str) -> bool {
     }
     known.insert((pid, start), is);
     is
+}
+
+/// Whether this is the unit of the message bus or of the portal. They start what another
+/// app asks for, such as the browser for a link or the file manager for a folder. It then
+/// stays in their unit, unless systemd starts it for them.
+fn starter(unit: &str) -> bool {
+    ["/dbus.service", "/xdg-desktop-portal.service"]
+        .iter()
+        .any(|name| unit.ends_with(name))
+}
+
+/// The apps that [`mark_opened`] found, as the number and the start of each process, and
+/// whether it had a window of its own.
+fn opened() -> MutexGuard<'static, BTreeMap<(u32, u64), bool>> {
+    static KNOWN: Mutex<BTreeMap<(u32, u64), bool>> = Mutex::new(BTreeMap::new());
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tell the apps in the unit of the message bus or the portal from the services there. An
+/// app has a window, or was started by one that has. This is remembered, because an app
+/// can close its window and go on running.
+fn mark_opened(all: &mut Processes, windowed: impl Fn(u32) -> bool) {
+    let app = |p: &Identity| {
+        let p = Identity {
+            opened: true,
+            ..p.clone()
+        };
+        !p.foreign() && !p.desktop() && !p.protected() && p.container().is_none()
+    };
+    let from_app = |p: &Identity| {
+        let mut p = p;
+        for _ in 0..48 {
+            if p.opened || windowed(p.pid) {
+                return app(p);
+            }
+            match all.get(&p.parent) {
+                Some((q, _)) if q.unit == p.unit && q.uid == p.uid && q.start <= p.start => p = q,
+                _ => break,
+            }
+        }
+        false
+    };
+    let found: Vec<_> = all
+        .values()
+        .map(|(p, _)| p)
+        .filter(|p| starter(&p.unit) && app(p))
+        .map(|p| (p, p.had_window || windowed(p.pid)))
+        .filter(|(p, window)| p.had_window != *window || !p.opened && from_app(p))
+        .map(|(p, window)| (p.pid, p.start, window))
+        .collect();
+    let mut known = opened();
+    if known.len() > 1024 {
+        known.retain(|(pid, start), _| all.get(pid).is_some_and(|(p, _)| p.start == *start));
+    }
+    for (pid, start, window) in found {
+        *known.entry((pid, start)).or_default() |= window;
+        if let Some((p, _)) = all.get_mut(&pid) {
+            (p.opened, p.had_window) = (true, window);
+        }
+    }
 }
 
 /// The group that systemd made for one app.
@@ -127,12 +200,17 @@ impl Identity {
             let kb = field(&status, name).and_then(|s| s.parse::<u64>().ok());
             kb.unwrap_or(0).saturating_mul(1024)
         });
+        let known = starter(&unit)
+            .then(|| opened().get(&(pid, start)).copied())
+            .flatten();
         Some((
             Self {
                 pid,
                 start,
                 parent,
                 uid,
+                opened: known.is_some(),
+                had_window: known == Some(true),
                 unit,
                 exe,
                 shell,
@@ -143,6 +221,15 @@ impl Identity {
 
     fn program(&self) -> &str {
         self.exe.rsplit('/').next().unwrap_or("")
+    }
+
+    /// The name without what NixOS adds. It puts a script with the name of the program in
+    /// front of many of them, and calls the program ".kwalletd6-wrapped".
+    fn plain_program(&self) -> &str {
+        let name = self.program();
+        name.strip_prefix('.')
+            .and_then(|s| s.trim_end_matches('_').strip_suffix("-wrapped"))
+            .unwrap_or(name)
     }
 
     fn desktop(&self) -> bool {
@@ -208,24 +295,26 @@ impl Identity {
         let system = ["/session.slice/", "/init.scope"];
         !self.exe.starts_with('/')
             || self.needed()
-            || self.container().is_none() && system.iter().any(|s| self.unit.contains(s))
+            || !self.opened
+                && self.container().is_none()
+                && system.iter().any(|s| self.unit.contains(s))
     }
 
     fn vital(&self) -> bool {
-        let name = self.program();
+        let name = self.plain_program();
         let unit = self.unit.rsplit('/').next().unwrap_or("");
         // Many apps start this way, such as "dbus-:1.2-org.gnome.Nautilus@0.service".
-        let by_bus = unit.starts_with("dbus-:");
+        let by_bus = unit.starts_with("dbus-:") || self.opened;
         // These are per-app wrappers, not the user's service manager or bus.
-        let helper = self.scope().is_some()
+        let helper = (self.scope().is_some() || self.opened)
             && matches!(
                 name,
                 "xdg-dbus-proxy" | "systemd-inhibit" | "dbus-run-session"
             );
-        matches!(
-            name,
-            "workspace-core" | "workspace-lock" | crate::authz::BRIDGE_NAME
-        ) || self.desktop()
+        matches!(name, "workspace-core" | "workspace-lock")
+            // The build for NixOS has the wrapped name in this constant.
+            || self.program() == crate::authz::BRIDGE_NAME
+            || self.desktop()
             || [
                 "systemd",
                 "dbus-",
@@ -248,12 +337,19 @@ impl Identity {
                 "gnome-session",
                 "at-spi",
                 "gvfs",
+                // These ask for passwords. The bus can start them in its own unit.
                 "pinentry",
+                "gcr-prompter",
+                "gcr-ssh",
+                "gcr4-ssh",
+                "ksecretd",
+                "kiod",
             ]
             .iter()
             .any(|s| !helper && name.starts_with(s) || unit.starts_with(s) && !by_bus)
             // An app can have such a name too, but it runs in a scope.
-            || unit.ends_with(".service")
+            || !self.opened
+                && unit.ends_with(".service")
                 && ["portal", "keyring", "secrets"].iter().any(|s| unit.contains(s))
     }
 
@@ -438,7 +534,8 @@ fn group(p: &Identity, all: &Processes, windows: &HashMap<u32, String>) -> Strin
     }
     let mut root = p;
     for _ in 0..48 {
-        if windows.contains_key(&root.pid) {
+        // An app that another one started stays a row of its own when its window closes.
+        if windows.contains_key(&root.pid) || root.had_window {
             break;
         }
         let Some((parent, _)) = all.get(&root.parent) else {
@@ -557,6 +654,7 @@ fn scan(kind: Kind, card: Option<&Card>, windows: &HashMap<u32, String>, floor: 
             }
         }
     }
+    mark_opened(&mut all, |pid| windows.contains_key(&pid));
     grouped(&all, &windows, x11.as_ref(), floor)
 }
 
@@ -592,6 +690,11 @@ fn grouped(
         .map(|(key, mut app)| {
             app.members
                 .sort_by_key(|p| (!windows.contains_key(&p.pid), p.start, p.pid));
+            // The X11 server does not answer. Of what an app started in the unit of the
+            // bus or the portal, some can be apps with a window there, so they stay.
+            if x11.is_none() && app.members[0].opened {
+                app.members.truncate(1);
+            }
             let root = &app.members[0];
             app.windowed = windows.contains_key(&root.pid);
             app.x11 = app
@@ -768,7 +871,7 @@ impl Target {
         same: usize,
         owner: &OwnedFd,
     ) -> Option<Self> {
-        let all = processes();
+        let mut all = processes();
         // While it runs nothing else gets its number, so `all` has the owner
         // under it and not a later process.
         if !crate::authz::pidfd_alive(owner) {
@@ -779,8 +882,10 @@ impl Target {
                 .is_some_and(|(p, _)| p.program() == crate::authz::BRIDGE_NAME)
         };
         let mut owners: HashSet<u32> = open.iter().map(|v| v.pid).collect();
+        let mut silent = false;
         let x11 = if open.iter().any(|v| bridged(v.pid)) {
             let shown = super::x11::shown();
+            silent = shown.is_none();
             owners.extend(shown.iter().flatten().map(|w| w.pid));
             owners.retain(|pid| !bridged(*pid));
             if bridged(win.pid) {
@@ -802,7 +907,21 @@ impl Target {
         } else {
             None
         };
-        Self::find(x11.unwrap_or(win.pid), x11, &win.app_id, &all, &owners)
+        mark_opened(&mut all, |pid| owners.contains(&pid));
+        let target = Self::find(x11.unwrap_or(win.pid), x11, &win.app_id, &all, &owners)?;
+        Some(if silent { target.alone() } else { target })
+    }
+
+    /// For when the X11 server does not answer. What an app started in the unit of the bus
+    /// or the portal can then be another app with a window there, so it stays.
+    fn alone(mut self) -> Self {
+        if self.members.first().is_some_and(|p| p.opened) {
+            self.members.truncate(1);
+            if !self.members[0].runs_others() {
+                self.note = "";
+            }
+        }
+        self
     }
 
     /// `owners` are the processes that own a window.
@@ -942,7 +1061,7 @@ fn lineage(q: &Identity, owner: &Identity, all: &Processes, owners: &HashSet<u32
         if q.pid == owner.pid {
             return Lineage::Child;
         }
-        if owners.contains(&q.pid) && q.exe != owner.exe {
+        if q.had_window || owners.contains(&q.pid) && q.exe != owner.exe {
             return Lineage::Other;
         }
         let parent = all.get(&q.parent).map(|(p, _)| p);
@@ -2041,6 +2160,9 @@ mod tests {
             "pipewire",
             "wireplumber",
             "xdg-desktop-portal",
+            ".xdg-desktop-portal-gtk-wrapped",
+            "gcr-prompter",
+            "gcr4-ssh-askpass",
             "sddm",
             "gnome-keyring-daemon",
             "dbus-broker",
@@ -2073,6 +2195,128 @@ mod tests {
         let mut other = app(810001, "browser", "/app.slice/run-1.scope");
         other.uid += 1;
         assert!(other.pin().is_none());
+    }
+
+    /// Taken from a click on a link in Fedora, and from "Show in Files" in Ubuntu.
+    #[test]
+    fn an_app_that_another_app_asked_for_can_be_stopped() {
+        let slice = "/user.slice/user-1000.slice/user@1000.service/session.slice";
+        let run = |pid, parent, exe: &str, unit: &str| {
+            let mut p = app(pid, exe, &format!("{slice}/{unit}"));
+            p.parent = parent;
+            p.start = u64::from(pid);
+            (pid, (p, 1))
+        };
+        let (portal, bus) = ("xdg-desktop-portal.service", "dbus.service");
+        let mut all = HashMap::from([
+            run(820001, 1, "xdg-desktop-portal", portal),
+            // GLib starts it so that the portal is not its parent.
+            run(820010, 1, "firefox", portal),
+            run(820011, 820010, "firefox-content", portal),
+            run(820020, 1, "dbus-daemon", bus),
+            run(820030, 820020, "nautilus", bus),
+            run(820040, 820020, "kgx", bus),
+            run(820041, 820040, "bash", bus),
+            run(820042, 820041, "cargo", bus),
+            run(820050, 820020, "goa-daemon", bus),
+            run(820051, 820020, "gnome-keyring-daemon", bus),
+            // It has a window too, but the session needs it.
+            run(820052, 820020, "xdg-desktop-portal-gtk", bus),
+            run(820053, 820020, "gcr-prompter", bus),
+            run(820054, 820020, "ksecretd", bus),
+            run(820060, 1, "helper", "other.service"),
+            // A document that was opened in the file manager.
+            run(820070, 820030, "soffice.bin", bus),
+            // One app starts another, and both are the same program.
+            run(820080, 820020, "python3", bus),
+            run(820081, 820080, "python3", bus),
+            run(820082, 820080, "python3", bus),
+        ]);
+        let needed = [820052, 820053, 820054, 820060];
+        let windows: HashMap<u32, String> = [820010, 820030, 820040, 820070, 820080, 820081]
+            .into_iter()
+            .chain(needed)
+            .map(|pid| (pid, String::new()))
+            .collect();
+        let free = |all: &Processes| {
+            let mut free: Vec<_> = all
+                .values()
+                .filter(|(p, _)| !p.protected())
+                .map(|(p, _)| p.pid)
+                .collect();
+            free.sort();
+            free
+        };
+        assert!(free(&all).is_empty());
+        let fresh = all.clone();
+        mark_opened(&mut all, |pid| windows.contains_key(&pid));
+        let apps = [
+            820010, 820011, 820030, 820040, 820041, 820042, 820070, 820080, 820081, 820082,
+        ];
+        assert_eq!(free(&all), apps);
+
+        let rows = |all: &Processes, windows: &HashMap<u32, String>| {
+            let mut rows = BTreeMap::<String, Vec<u32>>::new();
+            for (p, _) in all.values().filter(|(p, _)| !p.protected()) {
+                rows.entry(group(p, all, windows)).or_default().push(p.pid);
+            }
+            let mut rows: Vec<_> = rows.into_values().collect();
+            rows.iter_mut().for_each(|r| r.sort());
+            rows.sort();
+            rows
+        };
+        let want = [
+            vec![820010, 820011],
+            vec![820030],
+            vec![820040, 820041],
+            vec![820042],
+            vec![820070],
+            vec![820080, 820082],
+            vec![820081],
+        ];
+        assert_eq!(rows(&all, &windows), want);
+
+        let close = |all: &Processes, pid| {
+            let owners = windows.keys().copied().collect();
+            Target::find(pid, None, "", all, &owners).unwrap()
+        };
+        let ends = |t: Target| t.members.iter().map(|p| p.pid).collect::<Vec<_>>();
+        assert_eq!(close(&all, 820010).reason, "");
+        assert_eq!(ends(close(&all, 820010)), [820010, 820011]);
+        assert_eq!(ends(close(&all, 820010).alone()), [820010]);
+        assert_eq!(ends(close(&all, 820030)), [820030]);
+        assert_eq!(ends(close(&all, 820080)), [820080, 820082]);
+        for pid in needed {
+            assert_eq!(close(&all, pid).reason, "Your computer needs this");
+        }
+
+        // The windows are gone, the apps are not, and one starts another process. Every
+        // app keeps its row, so "Force stop" still finds what "Stop" asked to close.
+        all.extend([run(820012, 820010, "firefox-content", portal)]);
+        mark_opened(&mut all, |_| false);
+        assert_eq!(free(&all).len(), apps.len() + 1);
+        let mut want = want.to_vec();
+        want[0].push(820012);
+        assert_eq!(rows(&all, &HashMap::new()), want);
+        // Force close does not take an app along that was started here and has no window now.
+        for (pid, want) in [(820030, vec![820030]), (820080, vec![820080, 820082])] {
+            let target = Target::find(pid, None, "", &all, &HashSet::from([pid]));
+            assert_eq!(ends(target.unwrap()), want);
+        }
+        let known = |pid: u32| opened().get(&(pid, pid.into())).copied();
+        assert_eq!(known(820070), Some(true));
+        assert_eq!(known(820012), Some(false));
+        assert!(needed.iter().all(|pid| known(*pid).is_none()));
+        // The X11 server does not answer, and nobody saw the window of the document yet.
+        let mut silent = fresh;
+        silent.get_mut(&820030).unwrap().1 = 100;
+        mark_opened(&mut silent, |pid| pid == 820030);
+        let files = HashMap::from([(820030, String::new())]);
+        let list = grouped(&silent, &files, None, 0);
+        let pids: Vec<_> = list[0].members.iter().map(|p| p.pid).collect();
+        assert_eq!((pids, list[0].bytes), (vec![820030], 101));
+        // What is known about a process by now does not make it another one.
+        assert!(all[&820012].0 == run(820012, 820010, "firefox-content", portal).1 .0);
     }
 
     #[test]
