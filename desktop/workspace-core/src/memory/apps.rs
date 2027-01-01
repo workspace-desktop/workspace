@@ -482,11 +482,15 @@ struct App {
 
 impl App {
     /// Whether `old`, a row of the last list, is the same one. The key has the first
-    /// process, so an app only got a better name. What needs a password and a container have
+    /// process. If that one still runs the same program, the app only got a better name: a
+    /// start script can become another program. What needs a password and a container have
     /// the name of their largest process, and that can be another program now.
     fn is(&self, old: &Self) -> bool {
-        let by_size = self.ask || self.members.iter().any(|p| p.container().is_some());
-        self.key == old.key && (self.name == old.name || !by_size)
+        let by_size = |app: &Self| app.ask || app.members.iter().any(|p| p.container().is_some());
+        let program = |app: &Self| app.members.first().map(|p| p.exe.clone());
+        self.key == old.key
+            && (self.name == old.name
+                || !by_size(self) && !by_size(old) && program(self) == program(old))
     }
 
     /// Whether "Stop" may end it without a word, because it has no window that could
@@ -1909,23 +1913,27 @@ mod tests {
     #[test]
     fn a_better_name_does_not_lose_a_press() {
         let mut s = session(Kind::Ram);
-        let mut row = |name: &str, ask, unit: &str| {
+        let mut row = |name: &str, exe: &str, ask, unit: &str| {
             let app = App {
                 key: "a".into(),
                 name: name.into(),
                 ask,
-                members: vec![app(820_070, "x", unit)],
+                members: vec![app(820_070, exe, unit)],
                 ..App::default()
             };
             s.rows = Arc::new(s.place(vec![app]));
             s.rows[0].0
         };
-        let id = row("firefox", false, "");
-        assert_eq!(row("Firefox", false, ""), id);
+        let id = row("firefox", "x", false, "");
+        assert_eq!(row("Firefox", "x", false, ""), id);
+        // The same process, but it runs another program now.
+        assert_ne!(row("Backup", "y", false, ""), id);
         // Another program can be the largest one there now.
         for (ask, unit) in [(true, ""), (false, "/user.slice/libpod-1.scope")] {
-            let id = row("python3", ask, unit);
-            assert_ne!(row("postgres", ask, unit), id);
+            let id = row("python3", "x", ask, unit);
+            let other = row("postgres", "x", ask, unit);
+            assert_ne!(other, id);
+            assert_ne!(row("sh", "x", false, ""), other);
         }
     }
 
