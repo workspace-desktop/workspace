@@ -19,6 +19,9 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste: proc-macro used by the pixman crate smithay's software renderer wraps" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser: via fontdb (cosmic-text, usvg); the fork usvg will move to is not released" },
     { id = "RUSTSEC-2026-0206", reason = "rustybuzz: via usvg 0.47 (resvg), used for icon rendering only" },
+    # Fixed in zbus 6.12.0. Drop this entry with the update to it. Until then, a D-Bus
+    # interface must not have a method with `&mut self` or a setter.
+    { id = "RUSTSEC-2026-0752", reason = "zbus: a lookup or a property read can wait forever for a lock; workspace-core adds all objects at its start and never locks one for writing" },
 ]
 
 [licenses]
