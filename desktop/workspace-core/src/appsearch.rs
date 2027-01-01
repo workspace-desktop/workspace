@@ -2358,7 +2358,26 @@ mod tests {
             apps.building || apps.last.as_ref().unwrap().0 != old
         };
         assert!(!read_again, "it knows the app already");
-        shared.update_windows(vec![notes, window(2, "org.example.Paint")], 2);
+        // The window list is free while this waits: the memory warning needs it for its buttons.
+        let (sender, listed) = std::sync::mpsc::channel();
+        let free = std::thread::scope(|s| {
+            let apps = window_apps();
+            s.spawn(|| shared.update_windows(vec![notes, window(2, "org.example.Paint")], 2));
+            s.spawn(|| {
+                while !shared
+                    .windows_snapshot()
+                    .iter()
+                    .any(|w| w.app_id.ends_with("Paint"))
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let _ = sender.send(());
+            });
+            let free = listed.recv_timeout(std::time::Duration::from_secs(10));
+            drop(apps);
+            free
+        });
+        assert!(free.is_ok(), "the window list was locked meanwhile");
         let paint = || {
             let apps = window_apps();
             let (_, idx) = apps.last.as_ref()?;

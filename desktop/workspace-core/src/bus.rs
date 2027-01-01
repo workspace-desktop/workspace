@@ -865,24 +865,28 @@ impl SharedState {
     /// panic — but belt-and-suspenders) degrades to "changed".
     pub fn update_windows(&self, next: Vec<WinRecord>, focused: u32) -> (bool, bool) {
         let focus_changed = self.focused_window.swap(focused, Ordering::SeqCst) != focused;
+        let mut opened = Vec::new();
         let changed = match self.windows.lock() {
             Ok(mut cur) => {
                 if *cur == next {
                     false
                 } else {
-                    let opened = |w: &&WinRecord| {
+                    let new = |w: &&WinRecord| {
                         let same = |old: &WinRecord| old.id == w.id && old.app_id == w.app_id;
                         !cur.iter().any(same)
                     };
-                    for w in next.iter().filter(opened) {
-                        crate::appsearch::window_opened(&w.app_id);
-                    }
+                    opened.extend(next.iter().filter(new).map(|w| w.app_id.clone()));
                     *cur = next;
                     true
                 }
             }
             Err(_) => true,
         };
+        // After the lock: this can start a thread, and while memory is full that can take a
+        // while. The memory warning reads the windows for its buttons at that time.
+        for app_id in &opened {
+            crate::appsearch::window_opened(app_id);
+        }
         (changed, focus_changed)
     }
 }
