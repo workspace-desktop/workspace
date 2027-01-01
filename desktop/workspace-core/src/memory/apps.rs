@@ -718,13 +718,15 @@ fn fixture(kind: Kind, windows: &HashMap<u32, String>) -> Vec<App> {
     apps
 }
 
-/// What to call the app of a window. `program` is for one without an app id.
+/// What to call the app of a window. `program` is for one without an app id. This must not
+/// wait for the disk: while memory is full, to read the folders with the apps took up to
+/// ten seconds, and the warning had no buttons until then.
 fn app_name(app_id: &str, program: &str) -> String {
     let plain = |s: &str| s.strip_suffix(".exe").unwrap_or(s).to_owned();
     let id = plain(app_id);
     let short = id.rsplit('.').next().unwrap_or("");
     label(
-        &crate::appsearch::lookup_window_app(&id)
+        &crate::appsearch::known_window_app(&id)
             .map(|a| a.name)
             .unwrap_or_else(|| {
                 // The end of "python3.14" is no name.
@@ -2153,6 +2155,42 @@ mod tests {
         assert_eq!(app_name("python3.14", "python3.14"), "python3.14");
         assert_eq!(app_name("org.example.Paint", "paint"), "Paint");
         assert_eq!(app_name("opencode.exe", "opencode.exe"), "opencode");
+    }
+
+    #[test]
+    fn a_name_in_the_warning_never_waits_for_files() {
+        // In a process of its own: it has one index, and one set of folders.
+        const CHILD: &str = "WORKSPACE_WARNING_NAMES_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("warning-names-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("applications")).unwrap();
+            std::fs::write(
+                dir.join("applications/org.example.Notes.desktop"),
+                "[Desktop Entry]\nType=Application\nName=My notes\nExec=true\n",
+            )
+            .unwrap();
+            let name = concat!(
+                module_path!(),
+                "::a_name_in_the_warning_never_waits_for_files"
+            );
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.split_once("::").unwrap().1])
+                .env(CHILD, "1")
+                .env("XDG_DATA_HOME", &dir)
+                .env("XDG_DATA_DIRS", dir.join("none"))
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(status.success());
+            return;
+        }
+        let name = || app_name("org.example.Notes", "notes");
+        assert_eq!(name(), "Notes", "the first question read the folders");
+        let start = Instant::now();
+        while name() != "My notes" {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

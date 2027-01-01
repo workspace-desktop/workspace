@@ -1555,9 +1555,9 @@ pub(crate) fn lookup_window_look(app_id: &str) -> (Option<WindowAppInfo>, Option
     window_app_index().look(app_id)
 }
 
-/// [`lookup_window_app`] for the compositor's thread: it never touches the filesystem.
-/// It answers from the last index. One that is old or missing gets built in the
-/// background for the next question.
+/// [`lookup_window_app`] for the compositor's thread, and for the warning that memory is
+/// full: it never touches the filesystem. It answers from the last index. One that is old
+/// or missing gets built in the background for the next question.
 pub(crate) fn known_window_app(app_id: &str) -> Option<WindowAppInfo> {
     let mut apps = window_apps();
     if apps.fresh().is_none() && !apps.building {
