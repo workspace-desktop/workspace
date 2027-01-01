@@ -481,6 +481,14 @@ struct App {
 }
 
 impl App {
+    /// Whether `old`, a row of the last list, is the same one. The key has the first
+    /// process, so an app only got a better name. What needs a password and a container have
+    /// the name of their largest process, and that can be another program now.
+    fn is(&self, old: &Self) -> bool {
+        let by_size = self.ask || self.members.iter().any(|p| p.container().is_some());
+        self.key == old.key && (self.name == old.name || !by_size)
+    }
+
     /// Whether "Stop" may end it without a word, because it has no window that could
     /// ask about unsaved work. `owners` are the processes with an X11 window now. The
     /// inner None means that the X11 server gave no answer in time. It can have opened a
@@ -1294,10 +1302,7 @@ impl List {
         slots.resize_with(apps.len().min(ROWS - 1), || None);
         let mut new = Vec::new();
         for app in apps.into_iter().take(ROWS - 1) {
-            let old = self
-                .rows
-                .iter()
-                .position(|(_, a)| a.key == app.key && a.name == app.name);
+            let old = self.rows.iter().position(|(_, a)| app.is(a));
             match old {
                 Some(i) if i < slots.len() => slots[i] = Some((self.rows[i].0, app)),
                 Some(i) => new.push((self.rows[i].0, app)),
@@ -1899,6 +1904,29 @@ mod tests {
         let other = session(Kind::Ram).place(apps(&["x"]));
         assert_ne!(other[0].0, id);
         assert_eq!(look(&["1", "2", "3", "4", "5", "6"]).0.len(), ROWS - 1);
+    }
+
+    #[test]
+    fn a_better_name_does_not_lose_a_press() {
+        let mut s = session(Kind::Ram);
+        let mut row = |name: &str, ask, unit: &str| {
+            let app = App {
+                key: "a".into(),
+                name: name.into(),
+                ask,
+                members: vec![app(820_070, "x", unit)],
+                ..App::default()
+            };
+            s.rows = Arc::new(s.place(vec![app]));
+            s.rows[0].0
+        };
+        let id = row("firefox", false, "");
+        assert_eq!(row("Firefox", false, ""), id);
+        // Another program can be the largest one there now.
+        for (ask, unit) in [(true, ""), (false, "/user.slice/libpod-1.scope")] {
+            let id = row("python3", ask, unit);
+            assert_ne!(row("postgres", ask, unit), id);
+        }
     }
 
     #[test]

@@ -1529,7 +1529,9 @@ fn window_app_index() -> std::sync::Arc<WindowAppIndex> {
         return idx.clone();
     }
     let idx = std::sync::Arc::new(WindowAppIndex::from_dirs(&app_dirs(), &locale_keys()));
-    window_apps().last = Some((std::time::Instant::now(), idx.clone()));
+    let now = std::time::Instant::now();
+    // The old one goes after the lock.
+    let _old = window_apps().last.replace((now, idx.clone()));
     idx
 }
 
@@ -1574,12 +1576,22 @@ pub(crate) fn known_window_app(app_id: &str) -> Option<WindowAppInfo> {
     idx?.lookup(app_id)
 }
 
-/// A window with this app id opened. If the last index does not have the app, it is newer
-/// than that. Then a new index gets built in the background, for [`known_window_app`].
+/// A window with this app id opened. If the last index does not have the app, it may have
+/// been installed since. Then a new index gets built in the background for
+/// [`known_window_app`], unless the last one is less than [`WINDOW_APP_REFRESH`] old.
 pub(crate) fn window_opened(app_id: &str) {
-    let idx = window_apps().last.as_ref().map(|(_, idx)| idx.clone());
-    if !app_id.is_empty() && idx.is_none_or(|idx| idx.lookup(app_id).is_none()) {
-        let _ = known_window_app(app_id);
+    if app_id.is_empty() {
+        return;
+    }
+    let idx = {
+        let apps = window_apps();
+        if apps.building || apps.fresh().is_some() {
+            return;
+        }
+        apps.last.as_ref().map(|(_, idx)| idx.clone())
+    };
+    if idx.is_none_or(|idx| idx.lookup(app_id).is_none()) {
+        let _ = known_window_app("");
     }
 }
 
@@ -2318,8 +2330,10 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=Paint\nExec=true\n",
         )
         .unwrap();
-        let old = std::time::Instant::now().checked_sub(WINDOW_APP_REFRESH);
-        window_apps().last.as_mut().unwrap().0 = old.unwrap();
+        let old = std::time::Instant::now()
+            .checked_sub(WINDOW_APP_REFRESH)
+            .unwrap();
+        window_apps().last.as_mut().unwrap().0 = old;
         let shared = crate::bus::SharedState::new(0, 1);
         let window = |id, app_id: &str| crate::bus::WinRecord {
             id,
@@ -2334,7 +2348,11 @@ mod tests {
         };
         let notes = window(1, "org.example.Notes");
         shared.update_windows(vec![notes.clone(), window(2, "")], 1);
-        assert!(!window_apps().building, "it knows the app already");
+        let read_again = {
+            let apps = window_apps();
+            apps.building || apps.last.as_ref().unwrap().0 != old
+        };
+        assert!(!read_again, "it knows the app already");
         shared.update_windows(vec![notes, window(2, "org.example.Paint")], 2);
         let paint = || {
             let apps = window_apps();
