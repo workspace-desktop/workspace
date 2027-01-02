@@ -113,6 +113,8 @@ impl Bar {
             ))),
             window_background: WindowBackgroundAppearance::Transparent,
             kind: WindowKind::AnchoredPopup(options),
+            // The default caps a window without focus at 30 frames a second.
+            inactive_frame_interval: None,
             ..Default::default()
         };
         let opened = cx.open_window(window_options, move |window, cx| {
@@ -199,6 +201,7 @@ fn surface(cx: &mut App, edge: Anchor, clock: bool, popup: Popup) {
             Size::new(px(0.), px(BAR_H as f32)),
         ))),
         window_background: WindowBackgroundAppearance::Transparent,
+        inactive_frame_interval: None,
         kind: WindowKind::LayerShell(LayerShellOptions {
             namespace: "try".into(),
             anchor: edge | Anchor::LEFT | Anchor::RIGHT,

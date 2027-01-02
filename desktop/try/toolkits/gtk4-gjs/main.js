@@ -115,11 +115,17 @@ app.connect('activate', () => {
         clicked = now();
         pop.popup();
     });
+    // The popup is drawn once the compositor has configured its surface. The surface shares the
+    // frame clock of the bar, so the first paint after `map` alone would be too early.
     pop.connect('map', () => {
-        const fc = pop.get_frame_clock();
-        const id = fc.connect('after-paint', () => {
-            fc.disconnect(id);
-            log(`popup_ms=${(now() - clicked).toFixed(1)}`);
+        const surface = pop.get_surface();
+        const laid = surface.connect('layout', () => {
+            surface.disconnect(laid);
+            const fc = pop.get_frame_clock();
+            const id = fc.connect('after-paint', () => {
+                fc.disconnect(id);
+                log(`popup_ms=${(now() - clicked).toFixed(1)}`);
+            });
         });
     });
 

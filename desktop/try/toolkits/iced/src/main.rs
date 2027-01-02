@@ -94,6 +94,10 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::Hover(i) => (state.hover, state.moving) = (Some(i), true),
         Message::Unhover(i) if state.hover == Some(i) => (state.hover, state.moving) = (None, true),
         Message::Open => {
+            // A second popup on the bar while one is open is a protocol error that ends iced.
+            if state.popup.is_some() {
+                return update(state, Message::Escape);
+            }
             let Some(bar) = state.bar else { return Task::none() };
             let id = window::Id::unique();
             state.popup = Some(id);
@@ -168,11 +172,12 @@ fn subscription(state: &State) -> Subscription<Message> {
     let mut all = vec![
         window::open_events().map(Message::Opened),
         window::close_events().map(Message::Closed),
-        keyboard::listen().filter_map(|e| match e {
-            keyboard::Event::KeyPressed {
+        // Not `keyboard::listen`: the focused text field takes Escape for itself.
+        iced::event::listen_with(|e, _, _| match e {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
                 ..
-            } => Some(Message::Escape),
+            }) => Some(Message::Escape),
             _ => None,
         }),
         Subscription::run(minutes),

@@ -56,6 +56,9 @@ def memory(pid):
         "pss": kb["Pss"] / 1024,
         "private": (kb["Private_Clean"] + kb["Private_Dirty"]) / 1024,
         "gpu": sum(clients.values()) / 1024,
+        "rss": kb["Rss"] / 1024,
+        "swap": kb.get("Swap", 0) / 1024,
+        "name": open(f"/proc/{pid}/comm").read().strip(),
     }
 
 
@@ -118,6 +121,7 @@ def main():
     m = memory(pid)
     out.update(start_ms=values(log, "first_frame_ms")[0] if values(log, "first_frame_ms") else None,
                pss=m["pss"], private=m["private"], gpu=m["gpu"],
+               rss=m["rss"], swap=m["swap"], process=m["name"],
                threads=len(os.listdir(f"/proc/{pid}/task")))
     if kind == "full":
         cpu, switches = usage(pid)
@@ -134,7 +138,7 @@ def main():
     m = memory(pid)
     opened = values(log, "popup_ms")
     out.update(pss_after=m["pss"], private_after=m["private"], gpu_after=m["gpu"],
-               popup_ms=median(opened), popups=len(opened))
+               popup_ms=median(opened), popup_first_ms=opened[0] if opened else None, popups=len(opened))
     stop(child, pid)
     child, pid, log = start(name, command, {"DOCK": "1"})
     time.sleep(15)
