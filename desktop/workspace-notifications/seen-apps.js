@@ -30,8 +30,12 @@ export class SeenApps {
             const apps = JSON.parse(decoder.decode(bytes));
             if (!Array.isArray(apps)) return;
             for (const app of apps.slice(0, MAX_APPS)) {
-                if (appKeyValid(app?.key) && typeof app.name === 'string' && app.name)
-                    this.#entries.set(app.key, { key: app.key, name: clampText(app.name, MAX_APP_NAME) });
+                if (appKeyValid(app?.key) && typeof app.name === 'string' && app.name) {
+                    this.#entries.set(app.key, {
+                        key: app.key, name: clampText(app.name, MAX_APP_NAME),
+                        ...(app.fromDesktop === true && { fromDesktop: true }),
+                    });
+                }
             }
         } catch (e) {
             if (!(e instanceof SyntaxError) && !e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
@@ -43,12 +47,20 @@ export class SeenApps {
         return [...this.#entries.values()];
     }
 
-    remember({ key, name, fromDesktop }, hasRule) {
+    remember({ key, name, fromDesktop, otherApp }, hasRule) {
         const known = this.#entries.get(key);
         if (known) {
-            // The desktop file's name replaces an older one. A sent name only replaces a bare ID.
+            // The desktop file's name replaces an older one. A sent name only replaces a bare
+            // ID. The other apps of a snap don't replace a desktop file's name, or the list
+            // would change with each of them.
             const bareId = !/^(?:reported-)?name:/.test(key) && known.name === key.slice(key.indexOf(':') + 1);
-            if (name === known.name || !(fromDesktop || bareId)) return false;
+            const replaces = fromDesktop ? !(otherApp && known.fromDesktop) : bareId;
+            // The same name can turn out to be a desktop file's: saved, nothing to show.
+            if (name === known.name) {
+                if (fromDesktop && !known.fromDesktop) this.#set({ ...known, fromDesktop });
+                return false;
+            }
+            if (!replaces) return false;
         } else if (this.#entries.size >= MAX_APPS) {
             // Keep apps with user choices on the list if possible. Config holds
             // the rules separately, so evicting an app never resets its rule.
@@ -58,10 +70,14 @@ export class SeenApps {
             }
             this.#entries.delete(oldest ?? this.#entries.keys().next().value);
         }
-        this.#entries.set(key, { key, name });
+        this.#set({ key, name, ...(fromDesktop && { fromDesktop }) });
+        return true;
+    }
+
+    #set(entry) {
+        this.#entries.set(entry.key, entry);
         this.#dirty = true;
         this.#scheduleSave();
-        return true;
     }
 
     #scheduleSave() {

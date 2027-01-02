@@ -111,7 +111,30 @@ check('a remembered ID gives way to a sent name, but one sent name not to anothe
 check('the name of the desktop file replaces a remembered one',
     named.remember({ key, name: 'Discord', fromDesktop: true }, noRule) &&
     !named.remember({ key, name: 'Discord', fromDesktop: true }, noRule) &&
-    JSON.stringify(named.list()) === JSON.stringify([{ key, name: 'Discord' }]));
+    JSON.stringify(named.list()) === JSON.stringify([{ key, name: 'Discord', fromDesktop: true }]));
+
+const suite = installed({ office_office: 'Office', office_writer: 'Writer', office_calc: 'Calc' });
+const office = (hint) => notificationApp('snap:office', hint, 'sent', suite);
+const suiteApps = new SeenApps(namedDir.get_child('snap.json'));
+const post = (hint) => suiteApps.remember(office(hint), noRule);
+const listed = () => suiteApps.list()[0].name;
+check('a snap\'s other apps are told apart from its main one',
+    office('office_writer').otherApp && !office('office_office').otherApp && !office('').otherApp);
+check('one app of a snap does not take the name from another',
+    post('office_writer') && !post('office_calc') && listed() === 'Writer');
+check('the main app of the snap takes it, and keeps it',
+    post('') && listed() === 'Office' && !post('office_writer') && !post('office_calc') && listed() === 'Office');
+const sentFirst = new SeenApps(namedDir.get_child('sent.json'));
+sentFirst.remember({ key: 'snap:office', name: 'Office' }, noRule);
+sentFirst.remember(office(''), noRule);
+check('a sent name that the main desktop file confirms stays too',
+    !sentFirst.remember(office('office_writer'), noRule) && sentFirst.list()[0].name === 'Office');
+
+const persian = 'می\u200Cخوان';
+check('joiners stay in names, other format characters do not',
+    notificationApp('host', 'reader', '', installed({ reader: persian })).name === persian &&
+    notificationApp('host', '', 'क्\u200Dष').name === 'क्\u200Dष' &&
+    notificationApp('host', '', 'a\u202Eb').name === 'a b');
 
 const dir = Gio.File.new_for_path(GLib.dir_make_tmp('notification-apps-XXXXXX'));
 const file = dir.get_child('apps.json');
@@ -144,15 +167,18 @@ const mode = file.query_exists(null)
 check('the app list is private', mode !== 0 && (mode & 0o077) === 0);
 if (file.query_exists(null)) file.delete(null);
 dir.delete(null);
-// `named` saves after half a second. Its folder goes once that is done.
+// The other lists save after half a second. Their folder goes once that is done.
+const namedFiles = ['apps.json', 'snap.json', 'sent.json'].map((n) => namedDir.get_child(n));
 const waitSave = new GLib.MainLoop(null, false);
 GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20, () => {
-    if (!namedFile.query_exists(null) && retries++ < 500) return GLib.SOURCE_CONTINUE;
+    if (!namedFiles.every((f) => f.query_exists(null)) && retries++ < 500) return GLib.SOURCE_CONTINUE;
     waitSave.quit();
     return GLib.SOURCE_REMOVE;
 });
 waitSave.run();
-if (namedFile.query_exists(null)) namedFile.delete(null);
+check('a restart still knows that a name is a desktop file\'s',
+    !new SeenApps(namedDir.get_child('snap.json')).remember(office('office_writer'), noRule));
+for (const f of namedFiles) if (f.query_exists(null)) f.delete(null);
 namedDir.delete(null);
 
 const soundRoot = GLib.dir_make_tmp('notification-sounds-XXXXXX');

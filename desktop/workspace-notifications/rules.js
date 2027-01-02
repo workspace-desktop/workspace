@@ -14,7 +14,8 @@ export function appKeyValid(key) {
         /^(?:(?:desktop|flatpak|snap|reported-desktop|reported-name|name):[^\p{Cc}]+|unknown)$/u.test(key);
 }
 
-const clean = (name) => clampText(name, MAX_APP_NAME).replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim();
+// The zero width joiner and non-joiner (U+200C, U+200D) stay: Persian and Indic names need them.
+const clean = (name) => clampText(name, MAX_APP_NAME).replace(/(?![\u200C\u200D])[\p{Cc}\p{Cf}]/gu, ' ').trim();
 
 // snapd names a snap's desktop files <snap>_<app>.desktop, with "+" before the instance key of
 // a parallel install.
@@ -27,14 +28,16 @@ function snapDesktopIds(instance, claimed) {
 
 // `key` is what the rules of an app are stored under. `name` is what the person reads: the
 // desktop file's name, else the name the app sent, else its ID. `desktopName` looks a desktop
-// file up by ID (desktop-name.js). `fromDesktop` says that the name is the desktop file's.
+// file up by ID (desktop-name.js). `fromDesktop` says that the name is the desktop file's,
+// `otherApp` that it is the file of another app of a snap than its main one.
 export function notificationApp(identity, desktopEntry, appName, desktopName = () => null) {
     const claimed = desktopEntry.length <= 248 ? desktopEntry.replace(/\.desktop$/, '') : '';
     const sent = clean(appName);
     const named = (key, ids, fallback) => {
         for (const id of ids) {
             const found = clean(desktopName(id));
-            if (found) return { key, name: found, fromDesktop: true };
+            // The main app of a snap is the last of its IDs; there is no other list with two.
+            if (found) return { key, name: found, fromDesktop: true, ...(id !== ids.at(-1) && { otherApp: true }) };
         }
         return { key, name: sent || clampText(fallback, MAX_APP_NAME) };
     };
