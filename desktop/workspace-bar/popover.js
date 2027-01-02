@@ -109,6 +109,10 @@ export function clearPopoverChild(pop) {
  */
 export function dropOnClose(pop) {
     pop.connect('closed', (p) => {
+        // The window would keep its focus on a button of the closed menu. GTK 4.18
+        // then keeps the whole menu.
+        const root = p.get_root?.();
+        if (root?.get_focus?.()?.is_ancestor(p)) root.set_focus(null);
         clearPopoverChild(p);
         p.unparent();
     });
