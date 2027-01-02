@@ -127,7 +127,12 @@ impl Tiles<'_> {
                 };
                 let mark = Rect::from_center_size(middle, vec2(20.0, 20.0));
                 painter.circle_filled(middle, 10.0, accent);
-                CHECK.paint(painter, mark, 13.0, visuals.selection.stroke.color);
+                // (white, unless it has less than 3:1 on this color)
+                let ink = match egui::Rgba::from(accent).intensity() > 0.3 {
+                    true => egui::Color32::BLACK,
+                    false => egui::Color32::WHITE,
+                };
+                CHECK.paint(painter, mark, 13.0, ink);
             }
             if style::has_ring(&item) {
                 let around = picture.expand(if is_chosen { 6.0 } else { 3.0 });
