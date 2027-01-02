@@ -211,7 +211,7 @@ On 2 January we built the same small bar with a clock, 12 icons and a menu in ea
 
 - egui does rest when nothing changes. It woke up 5 times in a minute, GTK about 50 times and GPUI 246 times.
 - Its menu is a real popup that belongs to the bar. It closes with Escape and with a click outside.
-- egui doesn't save memory over GTK in this small test. The bar of today grows, on Silas's computer to 399 MB after two days ([#237](https://github.com/workspace-desktop/workspace/issues/237)). One cause is known: closed menus stay in memory until the JavaScript engine cleans up. Rust frees them at once.
+- egui doesn't save memory over GTK in this small test. The bar of today grows, on Silas's computer to 399 MB after two days ([#237](https://github.com/workspace-desktop/workspace/issues/237)). One likely cause: closed menus stay in memory until the JavaScript engine cleans up, and some of them for good. Rust frees them at once.
 - "No toolkit" draws on the processor. It is the smallest, but we would have to write text fields, focus and screen reader support ourselves.
 
 **What egui costs us.** GPUI brings code for bars, menus and screen readers on Linux. With egui we write that part and keep it working. The test needed about 370 lines for bars and menus. Three things have no test yet, and we don't commit before they work:
