@@ -36,10 +36,10 @@ mkdir -p "$ROOT/bin" "$ROOT/data/sounds/freedesktop/stereo"
 touch "$ROOT/data/sounds/freedesktop/stereo/dialog-warning.oga"
 printf '#!/bin/sh\necho "$*" >>"%s"\n' "$ROOT/played" >"$ROOT/bin/pw-play"
 chmod +x "$ROOT/bin/pw-play"
+export PATH="$ROOT/bin:$PATH"
 start_daemon() {
-    XDG_STATE_HOME="$ROOT/state" XDG_CONFIG_HOME="$ROOT/config" WORKSPACE_ROOT="$ROOT" \
-        WORKSPACE_CONFIG="$ROOT/config.json" PATH="$ROOT/bin:$PATH" XDG_DATA_HOME="$ROOT/data" \
-        gjs -m "$HERE/../notifications.js" &
+    XDG_STATE_HOME="$ROOT/state" XDG_CONFIG_HOME="$ROOT/config" XDG_DATA_HOME="$ROOT/data" WORKSPACE_ROOT="$ROOT" \
+        WORKSPACE_CONFIG="$ROOT/config.json" gjs -m "$HERE/../notifications.js" &
     DAEMON=$!
     gdbus wait --session --timeout 15 org.freedesktop.Notifications
     for _ in $(seq 1 50); do
