@@ -120,7 +120,8 @@ impl Tiles<'_> {
                 let accent = style::accent(visuals);
                 let outline = Stroke::new(3.0, accent);
                 painter.rect_stroke(picture, round, outline, StrokeKind::Outside);
-                let middle = match self.caption {
+                // (in the corner, so that it does not cover the picture; a swatch has no corner)
+                let middle = match size.x > 60.0 {
                     true => picture.right_bottom() - vec2(16.0, 16.0),
                     false => picture.center(),
                 };
