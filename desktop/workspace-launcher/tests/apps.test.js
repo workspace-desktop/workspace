@@ -447,6 +447,67 @@ check('a program runs only through Core1.RunFile, the rest never gets there', ()
     }
 });
 
+// Settings is already open when most clicks on it come. The click's token and the
+// closed overview are what bring its window forward.
+check('opening Settings passes the click on and closes the overview', () => {
+    const [owned] = Gio.DBus.session.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
+        'org.freedesktop.DBus', 'NameHasOwner', new GLib.Variant('(s)', ['org.workspacedesktop.Core']),
+        null, Gio.DBusCallFlags.NONE, -1, null).deepUnpack();
+    if (owned) {
+        print('SKIP stand-in Core: org.workspacedesktop.Core is taken on this bus');
+        return;
+    }
+    const stages = [];
+    const iface = Gio.DBusExportedObject.wrapJSObject(`<node><interface name="org.workspacedesktop.Overview1">
+        <method name="SetState"><arg type="u" direction="in"/><arg type="b" direction="in"/></method>
+        </interface></node>`, {
+        SetState(state, animate) { stages.push([state, animate]); },
+    });
+    iface.export(Gio.DBus.session, '/org/workspacedesktop/Overview');
+    Gio.DBus.session.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
+        'org.freedesktop.DBus', 'RequestName', new GLib.Variant('(su)', ['org.workspacedesktop.Core', 4]),
+        null, Gio.DBusCallFlags.NONE, -1, null);
+    // This test has no display. A stand-in one hands out the token.
+    imports.gi.versions.Gdk = '4.0';
+    const Gdk = imports.gi.Gdk;
+    const getDefault = Gdk.Display.get_default;
+    Gdk.Display.get_default = () => ({
+        get_app_launch_context: () => ({ get_startup_notify_id: () => 'clicked' }),
+    });
+    try {
+        const out = `${root}/token`;
+        const script = `${root}/workspace-settings/run-settings.sh`;
+        write(script, `#!/bin/sh\necho "$XDG_ACTIVATION_TOKEN" > '${out}.new'\nmv '${out}.new' '${out}'\n`, 0o755);
+        const token = () => {
+            GLib.unlink(out);
+            spawnArgvOnCore([script, 'sound'], 'settings');
+            const until = GLib.get_monotonic_time() + 5e6;
+            while (!GLib.file_test(out, GLib.FileTest.EXISTS) && GLib.get_monotonic_time() < until) {
+                GLib.MainContext.default().iteration(false);
+                GLib.usleep(10000);
+            }
+            return new TextDecoder().decode(GLib.file_get_contents(out)[1]).trim();
+        };
+        eq(token(), 'clicked', 'the token Settings was started with');
+        waitFor(stages);
+        eq(stages, [[0, true]], 'the overview');
+        // Any other program is started as before.
+        const other = `${root}/other.sh`;
+        write(other, GLib.file_get_contents(script)[1], 0o755);
+        GLib.unlink(out);
+        spawnArgvOnCore([other], 'other');
+        waitFor([], 300);
+        eq(new TextDecoder().decode(GLib.file_get_contents(out)[1]).trim(), '', 'no token for other programs');
+        eq(stages.length, 1, 'the overview stays for other programs');
+    } finally {
+        Gdk.Display.get_default = getDefault;
+        Gio.DBus.session.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
+            'org.freedesktop.DBus', 'ReleaseName', new GLib.Variant('(s)', ['org.workspacedesktop.Core']),
+            null, Gio.DBusCallFlags.NONE, -1, null);
+        iface.unexport();
+    }
+});
+
 check('discoverApps lists an integrated AppImage once, through its entry', () => {
     const list = discoverApps();
     const names = list.map((a) => `${a.kind}:${a.name}`);
