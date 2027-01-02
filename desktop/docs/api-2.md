@@ -165,6 +165,19 @@ extensions            one process each, in a sandbox, lines of JSON on a socket
 
 **When something breaks.** An extension that crashes or hangs is stopped and shown as broken in its place, and the bar goes on. If `workspace-shell` itself crashes, it starts again and the windows of apps stay open, as today.
 
+## What must not get lost
+
+Silas wants the new desktop in egui only if people can change as much as today, and see each change at once. So the new bar becomes the default only when all of this works without a restart or a new login:
+
+| Change | Today | In the new bar |
+| --- | --- | --- |
+| Move, add and remove items and bars, size, edge, spacing | live, with a preview and Discard | the same, from the same settings file |
+| Themes, also a `theme.css` that people write | live | the same file. Themes are written against a contract and not against GTK, and Filespace already draws them with egui |
+| An extension in JavaScript or Python | loads again after saving, the bar waits 150 ms | the same. In the test of December, the change was visible 39 ms after saving |
+| A built-in item, such as the clock | people can copy its JavaScript and change it | its options and its look change live. For more, people replace it with an extension of their own |
+
+**The last row is the one real loss.** A built-in item in Rust can't be changed by editing its file, because it has to be compiled. Two things make up for it: every place in the bar takes an extension instead of the built-in item, and for each built-in item we ship a small version in JavaScript or Python as a start to copy. A check in CI runs these copies, so that they keep working.
+
 ## The toolkit
 
 **Recommendation: egui, for the desktop as well as for the apps.** Silas prefers it, because one toolkit means one kit, one look and one thing to package.
@@ -215,7 +228,7 @@ Each step is useful alone and can be released.
 4. **A new app grid in Rust**, next to the old one and behind a setting. It gains the most: a test version opened in 62 ms, the grid of today needs 488 ms when it isn't loaded and about 160 MB when it stays loaded. It starts when it opens and ends when it closes. It doesn't depend on steps 2 and 3. The test version had no search, folders, dragging or menus, and no toolkit. egui has to show that it gets close to that time.
 5. **Launcher and notifications in Rust**, with the same code.
 6. **`workspace-shell` draws the bar and the dock**, next to the old ones, and can be switched on under Settings > Labs. The bar comes late, because it always runs, holds the extensions and has the most menus.
-7. **The switch.** The Rust shell becomes the default once every built-in item exists, works with a screen reader and uses less memory than the old one.
+7. **The switch.** The Rust shell becomes the default once every built-in item exists, everything under "What must not get lost" works, works with a screen reader and uses less memory than the old one.
 8. **The end of API 1**, one release after the switch. Settings tells the person which of their extensions are affected, and there is a guide to move one, also for an AI.
 
 Version 1 Alpha came out on 1 January, so hardly anybody has written an extension for API 1 yet. The earlier step 2 comes, the fewer people have to change anything.
