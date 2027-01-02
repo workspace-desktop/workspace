@@ -1,0 +1,3 @@
+egui real=150,107 user=184,194 sys=11,701 load_before=25.13 load_after=26.42
+skia real=61,489 user=137,157 sys=8,919 load_before=26.42 load_after=23.56
+iced real=377,540 user=389,358 sys=25,868 load_before=23.56 load_after=28.67
