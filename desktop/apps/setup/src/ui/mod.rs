@@ -24,7 +24,6 @@ use workspace_setup::files::{self, Dirs};
 use workspace_setup::session::{self, Desk};
 use workspace_setup::{desktop, wallpapers};
 
-pub use welcome::Version;
 use welcome::Welcome;
 use worker::{Answers, Done, Job, Loaded, Loader, Worker};
 
@@ -42,10 +41,10 @@ const PICTURES: usize = 11;
 const MOVE: f32 = 0.16;
 const DEFAULT_ACCENT: &str = "#3a944a";
 
-pub fn run(desk: Desk, welcome: Version) -> workspace_kit::eframe::Result {
+pub fn run(desk: Desk) -> workspace_kit::eframe::Result {
     let size = vec2(780.0, 640.0);
     workspace_kit::run(ID, "Set up Workspace", size, move |ctx| {
-        Wizard::new(ctx, desk, welcome)
+        Wizard::new(ctx, desk)
     })
 }
 
@@ -121,7 +120,7 @@ struct Wizard {
 }
 
 impl Wizard {
-    fn new(ctx: &egui::Context, mut desk: Desk, welcome: Version) -> Self {
+    fn new(ctx: &egui::Context, mut desk: Desk) -> Self {
         let mut choice = Choice::default();
         // Before anything is written: this is what skipping goes back to.
         desk.seed(&mut choice);
@@ -184,7 +183,7 @@ impl Wizard {
             has_runners: false,
             loader: None,
             worker: Worker::new(desk, ctx),
-            welcome: Welcome::new(welcome),
+            welcome: Welcome::new(),
             baseline,
             dirs,
         };
@@ -544,6 +543,11 @@ impl Wizard {
     }
 }
 
+/// What of a page fits into `body` without scrolling.
+fn page_height(body: Rect) -> f32 {
+    body.height() - 2.0 * welcome::PAGE_TOP
+}
+
 /// A dot for each page, with a longer one for this one.
 fn progress(ui: &mut Ui, row: Rect, page: usize, pages: usize) {
     const DOT: f32 = 7.0;
@@ -596,30 +600,30 @@ impl workspace_kit::App for Wizard {
                 ctx.request_repaint();
             }
         }
-        // Painted before the header, so that it lies behind the whole window.
-        if self.welcome.version == Version::A {
-            let behind = match self.page {
-                WELCOME => opacity,
-                LAYOUT if forward => 1.0 - opacity,
-                _ => 0.0,
-            };
-            if behind > 0.0 {
-                let pair = match self.is_dark {
-                    true => &self.shown.dark,
-                    false => &self.shown.light,
-                };
-                let wallpaper = pair.as_deref().filter(|_| !self.shows_plain);
-                let accent = self.accent();
-                self.welcome
-                    .behind(ui, wallpaper, self.is_dark, accent, behind);
-            }
-        }
-
         match self.header(ui) {
             Some(Cmd::Back) => self.back(),
             Some(Cmd::Next) => self.next(&ctx),
             Some(Cmd::Skip) => ctx.send_viewport_cmd(ViewportCommand::Close),
             None => {}
+        }
+        // The wallpaper of the first page, below the header bar. It fades out under
+        // the next page.
+        let behind = match self.page {
+            WELCOME => opacity,
+            LAYOUT if forward => 1.0 - opacity,
+            _ => 0.0,
+        };
+        if behind > 0.0 {
+            let area = ui.available_rect_before_wrap();
+            let pair = match self.is_dark {
+                true => &self.shown.dark,
+                false => &self.shown.light,
+            };
+            let wallpaper = pair.as_deref().filter(|_| !self.shows_plain);
+            let accent = self.accent();
+            let height = page_height(area);
+            self.welcome
+                .behind(ui, area, height, wallpaper, accent, behind);
         }
         // The first page has its own button, and nothing to go back to.
         if self.page != WELCOME {
@@ -649,10 +653,10 @@ impl workspace_kit::App for Wizard {
                 .id_salt(page)
                 .auto_shrink(false)
                 .show(ui, |ui| {
-                    let margin = Margin::symmetric(24, 8);
+                    let margin = Margin::symmetric(24, welcome::PAGE_TOP as i8);
                     Frame::NONE.inner_margin(margin).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        pages::show(self, ui, page, body.height() - 16.0);
+                        pages::show(self, ui, page, page_height(body));
                     });
                 });
         });

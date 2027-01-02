@@ -16,7 +16,6 @@ The first setup of Workspace.
 
   --force            show it again, also with a config of your own
   --dry-run          show it and change nothing
-  --welcome a|b      which first page to show, while one is being chosen
   --non-interactive  apply the options below without a window
       --preset NAME       a layout from config/presets
       --theme light|dark
@@ -134,11 +133,7 @@ fn main() -> ExitCode {
         println!("workspace-setup: a config already exists, treating setup as done");
         return ExitCode::SUCCESS;
     }
-    let welcome = match value(&args, "--welcome") {
-        Some("b") => ui::Version::B,
-        _ => ui::Version::A,
-    };
-    match ui::run(desk, welcome) {
+    match ui::run(desk) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("workspace-setup: could not open the window: {error}");

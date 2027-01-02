@@ -58,7 +58,7 @@ fn entered(ui: &Ui, item: &Response) -> bool {
 }
 
 fn welcome(w: &mut Wizard, ui: &mut Ui, height: f32) {
-    if w.welcome.show(ui, height, w.is_dark) {
+    if w.welcome.show(ui, height) {
         w.next(ui.ctx());
     }
 }
