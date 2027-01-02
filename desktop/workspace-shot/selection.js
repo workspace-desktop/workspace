@@ -40,11 +40,12 @@ export function keyAction(keyval, keys, ctrl = false) {
  * The pill's line under the mode buttons. `mode` is 'screen', 'window' or 'region';
  * `video` whether the shutter records; `region` the selection's size `{ w, h }` or
  * null; `screen` the chosen screen's number when there are several screens to pick
- * from, else null. The only source of this text, so `hintSamples` can list every
- * shape it takes.
+ * from, else null; `tooSmall` whether the selection is too small to record. The only
+ * source of this text, so `hintSamples` can list every shape it takes.
  */
-export function hintText(mode, video, region = null, screen = null) {
+export function hintText(mode, video, region = null, screen = null, tooSmall = false) {
     if (video) {
+        if (tooSmall) return 'Records the selected area. Make it larger to start.';
         const what = mode === 'region' ? 'the selected area' : mode === 'window' ? 'the highlighted window' : 'the whole screen';
         return `Records ${what}. Press Enter to start, and the screenshot key or the stop button to stop.`;
     }
@@ -74,6 +75,7 @@ export function hintSamples() {
         for (const video of [false, true]) {
             out.push(hintText(mode, video));
             out.push(hintText(mode, video, { w: HINT_WIDEST_SIDE, h: HINT_WIDEST_SIDE }, HINT_WIDEST_SCREEN));
+            out.push(hintText(mode, video, null, null, true));
         }
     }
     return [...new Set(out)];

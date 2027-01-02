@@ -307,6 +307,7 @@ for (const m of ['screen', 'window', 'region']) {
 check('the samples cover every hint', covered);
 check('a region hint shows its size', hintText('region', false, { w: 500, h: 300 }).startsWith('500 × 300.'));
 check('video mode says what it records', hintText('window', true).includes('the highlighted window'));
+check('an area too small to record does not offer to start', !hintText('region', true, null, null, true).includes('Press Enter'));
 check('several screens name the chosen one', hintText('screen', false, null, 2).includes('screen 2'));
 check('one screen does not', hintText('screen', false) === 'Captures the whole screen. Press Enter to capture.');
 

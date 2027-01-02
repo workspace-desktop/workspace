@@ -1597,7 +1597,9 @@ function announce(widget, text) {
 /** The shutter cannot start a recording of an area that is too small (`need`). */
 function showShutter(need) {
     if (!pill || !videoMode) return;
-    const { snap } = pill;
+    const { snap, hint } = pill;
+    // Only a selection can be too small, so this is the hint of Region mode.
+    hint.set_label(hintText('region', true, null, null, !!need));
     snap.set_sensitive(!need);
     snap.set_tooltip_text(need ? noteText(need) : 'Start recording (Enter)');
     if (need) snap.update_property([Gtk.AccessibleProperty.DESCRIPTION], [noteText(need)]);
