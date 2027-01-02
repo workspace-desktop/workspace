@@ -347,12 +347,12 @@ impl Window {
         } else {
             "You can leave this empty. No names or passwords, please."
         };
-        dim(ui, hint);
         Field::new(title, &mut self.note)
             .lines(4)
             .width(ui.available_width())
             .needs(!self.sending, "The report is on its way")
             .show(ui);
+        dim(ui, hint);
         let length = self.note.chars().count();
         // The line keeps its place.
         let left = if length > NOTE_MAX {

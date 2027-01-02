@@ -16,7 +16,8 @@ use super::paint::{self, bubble, mark_of};
 use super::{Do, Page, Window};
 
 const GAP: f32 = 10.0;
-const TILE: f32 = 118.0;
+/// A tile takes its share of the height, between these two.
+const TILE: std::ops::RangeInclusive<f32> = 118.0..=140.0;
 /// The narrowest tile.
 const WIDE: f32 = 190.0;
 const TOP: f32 = 56.0;
@@ -70,11 +71,14 @@ impl Window {
         let width = ui.available_width().min(1400.0);
         let columns = (((width + GAP) / (WIDE + GAP)) as usize).clamp(2, 4);
         let each = ((width - GAP * (columns - 1) as f32) / columns as f32).floor();
+        let rows = TILES.len().div_ceil(columns) as f32;
+        let high = (((ui.available_height() - GAP * (rows - 1.0)) / rows).floor())
+            .clamp(*TILE.start(), *TILE.end());
         let mut open = None;
         for row in TILES.chunks(columns) {
             ui.horizontal(|ui| {
                 for id in row {
-                    let tile = self.tile(ui, id, vec2(each, TILE));
+                    let tile = self.tile(ui, id, vec2(each, high));
                     if self.focus == Some(id) {
                         tile.request_focus();
                         self.focus = None;
@@ -277,27 +281,26 @@ impl Window {
         } else {
             dim
         };
-        let large = paint::lines(&painter, &large, 16.0, color, inside.width(), 2);
-        let rows = if large.rows.len() > 1 { 2 } else { 3 };
+        let large = paint::lines(&painter, &held(&large), 16.0, color, inside.width(), 2);
         let high = large.size().y;
         painter.galley(pos2(inside.left(), top), large, color);
         top += high + 2.0;
-        let mut job = small;
+        let rows = (((inside.bottom() - top) / 15.0) as usize).clamp(1, 3);
         // The list of screens has a line for each.
-        if job.lines().count() > rows {
-            job = job.lines().take(rows).collect::<Vec<_>>().join("\n");
-        }
-        let small = paint::lines(
-            &painter,
-            &job,
-            12.5,
-            dim,
-            inside.width(),
-            rows.min(((inside.bottom() - top) / 15.0) as usize).max(1),
-        );
+        let small = small.lines().take(rows).collect::<Vec<_>>().join("\n");
+        let small = paint::lines(&painter, &held(&small), 12.5, dim, inside.width(), rows);
         painter.galley(pos2(inside.left(), top), small, dim);
         item
     }
+}
+
+/// A number and its unit stay on one line.
+fn held(text: &str) -> String {
+    ["ms", "MB", "GB", "Hz"]
+        .into_iter()
+        .fold(text.to_string(), |text, unit| {
+            text.replace(&format!(" {unit}"), &format!("\u{a0}{unit}"))
+        })
 }
 
 /// A problem by its name, which opens its page.
