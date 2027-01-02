@@ -1,6 +1,7 @@
 //! One thread for everything that can take a moment: writing files, GSettings and D-Bus. Jobs run in
 //! the order they came, and what they find comes back as an [`Event`].
 
+use crate::tryout;
 use crate::wallpaper::{self, Screens};
 use gio::glib;
 use gio::prelude::*;
@@ -228,12 +229,24 @@ impl Tools {
         proxy.call_with_flags(method, flags, body).ok()?
     }
 
+    /// Ask a service to change something. `false` if it did not, as always in the try-out.
+    pub fn change<B>(&mut self, to: (&str, &str, &str), method: &str, body: &B) -> bool
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        !tryout::is_on() && self.ask::<B, ()>(to, method, body).is_some()
+    }
+
     /// Call the Core and don't mind if it isn't there: outside of Workspace there is nothing to
     /// fade. It waits at most 300 ms, as the old Settings does.
     pub fn ask_core<B>(&mut self, method: &str, body: &B)
     where
         B: serde::Serialize + zbus::zvariant::DynamicType,
     {
+        // (what is asked of the Core changes what is on the screens)
+        if tryout::is_on() {
+            return;
+        }
         if self.core.is_none() {
             let built = zbus::blocking::connection::Builder::session()
                 .and_then(|it| it.method_timeout(Duration::from_millis(300)).build());

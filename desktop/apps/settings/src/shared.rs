@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 use workspace_kit::parts::Notices;
 use workspace_kit::style::Kind;
 
+/// What a person reads when something did not work. What the system said goes to the log.
+pub fn logged(words: impl Into<String>, why: impl std::fmt::Display) -> String {
+    let words = words.into();
+    eprintln!("workspace-settings: {words} ({why})");
+    words
+}
+
 /// The files that can change while the window is open.
 #[derive(Clone, Debug)]
 pub struct Files {
@@ -59,7 +66,13 @@ impl Shared {
         self.write(move || {
             config::update(&root, change)
                 .map(drop)
-                .map_err(|why| why.to_string())
+                .map_err(|why| match why {
+                    config::Refused::Write(error) => logged(
+                        "The setting could not be saved. Check that the disk has room.",
+                        error,
+                    ),
+                    why => why.to_string(),
+                })
         });
     }
 

@@ -6,10 +6,10 @@ use crate::catalog::{self, PAGES};
 use crate::categories;
 use crate::mark::Mark;
 use crate::notifications::Notifications;
-use crate::shared::{Files, Shared};
+use crate::shared::{Files, Shared, logged};
 use crate::view::{self, View};
 use crate::worker::{Desktop, Event, Events, Worker};
-use crate::{old, paths, start, watch};
+use crate::{layout, old, paths, start, tryout, watch};
 use std::sync::mpsc::Receiver;
 use workspace_kit::egui::{
     self, Context, Frame, Key, Margin, Modifiers, ScrollArea, Ui, ViewportCommand,
@@ -68,6 +68,23 @@ fn is_built(page: usize) -> bool {
     BUILT.contains(&PAGES[page].id)
 }
 
+/// Whether the page opens in this window. In the try-out all do, as the old Settings stays shut.
+fn has_own_page(page: usize) -> bool {
+    is_built(page) || tryout::is_on()
+}
+
+/// What stands on a page of the try-out that this app does not have yet.
+fn not_yet(ui: &mut Ui, page: usize) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(96.0);
+        let color = style::dim(ui.visuals());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+        Icon(PAGES[page].icon).paint(ui.painter(), rect, 48.0, color);
+        ui.add_space(8.0);
+        ui.label("This page isn't part of the new app yet.");
+    });
+}
+
 impl Settings {
     /// `page` and `row` are what the program was started with, as for the old Settings.
     pub fn new(ctx: &Context, page: Option<&str>, row: Option<&str>) -> std::io::Result<Self> {
@@ -113,7 +130,7 @@ impl Settings {
         if let Some(found) = page.and_then(catalog::page) {
             let settings = PAGES[found].settings;
             let row = row.and_then(|row| settings.iter().find(|it| it.row == row));
-            if is_built(found) {
+            if has_own_page(found) {
                 app.place = Place::Page(found);
                 app.mark.set(row.map_or("", |it| it.row));
             } else {
@@ -158,9 +175,10 @@ impl Settings {
                 .shared
                 .notices
                 .tell(Kind::Plain, format!("{title} opens in the old Settings")),
-            Err(error) => self
-                .shared
-                .fail(format!("The old Settings could not start: {error}")),
+            Err(error) => {
+                let words = format!("{title} did not open: the old Settings could not start.");
+                self.shared.fail(logged(words, error));
+            }
         }
     }
 
@@ -182,7 +200,7 @@ impl Settings {
 
     /// Open a page, here or in the old app.
     fn open(&mut self, page: usize, row: &'static str) {
-        if is_built(page) {
+        if has_own_page(page) {
             self.go(Place::Page(page));
             self.mark.set(row);
         } else {
@@ -235,7 +253,8 @@ impl Settings {
             .needs(!self.after.is_empty(), "There is no page to go forward to");
         let old = Command::new(Cmd::OpenOld, "Open in the old Settings")
             .icon(Icon(workspace_kit::egui_phosphor::regular::ARROW_UP_RIGHT))
-            .needs(matches!(self.place, Place::Page(_)), "Open a page first");
+            .needs(matches!(self.place, Place::Page(_)), "Open a page first")
+            .needs(!tryout::is_on(), tryout::WHY);
         let quit = Command::new(Cmd::Quit, "Quit")
             .icon(icon::CLOSE)
             .keys(Modifiers::COMMAND, Key::Q);
@@ -262,12 +281,12 @@ impl Settings {
             .show(ui)
     }
 
-    /// The results above the start page, which marks the pages that have one. (F7)
+    /// The results, each with the place where it is.
     fn searching(&mut self, ui: &mut Ui) {
         let matches = catalog::find(self.search.text());
         let mut found: Vec<Found<'static, Hit>> = Vec::new();
         let color = style::dim(ui.visuals());
-        // After settings, only pages whose name fits: the others are marked below anyway.
+        // After settings, only pages whose name fits.
         let query = self.search.text().trim().to_lowercase();
         let is_listed =
             |p: usize| !matches.setting_first || PAGES[p].title.to_lowercase().contains(&query);
@@ -284,7 +303,8 @@ impl Settings {
                 let (page, setting) = (&PAGES[p], &PAGES[p].settings[s]);
                 let picture = Picture::Icon(Icon(page.icon), color);
                 let item = Found::new("Settings", picture, setting.title, Hit::Setting(p, s));
-                found.push(item.place(page.title));
+                let group = catalog::GROUPS[page.group].name;
+                found.push(item.place(format!("{group} > {}", page.title)));
             }
         };
         if matches.setting_first {
@@ -294,54 +314,19 @@ impl Settings {
             pages(&mut found);
             settings(&mut found);
         }
-        let width = ui.available_width();
-        let all = ui.available_height();
-        // The results get what the start page leaves, but never less than a third of the window.
-        let rows = found.len() as f32 * 38.0 + 100.0;
-        let below = match self.view {
-            View::Categories => categories::height(egui::vec2(width, all)),
-            View::All => start::height(width),
-        };
-        let room = (all - below).max(all * 0.45);
-        let high = if found.is_empty() {
-            all * 0.45
-        } else {
-            rows.min(room)
-        };
-        let mut chosen = None;
-        if !self.search.text().is_empty() {
-            egui::Panel::top("results")
-                .exact_size(high)
-                .frame(Frame::NONE)
-                .show_separator_line(true)
-                .show(ui, |ui| {
-                    chosen = self.search.show::<Hit>(ui, &found, &[], "");
-                });
-        }
-        let marked = (!self.search.text().is_empty()).then_some(&matches.marked[..]);
-        let view = self.view;
-        let clicked = egui::CentralPanel::default()
+        let chosen = egui::CentralPanel::default()
             .frame(Frame::NONE)
-            .show(ui, |ui| match view {
-                View::Categories => categories::show(ui, marked).map(Place::Group),
-                View::All => start_page(ui, marked).map(Place::Page),
+            .show(ui, |ui| {
+                layout::middle(ui, |ui| self.search.show::<Hit>(ui, &found, &[], ""))
             })
             .inner;
-        match (chosen, clicked) {
-            (Some(Hit::Page(p)), _) => self.open(p, ""),
-            (Some(Hit::Setting(p, s)), _) => {
+        match chosen {
+            Some(Hit::Page(p)) => self.open(p, ""),
+            Some(Hit::Setting(p, s)) => {
                 let row = PAGES[p].settings[s].row;
                 self.open(p, row);
             }
-            (None, Some(Place::Page(p))) => {
-                self.search.close(ui.ctx());
-                self.open(p, "");
-            }
-            (None, Some(place)) => {
-                self.search.close(ui.ctx());
-                self.go(place);
-            }
-            (None, None) => {}
+            None => {}
         }
     }
 
@@ -364,8 +349,8 @@ impl Settings {
             self.view = view;
             self.shared.worker.run(move |tools| {
                 if let Err(why) = view::write(view) {
-                    let why = format!("The view could not be saved: {why}");
-                    tools.events.send(Event::Failed(why));
+                    let words = "Your choice of view could not be saved.";
+                    tools.events.send(Event::Failed(logged(words, why)));
                 }
             });
         }
@@ -373,12 +358,12 @@ impl Settings {
             .frame(Frame::NONE)
             .show(ui, |ui| match self.view {
                 View::Categories => {
-                    if let Some(group) = categories::show(ui, None) {
+                    if let Some(group) = categories::show(ui) {
                         self.go(Place::Group(group));
                     }
                 }
                 View::All => {
-                    if let Some(page) = start_page(ui, None) {
+                    if let Some(page) = start_page(ui) {
                         self.open(page, "");
                     }
                 }
@@ -400,29 +385,31 @@ impl Settings {
             .id_salt(PAGES[page].id)
             .auto_shrink(false)
             .show(ui, |ui| {
-                Frame::NONE.inner_margin(Margin::same(24)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let (shared, mark) = (&mut self.shared, &mut self.mark);
-                    match PAGES[page].id {
-                        "appearance" => self.appearance.ui(ui, shared, mark),
-                        "bars" => self.bars.ui(ui, shared, mark),
-                        _ => self.notifications.ui(ui, shared, mark),
-                    }
+                layout::middle(ui, |ui| {
+                    Frame::NONE.inner_margin(Margin::same(24)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let (shared, mark) = (&mut self.shared, &mut self.mark);
+                        match PAGES[page].id {
+                            "appearance" => self.appearance.ui(ui, shared, mark),
+                            "bars" => self.bars.ui(ui, shared, mark),
+                            "notifications" => self.notifications.ui(ui, shared, mark),
+                            _ => not_yet(ui, page),
+                        }
+                    });
                 });
             });
     }
 }
 
-fn start_page(ui: &mut Ui, marked: Option<&[bool]>) -> Option<usize> {
+fn start_page(ui: &mut Ui) -> Option<usize> {
     ScrollArea::vertical()
         .id_salt("start")
         .auto_shrink(false)
         .show(ui, |ui| {
-            let margin = Margin::symmetric(12, 16);
-            Frame::NONE
-                .inner_margin(margin)
-                .show(ui, |ui| start::show(ui, marked))
-                .inner
+            layout::middle(ui, |ui| {
+                let margin = Margin::symmetric(12, 16);
+                Frame::NONE.inner_margin(margin).show(ui, start::show).inner
+            })
         })
         .inner
 }

@@ -40,24 +40,31 @@ pub fn page(id: &str) -> Option<usize> {
     PAGES.iter().position(|it| it.id == id)
 }
 
-/// 0 to 3 for a title that fits, the best is 0. 4 when every word is somewhere in the title or in
-/// `words`. The same as in the old Settings.
-fn rank(title: &str, words: &[&str], query: &str) -> Option<u8> {
-    let title = title.to_lowercase();
-    if title == query {
+/// Whether every typed word is the start of one of these words. "lock" is no start of "block".
+fn has_all<'a>(query: &str, texts: impl IntoIterator<Item = &'a str> + Clone) -> bool {
+    let parts = |text: &'a str| text.split(|c: char| !c.is_alphanumeric());
+    query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|typed| !typed.is_empty())
+        .all(|typed| {
+            let mut words = texts.clone().into_iter().flat_map(parts);
+            words.any(|word| word.to_lowercase().starts_with(typed))
+        })
+}
+
+/// How well a name and its other words fit what was typed, the best is 0.
+fn rank<'a>(title: &'a str, words: &[&'a str], query: &'a str) -> Option<u8> {
+    let name = title.to_lowercase();
+    if name == query {
         Some(0)
-    } else if title.starts_with(query) {
+    } else if name.starts_with(query) {
         Some(1)
-    } else if title.contains(&format!(" {query}")) {
+    } else if name.contains(&format!(" {query}")) {
         Some(2)
-    } else if title.contains(query) {
+    } else if has_all(query, [title]) {
         Some(3)
     } else {
-        let all = format!("{title} {}", words.join(" ").to_lowercase());
-        query
-            .split_whitespace()
-            .all(|word| all.contains(word))
-            .then_some(4)
+        has_all(query, [title].into_iter().chain(words.iter().copied())).then_some(4)
     }
 }
 
@@ -68,19 +75,14 @@ pub struct Matches {
     pub pages: Vec<usize>,
     /// (page, setting), the best first.
     pub settings: Vec<(usize, usize)>,
-    /// Which pages have anything that fits. The others fade on the start page. (F7)
-    pub marked: Vec<bool>,
     /// Whether the best fit is a setting rather than a page.
     pub setting_first: bool,
 }
 
 pub fn find(query: &str) -> Matches {
     let query = query.trim().to_lowercase();
-    let mut found = Matches {
-        marked: vec![false; PAGES.len()],
-        ..Matches::default()
-    };
-    if query.is_empty() {
+    let mut found = Matches::default();
+    if !query.chars().any(char::is_alphanumeric) {
         return found;
     }
     let mut pages = Vec::new();
@@ -93,7 +95,10 @@ pub fn find(query: &str) -> Matches {
         }
         for (n, setting) in page.settings.iter().enumerate() {
             if let Some(at) = rank(setting.title, setting.words, &query) {
-                settings.push((at, p, n));
+                // (words of a setting that are just what was typed are what people call it, such
+                // as "lock screen" for "Screen lock")
+                let is_called = setting.words.iter().any(|it| it.to_lowercase() == query);
+                settings.push((if is_called { at.min(1) } else { at }, p, n));
             }
         }
     }
@@ -107,12 +112,6 @@ pub fn find(query: &str) -> Matches {
         (None, Some(_)) => true,
         _ => false,
     };
-    for &(_, p) in &pages {
-        found.marked[p] = true;
-    }
-    for &(_, p, _) in &settings {
-        found.marked[p] = true;
-    }
     found.pages = pages.into_iter().map(|(_, p)| p).collect();
     found.settings = settings.into_iter().map(|(_, p, n)| (p, n)).collect();
     found
@@ -138,6 +137,21 @@ mod tests {
         let (_, settings) = names("dark mode");
         assert!(settings.contains(&"Light or dark"));
         assert_eq!(names("zzzz"), (vec![], vec![]));
+    }
+
+    #[test]
+    fn lock_screen_finds_the_lock_and_nothing_that_blocks() {
+        let (_, settings) = names("lock screen");
+        assert_eq!(
+            settings,
+            [
+                "Screen lock",
+                "Automatic screen lock",
+                "Lock after",
+                "Show on lock screen",
+                "When the screen locks or goes blank",
+            ]
+        );
     }
 
     #[test]

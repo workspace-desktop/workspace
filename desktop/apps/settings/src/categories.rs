@@ -2,6 +2,7 @@
 //! and behind each of them its pages with a line about each.
 
 use crate::catalog::{GROUPS, PAGES};
+use crate::layout;
 use workspace_kit::egui::{
     self, FontId, Rect, Role, ScrollArea, Sense, StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
@@ -10,11 +11,8 @@ use workspace_kit::style;
 
 /// The icon of a category. Every place that shows one comes here, so other icons only need to
 /// be put in here. For now it is a line icon of the kit.
-fn icon(ui: &Ui, rect: Rect, group: usize, faded: bool) {
-    let color = match faded {
-        true => style::mark(ui.visuals(), 0.38),
-        false => ui.visuals().text_color(),
-    };
+fn icon(ui: &Ui, rect: Rect, group: usize) {
+    let color = ui.visuals().text_color();
     Icon(GROUPS[group].icon).paint(ui.painter(), rect, rect.width() * 0.75, color);
 }
 
@@ -74,43 +72,33 @@ fn categories_grid(size: egui::Vec2) -> Grid {
     Grid::new(size.x - 32.0, 460.0, 400.0, high)
 }
 
-/// How high the categories are, so that search results above them leave them room.
-pub fn height(size: egui::Vec2) -> f32 {
-    categories_grid(size).height(GROUPS.len()) + 32.0
-}
-
-/// The categories. Returns the one that was chosen. While people search, `marked` says which pages
-/// have a match.
-pub fn show(ui: &mut Ui, marked: Option<&[bool]>) -> Option<usize> {
+/// The categories. Returns the one that was chosen.
+pub fn show(ui: &mut Ui) -> Option<usize> {
     let mut chosen = None;
     ScrollArea::vertical()
         .id_salt("categories")
         .auto_shrink(false)
         .show(ui, |ui| {
-            let grid = categories_grid(vec2(ui.available_width(), ui.available_height()));
-            let free = ui.available_height() - grid.height(GROUPS.len());
-            // (a little above the middle, where the eye takes it to be)
-            ui.add_space((free * 0.4).max(16.0).floor());
-            let places = grid.place(ui, GROUPS.len());
-            for (n, (group, rect)) in GROUPS.iter().zip(places).enumerate() {
-                let state = marked.map(|marked| {
-                    (PAGES.iter().zip(marked)).any(|(page, &found)| page.group == n && found)
-                });
-                let side = if grid.high < 100.0 { 48.0 } else { 64.0 };
-                let words = Words {
-                    name: group.name,
-                    about: group.about,
-                    size: 18.0,
-                    picture: side,
-                };
-                let is_clicked = entry(ui, rect, words, state, |ui, place| {
-                    icon(ui, place, n, state == Some(false));
-                });
-                if is_clicked {
-                    chosen = Some(n);
+            layout::middle(ui, |ui| {
+                let grid = categories_grid(vec2(ui.available_width(), ui.available_height()));
+                let free = ui.available_height() - grid.height(GROUPS.len());
+                // (a little above the middle, where the eye takes it to be)
+                ui.add_space((free * 0.4).max(16.0).floor());
+                let places = grid.place(ui, GROUPS.len());
+                for (n, (group, rect)) in GROUPS.iter().zip(places).enumerate() {
+                    let side = if grid.high < 100.0 { 48.0 } else { 64.0 };
+                    let words = Words {
+                        name: group.name,
+                        about: group.about,
+                        size: 18.0,
+                        picture: side,
+                    };
+                    if entry(ui, rect, words, |ui, place| icon(ui, place, n)) {
+                        chosen = Some(n);
+                    }
                 }
-            }
-            ui.add_space(16.0);
+                ui.add_space(16.0);
+            });
         });
     chosen
 }
@@ -125,36 +113,38 @@ pub fn pages(ui: &mut Ui, group: usize) -> Option<usize> {
         .id_salt(("category", group))
         .auto_shrink(false)
         .show(ui, |ui| {
-            let grid = Grid::new(ui.available_width() - 32.0, 400.0, 340.0, 68.0);
-            ui.add_space(32.0);
-            let (area, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
-            let picture = Rect::from_center_size(area.center(), vec2(56.0, 56.0));
-            icon(ui, picture, group, false);
-            ui.add_space(8.0);
-            ui.vertical_centered(|ui| {
-                let color = style::dim(ui.visuals());
-                ui.label(egui::RichText::new(GROUPS[group].about).color(color));
-            });
-            ui.add_space(24.0);
-            let places = grid.place(ui, pages.len());
-            for (&p, rect) in pages.iter().zip(places) {
-                let page = &PAGES[p];
-                let words = Words {
-                    name: page.title,
-                    about: page.about,
-                    size: 15.0,
-                    picture: 30.0,
-                };
-                let is_clicked = entry(ui, rect, words, None, |ui, place| {
-                    let color = ui.visuals().text_color();
-                    Icon(page.icon).paint(ui.painter(), place, 28.0, color);
+            layout::middle(ui, |ui| {
+                let grid = Grid::new(ui.available_width() - 32.0, 400.0, 340.0, 68.0);
+                ui.add_space(32.0);
+                let (area, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+                let picture = Rect::from_center_size(area.center(), vec2(56.0, 56.0));
+                icon(ui, picture, group);
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| {
+                    let color = style::dim(ui.visuals());
+                    ui.label(egui::RichText::new(GROUPS[group].about).color(color));
                 });
-                if is_clicked {
-                    chosen = Some(p);
+                ui.add_space(24.0);
+                let places = grid.place(ui, pages.len());
+                for (&p, rect) in pages.iter().zip(places) {
+                    let page = &PAGES[p];
+                    let words = Words {
+                        name: page.title,
+                        about: page.about,
+                        size: 15.0,
+                        picture: 30.0,
+                    };
+                    let is_clicked = entry(ui, rect, words, |ui, place| {
+                        let color = ui.visuals().text_color();
+                        Icon(page.icon).paint(ui.painter(), place, 28.0, color);
+                    });
+                    if is_clicked {
+                        chosen = Some(p);
+                    }
                 }
-            }
-            ui.add_space(24.0);
+                ui.add_space(24.0);
+            });
         });
     chosen
 }
@@ -169,13 +159,7 @@ struct Words {
 }
 
 /// A picture with a name and a line beside it, all of which is one button.
-fn entry(
-    ui: &mut Ui,
-    rect: Rect,
-    words: Words,
-    state: Option<bool>,
-    paint: impl FnOnce(&Ui, Rect),
-) -> bool {
+fn entry(ui: &mut Ui, rect: Rect, words: Words, paint: impl FnOnce(&Ui, Rect)) -> bool {
     let item = ui.interact(rect, ui.scope_id().with(words.name), Sense::click());
     item.widget_info(|| {
         WidgetInfo::labeled(
@@ -198,23 +182,13 @@ fn entry(
     } else if item.hovered() {
         painter.add(style::raised(painter, &visuals, rect, round, 0.08));
     }
-    if state == Some(true) {
-        style::chosen(painter, &visuals, rect, round);
-    }
     if style::has_ring(&item) {
         painter.rect_stroke(rect, round, style::ring(&visuals), StrokeKind::Inside);
     }
     let side = words.picture;
     let left = pos2(rect.left() + 16.0, rect.center().y - side / 2.0);
     paint(ui, Rect::from_min_size(left, vec2(side, side)));
-    let faded = state == Some(false);
-    let (strong, dim) = match faded {
-        true => {
-            let color = style::mark(&visuals, 0.38);
-            (color, color)
-        }
-        false => (visuals.strong_text_color(), style::dim(&visuals)),
-    };
+    let (strong, dim) = (visuals.strong_text_color(), style::dim(&visuals));
     let text_left = left.x + side + 16.0;
     let room = (rect.right() - 12.0 - text_left).max(40.0);
     let painter = ui.painter();

@@ -3,7 +3,7 @@
 use crate::catalog::{GROUPS, Group, PAGES, Page};
 use workspace_kit::egui::text::{LayoutJob, TextWrapping};
 use workspace_kit::egui::{
-    self, Align, Align2, Color32, FontId, Rect, Role, Sense, Stroke, StrokeKind, TextStyle, Ui,
+    Align, Align2, Color32, FontId, Rect, Role, Sense, Stroke, StrokeKind, TextStyle, Ui,
     WidgetInfo, pos2, vec2,
 };
 use workspace_kit::icon::Icon;
@@ -17,8 +17,8 @@ const APART: f32 = 2.0;
 const NAMES: f32 = 146.0;
 const PICTURE: f32 = 30.0;
 
-/// Returns the page that was clicked. While people search, `marked` says which pages have a match.
-pub fn show(ui: &mut Ui, marked: Option<&[bool]>) -> Option<usize> {
+/// Returns the page that was clicked.
+pub fn show(ui: &mut Ui) -> Option<usize> {
     let mut chosen = None;
     // (names go above their group if there would be room for fewer than six tiles beside them)
     let is_wide = ui.available_width() >= NAMES + 6.0 * (TILE + APART);
@@ -52,8 +52,7 @@ pub fn show(ui: &mut Ui, marked: Option<&[bool]>) -> Option<usize> {
                     above + (n / columns) as f32 * HIGH,
                 );
             let rect = Rect::from_min_size(at, vec2(TILE, HIGH));
-            let state = marked.map(|marked| marked[p]);
-            if tile(ui, rect, &PAGES[p], state) {
+            if tile(ui, rect, &PAGES[p]) {
                 chosen = Some(p);
             }
         }
@@ -74,8 +73,7 @@ fn heading(ui: &mut Ui, place: Rect, name: &str, id: impl std::hash::Hash + std:
     item.widget_info(|| WidgetInfo::labeled(Role::Heading, true, name));
 }
 
-/// `state` is whether the page has a match, while people search.
-fn tile(ui: &mut Ui, rect: Rect, page: &Page, state: Option<bool>) -> bool {
+fn tile(ui: &mut Ui, rect: Rect, page: &Page) -> bool {
     let item = ui.interact(rect, ui.scope_id().with(page.id), Sense::click());
     item.widget_info(|| WidgetInfo::labeled(Role::Button, true, page.title));
     if item.has_focus() {
@@ -93,16 +91,10 @@ fn tile(ui: &mut Ui, rect: Rect, page: &Page, state: Option<bool>) -> bool {
     } else if item.hovered() {
         painter.add(style::raised(painter, &visuals, shape, round, 0.08));
     }
-    if state == Some(true) {
-        style::chosen(painter, &visuals, shape, round);
-    }
     if style::has_ring(&item) {
         painter.rect_stroke(shape, round, style::ring(&visuals), StrokeKind::Inside);
     }
-    let color = match state {
-        Some(false) => style::mark(&visuals, 0.38),
-        _ => visuals.text_color(),
-    };
+    let color = visuals.text_color();
     let picture = Rect::from_min_size(
         pos2(rect.center().x - PICTURE / 2.0, rect.top() + 8.0),
         vec2(PICTURE, PICTURE),
@@ -127,18 +119,4 @@ fn name(ui: &Ui, tile: Rect, title: &str, color: Color32) {
     let words = ui.painter().layout_job(job);
     let at = pos2(tile.center().x, tile.top() + 8.0 + PICTURE + 3.0);
     ui.painter().galley(at, words, color);
-}
-
-/// How high the start page is, so that the results above it leave it room.
-pub fn height(width: f32) -> f32 {
-    let is_wide = width >= NAMES + 6.0 * (TILE + APART);
-    let beside = if is_wide { NAMES } else { 0.0 };
-    let columns = ((width - beside + APART) / (TILE + APART)).floor().max(1.0) as usize;
-    let mut height = 0.0;
-    for group in 0..GROUPS.len() {
-        let count = PAGES.iter().filter(|it| it.group == group).count();
-        let above = if is_wide { 0.0 } else { 24.0 };
-        height += above + count.div_ceil(columns) as f32 * HIGH + 9.0;
-    }
-    height - 9.0 + egui::Margin::same(16).sum().y
 }

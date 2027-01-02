@@ -9,10 +9,10 @@ mod values;
 
 use crate::config::{self, Object};
 use crate::mark::Mark;
-use crate::shared::Shared;
+use crate::shared::{Shared, logged};
 use crate::tiles::Tiles;
 use crate::wallpaper::{self, Library, Mode, Pair, Scope, Screens};
-use crate::{files, paths, portal};
+use crate::{files, old, paths, portal};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -66,6 +66,8 @@ pub struct Appearance {
     preview: Option<Child>,
     /// The light or dark and accent color that the window has from here.
     looked: Option<(Option<bool>, Color32)>,
+    /// The accent colors to pick from, as (name, "#rrggbb").
+    palette: Vec<(String, String)>,
     /// Which theme this theme.css is, so that it is not hashed in every frame.
     theme: Option<(Option<String>, &'static str)>,
 }
@@ -182,6 +184,7 @@ impl Appearance {
     /// Ask for what is not in the files, each time the page is opened.
     fn open(&mut self, ui: &Ui, shared: &mut Shared) {
         self.is_open = true;
+        self.palette = palette(&shared.root);
         self.thumbs.get_or_insert_with(|| Thumbs::new(ui.ctx()));
         let (to, from) = channel();
         let ctx = ui.ctx().clone();
@@ -321,7 +324,7 @@ impl Appearance {
     fn accent(&mut self, ui: &mut Ui, page: &mut Page) {
         page.mark.around(ui, &["accent-color"], |ui| {
             parts::heading(ui, "Accent color");
-            let mut all = palette(&page.shared.root);
+            let mut all = self.palette.clone();
             let now = accent_of(page.shared.doc());
             if !all.iter().any(|(_, hex)| *hex == now) {
                 // A theme or the person brought a color of their own.
@@ -429,7 +432,11 @@ impl Appearance {
                     false => "Choose wallpaper image",
                 };
                 let answer = portal::choose(title, folder)
-                    .map_err(|why| format!("The file chooser did not open: {why}"))
+                    .map_err(|why| {
+                        let words = "The file chooser did not open. Pick a picture from the list, \
+                                     or log out and in and try again.";
+                        logged(words, why)
+                    })
                     .and_then(|path| {
                         match path.and_then(|it| it.into_os_string().into_string().ok()) {
                             None => Ok(None),
@@ -990,9 +997,17 @@ impl Appearance {
             let _ = before.wait();
         }
         let program: PathBuf = shared.root.join("workspace-intro/run-intro.sh");
-        match Command::new(program).args(["--style", style]).spawn() {
+        let started = Command::new(program)
+            .args(["--style", style])
+            .stdout(old::output(std::io::stdout()))
+            .stderr(old::output(std::io::stderr()))
+            .spawn();
+        match started {
             Ok(child) => self.preview = Some(child),
-            Err(why) => shared.fail(format!("The preview could not start: {why}")),
+            Err(why) => {
+                let words = "The intro could not be shown: its program did not start.";
+                shared.fail(logged(words, why));
+            }
         }
     }
 
@@ -1120,7 +1135,10 @@ fn set_accent(doc: &mut Object, accent: &Option<Value>, mark: &Option<Value>) {
 }
 
 fn write_theme(text: &str) -> Result<(), String> {
-    let failed = |why: std::io::Error| format!("theme.css could not be written: {why}");
+    let failed = |why: std::io::Error| {
+        let words = "The theme could not be saved. Check that the disk has room.";
+        logged(words, why)
+    };
     let path = paths::theme();
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder).map_err(failed)?;

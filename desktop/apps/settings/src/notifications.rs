@@ -4,6 +4,7 @@
 use crate::config::{self, Object};
 use crate::mark::Mark;
 use crate::shared::Shared;
+use crate::tryout;
 use crate::worker::{Event, Events};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -200,11 +201,12 @@ impl Notifications {
         match &self.service {
             None => hint(ui, "Asking the notification service…"),
             Some(service) if !service.is_running => {
-                let words = "The Workspace notification service is not running.";
+                let words = "The Workspace notification service is not running. Log out and in to start it.";
                 parts::banner(ui, Kind::Warning, words, None);
             }
             Some(service) if service.is_quiet.is_none() => {
-                let words = "The notification service does not answer.";
+                let words =
+                    "The notification service does not answer. Log out and in to restart it.";
                 parts::banner(ui, Kind::Warning, words, None);
             }
             Some(_) => {}
@@ -225,11 +227,16 @@ impl Notifications {
     }
 
     fn general(&mut self, ui: &mut Ui, shared: &mut Shared, mark: &mut Mark, service: &Service) {
-        let missing = "The notification service does not answer";
+        // Do not disturb and the history are the running service's, which the try-out leaves alone.
+        let can_change = service.is_quiet.is_some() && !tryout::is_on();
+        let missing = match tryout::is_on() {
+            true => tryout::WHY,
+            false => "The notification service does not answer",
+        };
         mark.around(ui, &["do-not-disturb"], |ui| {
             let mut quiet = service.is_quiet.unwrap_or(false);
             if Check::new("Do not disturb", &mut quiet)
-                .needs(service.is_quiet.is_some(), missing)
+                .needs(can_change, missing)
                 .switch(ui)
             {
                 if let Some(now) = &mut self.service {
@@ -237,7 +244,7 @@ impl Notifications {
                 }
                 shared.worker.run(move |tools| {
                     let to = (INTERFACE, PATH, VERSIONED);
-                    if tools.ask::<_, ()>(to, "SetDnd", &(quiet,)).is_none() {
+                    if !tools.change(to, "SetDnd", &(quiet,)) {
                         let why = "Do not disturb could not be changed.";
                         tools.events.send(Event::Failed(why.into()));
                     }
@@ -270,11 +277,11 @@ impl Notifications {
         mark.around(ui, &["notification-history"], |ui| {
             let clear = Button::new("Clear history")
                 .icon(icon::Icon(egui_phosphor::regular::BROOM))
-                .needs(service.is_quiet.is_some(), missing);
+                .needs(can_change, missing);
             if clear.show(ui) {
                 shared.worker.run(|tools| {
                     let to = (INTERFACE, PATH, VERSIONED);
-                    if tools.ask::<_, ()>(to, "ClearHistory", &()).is_none() {
+                    if !tools.change(to, "ClearHistory", &()) {
                         let why = "The history could not be cleared.";
                         tools.events.send(Event::Failed(why.into()));
                     }

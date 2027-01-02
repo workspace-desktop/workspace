@@ -899,7 +899,7 @@ pub const PAGES: &[Page] = &[
             s(
                 "keep-the-screen-on-while-a-video-plays",
                 "Keep the screen on while a video plays",
-                &["video", "movie", "lock", "idle"],
+                &["video", "movie", "idle"],
             ),
             s(
                 "when-the-screen-locks-or-goes-blank",
@@ -1503,7 +1503,7 @@ pub const PAGES: &[Page] = &[
             s(
                 "keep-working-while-the-screen-is-off",
                 "Keep working while the screen is off",
-                &["sleep", "blank", "lock screen", "pause", "overnight"],
+                &["sleep", "blank", "pause", "overnight"],
             ),
             s("graphics-card", "Graphics card", &["gpu", "3d", "godot"]),
             s(
@@ -2022,8 +2022,12 @@ pub const PAGES: &[Page] = &[
             s("screen-capture-by-apps", "Screen capture by apps", &[]),
             s("system-dialogs", "System dialogs", &[]),
             s("shell-control", "Shell control", &[]),
-            s("automatic-screen-lock", "Automatic screen lock", &[]),
-            s("lock-after", "Lock after", &[]),
+            s(
+                "automatic-screen-lock",
+                "Automatic screen lock",
+                &["lock screen"],
+            ),
+            s("lock-after", "Lock after", &["lock screen", "idle"]),
             s("video-and-sleep", "Video and sleep", &[]),
         ],
     },
