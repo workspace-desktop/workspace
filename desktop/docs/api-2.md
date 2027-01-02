@@ -1,6 +1,13 @@
 # API 2: a proposal for extensions, widgets and the default components
 
-Status: proposal, 2 January 2027. Nothing here is decided until Silas says so. Numbers marked "measured" come from one computer, the rest is design.
+Status: proposal, 2 January 2027. Numbers marked "measured" come from one computer, the rest is design.
+
+Silas has decided these points. Everything else is open.
+
+- egui draws the desktop, if the three tests under "The toolkit" go well and everything under "What must not get lost" works.
+- The built-in items exist once, in Rust. We don't keep a second version of them in JavaScript or Python.
+- JavaScript and Python stay, for people who want to write extensions of their own.
+- The default desktop runs without a JavaScript engine.
 
 ## The short version
 
@@ -8,7 +15,7 @@ Status: proposal, 2 January 2027. Nothing here is decided until Silas says so. N
 - **An extension says what to show, and Workspace draws it.** It sends a small tree of plain data, such as "a row with an icon and the text 80%". It never touches GTK, egui or any other toolkit. Desktop widgets already work like this, and it works well for people who let an AI write one.
 - **Any language.** An extension is a program of its own that reads and writes lines of JSON. JavaScript and Python get a small library, so that an extension is one function.
 - **An extension reaches only what it asked for.** The person sees the list once and says yes or no.
-- **The default components are written in Rust, and use the same API.** What the clock or the dock needs is then good enough for everybody else.
+- **The default components are written in Rust, and use the same API.** What the clock or the dock needs is then good enough for everybody else. A JavaScript engine starts only when the person adds an extension that needs one.
 - **egui draws the desktop**, as it draws the apps, if three open tests go well. Any other toolkit could take its place without touching a single extension.
 
 ## Where we are
@@ -20,6 +27,7 @@ There are 19 built-in extensions in the bar, with about 10,400 lines of JavaScri
 - 14 files of the desktop ask for the list of apps, in two different ways. That is why the dash doesn't find AppImages ([#175](https://github.com/workspace-desktop/workspace/issues/175)).
 - An extension runs inside the bar. A loop that never ends freezes the bar, and it can read everything the person can. `EXTENSIONS.md` says so itself.
 - An extension draws with GTK, so the bar can never leave GTK without breaking every one of them.
+- Six parts of the desktop keep a JavaScript engine running the whole time: the bar with its docks, the app grid, the wallpaper, the widgets, the portal and the notifications. On Silas's computer they use about 540 MB together after two to three days, 399 MB of it in the bar (measured, PSS, without what was moved to swap).
 
 Desktop widgets (`workspace-widgets`) already solve most of this: plain data instead of GTK, a sandbox without network, files and buses, a question with a list of permissions, and tools that check and preview. **API 2 is the widget format, extended to the rest of the desktop.** It is not a third system.
 
@@ -159,7 +167,7 @@ extensions            one process each, in a sandbox, lines of JSON on a socket
 
 **Short or long.** A program normally ends after each answer, as widgets do today, so an idle extension costs no memory. One that needs to answer faster or often says `"stays": true`. A waiting Python costs about 7 MB and a waiting GJS about 9 MB (measured with an empty program and without a sandbox, PSS). Starting one takes about 12 ms and 38 ms.
 
-**JavaScript without GNOME.** GJS runs the scripts at first, as it does for widgets. Later a smaller engine, such as QuickJS inside a small Rust program, takes its place. Nobody has measured that yet. The engine starts only for an extension written in JavaScript. The default components need none.
+**JavaScript without GNOME.** GJS runs the scripts at first, as it does for widgets. Later a smaller engine, such as QuickJS inside a small Rust program, takes its place. Nobody has measured that yet. The engine starts only for an extension written in JavaScript, in the sandbox of that extension. The default components need none, and a check in CI starts the default desktop and fails if it finds one. The same goes for Python.
 
 **Default components.** They are Rust code inside `workspace-shell`, because a clock should not cost a process. They return the same nodes and use the same services as everybody else. A check in CI makes sure that they depend only on `workspace-api`. If a component needs something that the API doesn't have, the API gets it. That rule keeps the API good.
 
@@ -174,9 +182,15 @@ Silas wants the new desktop in egui only if people can change as much as today, 
 | Move, add and remove items and bars, size, edge, spacing | live, with a preview and Discard | the same, from the same settings file |
 | Themes, also a `theme.css` that people write | live | the same file. Themes are written against a contract and not against GTK, and Filespace already draws them with egui |
 | An extension in JavaScript or Python | loads again after saving, the bar waits 150 ms | the same. In the test of December, the change was visible 39 ms after saving |
-| A built-in item, such as the clock | people can copy its JavaScript and change it | its options and its look change live. For more, people replace it with an extension of their own |
+| A built-in item, such as the clock | people can copy its JavaScript and change it | its options and its look change live. For more, people put an extension of their own in its place |
 
-**The last row is the one real loss.** A built-in item in Rust can't be changed by editing its file, because it has to be compiled. Two things make up for it: every place in the bar takes an extension instead of the built-in item, and for each built-in item we ship a small version in JavaScript or Python as a start to copy. A check in CI runs these copies, so that they keep working.
+**The last row is the one real loss.** A built-in item in Rust can't be changed by editing its file, because it has to be compiled. People, or their AI, read the Rust code and write their own version in JavaScript or Python. Three things make that possible:
+
+- **Every place in the bar takes an extension** instead of the built-in item.
+- **A built-in item uses only the public API.** So everything it does can be written in another language too. If one of them used something private, nobody could rebuild it. That is why CI checks this rule.
+- **One page of instructions**, written for people and for an AI. It says where the Rust code of each built-in item is, links to the version that is installed, shows a few examples in JavaScript and Python, and explains how to check an extension, preview it and put it in the place of a built-in one. CI runs the examples, so that they keep working.
+
+Before the switch we test this once for real: an AI that knows only this page rebuilds the clock in JavaScript and the system monitor in Python.
 
 ## The toolkit
 
@@ -197,7 +211,7 @@ On 2 January we built the same small bar with a clock, 12 icons and a menu in ea
 
 - egui does rest when nothing changes. It woke up 5 times in a minute, GTK about 50 times and GPUI 246 times.
 - Its menu is a real popup that belongs to the bar. It closes with Escape and with a click outside.
-- egui doesn't save memory over GTK in this small test. The old bar on Silas's computer uses 393 MB after two days ([#237](https://github.com/workspace-desktop/workspace/issues/237)), and we don't know yet why.
+- egui doesn't save memory over GTK in this small test. The bar of today grows, on Silas's computer to 399 MB after two days ([#237](https://github.com/workspace-desktop/workspace/issues/237)). One cause is known: closed menus stay in memory until the JavaScript engine cleans up. Rust frees them at once.
 - "No toolkit" draws on the processor. It is the smallest, but we would have to write text fields, focus and screen reader support ourselves.
 
 **What egui costs us.** GPUI brings code for bars, menus and screen readers on Linux. With egui we write that part and keep it working. The test needed about 370 lines for bars and menus. Three things have no test yet, and we don't commit before they work:
@@ -228,8 +242,9 @@ Each step is useful alone and can be released.
 4. **A new app grid in Rust**, next to the old one and behind a setting. It gains the most: a test version opened in 62 ms, the grid of today needs 488 ms when it isn't loaded and about 160 MB when it stays loaded. It starts when it opens and ends when it closes. It doesn't depend on steps 2 and 3. The test version had no search, folders, dragging or menus, and no toolkit. egui has to show that it gets close to that time.
 5. **Launcher and notifications in Rust**, with the same code.
 6. **`workspace-shell` draws the bar and the dock**, next to the old ones, and can be switched on under Settings > Labs. The bar comes late, because it always runs, holds the extensions and has the most menus.
-7. **The switch.** The Rust shell becomes the default once every built-in item exists, everything under "What must not get lost" works, works with a screen reader and uses less memory than the old one.
-8. **The end of API 1**, one release after the switch. Settings tells the person which of their extensions are affected, and there is a guide to move one, also for an AI.
+7. **Wallpaper, widgets and portal in Rust.** They are the last parts that keep a JavaScript engine running. A widget written in JavaScript still gets one, but only while it needs it.
+8. **The switch.** The Rust shell becomes the default once every built-in item exists, everything under "What must not get lost" works, a screen reader can read it, it uses less memory than the old one, and the default desktop runs without a JavaScript engine.
+9. **The end of API 1**, one release after the switch. Settings tells the person which of their extensions are affected, and there is a guide to move one, also for an AI.
 
 Version 1 Alpha came out on 1 January, so hardly anybody has written an extension for API 1 yet. The earlier step 2 comes, the fewer people have to change anything.
 
@@ -237,11 +252,10 @@ Version 1 Alpha came out on 1 January, so hardly anybody has written an extensio
 
 - **Less freedom.** An extension of API 1 can do everything that GTK can. With API 2 it can do what the nodes offer. `canvas` helps, but some ideas need a new node first. In return, it can't break the desktop, it follows every theme and it keeps working.
 - **More work for us.** Every service has to be designed, described and kept.
-- **Two bars for a while**, between step 6 and step 8.
+- **Two bars for a while**, between step 6 and step 9.
 
 ## Questions for Silas
 
 1. Is it right that an extension never draws by itself? Everything else follows from this. Recommendation: yes.
-2. egui for the desktop, if the three tests go well? Recommendation: yes.
-3. May API 1 end one release after the switch? Recommendation: yes, because there are hardly any extensions yet.
-4. Should extensions from other people be able to replace a default component completely, for example the whole dock? Recommendation: yes, with the same place and the same API, because it is the users' desktop.
+2. May API 1 end one release after the switch? Recommendation: yes, because there are hardly any extensions yet.
+3. Should extensions from other people be able to replace a default component completely, for example the whole dock? Recommendation: yes, with the same place and the same API, because it is the users' desktop.
