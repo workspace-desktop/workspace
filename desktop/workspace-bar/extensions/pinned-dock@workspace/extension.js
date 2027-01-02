@@ -38,6 +38,7 @@ import {
     refuseLaunch, runFileOnCore,
     readPins as readPinsFile, writePins as writePinsFile,
 } from '../../pins.js';
+import { windowLine } from '../../window-list.js';
 
 export function enable(ctx) {
     const { Gtk, Gdk, Gio, GLib } = ctx;
@@ -610,7 +611,7 @@ export function enable(ctx) {
                             for (let c = vbox.get_first_child(); c; c = vbox.get_first_child()) vbox.remove(c);
                             for (const [wi, id] of st3.ids.entries()) {
                                 const title = (st3.titles && st3.titles[wi]) || `${nameOf(p)} · window ${wi + 1}`;
-                                const rowB = new Gtk.Button({ label: title.slice(0, 48) });
+                                const rowB = new Gtk.Button({ child: windowLine(Gtk, title, { chars: 48, xalign: 0.5 }) });
                                 rowB.add_css_class('flat');
                                 rowB.connect('clicked', () => {
                                     pop.popdown();
