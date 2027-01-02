@@ -703,7 +703,24 @@ pub fn compose(
     if touched.runners {
         set_runners(&mut cfg, choice.runners);
     }
-    Value::Object(cfg)
+    let mut cfg = Value::Object(cfg);
+    whole_numbers(&mut cfg);
+    cfg
+}
+
+/// `1.0` as `1`, which is how the old wizard and `JSON.stringify` write it.
+fn whole_numbers(value: &mut Value) {
+    match value {
+        Value::Number(n) if n.is_f64() => {
+            let float = n.as_f64().unwrap_or(0.5);
+            if float.fract() == 0.0 && float.abs() < 9e15 {
+                *n = (float as i64).into();
+            }
+        }
+        Value::Array(all) => all.iter_mut().for_each(whole_numbers),
+        Value::Object(all) => all.values_mut().for_each(whole_numbers),
+        _ => {}
+    }
 }
 
 // --- the picture of a layout --------------------------------------------------------

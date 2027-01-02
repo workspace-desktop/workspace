@@ -89,21 +89,6 @@ pub fn scratch_ready(dirs: &Dirs) -> bool {
     })
 }
 
-/// `1.0` as `1`, which is how the old wizard and `JSON.stringify` write it.
-fn whole_numbers(value: &mut Value) {
-    match value {
-        Value::Number(n) if n.is_f64() => {
-            let float = n.as_f64().unwrap_or(0.5);
-            if float.fract() == 0.0 && float.abs() < 9e15 {
-                *n = (float as i64).into();
-            }
-        }
-        Value::Array(all) => all.iter_mut().for_each(whole_numbers),
-        Value::Object(all) => all.values_mut().for_each(whole_numbers),
-        _ => {}
-    }
-}
-
 #[derive(Clone)]
 struct StyleBefore {
     value: String,
@@ -508,10 +493,9 @@ impl Desk {
         if self.last_written.is_none() && choice.preset.is_none() && !touched.any() {
             return true;
         }
-        let Some(mut cfg) = self.compose(choice, touched) else {
+        let Some(cfg) = self.compose(choice, touched) else {
             return false;
         };
-        whole_numbers(&mut cfg);
         // The original goes somewhere safe before it is replaced. If it cannot be kept,
         // it is not replaced.
         if self.baseline_corrupt && self.baseline_bytes.is_some() && !self.corrupt_kept {
