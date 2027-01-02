@@ -7,12 +7,14 @@
 //  - Owns org.freedesktop.Notifications: Notify / CloseNotification /
 //    GetCapabilities / GetServerInformation, signals NotificationClosed +
 //    ActionInvoked. Accepts the deprecated image_path/icon_data spellings.
-//  - Toasts: a TOP-layer surface anchored top-right, up to 3 stacked; each
+//  - Toasts: a layer surface anchored top-right, up to 3 stacked; each
 //    slides in, expires (5s default; critical never expires), click invokes
-//    the default action (else dismisses), per-toast close button. A fullscreen
-//    window covers the TOP layer and the toasts on it. Critical toasts get
-//    their own surface on the OVERLAY layer, which shows over a fullscreen
-//    window too, and the other toasts stack below it. Only as many normal
+//    the default action (else dismisses), per-toast close button. Toasts are
+//    on the OVERLAY layer, which shows over a fullscreen window. With
+//    notifications.overFullscreen off, normal toasts are on the TOP layer,
+//    which a fullscreen window covers, and they play no sound while it does
+//    (fullscreen.js). Critical toasts have their own surface, always on
+//    OVERLAY, and the other toasts stack below it. Only as many normal
 //    toasts show as fit above the bottom of the screen; the rest wait, with
 //    their expiry clock stopped, and show as room frees up (fitToasts).
 //  - History + DND live here and are served to the shell (the bar's bell
@@ -46,7 +48,10 @@ import {
 } from './limits.js';
 import { mayReplace, mayClose, IdentityCache } from './identity.js';
 import { normalToastsToShow } from './fit.js';
-import { notificationApp, ruleFor, showsCards, soundsEnabled, deliveryFor } from './rules.js';
+import {
+    notificationApp, ruleFor, showsCards, showsOverFullscreen, soundsEnabled, deliveryFor,
+} from './rules.js';
+import { askCovered } from './fullscreen.js';
 import { SeenApps } from './seen-apps.js';
 import { SoundPlayer, soundRequest } from './sound.js';
 
@@ -166,6 +171,7 @@ function reloadNotificationConfig(doc) {
     preferencesJson = next;
     notificationConfig = doc.notifications ?? {};
     alertSound = doc.shell?.alertSound;
+    setNormalLayer(showsOverFullscreen(notificationConfig) ? LayerShell.Layer.OVERLAY : LayerShell.Layer.TOP);
     if (!soundsEnabled(notificationConfig, alertSound)) soundPlayer.stop();
     // Cards of an app the user just turned off go too, also those that wait.
     closeToasts((t) => !showsCards(ruleFor(notificationConfig, t.appKey)), 1);
@@ -177,11 +183,11 @@ let shellImpl = null;
 
 // ---- toast surface ---------------------------------------------------------------------
 
-// Two stacks, each its own layer surface: normal toasts on TOP, critical ones
-// on OVERLAY (see the header). Each surface is created with its first toast and
-// destroyed with its last.
+// Two stacks, each its own layer surface, normal toasts and critical ones (see
+// the header). Each surface is created with its first toast and destroyed with
+// its last. The config sets the normal stack's layer.
 const stacks = {
-    normal: { win: null, box: null, layer: LayerShell.Layer.TOP },
+    normal: { win: null, box: null, layer: LayerShell.Layer.OVERLAY },
     critical: { win: null, box: null, layer: LayerShell.Layer.OVERLAY },
 };
 // id -> { widget, appKey, timer, critical, shown, remainingMs, since }, in arrival
@@ -222,6 +228,20 @@ function maybeDropToastWindow(stack) {
     stack.win = null;
     stack.box = null;
     w.destroy();
+}
+
+// A surface that a fullscreen window covers gets no frame callbacks, so GTK would
+// never commit a new layer for it. The stack gets a new window instead, which the
+// fit that follows fills.
+function setNormalLayer(layer) {
+    const stack = stacks.normal;
+    if (stack.layer === layer) return;
+    stack.layer = layer;
+    if (!stack.win) return;
+    for (let card = stack.box.get_first_child(); card; card = stack.box.get_first_child()) stack.box.remove(card);
+    stack.win.destroy();
+    stack.win = null;
+    stack.box = null;
 }
 
 // The height the critical stack takes above the normal one, gap included.
@@ -954,12 +974,20 @@ function notify(caller, appName, replacesId, appIcon, summary, body, actions, hi
     if (delivery.banner) showToast(n, place);
     else if (known) fitToasts();
     if (delivery.sound) {
-        soundPlayer.play(soundRequest({
+        const request = soundRequest({
             name: hintString(hints, 'sound-name'),
             file: hintString(hints, 'sound-file'),
             identity: caller.identity,
             alertSound,
-        }));
+        });
+        if (delivery.urgency === URGENCY_CRITICAL || showsOverFullscreen(notificationConfig)) {
+            soundPlayer.play(request);
+        } else {
+            // A sound with nothing to see is confusing.
+            askCovered(Gio.DBus.session, (covered) => {
+                if (!covered && !dnd) soundPlayer.play(request);
+            });
+        }
     }
     if (transient) {
         const idx = history.findIndex((e) => e.id === id);

@@ -47,6 +47,9 @@ export function soundsEnabled(config, alertSound) {
     return typeof config?.sounds === 'boolean' ? config.sounds : alertSound !== 'none';
 }
 
+// Normal notifications show over a fullscreen window unless the person turned that off.
+export const showsOverFullscreen = (config) => config?.overFullscreen !== false;
+
 export function deliveryFor(rule, urgency, { dnd, sounds, suppressSound }) {
     // Urgent raises an app's priority. Normal keeps an app's own urgency.
     const effectiveUrgency = rule.priority === 'urgent' ? 2 : urgency;

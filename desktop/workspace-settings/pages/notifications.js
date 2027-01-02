@@ -4,7 +4,9 @@ import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
 
 import { page, group, row, dim, switchRow, comboRow, activeConfig, mutateConfig } from '../lib/widgets.js';
-import { appKeyValid, DEFAULT_RULE, ruleFor, soundsEnabled } from '../../workspace-notifications/rules.js';
+import {
+    appKeyValid, DEFAULT_RULE, ruleFor, showsOverFullscreen, soundsEnabled,
+} from '../../workspace-notifications/rules.js';
 
 const NAME = 'org.workspacedesktop.Notifications';
 const PATH = '/org/workspacedesktop/Notifications';
@@ -82,6 +84,10 @@ function build(ctx) {
     const sounds = switchRow('Notification sounds', 'Play sounds for apps that allow them', true, (enabled) => {
         if (!syncing) save((config) => { config.sounds = enabled; });
     });
+    const fullscreen = switchRow('Show over fullscreen apps',
+        'Urgent notifications always show', true, (enabled) => {
+            if (!syncing) save((config) => { config.overFullscreen = enabled; });
+        });
     const memory = switchRow('Warn me when memory is almost full', null, true, (enabled) => {
         if (!syncing) save((config) => { config.memoryWarning = enabled; });
     });
@@ -91,7 +97,7 @@ function build(ctx) {
     }));
 
     const settings = group(null, [
-        dnd, sounds, memory,
+        dnd, fullscreen, sounds, memory,
         row('Notification history', 'Kept for this session and shown in the bar bell menu', clear),
     ]);
     box.append(settings);
@@ -128,6 +134,7 @@ function build(ctx) {
         const key = apps[picker.get_selected()]?.key;
         const rule = ruleFor(doc.notifications, key);
         syncing = true;
+        fullscreen._switch.set_active(showsOverFullscreen(doc.notifications));
         memory._switch.set_active(doc.notifications?.memoryWarning !== false);
         sounds._switch.set_active(soundsEnabled(doc.notifications, doc.shell?.alertSound));
         allow._switch.set_active(rule.allow);
@@ -275,6 +282,7 @@ export default {
     keywords: ['notification', 'banner', 'do not disturb', 'dnd', 'alerts', 'toast'],
     sections: [
         { title: 'Do not disturb', keywords: ['dnd', 'silence', 'focus'] },
+        { title: 'Show over fullscreen apps', keywords: ['full screen', 'game', 'film', 'video'] },
         { title: 'Warn me when memory is almost full', keywords: ['RAM', 'graphics memory', 'VRAM'] },
         { title: 'Notification history', keywords: ['clear', 'center'] },
         { title: 'Notification sounds', keywords: ['alert sound', 'mute', 'audio'] },

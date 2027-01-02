@@ -1,10 +1,10 @@
 //! Bars give way to a fullscreen window.
 //!
 //! A screen showing a fullscreen window draws none of its top-layer surfaces: the
-//! bars, docks and notification toasts that live there. The overlay layer (the
-//! launcher, the app grid, the screenshot tool, the system modal and critical
-//! toasts) stays above the window, as in other Wayland compositors. Other screens
-//! keep their bars.
+//! bars and docks that live there, and normal notification toasts when the person
+//! hid them over fullscreen apps. The overlay layer (the launcher, the app grid,
+//! the screenshot tool, the system modal and the other toasts) stays above the
+//! window, as in other Wayland compositors. Other screens keep their bars.
 //!
 //! The bars come back the way the window goes. When the overview zooms the window
 //! out, each bar slides in from the edge it is anchored to, in step with the zoom,

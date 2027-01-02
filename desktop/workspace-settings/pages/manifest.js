@@ -815,6 +815,15 @@ export const PAGE_META = [
         ]
       },
       {
+        "title": "Show over fullscreen apps",
+        "keywords": [
+          "full screen",
+          "game",
+          "film",
+          "video"
+        ]
+      },
+      {
         "title": "Warn me when memory is almost full",
         "keywords": [
           "RAM",

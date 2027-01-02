@@ -1735,6 +1735,7 @@ reloads `config.json`. The app picker remembers up to 128 apps in
 {
   "notifications": {
     "sounds": true,
+    "overFullscreen": true,
     "memoryWarning": true,
     "apps": {
       "desktop:org.example.Mail": {
@@ -1756,6 +1757,11 @@ notification's urgency so its banner can appear during Do Not Disturb.
 Do Not Disturb silences every notification sound. The lock screen visibility
 choice is available as `showOnLockScreen` in the daemon's private history
 response.
+
+Banners show over a fullscreen window. Set `overFullscreen` to `false`, or
+turn off "Show over fullscreen apps" in Settings, to hide them there. A
+notification then plays no sound while a fullscreen window covers the main
+screen. Urgent banners always show, with their sound.
 
 Notification sounds use the app's sound hint or the alert sound (see "Sounds").
 Apps can suppress the sound.
