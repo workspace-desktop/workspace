@@ -1032,7 +1032,7 @@ impl Appearance {
         let desk = wp.and_then(|it| it.get("desktop"));
         let read = |key| desk.and_then(|it| it.get(key)).and_then(Value::as_bool);
         let (icons, stacks) = (
-            read("icons").unwrap_or(true),
+            read("icons").unwrap_or(false),
             read("stacks").unwrap_or(false),
         );
         let rows = [
