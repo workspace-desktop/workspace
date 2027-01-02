@@ -692,6 +692,16 @@ impl WorkspaceCore {
         }
     }
 
+    /// A Settings row the user picked in the search. A Settings that already runs
+    /// asks for its window itself, and may have it, as an app picked here may.
+    pub(crate) fn pick_settings(&mut self, page: &str, row: Option<&str>) {
+        self.recent_inputs.expect_answer(std::time::Instant::now());
+        // A test must not start, or reach, the Settings of whoever runs it.
+        if !cfg!(test) {
+            self.open_settings_at(page, row);
+        }
+    }
+
     /// Run list row `i`: copy, open Settings, or run the action. Toggles flip
     /// in place and keep the overview open; everything else leaves it.
     pub(crate) fn run_search_result(&mut self, i: usize) {
@@ -707,7 +717,7 @@ impl WorkspaceCore {
                 self.set_overview(false, true);
             }
             Target::Settings { page, row } => {
-                self.open_settings_at(&page, row.as_deref());
+                self.pick_settings(&page, row.as_deref());
                 self.set_overview(false, true);
             }
             Target::Action(id) => self.run_search_action(&id),

@@ -419,6 +419,23 @@ fn an_app_hands_over_to_another_one() {
 }
 
 #[test]
+fn a_settings_row_from_the_search_brings_the_open_window() {
+    let mut desk = Desk::new();
+    let mut settings = desk.app();
+    let (window, settings_id) = desk.window(&mut settings);
+    let mut editor = desk.app();
+    let (_editor, editor_id) = desk.window(&mut editor);
+    desk.press(editor_id, NOW);
+    // The overview keeps the Enter that picks the row, so no app receives it.
+    desk.data.state.recent_inputs.begin_event(true);
+    desk.data.state.recent_inputs.end_event();
+    desk.data.state.pick_settings("sound", None);
+    let token = desk.token(&mut settings);
+    desk.activate(&mut settings, token, &window);
+    assert_eq!(desk.front(), Some(settings_id));
+}
+
+#[test]
 fn no_window_comes_in_front_of_what_the_user_does() {
     let mut desk = Desk::new();
     let mut pushy = desk.app();
