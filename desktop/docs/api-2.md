@@ -192,7 +192,7 @@ That leaves one risk: strange data that our own drawing code can't handle. Four 
 
 - D-Bus: every language has it, but its types are hard to use from a script, and the sandbox would need access to the bus with a filter.
 - WebAssembly: a strong sandbox, but Python and JavaScript need their whole interpreter inside. It can be added later as one more way to start an extension, because the messages stay the same.
-- Many small isolated tasks inside one program, as Erlang does it. Erlang can do that because all code runs in its own virtual machine. Code in Rust, Python or JavaScript in one program shares its memory, so it needs such a machine too, and that leads back to WebAssembly. We take the other half of Erlang's idea: parts share nothing, talk only through messages, and something above them starts them again when they crash. The walls between them come from Linux.
+- Many small isolated tasks inside one program, as Erlang does it. Erlang can do that because all code runs in its own virtual machine. Code in Rust, Python or JavaScript in one program shares its memory, so it needs such a machine too, and that leads back to WebAssembly. We take the other half of Erlang's idea: parts share nothing, talk only through messages, and something above them starts them again when they crash. The walls between them come from Linux. Green threads for the code of extensions would save about 2 MB for each one that stays running, and one bad extension could then freeze or crash the others. Before step 2 we measure one middle way for JavaScript: many small engines, each with its own memory and limits, in one program that is in a sandbox itself. An extension would not notice the difference, because the messages stay the same.
 
 **Short or long.** A program normally ends after each answer, as widgets do today, so an idle extension costs no memory. One that needs to answer faster or often says `"stays": true`. A waiting Python costs about 7 MB and a waiting GJS about 9 MB (measured with an empty program and without a sandbox, PSS). Starting one takes about 12 ms and 38 ms.
 
@@ -200,7 +200,7 @@ That leaves one risk: strange data that our own drawing code can't handle. Four 
 
 **Default components.** They are Rust code inside `workspace-shell`, because a clock should not cost a process. They return the same nodes and use the same services as everybody else, and each has an `extension.json` with its permissions. Two checks in CI keep it that way. The first fails if a component depends on anything but `workspace-api`. The second starts each component as a program of its own in the sandbox, like an extension by somebody else, and compares what it shows. If a component needs something that the API doesn't have, the API gets it. That rule keeps the API good.
 
-**When an extension breaks.** Workspace stops an extension that crashes or hangs and shows it as broken in its place. The bar goes on.
+**When an extension breaks.** As in Erlang, each extension has a guard: a green thread in the Rust program that shows it. The guard starts the extension, passes its messages on, checks them, and stops it when it takes too long or uses too much memory. It starts a crashed one again, waits longer each time, and after a few tries shows it as broken in its place. The bar and the other extensions go on.
 
 ## What must not get lost
 
