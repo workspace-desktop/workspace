@@ -272,7 +272,8 @@ export const BASE_WIDGET_CSS = [
  *
  * The circle is on the image, because the button fills the height of the title bar.
  * Newer GTK gives the image a minimum size of its own, so it is set here. A button
- * with the class `window-button` looks the same.
+ * with the class `window-button` looks the same, and with `close` too it turns red
+ * like the close button of a window.
  */
 export const WINDOW_BUTTON_CSS = [
     'windowcontrols { margin: 0; border-spacing: 12px; }',
@@ -280,8 +281,8 @@ export const WINDOW_BUTTON_CSS = [
     'windowcontrols button > image, button.window-button > image { -gtk-icon-size: 16px; min-width: 16px; min-height: 16px; margin: 0; padding: 4px; border: none; border-radius: 99px; background: alpha(currentColor, 0.1); box-shadow: none; }',
     'windowcontrols button:hover > image, button.window-button:hover > image { background: alpha(currentColor, 0.2); }',
     'windowcontrols button:active > image, button.window-button:active > image { background: alpha(currentColor, 0.3); }',
-    'windowcontrols button.close:hover > image { background: #d6303a; color: #ffffff; }',
-    'windowcontrols button.close:active > image { background: #a8232b; color: #ffffff; }',
+    'windowcontrols button.close:hover > image, button.window-button.close:hover > image { background: #d6303a; color: #ffffff; }',
+    'windowcontrols button.close:active > image, button.window-button.close:active > image { background: #a8232b; color: #ffffff; }',
 ].join('\n');
 
 /**

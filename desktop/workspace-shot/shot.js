@@ -2451,7 +2451,9 @@ function buildPill() {
     const modes = new Gtk.Box({ spacing: 6, halign: Gtk.Align.CENTER });
     header.set_center_widget(modes);
     const closeBtn = new Gtk.Button({ icon_name: 'window-close-symbolic', valign: Gtk.Align.START });
-    closeBtn.add_css_class('shot-close');
+    // The round close button of a window (workspace-theme/accent.js).
+    closeBtn.add_css_class('window-button');
+    closeBtn.add_css_class('close');
     closeBtn.set_tooltip_text('Close (Esc)');
     closeBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Close']);
     closeBtn.connect('clicked', () => hide());
@@ -2817,7 +2819,10 @@ app.connect('activate', () => {
         window.workspace-shot.shot-closing { background: none; box-shadow: none; }
         .shot-pill { background: rgba(28, 28, 34, 0.97); border-radius: 18px; padding: 14px 16px;
                      border: 1px solid rgba(255, 255, 255, 0.09);
-                     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); }
+                     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+                     /* The pill is dark in both color schemes. The close button takes
+                      * its color from here. */
+                     color: #eceaf0; }
         .shot-pill label { color: #eceaf0; }
         /* The tool's buttons were stock GTK (light grey on the dark pill,
          * unreadable). Same dark pill-button language as the shell popovers:
@@ -2881,8 +2886,6 @@ app.connect('activate', () => {
         .shot-audio-menu checkbutton:disabled { opacity: 0.5; }
         .shot-audio-menu image { color: #eceaf0; }
         .shot-pill .shot-audio-menu label.shot-audio-why { font-size: 11px; color: alpha(#eceaf0, 0.6); }
-        .shot-pill button.shot-close { background: transparent; padding: 4px; margin: 0; }
-        .shot-pill button.shot-close:hover { background: alpha(currentColor, 0.14); }
         .shot-pill .shot-screen-number { font-weight: 800; font-feature-settings: "tnum"; }
         .shot-hint { color: rgba(230, 230, 234, 0.7); font-size: 12px; font-feature-settings: "tnum"; }
         .shot-pill .shot-window-name { font-weight: 600; }
