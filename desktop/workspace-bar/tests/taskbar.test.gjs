@@ -412,7 +412,7 @@ async function runChild() {
         assert(lines.length === 3 && lines.every((l) => l.get_layout().get_line_count() === 1), 'one line for each window');
         assert(lines.every((l) => width(l) <= width(windowList(Gtk, ['m'.repeat(80)]).get_first_child())),
             'a long title does not widen the list');
-        assert(lines[0].get_layout().is_ellipsized() === false || lines[0].get_ellipsize() === 2, 'cut in the middle');
+        assert(lines.every((l) => l.get_ellipsize() === 2), 'cut in the middle');
 
         // The pinned dock: window changes redraw indicators, never the pins.
         const dockDir = GLib.build_filenamev([state, 'dock-data']);
