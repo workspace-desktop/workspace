@@ -14,7 +14,8 @@
 //    notifications.overFullscreen off, normal toasts are on the TOP layer,
 //    which a fullscreen window covers, and they play no sound while it does
 //    (fullscreen.js). Critical toasts have their own surface, always on
-//    OVERLAY, and the other toasts stack below it. Only as many normal
+//    OVERLAY, and the other toasts stack below it. While a screen recording
+//    runs, both start below its stop control. Only as many normal
 //    toasts show as fit above the bottom of the screen; the rest wait, with
 //    their expiry clock stopped, and show as room frees up (fitToasts).
 //  - History + DND live here and are served to the shell (the bar's bell
@@ -52,6 +53,10 @@ import {
     notificationApp, ruleFor, showsCards, showsOverFullscreen, soundsEnabled, deliveryFor,
 } from './rules.js';
 import { askCovered } from './fullscreen.js';
+import {
+    TOAST_MARGIN, TOAST_SPACING, toastStacks, openStackWindow, closeStackWindow, setNormalLayer, stackTop,
+} from './toast-windows.js';
+import { INDICATOR_NAME } from '../workspace-shot/indicator.js';
 import { SeenApps } from './seen-apps.js';
 import { SoundPlayer, soundRequest } from './sound.js';
 
@@ -171,7 +176,7 @@ function reloadNotificationConfig(doc) {
     preferencesJson = next;
     notificationConfig = doc.notifications ?? {};
     alertSound = doc.shell?.alertSound;
-    setNormalLayer(showsOverFullscreen(notificationConfig) ? LayerShell.Layer.OVERLAY : LayerShell.Layer.TOP);
+    setNormalLayer(LayerShell, stacks.normal, notificationConfig);
     if (!soundsEnabled(notificationConfig, alertSound)) soundPlayer.stop();
     // Cards of an app the user just turned off go too, also those that wait.
     closeToasts((t) => !showsCards(ruleFor(notificationConfig, t.appKey)), 1);
@@ -186,10 +191,9 @@ let shellImpl = null;
 // Two stacks, each its own layer surface, normal toasts and critical ones (see
 // the header). Each surface is created with its first toast and destroyed with
 // its last. The config sets the normal stack's layer.
-const stacks = {
-    normal: { win: null, box: null, layer: LayerShell.Layer.OVERLAY },
-    critical: { win: null, box: null, layer: LayerShell.Layer.OVERLAY },
-};
+const stacks = toastStacks(LayerShell);
+// A screen recording's stop control sits in the toasts' corner: they start below it.
+let recording = false;
 // id -> { widget, appKey, timer, critical, shown, remainingMs, since }, in arrival
 // order. A toast is in here from Notify until it closes, whether it is on
 // screen (shown) or waiting for room (see fitToasts). remainingMs is what is
@@ -197,26 +201,11 @@ const stacks = {
 // when its timer last started.
 const liveToasts = new Map();
 
-const TOAST_MARGIN = 12;
-const TOAST_SPACING = 8;
-
 function ensureToastWindow(stack) {
     if (stack.win) return;
-    const win = new Gtk.Window({ application: app });
-    LayerShell.init_for_window(win);
-    LayerShell.set_namespace(win, 'workspace-notifications');
-    LayerShell.set_layer(win, stack.layer);
-    LayerShell.set_anchor(win, LayerShell.Edge.TOP, true);
-    LayerShell.set_anchor(win, LayerShell.Edge.RIGHT, true);
-    LayerShell.set_margin(win, LayerShell.Edge.TOP, TOAST_MARGIN);
-    LayerShell.set_margin(win, LayerShell.Edge.RIGHT, TOAST_MARGIN);
-    LayerShell.set_exclusive_zone(win, 0); // never push windows around
-    win.add_css_class('workspace-toasts');
-    stack.box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: TOAST_SPACING });
-    win.set_child(stack.box);
+    const win = openStackWindow({ Gtk, LayerShell, app, stack, top: stackTop(recording) });
     // A theme or font change makes the toasts taller or shorter.
     win.connect('realize', () => win.get_surface()?.connect('notify::height', scheduleFit));
-    stack.win = win;
     // Presented by fitToasts once a toast is on it: the window is also where
     // waiting toasts are measured, and it may turn out that none fits.
 }
@@ -224,24 +213,7 @@ function ensureToastWindow(stack) {
 function maybeDropToastWindow(stack) {
     const critical = stack === stacks.critical;
     if (!stack.win || [...liveToasts.values()].some((t) => t.shown && t.critical === critical)) return;
-    const w = stack.win;
-    stack.win = null;
-    stack.box = null;
-    w.destroy();
-}
-
-// A surface that a fullscreen window covers gets no frame callbacks, so GTK would
-// never commit a new layer for it. The stack gets a new window instead, which the
-// fit that follows fills.
-function setNormalLayer(layer) {
-    const stack = stacks.normal;
-    if (stack.layer === layer) return;
-    stack.layer = layer;
-    if (!stack.win) return;
-    for (let card = stack.box.get_first_child(); card; card = stack.box.get_first_child()) stack.box.remove(card);
-    stack.win.destroy();
-    stack.win = null;
-    stack.box = null;
+    closeStackWindow(stack);
 }
 
 // The height the critical stack takes above the normal one, gap included.
@@ -258,11 +230,13 @@ function criticalOffset() {
 }
 
 // The normal stack sits under the critical one, as one column.
-function placeNormalStack() {
-    const win = stacks.normal.win;
-    if (!win) return;
-    const top = TOAST_MARGIN + criticalOffset();
-    if (LayerShell.get_margin(win, LayerShell.Edge.TOP) !== top) LayerShell.set_margin(win, LayerShell.Edge.TOP, top);
+function placeStacks() {
+    const place = (win, top) => {
+        if (win && LayerShell.get_margin(win, LayerShell.Edge.TOP) !== top)
+            LayerShell.set_margin(win, LayerShell.Edge.TOP, top);
+    };
+    place(stacks.critical.win, stackTop(recording));
+    place(stacks.normal.win, stackTop(recording) + criticalOffset());
 }
 
 // ---- fitting the stack on screen -------------------------------------------------------
@@ -392,7 +366,9 @@ function fitToastsNow() {
     const normals = entries.filter(([, t]) => !t.critical);
     const keepOne = normals.length === entries.length;
     const shownNow = normals.filter(([, t]) => t.shown).length;
-    const free = fitProbe.height > 0 ? fitProbe.height - criticalOffset() : null;
+    // The probe starts at the top margin; the stacks start lower while a recording runs.
+    const free = fitProbe.height > 0
+        ? fitProbe.height - (stackTop(recording) - TOAST_MARGIN) - criticalOffset() : null;
     let heights = normals.map(() => 0);
     if (free !== null && normals.length) {
         // Measured in the stack's own box, where the theme applies.
@@ -422,7 +398,7 @@ function fitToastsNow() {
         maybeDropToastWindow(stack);
         if (stack.win && !stack.win.get_visible()) stack.win.present();
     }
-    placeNormalStack();
+    placeStacks();
     if (liveToasts.size) ensureFitProbe();
     else dropFitProbe();
 }
@@ -926,13 +902,13 @@ function notify(caller, appName, replacesId, appIcon, summary, body, actions, hi
     const source = notificationApp(caller.identity, desktopEntry, app);
     if (apps.remember(source, (key) => Object.hasOwn(notificationConfig.apps ?? {}, key)))
         emitAppsChanged();
-    const rule = ruleFor(notificationConfig, source.key);
     const suppress = hints['suppress-sound'];
-    const delivery = deliveryFor(rule, urgencyOf(hints), {
+    const deliver = () => deliveryFor(ruleFor(notificationConfig, source.key), urgencyOf(hints), {
         dnd,
         sounds: soundsEnabled(notificationConfig, alertSound),
         suppressSound: suppress?.get_type_string() === 'b' && suppress.get_boolean(),
     });
+    const delivery = deliver();
     const prev = history.findIndex((e) => e.id === id);
     if (prev >= 0) history.splice(prev, 1);
     if (!delivery.history) {
@@ -985,7 +961,8 @@ function notify(caller, appName, replacesId, appIcon, summary, body, actions, hi
         } else {
             // A sound with nothing to see is confusing.
             askCovered(Gio.DBus.session, (covered) => {
-                if (!covered && !dnd) soundPlayer.play(request);
+                // Sounds and Do not disturb can have changed while the Core was asked.
+                if (!covered && deliver().sound) soundPlayer.play(request);
             });
         }
     }
@@ -1153,6 +1130,9 @@ app.connect('startup', () => {
     _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, {
         translucent: true, onConfig: reloadNotificationConfig,
     });
+    const record = (on) => { recording = on; scheduleFit(); };
+    Gio.bus_watch_name(Gio.BusType.SESSION, INDICATOR_NAME, Gio.BusNameWatcherFlags.NONE,
+        () => record(true), () => record(false));
     // Built-in toast styling (theme.css overrides at USER priority). The card
     // takes the shared panel color and transparency from workspace-theme.
     const css = new Gtk.CssProvider();

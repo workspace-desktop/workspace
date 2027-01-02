@@ -9,6 +9,12 @@
 // rest without a display.
 
 import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+
+/** Owned while the stop control is on screen, so that notifications keep out of its corner. */
+export const INDICATOR_NAME = 'org.workspacedesktop.RecordingIndicator';
+/** How far the stop control reaches down from the corner: its top margin and its height. */
+export const INDICATOR_HEIGHT = 52;
 
 /** How often the stop control asks the Core whether the recording still runs. */
 const POLL_MS = 1000;
@@ -93,6 +99,14 @@ export function buildIndicator({ Gtk, LayerShell, app = null, monitor = null, on
             win.present();
             return GLib.SOURCE_REMOVE;
         });
+    });
+    let owned = 0;
+    win.connect('map', () => {
+        owned ||= Gio.bus_own_name(Gio.BusType.SESSION, INDICATOR_NAME, Gio.BusNameOwnerFlags.NONE, null, null, null);
+    });
+    win.connect('unmap', () => {
+        if (owned) Gio.bus_unown_name(owned);
+        owned = 0;
     });
     win.connect('destroy', () => {
         screens.disconnect(moved);

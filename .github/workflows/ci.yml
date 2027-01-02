@@ -385,6 +385,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-notifications/tests/rules.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-notifications/tests/fit.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-notifications/tests/fullscreen.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-notifications/tests/toast-windows.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-assistant/tests/ask.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-assistant/tests/registry.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-assistant/tests/composer.test.gjs
