@@ -257,8 +257,12 @@ impl Window {
         let mut top = inside.top() + 26.0;
         let (large, small) = match words {
             Some(words) => words,
-            None if self.checking == Some(id) => ("Checking".into(), String::new()),
-            None => ("Waiting".into(), String::new()),
+            None => {
+                let large = if self.checking == Some(id) { "Checking" } else { "Waiting" };
+                // The checks start by themselves, so this says what goes out.
+                let small = if id == "network" { "It asks your router, Cloudflare, Quad9 and Google" } else { "" };
+                (large.into(), small.into())
+            }
         };
         let color = if result.is_some() {
             visuals.text_color()
