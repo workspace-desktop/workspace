@@ -334,16 +334,10 @@ pub fn thumbnail(path: &Path, width: u32, height: u32) -> Option<image::RgbaImag
     if !info.is_file() || info.len() > 64 * 1024 * 1024 {
         return None;
     }
-    let mut reader = image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(512 * 1024 * 1024);
-    reader.limits(limits);
-    let full = reader.decode().ok()?;
+    let full = match small_jpeg(path, width, height) {
+        Some(picture) => picture,
+        None => whole(path)?,
+    };
     let (w, h) = (full.width(), full.height());
     if w == 0 || h == 0 {
         return None;
@@ -360,14 +354,80 @@ pub fn thumbnail(path: &Path, width: u32, height: u32) -> Option<image::RgbaImag
         cut_w.max(1),
         cut_h.max(1),
     );
+    // A small picture is not made larger.
     let (width, height) = (width.min(cut_w).max(1), height.min(cut_h).max(1));
-    Some(image::imageops::thumbnail(&cut.to_image(), width, height))
+    Some(image::imageops::thumbnail(&*cut, width, height))
+}
+
+/// The longest side a picture may have.
+const LARGEST: u16 = 16_384;
+
+/// A JPEG at the smallest eighth of its size that still covers `width` x `height`. This
+/// takes a fraction of the time and memory of the whole picture, and the memory of a
+/// whole one stays with the program long after. `None` for anything else.
+fn small_jpeg(path: &Path, width: u32, height: u32) -> Option<image::DynamicImage> {
+    let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut decoder = jpeg_decoder::Decoder::new(file);
+    decoder.set_max_decoding_buffer_size(512 * 1024 * 1024);
+    decoder.read_info().ok()?;
+    let full = decoder.info()?;
+    if full.width == 0 || full.height == 0 || full.width.max(full.height) > LARGEST {
+        return None;
+    }
+    // Both sides have to be long enough, and the decoder is content with one.
+    let part =
+        (f64::from(width) / f64::from(full.width)).max(f64::from(height) / f64::from(full.height));
+    let side = |n: u16| (f64::from(n) * part).ceil().min(f64::from(n)) as u16;
+    let (w, h) = decoder.scale(side(full.width), side(full.height)).ok()?;
+    let pixels = decoder.decode().ok()?;
+    let (w, h) = (u32::from(w), u32::from(h));
+    match decoder.info()?.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => image::RgbImage::from_raw(w, h, pixels).map(Into::into),
+        jpeg_decoder::PixelFormat::L8 => image::GrayImage::from_raw(w, h, pixels).map(Into::into),
+        _ => None,
+    }
+}
+
+/// Any picture at its full size, within limits.
+fn whole(path: &Path) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(u32::from(LARGEST));
+    limits.max_image_height = Some(u32::from(LARGEST));
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// JPEGs are decoded small, by another decoder than the other pictures.
+    #[test]
+    fn small_copies_have_the_size_and_colors_asked_for() {
+        let dir =
+            std::env::temp_dir().join(format!("workspace-setup-small-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Red on the left and blue on the right, three wide by two high.
+        let picture = image::RgbImage::from_fn(1200, 800, |x, _| match x < 600 {
+            true => image::Rgb([200, 20, 20]),
+            false => image::Rgb([20, 20, 200]),
+        });
+        for name in ["picture.jpg", "picture.png"] {
+            let path = dir.join(name);
+            picture.save(&path).unwrap();
+            let small = thumbnail(&path, 160, 90).unwrap();
+            assert_eq!(small.dimensions(), (160, 90), "{name}");
+            assert!(small.get_pixel(10, 45)[0] > 180, "{name}");
+            assert!(small.get_pixel(150, 45)[2] > 180, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn only_rules_in_a_theme_paint_the_desktop() {

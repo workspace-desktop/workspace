@@ -10,6 +10,8 @@ publish = false
 [dependencies]
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+# Decodes a JPEG at a fraction of its size, for the small copies of the wallpapers.
+jpeg-decoder = { version = "0.3", default-features = false }
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 # The parts all Workspace apps share. It brings egui and eframe.
