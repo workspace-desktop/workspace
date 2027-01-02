@@ -479,6 +479,8 @@ const here = dirname(fileURLToPath(import.meta.url));
         append(kid) { this.kids.push(kid); }
         remove(kid) { this.kids = this.kids.filter((k) => k !== kid); }
         set_child(kid) { this.kids = [kid]; }
+        add_overlay(kid) { this.kids.push(kid); }
+        set_opacity() {}
         get_first_child() { return this.kids[0] ?? null; }
         add_css_class(name) { this.css.add(name); }
         remove_css_class(name) { this.css.delete(name); }
@@ -488,7 +490,7 @@ const here = dirname(fileURLToPath(import.meta.url));
         update_property() {}
     }
     const Gtk = {
-        Box: Widget, Button: Widget, EventControllerScroll: Widget,
+        Box: Widget, Button: Widget, Overlay: Widget, EventControllerScroll: Widget,
         Align: {}, AccessibleProperty: {}, EventControllerScrollFlags: {},
         Orientation: { HORIZONTAL: 0, VERTICAL: 1 },
     };
@@ -508,7 +510,7 @@ const here = dirname(fileURLToPath(import.meta.url));
         onCleanup() {}, subscribeSignal() {}, connect() {},
         logError(e) { throw e; },
     });
-    const lit = () => row.kids[0].kids[0].kids.map((dot) => dot.css.has('active'));
+    const lit = () => row.kids[0].kids[0].kids[1].kids.map((dot) => dot.css.has('active'));
     assert.deepEqual(lit(), [true]);
     activeChanged(4);
     assert.deepEqual(lit(), [true]);
