@@ -1,0 +1,369 @@
+//! Throwaway: a bar (and a dock) as layer surfaces, one popup with a grab, and a loop that draws
+//! a surface only when it has changed, at most once per frame callback.
+
+pub mod spec;
+
+pub use resvg::tiny_skia;
+pub use smithay_client_toolkit as sctk;
+pub use wayland_client;
+
+use sctk::compositor::{CompositorHandler, CompositorState, Surface};
+use sctk::output::{OutputHandler, OutputState};
+use sctk::reexports::calloop::EventLoop;
+use sctk::reexports::calloop::timer::{TimeoutAction, Timer};
+use sctk::reexports::calloop_wayland_source::WaylandSource;
+use sctk::registry::{ProvidesRegistryState, RegistryState};
+use sctk::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
+use sctk::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use sctk::seat::{Capability, SeatHandler, SeatState};
+use sctk::shell::WaylandSurface;
+use sctk::shell::wlr_layer::*;
+use sctk::shell::xdg::popup::{Popup, PopupConfigure, PopupHandler};
+use sctk::shell::xdg::window::{Window, WindowConfigure, WindowHandler};
+use sctk::shell::xdg::{XdgPositioner, XdgShell};
+use sctk::shm::{Shm, ShmHandler};
+use spec::{BAR_H, POPUP};
+use std::time::{Duration, Instant};
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
+use wayland_client::{Connection, QueueHandle};
+use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor as PAnchor, Gravity};
+use sctk::reexports::protocols as wayland_protocols;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Surf {
+    Bar,
+    Dock,
+    Popup,
+}
+
+pub enum Ev {
+    Motion(f32, f32),
+    Leave,
+    Press(f32, f32),
+    Release(f32, f32),
+    /// Downwards, in pixels.
+    Scroll(f32),
+    Escape,
+    Backspace,
+    Text(String),
+}
+
+pub enum Ask {
+    Nothing,
+    Redraw,
+    OpenPopup(i32),
+    ClosePopup,
+}
+
+pub trait App: 'static {
+    fn event(&mut self, s: Surf, ev: Ev) -> Ask;
+    /// Draw and commit. Returns true while something moves.
+    fn draw(&mut self, s: Surf, wl: &wl_surface::WlSurface, size: (u32, u32)) -> bool;
+    /// Called before the surface goes away.
+    fn closed(&mut self, s: Surf);
+}
+
+#[derive(Default)]
+struct Slot {
+    size: Option<(u32, u32)>,
+    dirty: bool,
+    waiting: bool,
+}
+
+struct State<A> {
+    app: A,
+    registry: RegistryState,
+    outputs: OutputState,
+    seats: SeatState,
+    shm: Shm,
+    compositor: CompositorState,
+    xdg: XdgShell,
+    bar: LayerSurface,
+    dock: Option<LayerSurface>,
+    popup: Option<Popup>,
+    slots: [Slot; 3],
+    seat: Option<wl_seat::WlSeat>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    focus: Surf,
+    clicked: Option<Instant>,
+    first: bool,
+}
+
+pub fn run<A: App>(make: impl FnOnce(&Connection, &Shm) -> A) {
+    let conn = Connection::connect_to_env().expect("no Wayland display");
+    let (globals, queue) = registry_queue_init::<State<A>>(&conn).unwrap();
+    let qh = queue.handle();
+    let compositor = CompositorState::bind(&globals, &qh).unwrap();
+    let layers = LayerShell::bind(&globals, &qh).expect("no layer-shell");
+    let shm = Shm::bind(&globals, &qh).unwrap();
+    let layer = |anchor| {
+        let surface = compositor.create_surface(&qh);
+        let layer = layers.create_layer_surface(&qh, surface, Layer::Top, Some("try"), None);
+        layer.set_anchor(anchor | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_size(0, BAR_H);
+        layer.set_exclusive_zone(BAR_H as i32);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+        layer.commit();
+        layer
+    };
+    let bar = layer(Anchor::TOP);
+    let dock = std::env::var_os("DOCK").map(|_| layer(Anchor::BOTTOM));
+    let app = make(&conn, &shm);
+    let mut state = State {
+        app,
+        registry: RegistryState::new(&globals),
+        outputs: OutputState::new(&globals, &qh),
+        seats: SeatState::new(&globals, &qh),
+        shm,
+        xdg: XdgShell::bind(&globals, &qh).unwrap(),
+        compositor,
+        bar,
+        dock,
+        popup: None,
+        slots: Default::default(),
+        seat: None,
+        keyboard: None,
+        pointer: None,
+        focus: Surf::Bar,
+        clicked: None,
+        first: true,
+    };
+    eprintln!("pid={}", std::process::id());
+    let mut events = EventLoop::<State<A>>::try_new().unwrap();
+    WaylandSource::new(conn.clone(), queue).insert(events.handle()).unwrap();
+    // The clock: one wake-up at each full minute.
+    let to_minute = || {
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap();
+        Duration::from_secs(60) - Duration::from_nanos((now.as_nanos() % 60_000_000_000) as u64)
+    };
+    events
+        .handle()
+        .insert_source(Timer::from_duration(to_minute()), move |_, _, state| {
+            state.slots[Surf::Bar as usize].dirty = true;
+            TimeoutAction::ToDuration(to_minute())
+        })
+        .unwrap();
+    loop {
+        events.dispatch(None, &mut state).unwrap();
+        state.pump(&qh);
+    }
+}
+
+impl<A: App> State<A> {
+    fn wl(&self, s: Surf) -> Option<wl_surface::WlSurface> {
+        match s {
+            Surf::Bar => Some(self.bar.wl_surface().clone()),
+            Surf::Dock => self.dock.as_ref().map(|d| d.wl_surface().clone()),
+            Surf::Popup => self.popup.as_ref().map(|p| p.wl_surface().clone()),
+        }
+    }
+
+    fn which(&self, wl: &wl_surface::WlSurface) -> Option<Surf> {
+        [Surf::Bar, Surf::Dock, Surf::Popup].into_iter().find(|&s| self.wl(s).as_ref() == Some(wl))
+    }
+
+    fn pump(&mut self, qh: &QueueHandle<Self>) {
+        for s in [Surf::Bar, Surf::Dock, Surf::Popup] {
+            let Some(wl) = self.wl(s) else { continue };
+            let slot = &mut self.slots[s as usize];
+            let Some(size) = slot.size else { continue };
+            if !slot.dirty || slot.waiting {
+                continue;
+            }
+            (slot.dirty, slot.waiting) = (false, true);
+            wl.frame(qh, wl.clone());
+            let start = Instant::now();
+            if self.app.draw(s, &wl, size) {
+                self.slots[s as usize].dirty = true;
+            }
+            spec::log_frame(start);
+            if s == Surf::Bar && std::mem::take(&mut self.first) {
+                spec::log_start();
+            }
+            if s == Surf::Popup
+                && let Some(clicked) = self.clicked.take()
+            {
+                eprintln!("popup_ms={:.1}", clicked.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+
+    fn close_popup(&mut self) {
+        if self.popup.is_some() {
+            self.app.closed(Surf::Popup);
+            self.popup = None;
+            self.slots[Surf::Popup as usize] = Slot::default();
+            self.focus = Surf::Bar;
+        }
+    }
+
+    fn handle(&mut self, qh: &QueueHandle<Self>, s: Surf, ev: Ev, serial: u32) {
+        match self.app.event(s, ev) {
+            Ask::Nothing => {}
+            Ask::Redraw => self.slots[s as usize].dirty = true,
+            Ask::ClosePopup => self.close_popup(),
+            Ask::OpenPopup(x) => {
+                if self.popup.is_some() {
+                    return self.close_popup();
+                }
+                self.clicked = Some(Instant::now());
+                let positioner = XdgPositioner::new(&self.xdg).unwrap();
+                positioner.set_size(POPUP.0 as i32, POPUP.1 as i32);
+                positioner.set_anchor_rect(x, 0, 1, BAR_H as i32);
+                positioner.set_anchor(PAnchor::Bottom);
+                positioner.set_gravity(Gravity::BottomLeft);
+                let surface = Surface::new(&self.compositor, qh).unwrap();
+                let popup =
+                    Popup::from_surface(None, &positioner, qh, surface, &self.xdg).unwrap();
+                self.bar.get_popup(popup.xdg_popup());
+                if let Some(seat) = &self.seat {
+                    popup.xdg_popup().grab(seat, serial);
+                }
+                popup.wl_surface().commit();
+                self.popup = Some(popup);
+            }
+        }
+    }
+}
+
+impl<A: App> CompositorHandler for State<A> {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, wl: &wl_surface::WlSurface, _: u32) {
+        if let Some(s) = self.which(wl) {
+            self.slots[s as usize].waiting = false;
+        }
+    }
+}
+
+impl<A: App> LayerShellHandler for State<A> {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
+        std::process::exit(0);
+    }
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, c: LayerSurfaceConfigure, _: u32) {
+        let s = if layer.wl_surface() == self.bar.wl_surface() { Surf::Bar } else { Surf::Dock };
+        let slot = &mut self.slots[s as usize];
+        (slot.size, slot.dirty) = (Some(c.new_size), true);
+    }
+}
+
+impl<A: App> WindowHandler for State<A> {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {}
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, _: WindowConfigure, _: u32) {}
+}
+
+impl<A: App> PopupHandler for State<A> {
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Popup, c: PopupConfigure) {
+        let slot = &mut self.slots[Surf::Popup as usize];
+        (slot.size, slot.dirty) = (Some((c.width as u32, c.height as u32)), true);
+    }
+    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Popup) {
+        self.close_popup();
+    }
+}
+
+impl<A: App> SeatHandler for State<A> {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
+        }
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seats.get_pointer(qh, &seat).ok();
+        }
+        self.seat = Some(seat);
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, _: Capability) {}
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl<A: App> KeyboardHandler for State<A> {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, wl: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
+        self.focus = self.which(wl).unwrap_or(Surf::Bar);
+    }
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, key: KeyEvent) {
+        let ev = match key.keysym {
+            Keysym::Escape => Ev::Escape,
+            Keysym::BackSpace => Ev::Backspace,
+            _ => match key.utf8 {
+                Some(t) if !t.chars().any(char::is_control) => Ev::Text(t),
+                _ => return,
+            },
+        };
+        self.handle(qh, self.focus, ev, serial);
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: RawModifiers, _: u32) {}
+}
+
+impl<A: App> PointerHandler for State<A> {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for e in events {
+            let Some(s) = self.which(&e.surface) else { continue };
+            let (x, y) = (e.position.0 as f32, e.position.1 as f32);
+            let (ev, serial) = match e.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => (Ev::Motion(x, y), 0),
+                PointerEventKind::Leave { .. } => (Ev::Leave, 0),
+                PointerEventKind::Press { serial, .. } => (Ev::Press(x, y), serial),
+                PointerEventKind::Release { serial, .. } => (Ev::Release(x, y), serial),
+                PointerEventKind::Axis { vertical, .. } => (Ev::Scroll(vertical.absolute as f32), 0),
+            };
+            self.handle(qh, s, ev, serial);
+        }
+    }
+}
+
+impl<A: App> OutputHandler for State<A> {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl<A: App> ShmHandler for State<A> {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl<A: App> ProvidesRegistryState for State<A> {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    sctk::registry_handlers![OutputState, SeatState];
+}
+
+sctk::delegate_compositor!(@<A: App> State<A>);
+sctk::delegate_output!(@<A: App> State<A>);
+sctk::delegate_shm!(@<A: App> State<A>);
+sctk::delegate_seat!(@<A: App> State<A>);
+sctk::delegate_keyboard!(@<A: App> State<A>);
+sctk::delegate_pointer!(@<A: App> State<A>);
+sctk::delegate_layer!(@<A: App> State<A>);
+sctk::delegate_xdg_shell!(@<A: App> State<A>);
+sctk::delegate_xdg_popup!(@<A: App> State<A>);
+sctk::delegate_registry!(@<A: App> State<A>);
+
+pub fn resvg_tree(data: &[u8]) -> resvg::usvg::Tree {
+    resvg::usvg::Tree::from_data(data, &Default::default()).unwrap()
+}
+
+/// The icon as a square of `side` pixels.
+pub fn render_icon(tree: &resvg::usvg::Tree, side: u32) -> tiny_skia::Pixmap {
+    let mut pixmap = tiny_skia::Pixmap::new(side, side).unwrap();
+    let scale = side as f32 / tree.size().width().max(tree.size().height());
+    let at = tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(tree, at, &mut pixmap.as_mut());
+    pixmap
+}

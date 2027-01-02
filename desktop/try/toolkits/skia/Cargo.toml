@@ -1,0 +1,18 @@
+[package]
+name = "try-skia"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+try-shell = { path = "../shell" }
+cosmic-text = "0.19"
+taffy = { version = "0.9", default-features = false, features = ["std", "flexbox", "taffy_tree"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[workspace]

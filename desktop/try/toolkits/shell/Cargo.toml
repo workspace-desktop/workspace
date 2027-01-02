@@ -1,0 +1,13 @@
+[package]
+name = "try-shell"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Throwaway: the Wayland part of the egui and tiny-skia test programs"
+
+[dependencies]
+libc = "0.2"
+resvg = { version = "0.48", default-features = false }
+smithay-client-toolkit = { version = "0.20", features = ["calloop", "xkbcommon"] }
+wayland-client = { version = "0.31", features = ["system"] }
