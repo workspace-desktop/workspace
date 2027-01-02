@@ -1,6 +1,7 @@
 //! Throwaway: a bar (and a dock) as layer surfaces, one popup with a grab, and a loop that draws
 //! a surface only when it has changed, at most once per frame callback.
 
+pub mod ime;
 pub mod scale;
 pub mod spec;
 
@@ -49,6 +50,7 @@ pub enum Ev {
     Escape,
     Backspace,
     Text(String),
+    Ime(ime::Step),
 }
 
 pub enum Ask {
@@ -70,6 +72,10 @@ pub trait App: 'static {
     }
     /// The surface got or lost the keyboard.
     fn focus(&mut self, _: Surf, _: bool) {}
+    /// The text field of the surface, asked after each frame.
+    fn field(&mut self, _: Surf) -> Option<ime::Field> {
+        None
+    }
     /// Something that came up while drawing, such as a click by a screen reader.
     fn take_ask(&mut self) -> Option<Ask> {
         None
@@ -91,6 +97,9 @@ pub(crate) struct Slot {
 
 pub struct State<A> {
     scaling: scale::Scaling,
+    ime: ime::Ime,
+    /// Where the popup is, from the corner of the bar.
+    popup_at: (i32, i32),
     app: A,
     registry: RegistryState,
     outputs: OutputState,
@@ -140,6 +149,8 @@ pub fn run<A: App>(make: impl FnOnce(&Connection, &Shm, Wake<A::Msg>) -> A) {
         scaling.attach(Surf::Dock, dock.wl_surface(), &qh);
     }
     let mut state = State {
+        ime: ime::Ime::bind(&globals, &qh),
+        popup_at: (0, 0),
         scaling,
         app,
         registry: RegistryState::new(&globals),
@@ -220,6 +231,15 @@ impl<A: App> State<A> {
                 self.slots[s as usize].dirty = true;
             }
             spec::log_frame(start);
+            if self.ime_target() == Some(s) {
+                let mut field = self.app.field(s);
+                // The keyboard is on the bar, so the compositor counts from its corner.
+                if let (true, Some(field)) = (self.borrowed_keyboard, &mut field) {
+                    field.cursor_rect[0] += self.popup_at.0;
+                    field.cursor_rect[1] += self.popup_at.1;
+                }
+                self.ime.update(field);
+            }
             if let Some(ask) = self.app.take_ask() {
                 self.answer(qh, s, ask, None);
             }
@@ -231,6 +251,14 @@ impl<A: App> State<A> {
             {
                 eprintln!("popup_ms={:.1}", clicked.elapsed().as_secs_f64() * 1000.0);
             }
+        }
+    }
+
+    /// The surface that an input method writes to.
+    fn ime_target(&self) -> Option<Surf> {
+        match self.ime.focus {
+            Some(_) if self.borrowed_keyboard && self.popup.is_some() => Some(Surf::Popup),
+            focus => focus,
         }
     }
 
@@ -321,6 +349,7 @@ impl<A: App> WindowHandler for State<A> {
 
 impl<A: App> PopupHandler for State<A> {
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Popup, c: PopupConfigure) {
+        self.popup_at = c.position;
         let slot = &mut self.slots[Surf::Popup as usize];
         (slot.size, slot.dirty) = (Some((c.width as u32, c.height as u32)), true);
     }
@@ -341,6 +370,7 @@ impl<A: App> SeatHandler for State<A> {
         if cap == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seats.get_pointer(qh, &seat).ok();
         }
+        self.ime.seat(&seat, qh);
         self.seat = Some(seat);
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, _: Capability) {}

@@ -1,6 +1,7 @@
 //! Throwaway: the test program with egui, drawn with glow into surfaces of smithay-client-toolkit.
 
 mod a11y;
+mod ime;
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, ViewportId, pos2, vec2};
 use egui_glow::glow::{self, HasContext};
@@ -44,6 +45,7 @@ struct Egui {
     width: f32,
     a11y: a11y::Adapters,
     ask: Option<Ask>,
+    ime: ime::Text,
 }
 
 fn panel() -> Color32 {
@@ -90,6 +92,7 @@ impl Egui {
             width: 0.0,
             a11y: a11y::Adapters::new(wake),
             ask: None,
+            ime: Default::default(),
         }
     }
 
@@ -144,11 +147,12 @@ impl Egui {
     fn popup(&mut self, ui: &mut egui::Ui) -> bool {
         let inner = ui.max_rect().shrink(8.0);
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-        let field = ui.add(
-            egui::TextEdit::singleline(&mut self.text)
-                .hint_text("Search")
-                .desired_width(f32::INFINITY),
-        );
+        let edit = egui::TextEdit::singleline(&mut self.text)
+            .hint_text("Search")
+            .desired_width(f32::INFINITY)
+            .show(&mut ui);
+        self.ime.cursor = edit.cursor_range;
+        let field = edit.response;
         ui.ctx().accesskit_node_builder(field.id, |node| node.set_label("Search"));
         if self.opened {
             field.request_focus();
@@ -187,6 +191,11 @@ impl App for Egui {
             }
         }
         Ask::Redraw
+    }
+
+    fn field(&mut self, s: Surf) -> Option<try_shell::ime::Field> {
+        // Only the popup has a text field.
+        (s == Surf::Popup).then(|| self.ime.field(&self.text)).flatten()
     }
 
     fn focus(&mut self, s: Surf, focused: bool) {
@@ -249,6 +258,11 @@ impl App for Egui {
                 }
             }
             Ev::Text(t) => self.events[i].push(egui::Event::Text(t)),
+            Ev::Ime(step) => {
+                if !self.ime.apply(step, &self.text, &mut self.events[i]) {
+                    return Ask::Nothing;
+                }
+            }
         }
         Ask::Redraw
     }
@@ -310,6 +324,13 @@ impl App for Egui {
             .get(&id)
             .is_some_and(|v| v.repaint_delay.is_zero());
         self.a11y.update(s, output.platform_output.accesskit_update.take());
+        if s == Surf::Popup {
+            self.ime.output = output.platform_output.ime;
+            if self.ime.logged != self.text {
+                eprintln!("text={:?}", self.text);
+                self.ime.logged.clone_from(&self.text);
+            }
+        }
         let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
 
         let painter = self.gl.painter.as_mut().unwrap();
@@ -323,6 +344,9 @@ impl App for Egui {
 
     fn closed(&mut self, s: Surf) {
         self.a11y.close(s);
+        if s == Surf::Popup {
+            self.ime = Default::default();
+        }
         self.gl.surfaces[s as usize] = None;
         self.gl.sizes[s as usize] = (0, 0);
         if let (Some(context), Some(bar)) = (&self.gl.context, &self.gl.surfaces[0]) {

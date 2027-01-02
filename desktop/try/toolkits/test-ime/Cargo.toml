@@ -1,0 +1,13 @@
+[package]
+name = "test-ime"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Throwaway: an input method that does what it is told on stdin"
+
+[dependencies]
+try-shell = { path = "../shell" }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+
+[workspace]
