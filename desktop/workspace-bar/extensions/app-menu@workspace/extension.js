@@ -1,5 +1,5 @@
 import { FIRST_FAVORITES } from '../../first-apps.js';
-import { MENU_GAP, barPopover, positionAway } from '../../popover.js';
+import { MENU_GAP, barPopover, positionAway, schedulePopoverGc } from '../../popover.js';
 import { powerMenu } from '../../power-menu.js';
 import { isClosedError } from '../../subprocess.js';
 
@@ -1198,6 +1198,7 @@ export function enable(ctx) {
         // The search popover shares the inventory; keep it while that one is open.
         if (!searchPop?.get_visible()) apps = [];
         syncAccentSub();
+        schedulePopoverGc();
     });
 
     // "centered": point the popover at the middle of the bar's screen instead of
@@ -1323,6 +1324,7 @@ export function enable(ctx) {
             clear(results);
             if (!pop.get_visible()) apps = [];
             syncAccentSub();
+            schedulePopoverGc();
         });
         ctx.connect(field, 'clicked', () => {
             if (spop.get_visible()) {

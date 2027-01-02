@@ -1,4 +1,4 @@
-import { barPopover, positionAway } from '../../popover.js';
+import { barPopover, clearPopoverChild, dropOnClose, positionAway } from '../../popover.js';
 
 // Pinned dock — pinned APPS and FILES as square icons, Ubuntu-dock style.
 //
@@ -398,6 +398,18 @@ export function enable(ctx) {
     // Open hover lists, popover to refill function. A list built from an older
     // window list would show closed windows and activate ids that no longer exist.
     const hoverLists = new Map();
+    const clearHoverLists = () => {
+        // Removing a button does not close its popover or emit 'closed'. popdown()
+        // does, and the 'closed' handler clears and unparents it. Clearing here too
+        // covers a popover that never mapped, which emits no 'closed'.
+        for (const pop of [...hoverLists.keys()]) {
+            pop.popdown();
+            clearPopoverChild(pop);
+            if (pop.get_parent()) pop.unparent();
+            hoverLists.delete(pop);
+        }
+    };
+    if (ctx.onCleanup) ctx.onCleanup(clearHoverLists);
     const refreshHoverLists = () => {
         for (const refill of [...hoverLists.values()]) refill();
     };
@@ -477,13 +489,7 @@ export function enable(ctx) {
 
     const render = () => {
         box.set_orientation(vertical() ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL);
-        // Removing a button does not close its popover or emit 'closed'. popdown()
-        // does, and the 'closed' handler unparents it. The delete covers a popover
-        // that never mapped, which emits no 'closed'.
-        for (const pop of [...hoverLists.keys()]) {
-            pop.popdown();
-            hoverLists.delete(pop);
-        }
+        clearHoverLists();
         for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
         box._magHover = null;
         if (magnify) setMagnifyEdge(box, ctx.barEdge, iconSide());
@@ -628,11 +634,11 @@ export function enable(ctx) {
                         pop.set_child(vbox);
                         pop.set_parent(btn);
                         hoverLists.set(pop, fill);
-                        pop.connect('closed', () => {
-                            hoverLists.delete(pop);
-                            pop.unparent();
+                        dropOnClose(pop);
+                        pop.connect('closed', (p) => {
+                            hoverLists.delete(p);
                             btn.has_tooltip = true;
-                            if (btn._hoverPop === pop) btn._hoverPop = null;
+                            if (btn._hoverPop === p) btn._hoverPop = null;
                         });
                         // The name of the icon would cover the list.
                         btn.has_tooltip = false;

@@ -1,4 +1,4 @@
-import { barPopover, positionAway } from './popover.js';
+import { barPopover, dropOnClose, positionAway, schedulePopoverGc } from './popover.js';
 
 // In-bar editing chrome — the bar itself is an editor:
 //
@@ -229,7 +229,8 @@ export function attachInbar({ app, LayerShell, window, overlay, slots, packed, s
             pop.set_position(positionAway(Gtk, edge()));
             pop.set_pointing_to(new Gdk.Rectangle({ x: Math.round(x), y: Math.round(y), width: 1, height: 1 }));
         }
-        pop.connect('closed', () => pop.unparent());
+        dropOnClose(pop);
+        pop.connect('closed', schedulePopoverGc);
         return pop;
     }
 
