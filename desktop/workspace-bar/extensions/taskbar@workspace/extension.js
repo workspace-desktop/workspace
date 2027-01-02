@@ -51,6 +51,7 @@ import { touchedNames } from '../../filewatch.js';
 import { attachMagnify, dockIconSize, installMagnifyCss, magnifyFit, refreshMagnify, setMagnifyEdge } from '../../magnify.js';
 import { MAX_DROP, addPins, pinForPath, readPins } from '../../pins.js';
 import { wrapTip } from '../../../workspace-theme/tooltip.js';
+import { windowList } from '../../window-list.js';
 
 const CORE_IFACE = `
 <node>
@@ -235,7 +236,7 @@ export function enable(ctx) {
     });
 
     const makeButton = (entry) => {
-        const rec = { entry, appId: null, tooltip: null, name: null, minimised: null, focused: false, mark: '', pressed: null };
+        const rec = { entry, appId: null, tooltip: null, list: null, name: null, minimised: null, focused: false, mark: '', pressed: null };
         const btn = new Gtk.Button();
         btn.add_css_class('flat');
         btn.add_css_class('taskbar-item');
@@ -243,6 +244,11 @@ export function enable(ctx) {
         const img = new Gtk.Image();
         rec.btn = btn;
         rec.img = img;
+        btn.connect('query-tooltip', (_btn, _x, _y, _keyboard, tip) => {
+            if (!rec.list) return false; // one window: the button's own text
+            tip.set_custom(rec.list);
+            return true;
+        });
         if (named()) {
             fillNamed(rec, side);
             return rec;
@@ -322,11 +328,11 @@ export function enable(ctx) {
             if (allMinimised) rec.btn.add_css_class('taskbar-minimized');
             else rec.btn.remove_css_class('taskbar-minimized');
         }
-        const tooltip = w.wins.length > 1
-            ? w.wins.map((x) => x.title || x.app_id).join('\n')
-            : w.title || w.app_id || `window ${w.id}`;
+        const titles = w.wins.length > 1 ? w.wins.map((x) => x.title || x.app_id) : null;
+        const tooltip = titles?.join('\n') ?? (w.title || w.app_id || `window ${w.id}`);
         if (rec.tooltip !== tooltip) {
             rec.tooltip = tooltip;
+            rec.list = titles && windowList(Gtk, titles);
             rec.btn.set_tooltip_text(wrapTip(tooltip));
         }
         if (rec.label) {

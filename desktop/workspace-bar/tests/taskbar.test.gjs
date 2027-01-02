@@ -352,6 +352,18 @@ async function runChild() {
         assert(now[1] === first[0], 'the surviving window keeps its button');
         assert(now[0] !== first[1] && now[0].get_tooltip_text() === 'three', 'the new window is first');
 
+        // Windows of one app in a list: one line each, whatever their titles hold.
+        const { windowList } = await import('../window-list.js');
+        const titles = [`${'a long page title '.repeat(20)}- Browser`, 'two\nlines\u2028here', '漢'.repeat(200)];
+        const list = windowList(Gtk, titles);
+        const lines = [];
+        for (let c = list.get_first_child(); c; c = c.get_next_sibling()) lines.push(c);
+        const width = (line) => line.measure(Gtk.Orientation.HORIZONTAL, -1)[1];
+        assert(lines.length === 3 && lines.every((l) => l.get_layout().get_line_count() === 1), 'one line for each window');
+        assert(lines.every((l) => width(l) <= width(windowList(Gtk, ['m'.repeat(80)]).get_first_child())),
+            'a long title does not widen the list');
+        assert(lines[0].get_layout().is_ellipsized() === false || lines[0].get_ellipsize() === 2, 'cut in the middle');
+
         // The pinned dock: window changes redraw indicators, never the pins.
         const dockDir = GLib.build_filenamev([state, 'dock-data']);
         GLib.mkdir_with_parents(dockDir, 0o700);
