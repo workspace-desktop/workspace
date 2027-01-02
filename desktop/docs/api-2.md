@@ -8,6 +8,8 @@ Silas has decided these points. Everything else is open.
 - The built-in items exist once, in Rust. We don't keep a second version of them in JavaScript or Python.
 - JavaScript and Python stay, for people who want to write extensions of their own.
 - The default desktop runs without a JavaScript engine.
+- Built-in items use only the public API. There is no private one.
+- An extension never draws by itself. It says what to show, and Workspace draws it.
 
 ## The short version
 
@@ -154,11 +156,33 @@ Passwords, pairing with new devices, users, and pictures of the screen are not p
 
 ```
 workspace-core        windows, workspaces, input. Rust, exists
-workspace-shell       new, Rust. Draws bar, dock, menus, launcher, popups
+workspace-shell       new, Rust. One program that draws the desktop, started once for each part
   workspace-services  a library. Each service once, for everybody
   workspace-api       a library. Nodes, services and messages as Rust types
 extensions            one process each, in a sandbox, lines of JSON on a socket
 ```
+
+**No single program draws everything.** `workspace-shell` runs once for each part of the desktop, split as today. If one part crashes, the others go on, and systemd starts it again after half a second. The windows of apps belong to `workspace-core` and stay open.
+
+| Part | Draws | Runs |
+| --- | --- | --- |
+| `bar` | bars, docks and their menus | always |
+| `desktop` | wallpaper and widgets | always |
+| `notifications` | notifications | always, but it loads egui only while one is on the screen |
+| `launcher`, `grid` | launcher, app grid | only while they are open |
+
+A part that draws needs about 40 MB in the small test below. Every part is the same file on the drive, so they share their code in memory.
+
+**The code of an extension never runs in a program that draws.** Each extension is a program of its own in a sandbox. The part that shows it starts it, for example `bar` for an item in the bar, and gets only plain data from it. An extension sees no other programs, so it can't stop the bar or another extension. This is the same for every language.
+
+That leaves one risk: strange data that our own drawing code can't handle. Four things keep it small.
+
+- Workspace checks each message before it draws: size, number of nodes, depth, length of texts, size of pictures, and how often they come.
+- If drawing one item fails, only this item shows as broken.
+- If the whole part crashes anyway, it knows after the restart which item it was drawing. After the second crash in a row it leaves that item out and says so.
+- CI sends random trees of nodes to the drawing code.
+
+**Extensions in Rust by other people** are programs of their own too, with the same messages. One needed 2 MB in the test of December. We don't load their code into the bar. It could then crash the bar and read everything the bar can, and it would have to be compiled again for each version of Workspace.
 
 **Messages.** One JSON object on each line, over a socket that Workspace hands to the program. We looked at two other ways:
 
@@ -169,9 +193,9 @@ extensions            one process each, in a sandbox, lines of JSON on a socket
 
 **JavaScript without GNOME.** GJS runs the scripts at first, as it does for widgets. Later a smaller engine, such as QuickJS inside a small Rust program, takes its place. Nobody has measured that yet. The engine starts only for an extension written in JavaScript, in the sandbox of that extension. The default components need none, and a check in CI starts the default desktop and fails if it finds one. The same goes for Python.
 
-**Default components.** They are Rust code inside `workspace-shell`, because a clock should not cost a process. They return the same nodes and use the same services as everybody else. A check in CI makes sure that they depend only on `workspace-api`. If a component needs something that the API doesn't have, the API gets it. That rule keeps the API good.
+**Default components.** They are Rust code inside `workspace-shell`, because a clock should not cost a process. They return the same nodes and use the same services as everybody else, and each has an `extension.json` with its permissions. Two checks in CI keep it that way. The first fails if a component depends on anything but `workspace-api`. The second starts each component as a program of its own in the sandbox, like an extension by somebody else, and compares what it shows. If a component needs something that the API doesn't have, the API gets it. That rule keeps the API good.
 
-**When something breaks.** An extension that crashes or hangs is stopped and shown as broken in its place, and the bar goes on. If `workspace-shell` itself crashes, it starts again and the windows of apps stay open, as today.
+**When an extension breaks.** Workspace stops an extension that crashes or hangs and shows it as broken in its place. The bar goes on.
 
 ## What must not get lost
 
@@ -256,6 +280,5 @@ Version 1 Alpha came out on 1 January, so hardly anybody has written an extensio
 
 ## Questions for Silas
 
-1. Is it right that an extension never draws by itself? Everything else follows from this. Recommendation: yes.
-2. May API 1 end one release after the switch? Recommendation: yes, because there are hardly any extensions yet.
-3. Should extensions from other people be able to replace a default component completely, for example the whole dock? Recommendation: yes, with the same place and the same API, because it is the users' desktop.
+1. May API 1 end one release after the switch? Recommendation: yes, because there are hardly any extensions yet.
+2. Should extensions from other people be able to replace a default component completely, for example the whole dock? Recommendation: yes, with the same place and the same API, because it is the users' desktop.
