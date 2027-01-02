@@ -46,6 +46,8 @@ Through NetworkManager (`nmcli`) and the `tailscale` command.
 
 Suggestion: put "Devices" and "Network devices" into one section.
 
+Also found by the old search: This device.
+
 ### DNS (`dns`)
 
 | Setting | Kept in | Password |
@@ -86,6 +88,8 @@ Through `bluetoothctl` (BlueZ).
 
 Suggestion: give Night light its own page. People look for it by name.
 
+Also found by the old search: Enable or disable a display, Night light warmth, Night light schedule, Multiple displays, Arrangement.
+
 ### Appearance (`appearance`). Built
 
 | Setting | Kept in | Password |
@@ -116,6 +120,8 @@ Suggestion: give Night light its own page. People look for it by name.
 
 Suggestion: "Transparency and blur" and "Windows" could be their own page, "Windows".
 
+Also found by the old search: Other apps.
+
 ### Fonts (`fonts`)
 
 | Setting | Kept in | Password |
@@ -124,6 +130,8 @@ Suggestion: "Transparency and blur" and "Windows" could be their own page, "Wind
 | Hinting | `gs: interface font-hinting` | no |
 | Antialiasing | `gs: interface font-antialiasing` | no |
 | Text scaling factor (Size) | `gs: interface text-scaling-factor` | no |
+
+Also found by the old search: Rendering, Text size.
 
 ### Bars & docks (`bars`). Built
 
@@ -168,6 +176,8 @@ Layer, length and the items of a bar are only in `config.json` and on the bar.
 | Folder, Delete this widget | the widget's folder, goes to the trash | no |
 | Widgets from Workspace | read only | no |
 
+Also found by the old search: Your widgets.
+
 ### Shell profiles (`profiles`)
 
 | Setting | Kept in | Password |
@@ -201,6 +211,8 @@ Layer, length and the items of a bar are only in `config.json` and on the bar.
 | AI agents: open AI workspaces | link to that page | no |
 
 Suggestion: rename to "Workspaces and windows".
+
+Also found by the old search: Workspace behavior, Multiple monitors.
 
 ### Notifications (`notifications`). Built
 
@@ -264,6 +276,8 @@ Through `wpctl` (PipeWire and WirePlumber).
 | Drive health: self test and trim | `udisks` | admin |
 | The /tmp folder (clean up) | `pkexec` helper | admin |
 
+Also found by the old search: Code projects and worktrees, Virtual machines and containers.
+
 ### Keyboard (`keyboard`)
 
 | Setting | Kept in | Password |
@@ -272,6 +286,8 @@ Through `wpctl` (PipeWire and WirePlumber).
 | Hold to talk | link to Voice | no |
 | Key repeat: delay and rate | `config.json` `input.keyboard`, then `Core1.ReloadInput` | no |
 | Shell shortcuts and Custom shortcuts | `config.json` `shortcuts` | no |
+
+Also found by the old search: Keyboard layout, Input source.
 
 ### Mouse & touchpad (`mouse`)
 
@@ -308,6 +324,8 @@ All in `config.json` `input.mouse` and `input.touchpad`, per device in `inputDev
 
 The old app hides this page until a controller was connected once.
 
+Also found by the old search: Pointer and scrolling.
+
 ## Agentic computing
 
 ### AI assistants (`assistants`)
@@ -319,6 +337,8 @@ The old app hides this page until a controller was connected once.
 | Add a website: Name, HTTPS address | `agent.website` | no |
 | Your AI tools, More tools you can install | installs and updates through the tool's own installer | maybe |
 | AI workspaces in your tools (instruction files) | the tools' files, backups in `~/.local/state/workspace/ai-instructions` | no |
+
+Also found by the old search: Choose an assistant.
 
 ### Voice and doodle (`voice`, a lab)
 
@@ -337,6 +357,8 @@ The old app hides this page until a controller was connected once.
 | While Voice stays on, answer | `voiceAnswers` | no |
 | Model server, How the model replies, Keep speech model loaded | `voice.baseUrl`, `.format`, `.warmSeconds` | no |
 | Speech model files, Reset voice settings | `~/.local/share/workspace/voice`, `voice` | no |
+
+Also found by the old search: How to talk, Let Voice use my apps, Let Voice work on a screen of its own.
 
 ### Voice memory (`voice-memory`, a lab)
 
@@ -358,6 +380,8 @@ All in `config.json` `agent.magicCursor`.
 | Keyboard shortcut, Pause the shortcut in full screen | `shortcuts.magicCursor`, `agent.magicCursor` | no |
 | Shake sensitivity, Shape sensitivity, Try it here | `agent.magicCursor` | no |
 | Effect strength, Wave shape | `agent.magicCursor` | no |
+
+Also found by the old search: How to start, Pointer movement.
 
 ### AI workspaces (`agent-workspaces`, a lab)
 
@@ -444,6 +468,8 @@ Snapper.
 | Delete everything | `usage.cleared` | no |
 | Calendar, Time in apps, Features you use, Not used, Scratch space, Messages | read only | no |
 
+Also found by the old search: Nothing to show yet, Messages to the Magic Cursor.
+
 ## System
 
 ### Default apps (`apps`)
@@ -451,6 +477,8 @@ Snapper.
 | Setting | Kept in | Password |
 | --- | --- | --- |
 | Web browser, mail, file manager, images, music, video, PDF | `~/.config/mimeapps.list` | no |
+
+Also found by the old search: Default web browser, Default mail app, Default file manager, Default app for images, Default app for music, Default app for video, Default PDF app.
 
 ### Startup apps (`startup`)
 
@@ -478,6 +506,8 @@ Snapper.
 | Add a user, Other users (remove) | AccountsService | admin |
 | Hostname, Home | read only | no |
 
+Also found by the old search: My account, AccountsService is unavailable.
+
 ### Privacy & security (`privacy`)
 
 | Setting | Kept in | Password |
@@ -494,6 +524,8 @@ Snapper.
 | Camera access, Location services, Screen capture by apps, System dialogs, Shell control | read only | no |
 | Thunderbolt protection, USB protection | read only, `bolt` and USBGuard | no |
 
+Also found by the old search: File history, Screen capture policy, Capture indicators, Automatic cleanup, Device protection, Active protections.
+
 ### Labs (`labs`)
 
 | Setting | Kept in | Password |
@@ -508,6 +540,8 @@ Snapper.
 | --- | --- | --- |
 | First setup, Welcome tour, Guide, Questions and ideas, Known problems, Hardware check | open something | no |
 | Shell version, Windowing, Components, Hostname, Operating system, Kernel, Processor, Memory, Disk, Licence | read only | no |
+
+Also found by the old search: Getting around.
 
 ### Credits (`credits`)
 
