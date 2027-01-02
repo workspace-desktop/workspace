@@ -12,6 +12,8 @@
 //! - Sound is the recorder's job too. The Core only passes on what the user picked
 //!   (`--audio`) and when the recording started on the monotonic clock
 //!   (`--start-ns`), so the recorder can put the sound on the frames' time line.
+//! - The Core also says how big the frames are (`--size`), so the recorder picks an
+//!   encoder that takes them. A graphics card may refuse anything under 128 pixels.
 //! - A timer on the compositor thread keeps the beat: the screen's refresh rate, at
 //!   most 60 per second. The next beat counts from the last one and not from when its
 //!   tick was done, and beats that are over are left out ([`newest_beat`]). Each tick
@@ -68,11 +70,11 @@ use calloop::RegistrationToken;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::{ContextId, Renderer};
 use smithay::output::Output;
-use smithay::utils::{Buffer as BufferCoord, Logical, Rectangle, Size};
+use smithay::utils::{Buffer as BufferCoord, Logical, Rectangle, Size, Transform};
 
 use crate::nv12;
 use crate::readback::{Pixels, Reader};
-use crate::screenshot::{CaptureScene, CaptureSink, CaptureTarget};
+use crate::screenshot::{region_to_upright_rect, CaptureScene, CaptureSink, CaptureTarget};
 use crate::state::WorkspaceCore;
 
 /// What a recording records. Global layout coordinates for an area.
@@ -289,6 +291,19 @@ fn newest_beat(due: Instant, interval: Duration, now: Instant) -> Instant {
 /// odd one loses its last row or column.
 pub fn even_size(w: i32, h: i32) -> (usize, usize) {
     ((w.max(0) & !1) as usize, (h.max(0) & !1) as usize)
+}
+
+/// The pixels of the frames that record `region` of the screen at `screen`, both in
+/// global logical coordinates. The capture crops with the same mapping.
+fn frame_size(
+    output: &Output,
+    visible: Transform,
+    screen: Rectangle<i32, Logical>,
+    region: Rectangle<i32, Logical>,
+) -> Option<(usize, usize)> {
+    let local = Rectangle::new(region.loc - screen.loc, region.size);
+    let pixels = region_to_upright_rect(output, visible, local)?.size;
+    Some(even_size(pixels.w, pixels.h))
 }
 
 // --- GStreamer data protocol (GDP) framing ---------------------------------------
@@ -906,6 +921,9 @@ impl WorkspaceCore {
         if let Some(enc) = encoder {
             command.arg("--encoder").arg(enc.arg());
         }
+        if let Some((w, h)) = frame_size(&output, self.visible_transform(&output), geo, region) {
+            command.arg("--size").arg(format!("{w}x{h}"));
+        }
         command
             .stdin(std::process::Stdio::from(reader))
             .stdout(std::process::Stdio::null());
@@ -1469,6 +1487,45 @@ mod tests {
         let dirty = Some(r(0, 0, 2, 2));
         assert_eq!(union(dirty, &[], all), dirty);
         assert_eq!(union(dirty, &[r(4, 4, 2, 2)], all), Some(r(0, 0, 6, 6)));
+    }
+
+    #[test]
+    fn the_recorder_gets_the_size_of_the_frames() {
+        use smithay::output::{Mode, PhysicalProperties, Subpixel};
+        let screen = |scale| {
+            let output = Output::new(
+                "size".into(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: String::new(),
+                    model: String::new(),
+                },
+            );
+            let mode = Mode {
+                size: (2560, 1440).into(),
+                refresh: 60_000,
+            };
+            output.change_current_state(
+                Some(mode),
+                None,
+                Some(smithay::output::Scale::Fractional(scale)),
+                None,
+            );
+            output
+        };
+        // The second screen of a row, so the area is not at 0,0 of it.
+        let geo = Rectangle::new((2560, 0).into(), (2560, 1440).into());
+        let area = Rectangle::new((2600, 10).into(), (471, 86).into());
+        assert_eq!(
+            frame_size(&screen(1.0), Transform::Normal, geo, area),
+            Some((470, 86))
+        );
+        // 471 x 86 points are 707 x 129 pixels at 150 %.
+        assert_eq!(
+            frame_size(&screen(1.5), Transform::Normal, geo, area),
+            Some((706, 128))
+        );
     }
 
     #[test]

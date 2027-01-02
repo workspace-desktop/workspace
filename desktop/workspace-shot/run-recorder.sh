@@ -6,12 +6,16 @@
 # stream, finishes the file and sends a notification that says where it is.
 #
 #   run-recorder.sh [--audio none|desktop|desktop+mic] [--start-ns <ns>]
-#                   [--encoder <name>]
+#                   [--encoder <name>] [--size <w>x<h>]
 #                              record from stdin, with the sound the user picked.
 #                              The Core writes the time of the stop to the descriptor
 #                              WORKSPACE_STOP_FD, where rec-pipeline.js ends the sound
 #   run-recorder.sh --probe    print the encoder it would use and exit 0, or print
 #                              "none: <reason>" and exit 1
+#   run-recorder.sh --probe-min
+#                              print "<w> <h>", the smallest picture in pixels that
+#                              any working encoder takes, or "0 0" when every size
+#                              the Core records works
 #   run-recorder.sh --probe-audio
 #                              print which sound choices can work, one per line:
 #                              "desktop ok" or "desktop no <reason>", then the same
@@ -27,6 +31,10 @@
 # Encoders, best first: VA-API H.264 (the GPU), x264, OpenH264, all into MP4, then
 # VP9 or VP8 into WebM. WORKSPACE_RECORDER_ENCODER=<name> skips the ones before it
 # (for tests and for a GPU encoder that misbehaves).
+#
+# --size is the size of the frames the Core is about to send. An encoder that does not
+# take it is passed over: a graphics card often starts at 128 x 128 pixels, so a
+# narrow area such as the bar goes to the processor.
 set -u
 
 GST_ELEMENTS=""
@@ -52,12 +60,51 @@ have() {
     gst-inspect-1.0 --exists "$1" 2>/dev/null
 }
 
+# The size of the frames to record (--size), empty when not known.
+SIZE_W=""
+SIZE_H=""
+
 # One frame through an encoder, to see that it works and not only that it is
 # installed (a VA-API element can exist without a device that takes the job).
 works() {
     timeout 10 gst-launch-1.0 -q -f videotestsrc num-buffers=2 \
         ! "video/x-raw,format=NV12,width=320,height=240,framerate=30/1" \
         ! $1 ! fakesink >/dev/null 2>&1
+}
+
+# What gst-inspect says about vah264enc, asked once. Fails when there is no such
+# element.
+VA_INFO=""
+va_info() {
+    [ -n "$VA_INFO" ] || VA_INFO="$(gst-inspect-1.0 --no-colors vah264enc 2>/dev/null)"
+}
+
+# Whether encoder $1 takes a picture of the size to record. Only the graphics card's
+# has limits that matter, the others take every size the Core records. Sets VA_MIN_W,
+# VA_MIN_H and, when the size is outside, BEYOND to the limit it misses.
+BEYOND=""
+VA_MIN_W=0
+VA_MIN_H=0
+fits() {
+    [ "$1" = vah264enc ] && [ -n "$SIZE_W" ] || return 0
+    local sink="${VA_INFO#*SINK template}" max_w=99999 max_h=99999
+    sink="${sink%%SRC template*}"
+    if [[ $sink =~ width:\ \[\ ([0-9]+),\ ([0-9]+) ]]; then
+        VA_MIN_W=${BASH_REMATCH[1]}
+        max_w=${BASH_REMATCH[2]}
+    fi
+    if [[ $sink =~ height:\ \[\ ([0-9]+),\ ([0-9]+) ]]; then
+        VA_MIN_H=${BASH_REMATCH[1]}
+        max_h=${BASH_REMATCH[2]}
+    fi
+    if [ "$SIZE_W" -lt "$VA_MIN_W" ] || [ "$SIZE_H" -lt "$VA_MIN_H" ]; then
+        BEYOND="needs at least $VA_MIN_W x $VA_MIN_H pixels"
+        return 1
+    fi
+    if [ "$SIZE_W" -gt "$max_w" ] || [ "$SIZE_H" -gt "$max_h" ]; then
+        BEYOND="takes at most $max_w x $max_h pixels"
+        return 1
+    fi
 }
 
 # Prints the settings that make vah264enc keep one quality, whatever happens on the
@@ -78,9 +125,8 @@ works() {
 # (Mesa reads target-usage as bits, where 3 is "balanced" and the default 4 is slow. On
 # an Intel card it is a scale from 1 to 7.)
 va_quality() {
-    local modes fast=" ref-frames=1 target-usage=3"
-    modes="$(gst-inspect-1.0 --no-colors vah264enc 2>/dev/null)" || return 1
-    case "$modes" in
+    local fast=" ref-frames=1 target-usage=3"
+    case "$VA_INFO" in
         *"): cqp "*) echo "$fast rate-control=cqp qpi=16 qpp=18" ;;
         *"): icq "*) echo "$fast rate-control=icq qpi=18" ;;
         *"): qvbr "*) echo "$fast rate-control=qvbr qpi=18" ;;
@@ -125,7 +171,8 @@ pick() {
             IFS='|' read -r name chain mux ext <<<"$entry"
             [ "$name" = "$PROBED_ENCODER" ] || continue
             if [ "$name" = vah264enc ]; then
-                va="$(va_quality)" || break
+                va_info && fits "$name" || break
+                va="$(va_quality)"
                 chain="vah264enc$va ! h264parse"
             fi
             have "$name" || break
@@ -144,7 +191,8 @@ pick() {
         skip=""
         have "$name" || continue
         if [ "$name" = vah264enc ]; then
-            va="$(va_quality)" || continue
+            va_info && fits "$name" || continue
+            va="$(va_quality)"
             chain="vah264enc$va ! h264parse"
         fi
         have "$mux" || continue
@@ -157,6 +205,9 @@ pick() {
         return 0
     done
     REASON="no working video encoder (install gst-plugins-ugly for x264, or VA-API drivers)"
+    if [ -n "$BEYOND" ]; then
+        REASON="no video encoder here takes a picture of $SIZE_W x $SIZE_H pixels (the graphics card $BEYOND)"
+    fi
     return 1
 }
 
@@ -278,6 +329,27 @@ pipeline_for() {
     echo "$video $sound $MUX name=mux ! filesink $(location "$1")"
 }
 
+# Why the video could not be written, in plain words, from what GStreamer said ($1)
+# and its exit status ($2).
+why() {
+    local size=""
+    [ -z "$SIZE_W" ] || size=" of $SIZE_W x $SIZE_H pixels"
+    case "$1" in
+        *"No space left on"* | *"Disk quota exceeded"*) echo "the disk is full" ;;
+        *not-negotiated*) echo "the video encoder did not take a picture$size" ;;
+        *GstGDPDepay*) echo "no picture came from the screen" ;;
+        *)
+            if [ "$2" -ge 128 ]; then
+                echo "the video encoder crashed"
+            elif [ "$2" -eq 0 ]; then
+                echo "the file could not be saved"
+            else
+                echo "the video encoder stopped with an error"
+            fi
+            ;;
+    esac
+}
+
 notify() { # summary body icon
     gdbus call --session --dest org.freedesktop.Notifications \
         --object-path /org/freedesktop/Notifications \
@@ -292,6 +364,14 @@ if [ "${1:-}" = "--probe" ]; then
     fi
     echo "none: $REASON"
     exit 1
+fi
+
+if [ "${1:-}" = "--probe-min" ]; then
+    # 64 is the smallest side the Core records (recording.rs, MIN_SIDE).
+    SIZE_W=64
+    SIZE_H=64
+    if pick || [ -z "$BEYOND" ]; then echo "0 0"; else echo "$VA_MIN_W $VA_MIN_H"; fi
+    exit 0
 fi
 
 if [ "${1:-}" = "--probe-audio" ]; then
@@ -325,6 +405,15 @@ while [ $# -gt 0 ]; do
                 vah264enc | x264enc | openh264enc | vp9enc | vp8enc) PROBED_ENCODER="$2" ;;
                 *) echo "run-recorder: unknown --encoder '${2:-}'" >&2 ;;
             esac
+            shift 2 || shift
+            ;;
+        --size)
+            if [[ ${2:-} =~ ^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})$ ]]; then
+                SIZE_W=${BASH_REMATCH[1]}
+                SIZE_H=${BASH_REMATCH[2]}
+            else
+                echo "run-recorder: bad --size" >&2
+            fi
             shift 2 || shift
             ;;
         *)
@@ -414,6 +503,9 @@ if [ "$AUDIO" != none ]; then
 fi
 
 echo "run-recorder: $ENCODER into $out, sound: $AUDIO" >&2
+# What GStreamer complains about, kept to say why when no video comes out. It goes on
+# to the session log after the recording. In English, so that why() can read it.
+errors="$(mktemp "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/workspace-recorder-errors-XXXXXX")" || errors=/dev/null
 rc=1
 if [ "$AUDIO" != none ]; then
     # rec-pipeline.js: the sound on the Core's time line, ended with the video.
@@ -429,7 +521,7 @@ if [ "$AUDIO" != none ]; then
         trap 'rm -f "$links/workspace-rec"; rmdir "$links"' EXIT
         ln -s "$gjs" "$links/workspace-rec" && gjs="$links/workspace-rec"
     fi
-    lost="$(GJS_DISABLE_JIT=1 "$gjs" -m "$(dirname "$0")/rec-pipeline.js" "$START_NS" "$(pipeline_for "$part")")"
+    lost="$(LANGUAGE=C LC_ALL=C.UTF-8 GJS_DISABLE_JIT=1 "$gjs" -m "$(dirname "$0")/rec-pipeline.js" "$START_NS" "$(pipeline_for "$part")" 2>"$errors")"
     rc=$?
     case "$lost" in
         sound-lost:*) sound_note=" The sound stopped early: ${lost#sound-lost: }." ;;
@@ -444,8 +536,14 @@ if [ "$AUDIO" = none ]; then
     # fdsrc ends the stream when the Core closes the pipe; the muxer then writes its
     # index and gst-launch exits 0.
     # shellcheck disable=SC2086 # ENC and FRAMES are pipeline descriptions, split on purpose
-    gst-launch-1.0 -q -f fdsrc fd=0 blocksize=1048576 ! gdpdepay ! $FRAMES ! $ENC ! $MUX ! filesink "$(location "$part")"
+    LANGUAGE=C LC_ALL=C.UTF-8 gst-launch-1.0 -q -f fdsrc fd=0 blocksize=1048576 ! gdpdepay ! $FRAMES ! $ENC ! $MUX ! filesink "$(location "$part")" 2>>"$errors"
     rc=$?
+fi
+said=""
+if [ "$errors" != /dev/null ]; then
+    said="$(<"$errors")"
+    rm -f "$errors"
+    [ -z "$said" ] || printf '%s\n' "$said" >&2
 fi
 if [ "$rc" -eq 0 ] && [ -s "$part" ] && mv -f "$part" "$out"; then
     shown="${out/#$HOME/\~}"
@@ -454,5 +552,6 @@ if [ "$rc" -eq 0 ] && [ -s "$part" ] && mv -f "$part" "$out"; then
     exit 0
 fi
 rm -f "$part"
-notify "Screen recording failed" "The video could not be written (encoder $ENCODER, exit $rc)." dialog-error-symbolic
+echo "run-recorder: no video (encoder $ENCODER, exit $rc)" >&2
+notify "Screen recording failed" "The video was not saved: $(why "$said" "$rc")." dialog-error-symbolic
 exit 1

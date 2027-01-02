@@ -25,8 +25,16 @@ done
 cat >"$TMP/bin/gst-inspect-1.0" <<'FAKE'
 #!/bin/sh
 for a in "$@"; do case " ${MISSING:-} " in *" $a "*) exit 1 ;; esac; done
-# The rate control modes of the graphics card's encoder.
-case "$*" in *--exists*) ;; *vah264enc) for m in ${MODES-cbr vbr cqp qvbr}; do echo "      (2): $m    - A mode"; done ;; esac
+# The sizes the graphics card's encoder takes, then its rate control modes.
+case "$*" in *--exists*) ;; *vah264enc)
+    echo "  SINK template: 'sink'"
+    echo "                  width: [ 128, 4096 ] (GstIntRange)"
+    echo "                 height: [ 128, 4096 ] (GstIntRange)"
+    echo "  SRC template: 'src'"
+    echo "                  width: [ 1, 4096 ] (GstIntRange)"
+    echo "                 height: [ 1, 4096 ] (GstIntRange)"
+    for m in ${MODES-cbr vbr cqp qvbr}; do echo "      (2): $m    - A mode"; done ;;
+esac
 exit 0
 FAKE
 # The encoder check (videotestsrc) passes; the real run writes down its tunables and
@@ -41,6 +49,8 @@ esac
 echo "GLIBC_TUNABLES=${GLIBC_TUNABLES-unset}" >"$LOG"
 echo "$*" >>"$LOG"
 cat >/dev/null
+# $GST_SAYS: what a failing pipeline prints before it exits with $GST_RC.
+[ -z "${GST_SAYS:-}" ] || { echo "$GST_SAYS" >&2; exit "${GST_RC:-1}"; }
 for a in "$@"; do case "$a" in location=*) echo video >"$(printf "%s\n" "${a#location=}" | sed 's/^"//; s/"$//; s/\\\(.\)/\1/g')" ;; esac; done
 exit 0
 FAKE
@@ -274,6 +284,70 @@ got="$(run MISSING=vah264enc -- --encoder vah264enc --audio desktop --start-ns 5
 case "$got" in *"! x264enc "* ) ;; *) fail "missing probed encoder did not fall back: $got" ;; esac
 got="$(run -- --encoder bogus --audio desktop --start-ns 5)"
 case "$got" in *"! vah264enc "* ) ;; *) fail "bad --encoder did not fall back to pick: $got" ;; esac
+
+# --- Sizes -----------------------------------------------------------------------
+
+# An area of 471 x 86, which the Core sends as 470 x 86 frames, is too low for the
+# graphics card. With a software encoder it records, whether or not workspace-shot
+# probed the graphics card's before.
+for args in "" "--encoder vah264enc"; do
+    # shellcheck disable=SC2086 # two arguments or none
+    got="$(run -- $args --size 470x86 | tail -1)"
+    case "$got" in *"! x264enc "*"! mp4mux !"*) ;; *) fail "470 x 86 $args did not go to x264: $got" ;; esac
+    grep -q "Saved to" "$TMP/notify" || fail "470 x 86 $args was not saved: $(cat "$TMP/notify")"
+done
+# The smallest and the largest size of the graphics card are still its own, and a
+# screen wider than it takes goes to the processor.
+for size in 128x128 4096x4096; do
+    got="$(run -- --encoder vah264enc --size "$size" | tail -1)"
+    case "$got" in *"! vah264enc "*) ;; *) fail "$size did not stay with the graphics card: $got" ;; esac
+done
+for size in 128x126 126x128 5120x1440; do
+    got="$(run -- --encoder vah264enc --size "$size" | tail -1)"
+    case "$got" in *"! x264enc "*) ;; *) fail "$size did not go to x264: $got" ;; esac
+done
+got="$(run -- --size 470x86x2 | tail -1)"
+case "$got" in *"! vah264enc "*) ;; *) fail "a bad --size was used: $got" ;; esac
+
+# The smallest picture for the selection's frame: none with a software encoder, the
+# graphics card's without one. --probe still names the encoder only.
+SOFTWARE="x264enc openh264enc vp9enc vp8enc"
+probed() { # flag [env assignments...]
+    local flag="$1"; shift
+    env -i PATH="$TMP/bin" HOME="$TMP/home" "$@" "$BASH_BIN" "$SCRIPT" "$flag" 2>/dev/null
+}
+[ "$(probed --probe-min)" = "0 0" ] || fail "the minimum with x264: $(probed --probe-min)"
+[ "$(probed --probe-min MISSING="$SOFTWARE")" = "128 128" ] ||
+    fail "the minimum with the graphics card only: $(probed --probe-min MISSING="$SOFTWARE")"
+[ "$(probed --probe-min MISSING=vah264enc)" = "0 0" ] || fail "the minimum without a graphics card"
+[ "$(probed --probe MISSING="$SOFTWARE")" = vah264enc ] || fail "--probe: $(probed --probe MISSING="$SOFTWARE")"
+
+# --- Failures --------------------------------------------------------------------
+
+# Why no video came out, in plain words. The recorder ends with 1.
+failed() { # expected words, [env assignments...] [-- recorder arguments...]
+    local words="$1"; shift
+    local envs=()
+    while [ $# -gt 0 ] && [ "$1" != "--" ]; do envs+=("$1"); shift; done
+    [ $# -gt 0 ] && shift
+    : >"$TMP/notify"
+    env -i PATH="$TMP/bin" HOME="$TMP/home" TMPDIR="$TMP/tmp" LOG="$TMP/log" NOTIFY="$TMP/notify" "${envs[@]}" \
+        "$BASH_BIN" "$SCRIPT" "$@" </dev/null 2>"$TMP/stderr"
+    [ $? -eq 1 ] || fail "$words: the recorder did not fail"
+    grep -qF "$words" "$TMP/notify" || fail "$words: no such notice: $(cat "$TMP/notify")"
+}
+failed "Nothing was recorded: no video encoder here takes a picture of 470 x 86 pixels (the graphics card needs at least 128 x 128 pixels)." \
+    MISSING="$SOFTWARE" -- --encoder vah264enc --size 470x86
+failed "takes a picture of 5120 x 1440 pixels (the graphics card takes at most 4096 x 4096 pixels)." \
+    MISSING="$SOFTWARE" -- --size 5120x1440
+failed "The video was not saved: the disk is full." GST_SAYS="ERROR: No space left on the resource."
+grep -q "No space left on the resource" "$TMP/stderr" || fail "GStreamer's words did not reach the log"
+failed "The video was not saved: the video encoder did not take a picture of 640 x 480 pixels." \
+    GST_SAYS="streaming stopped, reason not-negotiated (-4)" -- --size 640x480
+failed "The video was not saved: no picture came from the screen." GST_SAYS="from element /GstPipeline:pipeline0/GstGDPDepay:gdpdepay0"
+failed "The video was not saved: the video encoder crashed." GST_SAYS="Caught SIGSEGV" GST_RC=139
+failed "The video was not saved: the video encoder stopped with an error." GST_SAYS="something else"
+ls "$TMP/tmp/"workspace-recorder-* >/dev/null 2>&1 && fail "a file is left in the temporary folder"
 
 # Nothing can be recorded: the recorder says so and ends, while Core still sends
 # frames. Core sees the end and stops the recording.
