@@ -2,6 +2,7 @@
 
 mod draw;
 mod pages;
+mod welcome;
 mod worker;
 
 use std::collections::HashMap;
@@ -23,6 +24,8 @@ use workspace_setup::files::{self, Dirs};
 use workspace_setup::session::{self, Desk};
 use workspace_setup::{desktop, wallpapers};
 
+pub use welcome::Version;
+use welcome::Welcome;
 use worker::{Answers, Done, Job, Loaded, Loader, Worker};
 
 const ID: &str = "org.workspacedesktop.Setup";
@@ -39,10 +42,10 @@ const PICTURES: usize = 11;
 const MOVE: f32 = 0.16;
 const DEFAULT_ACCENT: &str = "#3a944a";
 
-pub fn run(desk: Desk) -> workspace_kit::eframe::Result {
+pub fn run(desk: Desk, welcome: Version) -> workspace_kit::eframe::Result {
     let size = vec2(780.0, 640.0);
     workspace_kit::run(ID, "Set up Workspace", size, move |ctx| {
-        Wizard::new(ctx, desk)
+        Wizard::new(ctx, desk, welcome)
     })
 }
 
@@ -114,10 +117,11 @@ struct Wizard {
 
     loader: Option<Loader>,
     worker: Worker,
+    welcome: Welcome,
 }
 
 impl Wizard {
-    fn new(ctx: &egui::Context, mut desk: Desk) -> Self {
+    fn new(ctx: &egui::Context, mut desk: Desk, welcome: Version) -> Self {
         let mut choice = Choice::default();
         // Before anything is written: this is what skipping goes back to.
         desk.seed(&mut choice);
@@ -180,6 +184,7 @@ impl Wizard {
             has_runners: false,
             loader: None,
             worker: Worker::new(desk, ctx),
+            welcome: Welcome::new(welcome),
             baseline,
             dirs,
         };
@@ -508,12 +513,12 @@ impl Wizard {
             .max_rect(row)
             .layout(Layout::left_to_right(Align::Center));
         let mut go_back = false;
-        ui.scope_builder(left, |ui| {
-            go_back = Button::new("Back")
-                .quiet()
-                .needs(back, "There is nothing to go back to")
-                .show(ui);
-        });
+        // The choices are saved by the time of the last page, so it has no way back.
+        if back {
+            ui.scope_builder(left, |ui| {
+                go_back = Button::new("Back").quiet().show(ui);
+            });
+        }
         progress(ui, row, next, dots);
         let right = UiBuilder::new()
             .max_rect(row)
@@ -521,13 +526,12 @@ impl Wizard {
         let mut go_on = false;
         ui.scope_builder(right, |ui| {
             let name = match self.page {
-                WELCOME => "Start",
                 DONE => "Finish",
                 _ => "Continue",
             };
             go_on = Button::new(name)
                 .important()
-                .room_for(&["Continue", "Start", "Finish"])
+                .room_for(&["Continue", "Finish"])
                 .busy(self.saving)
                 .show(ui);
         });
@@ -579,17 +583,52 @@ impl workspace_kit::App for Wizard {
             && !egui::Popup::is_any_open(&ctx)
             && ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
 
+        // A new page slides in and fades in.
+        let calm = look::look(&ctx).is_calm;
+        let (mut shift, mut opacity, mut forward) = (0.0, 1.0, false);
+        if let Some((at, way)) = self.moved {
+            let part = at.elapsed().as_secs_f32() / MOVE;
+            if part >= 1.0 || calm {
+                self.moved = None;
+            } else {
+                let rest = (1.0 - part).powi(3);
+                (shift, opacity, forward) = (way * 48.0 * rest, 1.0 - rest, way > 0.0);
+                ctx.request_repaint();
+            }
+        }
+        // Painted before the header, so that it lies behind the whole window.
+        if self.welcome.version == Version::A {
+            let behind = match self.page {
+                WELCOME => opacity,
+                LAYOUT if forward => 1.0 - opacity,
+                _ => 0.0,
+            };
+            if behind > 0.0 {
+                let pair = match self.is_dark {
+                    true => &self.shown.dark,
+                    false => &self.shown.light,
+                };
+                let wallpaper = pair.as_deref().filter(|_| !self.shows_plain);
+                let accent = self.accent();
+                self.welcome
+                    .behind(ui, wallpaper, self.is_dark, accent, behind);
+            }
+        }
+
         match self.header(ui) {
             Some(Cmd::Back) => self.back(),
             Some(Cmd::Next) => self.next(&ctx),
             Some(Cmd::Skip) => ctx.send_viewport_cmd(ViewportCommand::Close),
             None => {}
         }
-        Panel::bottom("footer")
-            .exact_size(64.0)
-            .show_separator_line(false)
-            .frame(Frame::NONE)
-            .show(ui, |ui| self.footer(ui));
+        // The first page has its own button, and nothing to go back to.
+        if self.page != WELCOME {
+            Panel::bottom("footer")
+                .exact_size(64.0)
+                .show_separator_line(false)
+                .frame(Frame::NONE)
+                .show(ui, |ui| self.footer(ui));
+        }
         if self.save_failed {
             let path = self.dirs.config_file.display();
             let words = format!(
@@ -600,18 +639,6 @@ impl workspace_kit::App for Wizard {
             banner(ui, style::Kind::Bad, problem, None);
         }
 
-        let calm = look::look(&ctx).is_calm;
-        let (mut shift, mut opacity) = (0.0, 1.0);
-        if let Some((at, way)) = self.moved {
-            let part = at.elapsed().as_secs_f32() / MOVE;
-            if part >= 1.0 || calm {
-                self.moved = None;
-            } else {
-                let rest = (1.0 - part).powi(3);
-                (shift, opacity) = (way * 48.0 * rest, 1.0 - rest);
-                ctx.request_repaint();
-            }
-        }
         let page = self.page;
         let body = ui.available_rect_before_wrap();
         let place = UiBuilder::new().max_rect(body.translate(vec2(shift, 0.0)));

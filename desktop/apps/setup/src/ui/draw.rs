@@ -51,18 +51,26 @@ pub fn plain(painter: &Painter, rect: Rect, round: CornerRadius, dark: bool, acc
 
 pub fn desktop(painter: &Painter, rect: Rect, round: CornerRadius, shot: &Shot) {
     match shot.picture {
-        Some(picture) => cover(painter, rect, round, picture),
+        Some(picture) => {
+            cover(painter, rect, round, picture);
+            // Calmer, so that the bars and windows stand out from a busy picture.
+            let calm = match shot.dark {
+                true => Color32::from_black_alpha(0x50),
+                false => Color32::from_white_alpha(0x28),
+            };
+            painter.rect_filled(rect, round, calm);
+        }
         None => plain(painter, rect, round, shot.dark, shot.accent),
     }
     let (window, bar, ink) = match shot.dark {
         true => (
             Color32::from_rgb(0x2b, 0x2e, 0x36),
-            Color32::from_rgba_unmultiplied(0x10, 0x12, 0x16, 0xe8),
+            Color32::from_rgba_unmultiplied(0x4a, 0x4f, 0x5b, 0xf0),
             Color32::from_gray(0xe6),
         ),
         false => (
             Color32::from_rgb(0xfb, 0xfb, 0xfc),
-            Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 0xe8),
+            Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 0xf0),
             Color32::from_gray(0x30),
         ),
     };
@@ -70,7 +78,7 @@ pub fn desktop(painter: &Painter, rect: Rect, round: CornerRadius, shot: &Shot) 
     let mut first = true;
     for part in layout_picture(shot.cfg, rect.width(), rect.height()) {
         let at = Rect::from_min_size(rect.min + vec2(part.x, part.y), vec2(part.w, part.h));
-        let round = CornerRadius::from(part.r * scale.min(2.5));
+        let round = corners(at, part.r * scale.min(2.5), rect, round);
         match part.part {
             Part::Window => {
                 painter.rect_filled(at, round, window);
@@ -89,6 +97,23 @@ pub fn desktop(painter: &Painter, rect: Rect, round: CornerRadius, shot: &Shot) 
                 painter.rect_filled(at, round, ink.gamma_multiply(0.75));
             }
         }
+    }
+}
+
+/// The corners of `part`. One that lies in a corner of the whole picture is as round as
+/// that, or it would stick out.
+fn corners(part: Rect, own: f32, whole: Rect, round: CornerRadius) -> CornerRadius {
+    let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+    let left = near(part.left(), whole.left());
+    let right = near(part.right(), whole.right());
+    let top = near(part.top(), whole.top());
+    let bottom = near(part.bottom(), whole.bottom());
+    let pick = |lies: bool, whole: u8| if lies { whole } else { own as u8 };
+    CornerRadius {
+        nw: pick(left && top, round.nw),
+        ne: pick(right && top, round.ne),
+        sw: pick(left && bottom, round.sw),
+        se: pick(right && bottom, round.se),
     }
 }
 
@@ -132,7 +157,7 @@ fn sense(tab_stop: bool) -> Sense {
 pub struct Tile<'a> {
     pub id: Id,
     pub name: &'a str,
-    /// A few words beside the name.
+    /// A word or two on the picture.
     pub note: &'a str,
     pub on: bool,
     pub tab_stop: bool,
@@ -194,6 +219,21 @@ impl Tile<'_> {
             let ring = style::ring(visuals);
             painter.rect_stroke(outer.expand(2.0), outer_round, ring, StrokeKind::Outside);
         }
+        if !self.note.is_empty() {
+            let text = painter.layout_no_wrap(
+                self.note.to_owned(),
+                FontId::proportional(11.5),
+                visuals.text_color(),
+            );
+            let middle = shot.center_bottom() - vec2(0.0, shot.height() * 0.28);
+            let pill = Rect::from_center_size(middle, text.size() + vec2(14.0, 6.0));
+            let round = CornerRadius::from(pill.height() / 2.0);
+            painter.rect_filled(pill, round, visuals.window_fill);
+            let line = Stroke::new(1.0, style::accent(visuals));
+            painter.rect_stroke(pill, round, line, StrokeKind::Inside);
+            let at = Align2::CENTER_CENTER.anchor_size(pill.center(), text.size());
+            painter.galley(at.min, text, visuals.text_color());
+        }
         if named {
             let font = FontId::proportional(14.0);
             let color = if can {
@@ -202,20 +242,11 @@ impl Tile<'_> {
                 style::off(visuals)
             };
             let line = pos2(shot.left() + 2.0, rect.bottom() - NAME / 2.0);
-            let note = painter.layout_no_wrap(
-                self.note.to_owned(),
-                FontId::proportional(12.0),
-                style::dim(visuals),
-            );
-            let room = picture.x - note.size().x - 8.0;
             let mut job = egui::text::LayoutJob::simple_singleline(self.name.into(), font, color);
-            job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(picture.x - 4.0);
             let name = painter.layout_job(job);
             let at = Align2::LEFT_CENTER.anchor_size(line, name.size());
             painter.galley(at.min, name, color);
-            let at = pos2(shot.right() - 2.0, line.y);
-            let at = Align2::RIGHT_CENTER.anchor_size(at, note.size());
-            painter.galley(at.min, note, style::dim(visuals));
         }
         item
     }

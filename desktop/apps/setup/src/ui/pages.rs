@@ -58,31 +58,9 @@ fn entered(ui: &Ui, item: &Response) -> bool {
 }
 
 fn welcome(w: &mut Wizard, ui: &mut Ui, height: f32) {
-    const WORDS: f32 = 92.0;
-    let aspect = w.picture_for(w.is_dark).map_or(16.0 / 9.0, |p| {
-        p.resolution_vec2().x / p.resolution_vec2().y
-    });
-    let most = ui.available_width().min(640.0);
-    let high = (height - WORDS).min(most / aspect).max(100.0);
-    let size = vec2(high * aspect, high);
-    ui.vertical_centered(|ui| {
-        ui.add_space(((height - WORDS - high) / 2.0).max(0.0));
-        let (rect, item) = ui.allocate_exact_size(size, Sense::hover());
-        item.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Your desktop"));
-        let shot = Shot {
-            cfg: &w.cfg,
-            picture: w.picture_for(w.is_dark),
-            dark: w.is_dark,
-            accent: w.accent(),
-        };
-        draw::desktop(ui.painter(), rect, style::round(ui.ctx(), 12.0), &shot);
-        ui.add_space(12.0);
-        let words = "Welcome to Workspace";
-        let text = RichText::new(words).font(FontId::proportional(28.0));
-        let item = ui.add(egui::Label::new(text).selectable(false));
-        item.widget_info(|| WidgetInfo::labeled(Role::Heading, true, words));
-        dim(ui, "A few choices. You can change all of them later.");
-    });
+    if w.welcome.show(ui, height, w.is_dark) {
+        w.next(ui.ctx());
+    }
 }
 
 /// How many tiles fit in a row, and how large the picture of each is.
@@ -176,7 +154,7 @@ fn layout(w: &mut Wizard, ui: &mut Ui) {
                 let item = tile.show(ui, size, true, |painter, rect, round| {
                     let shot = Shot {
                         cfg: offer.cfg,
-                        picture: None,
+                        picture: w.picture_for(dark),
                         dark,
                         accent,
                     };
@@ -293,6 +271,8 @@ fn badge(painter: &Painter, picture: Rect, glyph: &'static str) {
 
 fn wallpaper(w: &mut Wizard, ui: &mut Ui) {
     title(ui, "Pick a wallpaper", "");
+    // In a narrow window the button has a row of its own.
+    let beside = ui.available_width() >= 560.0;
     ui.horizontal_wrapped(|ui| {
         let modes = [
             (Mode::Both, "Light and dark"),
@@ -300,7 +280,14 @@ fn wallpaper(w: &mut Wizard, ui: &mut Ui) {
             (Mode::Dark, "Dark only"),
         ];
         let _ = OneOf::new("Use the picture for", &mut w.mode, modes).tabs(ui);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let across = match beside {
+            true => Layout::right_to_left(Align::Center),
+            false => {
+                ui.end_row();
+                Layout::left_to_right(Align::Center)
+            }
+        };
+        ui.with_layout(across, |ui| {
             let open = w.chosen_file.is_some() || w.trying.is_some();
             let choose = Button::new("Choose a picture…").icon(icon::OPEN).busy(open);
             if choose.show(ui) {
@@ -426,10 +413,15 @@ fn option(ui: &mut Ui, name: &str, about: &str, on: &mut bool, labs: bool) -> bo
 
 /// A line below the name beside a switch.
 fn indented(ui: &mut Ui, words: &str) {
-    ui.horizontal(|ui| {
-        ui.add_space(37.0);
-        dim(ui, words);
-    });
+    // Close to the name it belongs to, and starting where that does.
+    ui.add_space(-8.0);
+    let margin = egui::Margin {
+        left: 49,
+        ..Default::default()
+    };
+    egui::Frame::NONE
+        .inner_margin(margin)
+        .show(ui, |ui| dim(ui, words));
 }
 
 fn extras(w: &mut Wizard, ui: &mut Ui) {
