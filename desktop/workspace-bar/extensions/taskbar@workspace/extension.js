@@ -236,7 +236,7 @@ export function enable(ctx) {
     });
 
     const makeButton = (entry) => {
-        const rec = { entry, appId: null, tooltip: null, titles: null, list: null, name: null, minimised: null, focused: false, mark: '', pressed: null };
+        const rec = { entry, appId: null, shown: null, titles: null, list: null, name: null, minimised: null, focused: false, mark: '', pressed: null };
         const btn = new Gtk.Button();
         btn.add_css_class('flat');
         btn.add_css_class('taskbar-item');
@@ -332,8 +332,10 @@ export function enable(ctx) {
         }
         const titles = w.wins.length > 1 ? w.wins.map((x) => x.title || x.app_id) : null;
         const tooltip = titles?.join('\n') ?? (w.title || w.app_id || `window ${w.id}`);
-        if (rec.tooltip !== tooltip) {
-            rec.tooltip = tooltip;
+        // A title can hold a line break itself, so the text alone doesn't tell the windows apart.
+        const shown = titles?.join('\0') ?? tooltip;
+        if (rec.shown !== shown) {
+            rec.shown = shown;
             rec.titles = titles;
             rec.list = null;
             rec.btn.set_tooltip_text(wrapTip(tooltip));

@@ -389,6 +389,10 @@ async function runChild() {
             assert(shown === list, 'unchanged windows keep their list');
             await show([win(5, 'foot', 'shell, retitled'), win(6, 'foot', 'editor')]);
             assert(hover(button) === 'shell, retitled|editor', 'a changed title makes a new list');
+            await show([win(5, 'foot', 'shell\neditor')]);
+            assert(hover(button) === null, 'one title with a line break is not two windows');
+            await show([win(5, 'foot', 'shell'), win(6, 'foot', 'editor')]);
+            assert(hover(button) === 'shell|editor', 'and two windows are not one title');
             await show([win(6, 'foot', 'editor')]);
             assert(hover(button) === null, 'one window has the plain tooltip, not a list');
             assert(button.get_tooltip_text() === 'editor', `one window: ${button.get_tooltip_text()}`);
