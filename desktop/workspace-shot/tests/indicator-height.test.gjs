@@ -29,6 +29,12 @@ const { win } = buildIndicator({ Gtk, LayerShell: null, onStop() {} });
 // Its margin in the corner and its height with the border, as GTK has laid it out.
 const edge = () => 10 + win.get_child().compute_bounds(win)[1].get_height();
 check('nothing to keep clear of without a recording', () => bottom === 0);
+// The notifications listen for days, so the engine cleans up many times meanwhile.
+for (let i = 0; i < 5; i++) {
+    const until = GLib.get_monotonic_time() + 100_000;
+    while (GLib.get_monotonic_time() < until) if (!GLib.MainContext.default().iteration(false)) GLib.usleep(5000);
+    System.gc();
+}
 win.present();
 check('the control says how far down it reaches', () => bottom > 10 && bottom === edge());
 const usual = bottom;

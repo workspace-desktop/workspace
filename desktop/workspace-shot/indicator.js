@@ -130,6 +130,9 @@ export function buildIndicator({ Gtk, LayerShell, app = null, monitor = null, on
     return { win, time };
 }
 
+/** Its own handlers don't keep a proxy: the engine would clean it up, and nobody would hear the control. */
+const watched = new Set();
+
 /** Call `then` with how far down the stop control reaches, and with 0 when it goes. */
 export function watchIndicator(then) {
     Gio.DBusProxy.new_for_bus(Gio.BusType.SESSION, Gio.DBusProxyFlags.DO_NOT_AUTO_START, null,
@@ -139,7 +142,7 @@ export function watchIndicator(then) {
                 const bottom = proxy.g_name_owner ? proxy.get_cached_property('Bottom')?.deepUnpack() : 0;
                 then(Math.min(Number(bottom) || 0, MAX_BOTTOM));
             };
-            // The handlers keep the proxy.
+            watched.add(proxy);
             proxy.connect('notify::g-name-owner', tell);
             proxy.connect('g-properties-changed', tell);
             tell();
