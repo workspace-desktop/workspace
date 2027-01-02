@@ -3,7 +3,7 @@
 use crate::appearance::Appearance;
 use crate::bars::Bars;
 use crate::catalog::{self, PAGES};
-use crate::categories::{self, Pictures};
+use crate::categories;
 use crate::mark::Mark;
 use crate::notifications::Notifications;
 use crate::shared::{Files, Shared};
@@ -58,7 +58,6 @@ pub struct Settings {
     before: Vec<Place>,
     after: Vec<Place>,
     view: View,
-    pictures: Pictures,
     mark: Mark,
     appearance: Appearance,
     bars: Bars,
@@ -106,7 +105,6 @@ impl Settings {
             before: Vec::new(),
             after: Vec::new(),
             view: view::read(),
-            pictures: Pictures::default(),
             mark: Mark::default(),
             appearance: Appearance::default(),
             bars: Bars::default(),
@@ -322,11 +320,10 @@ impl Settings {
         }
         let marked = (!self.search.text().is_empty()).then_some(&matches.marked[..]);
         let view = self.view;
-        let pictures = &mut self.pictures;
         let clicked = egui::CentralPanel::default()
             .frame(Frame::NONE)
             .show(ui, |ui| match view {
-                View::Categories => categories::show(ui, pictures, marked).map(Place::Group),
+                View::Categories => categories::show(ui, marked).map(Place::Group),
                 View::All => start_page(ui, marked).map(Place::Page),
             })
             .inner;
@@ -376,7 +373,7 @@ impl Settings {
             .frame(Frame::NONE)
             .show(ui, |ui| match self.view {
                 View::Categories => {
-                    if let Some(group) = categories::show(ui, &mut self.pictures, None) {
+                    if let Some(group) = categories::show(ui, None) {
                         self.go(Place::Group(group));
                     }
                 }
@@ -392,7 +389,7 @@ impl Settings {
         let page = match self.place {
             Place::Start => return self.start(ui),
             Place::Group(group) => {
-                if let Some(page) = categories::pages(ui, &mut self.pictures, group) {
+                if let Some(page) = categories::pages(ui, group) {
                     self.open(page, "");
                 }
                 return;

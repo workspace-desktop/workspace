@@ -9,8 +9,6 @@ pub struct Group {
     pub about: &'static str,
     /// A Phosphor icon.
     pub icon: &'static str,
-    /// A drawn icon, as PNG. See `icons/gen.py`.
-    pub picture: &'static [u8],
 }
 
 pub struct Page {

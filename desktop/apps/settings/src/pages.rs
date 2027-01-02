@@ -10,37 +10,31 @@ pub const GROUPS: &[Group] = &[
         name: "Network & Bluetooth",
         about: "Connect to Wi-Fi, Bluetooth and VPNs",
         icon: icon::WIFI_HIGH,
-        picture: include_bytes!("../icons/network.png"),
     },
     Group {
         name: "Desktop & appearance",
-        about: "Change the look, your screens, bars and notifications",
+        about: "Change the look, screens and notifications",
         icon: icon::MONITOR,
-        picture: include_bytes!("../icons/desktop.png"),
     },
     Group {
         name: "Devices & power",
-        about: "Set up sound, keyboard, mouse, power and storage",
+        about: "Set up sound, keyboard, mouse and power",
         icon: icon::HEADPHONES,
-        picture: include_bytes!("../icons/devices.png"),
     },
     Group {
         name: "AI & assistants",
-        about: "Choose your assistants and talk to your computer",
+        about: "Choose assistants and talk to your computer",
         icon: icon::CHAT_CIRCLE_DOTS,
-        picture: include_bytes!("../icons/ai.png"),
     },
     Group {
         name: "Safety & backups",
-        about: "Check for viruses, guard USB ports and go back in time",
+        about: "Scan for viruses and go back in time",
         icon: icon::SHIELD_CHECK,
-        picture: include_bytes!("../icons/safety.png"),
     },
     Group {
         name: "Apps & system",
-        about: "Pick your default apps, manage users and set the time",
+        about: "Pick default apps, add users, set the time",
         icon: icon::GEAR,
-        picture: include_bytes!("../icons/system.png"),
     },
 ];
 
@@ -1533,7 +1527,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "scratch",
         title: "Scratch space",
-        about: "Folders for the temporary files of assistants",
+        about: "Where assistants keep temporary files",
         group: 3,
         icon: icon::NOTE,
         words: &[

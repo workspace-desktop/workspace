@@ -1,59 +1,21 @@
 //! The view "Categories", which the app starts with: six large entries in the middle of the window,
 //! and behind each of them its pages with a line about each.
 
-use crate::catalog::{GROUPS, Group, PAGES};
+use crate::catalog::{GROUPS, PAGES};
 use workspace_kit::egui::{
-    self, Color32, FontId, Rect, Role, ScrollArea, Sense, StrokeKind, TextureHandle,
-    TextureOptions, Ui, WidgetInfo, pos2, vec2,
+    self, FontId, Rect, Role, ScrollArea, Sense, StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
 use workspace_kit::icon::Icon;
 use workspace_kit::style;
 
-/// How the categories are drawn: with the drawn icons, or with the line icons of the kit.
-/// Silas picks one of them; `WORKSPACE_SETTINGS_ICONS=lines` shows the second.
-pub struct Pictures {
-    drawn: Option<[Option<TextureHandle>; 6]>,
-}
-
-impl Default for Pictures {
-    fn default() -> Self {
-        let lines = std::env::var_os("WORKSPACE_SETTINGS_ICONS").is_some_and(|it| it == "lines");
-        Self {
-            drawn: (!lines).then(Default::default),
-        }
-    }
-}
-
-impl Pictures {
-    fn paint(&mut self, ui: &Ui, rect: Rect, group: usize, faded: bool) {
-        let Group { icon, picture, .. } = &GROUPS[group];
-        let Some(drawn) = &mut self.drawn else {
-            let color = match faded {
-                true => style::mark(ui.visuals(), 0.38),
-                false => ui.visuals().text_color(),
-            };
-            Icon(icon).paint(ui.painter(), rect, rect.width() * 0.75, color);
-            return;
-        };
-        let texture = drawn[group].get_or_insert_with(|| {
-            // (the PNG files are part of the program, so they are as they should be)
-            let picture = image::load_from_memory(picture).map(|it| it.into_rgba8());
-            let picture = picture.unwrap_or_else(|_| image::RgbaImage::new(1, 1));
-            let size = [picture.width() as usize, picture.height() as usize];
-            let picture = egui::ColorImage::from_rgba_unmultiplied(size, picture.as_raw());
-            let options = TextureOptions {
-                mipmap_mode: Some(egui::TextureFilter::Linear),
-                ..TextureOptions::LINEAR
-            };
-            ui.ctx().load_texture(GROUPS[group].name, picture, options)
-        });
-        let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        let tint = match faded {
-            true => Color32::WHITE.gamma_multiply(0.3),
-            false => Color32::WHITE,
-        };
-        ui.painter().image(texture.id(), rect, whole, tint);
-    }
+/// The icon of a category. Every place that shows one comes here, so other icons only need to
+/// be put in here. For now it is a line icon of the kit.
+fn icon(ui: &Ui, rect: Rect, group: usize, faded: bool) {
+    let color = match faded {
+        true => style::mark(ui.visuals(), 0.38),
+        false => ui.visuals().text_color(),
+    };
+    Icon(GROUPS[group].icon).paint(ui.painter(), rect, rect.width() * 0.75, color);
 }
 
 /// Between two columns, and between two rows.
@@ -109,7 +71,7 @@ fn categories_grid(size: egui::Vec2) -> Grid {
         (true, false) => 84.0,
         (false, false) => 112.0,
     };
-    Grid::new(size.x - 32.0, 430.0, 340.0, high)
+    Grid::new(size.x - 32.0, 460.0, 400.0, high)
 }
 
 /// How high the categories are, so that search results above them leave them room.
@@ -119,7 +81,7 @@ pub fn height(size: egui::Vec2) -> f32 {
 
 /// The categories. Returns the one that was chosen. While people search, `marked` says which pages
 /// have a match.
-pub fn show(ui: &mut Ui, pictures: &mut Pictures, marked: Option<&[bool]>) -> Option<usize> {
+pub fn show(ui: &mut Ui, marked: Option<&[bool]>) -> Option<usize> {
     let mut chosen = None;
     ScrollArea::vertical()
         .id_salt("categories")
@@ -140,11 +102,9 @@ pub fn show(ui: &mut Ui, pictures: &mut Pictures, marked: Option<&[bool]>) -> Op
                     about: group.about,
                     size: 18.0,
                     picture: side,
-                    // (beside each other, the names of a row stand at one height)
-                    lines: grid.columns,
                 };
                 let is_clicked = entry(ui, rect, words, state, |ui, place| {
-                    pictures.paint(ui, place, n, state == Some(false));
+                    icon(ui, place, n, state == Some(false));
                 });
                 if is_clicked {
                     chosen = Some(n);
@@ -156,7 +116,7 @@ pub fn show(ui: &mut Ui, pictures: &mut Pictures, marked: Option<&[bool]>) -> Op
 }
 
 /// The pages of one category. Returns the one that was chosen.
-pub fn pages(ui: &mut Ui, pictures: &mut Pictures, group: usize) -> Option<usize> {
+pub fn pages(ui: &mut Ui, group: usize) -> Option<usize> {
     let mut chosen = None;
     let pages: Vec<usize> = (0..PAGES.len())
         .filter(|&p| PAGES[p].group == group)
@@ -165,12 +125,12 @@ pub fn pages(ui: &mut Ui, pictures: &mut Pictures, group: usize) -> Option<usize
         .id_salt(("category", group))
         .auto_shrink(false)
         .show(ui, |ui| {
-            let grid = Grid::new(ui.available_width() - 32.0, 400.0, 300.0, 68.0);
+            let grid = Grid::new(ui.available_width() - 32.0, 400.0, 340.0, 68.0);
             ui.add_space(32.0);
             let (area, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
             let picture = Rect::from_center_size(area.center(), vec2(56.0, 56.0));
-            pictures.paint(ui, picture, group, false);
+            icon(ui, picture, group, false);
             ui.add_space(8.0);
             ui.vertical_centered(|ui| {
                 let color = style::dim(ui.visuals());
@@ -185,7 +145,6 @@ pub fn pages(ui: &mut Ui, pictures: &mut Pictures, group: usize) -> Option<usize
                     about: page.about,
                     size: 15.0,
                     picture: 30.0,
-                    lines: 1,
                 };
                 let is_clicked = entry(ui, rect, words, None, |ui, place| {
                     let color = ui.visuals().text_color();
@@ -207,8 +166,6 @@ struct Words {
     size: f32,
     /// The side of the picture.
     picture: f32,
-    /// How many lines the line below the name has room for, even if it needs fewer.
-    lines: usize,
 }
 
 /// A picture with a name and a line beside it, all of which is one button.
@@ -273,9 +230,7 @@ fn entry(
         dim,
         room,
     );
-    let line = about.rows.first().map_or(0.0, |row| row.height());
-    let reserved = about.size().y.max(line * words.lines as f32);
-    let top = rect.center().y - (name.size().y + 4.0 + reserved) / 2.0;
+    let top = rect.center().y - (name.size().y + 4.0 + about.size().y) / 2.0;
     let below = top + name.size().y + 4.0;
     painter.galley(pos2(text_left, top), name, strong);
     painter.galley(pos2(text_left, below), about, dim);

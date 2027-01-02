@@ -42,3 +42,12 @@ fn every_row_of_the_old_search_is_here() {
     }
     assert!(missing.is_empty(), "{}", missing.join("\n"));
 }
+
+#[test]
+fn the_lines_below_names_fit_on_one_line() {
+    // (about what fits beside the icon in the narrowest of two columns)
+    let groups = GROUPS.iter().map(|it| it.about);
+    for about in groups.chain(PAGES.iter().map(|it| it.about)) {
+        assert!(about.chars().count() <= 43, "{about}");
+    }
+}
