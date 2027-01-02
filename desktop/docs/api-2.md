@@ -10,6 +10,7 @@ Silas has decided these points. Everything else is open.
 - The default desktop runs without a JavaScript engine.
 - Built-in items use only the public API. There is no private one.
 - An extension never draws by itself. It says what to show, and Workspace draws it.
+- Widgets and extensions are one thing. A widget is an extension that is shown on the desktop, with the same API, the same languages and the same sandbox.
 
 ## The short version
 
@@ -184,10 +185,11 @@ That leaves one risk: strange data that our own drawing code can't handle. Four 
 
 **Extensions in Rust by other people** are programs of their own too, with the same messages. One needed 2 MB in the test of December. We don't load their code into the bar. It could then crash the bar and read everything the bar can, and it would have to be compiled again for each version of Workspace.
 
-**Messages.** One JSON object on each line, over a socket that Workspace hands to the program. We looked at two other ways:
+**Messages.** One JSON object on each line, over a socket that Workspace hands to the program. We looked at three other ways:
 
 - D-Bus: every language has it, but its types are hard to use from a script, and the sandbox would need access to the bus with a filter.
 - WebAssembly: a strong sandbox, but Python and JavaScript need their whole interpreter inside. It can be added later as one more way to start an extension, because the messages stay the same.
+- Many small isolated tasks inside one program, as Erlang does it. Erlang can do that because all code runs in its own virtual machine. Code in Rust, Python or JavaScript in one program shares its memory, so it needs such a machine too, and that leads back to WebAssembly. We take the other half of Erlang's idea: parts share nothing, talk only through messages, and something above them starts them again when they crash. The walls between them come from Linux.
 
 **Short or long.** A program normally ends after each answer, as widgets do today, so an idle extension costs no memory. One that needs to answer faster or often says `"stays": true`. A waiting Python costs about 7 MB and a waiting GJS about 9 MB (measured with an empty program and without a sandbox, PSS). Starting one takes about 12 ms and 38 ms.
 
