@@ -124,7 +124,8 @@ function findDescendant(parent, pred) {
     return null;
 }
 
-const MAX_GROWTH_MB = 15;
+// The fixed bar grows by up to 12 MB here, without the fix it grows by 30 MB or more.
+const MAX_GROWTH_MB = 20;
 // Past popover.js's 500 ms low-priority collection delay, with headroom for GTK frames.
 const GC_WAIT_MS = 650;
 

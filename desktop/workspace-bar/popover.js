@@ -75,7 +75,9 @@ export function schedulePopoverGc() {
 /**
  * Detach a popover's child tree using official container APIs so nested boxes
  * captured in button click handlers cannot keep buttons rooted as GObjects
- * after the popover closes.
+ * after the popover closes. It is for boxes, buttons, labels, images and lists
+ * without headers. A list with headers, an action bar or a menu attached to a
+ * button inside would log warnings.
  */
 export function clearPopoverChild(pop) {
     const clearSubtree = (w) => {
