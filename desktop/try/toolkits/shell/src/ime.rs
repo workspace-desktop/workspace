@@ -63,6 +63,9 @@ impl Ime {
     /// Send the state of the field to the compositor, if it differs from what it has.
     pub fn update(&mut self, field: Option<Field>) {
         let (Some(input), Some(_)) = (&self.input, self.focus) else { return };
+        if self.sent.is_some() != field.is_some() {
+            eprintln!("ime_{}", if field.is_some() { "enable" } else { "disable" });
+        }
         if self.sent == field {
             return;
         }
@@ -108,11 +111,15 @@ impl<A: App> Dispatch<ZwpTextInputV3, ()> for State<A> {
         match event {
             Event::Enter { surface } => {
                 state.ime.focus = state.which(&surface);
+                eprintln!("ime_enter surf={:?}", state.ime.focus.map(|s| s as usize));
                 if let Some(s) = state.ime_target() {
+                    // Right away: a frame may not be drawn for a while.
+                    state.send_field(s);
                     state.slots[s as usize].dirty = true;
                 }
             }
             Event::Leave { .. } => {
+                eprintln!("ime_leave");
                 // The composition is over.
                 if let Some(s) = state.ime_target() {
                     state.handle(qh, s, Ev::Ime(Step::default()), 0);

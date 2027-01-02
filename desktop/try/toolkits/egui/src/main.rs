@@ -153,6 +153,7 @@ impl Egui {
             .show(&mut ui);
         self.ime.cursor = edit.cursor_range;
         let field = edit.response;
+        self.ime.id = Some(field.id);
         ui.ctx().accesskit_node_builder(field.id, |node| node.set_label("Search"));
         if self.opened {
             field.request_focus();
@@ -325,7 +326,7 @@ impl App for Egui {
             .is_some_and(|v| v.repaint_delay.is_zero());
         self.a11y.update(s, output.platform_output.accesskit_update.take());
         if s == Surf::Popup {
-            self.ime.output = output.platform_output.ime;
+            self.ime.frame(output.platform_output.ime);
             if self.ime.logged != self.text {
                 eprintln!("text={:?}", self.text);
                 self.ime.logged.clone_from(&self.text);
@@ -345,6 +346,7 @@ impl App for Egui {
     fn closed(&mut self, s: Surf) {
         self.a11y.close(s);
         if s == Surf::Popup {
+            self.ime.cancel(&mut self.text, &self.ctx);
             self.ime = Default::default();
         }
         self.gl.surfaces[s as usize] = None;

@@ -29,7 +29,7 @@ use spec::{BAR_H, POPUP};
 use std::time::{Duration, Instant};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
-use wayland_client::{Connection, QueueHandle};
+use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor as PAnchor, Gravity};
 use sctk::reexports::protocols as wayland_protocols;
 
@@ -120,6 +120,8 @@ pub struct State<A> {
     /// The popup was opened without an input event, so it has no grab and no keyboard of its own.
     /// The bar takes the keyboard for it.
     borrowed_keyboard: bool,
+    /// Where on the bar the popup is anchored.
+    popup_x: i32,
 }
 
 pub fn run<A: App>(make: impl FnOnce(&Connection, &Shm, Wake<A::Msg>) -> A) {
@@ -170,6 +172,7 @@ pub fn run<A: App>(make: impl FnOnce(&Connection, &Shm, Wake<A::Msg>) -> A) {
         clicked: None,
         first: true,
         borrowed_keyboard: false,
+        popup_x: 0,
     };
     eprintln!("pid={}", std::process::id());
     let mut events = EventLoop::<State<A>>::try_new().unwrap();
@@ -232,13 +235,7 @@ impl<A: App> State<A> {
             }
             spec::log_frame(start);
             if self.ime_target() == Some(s) {
-                let mut field = self.app.field(s);
-                // The keyboard is on the bar, so the compositor counts from its corner.
-                if let (true, Some(field)) = (self.borrowed_keyboard, &mut field) {
-                    field.cursor_rect[0] += self.popup_at.0;
-                    field.cursor_rect[1] += self.popup_at.1;
-                }
-                self.ime.update(field);
+                self.send_field(s);
             }
             if let Some(ask) = self.app.take_ask() {
                 self.answer(qh, s, ask, None);
@@ -252,6 +249,17 @@ impl<A: App> State<A> {
                 eprintln!("popup_ms={:.1}", clicked.elapsed().as_secs_f64() * 1000.0);
             }
         }
+    }
+
+    /// Tell the input method about the text field of a surface.
+    fn send_field(&mut self, s: Surf) {
+        let mut field = self.app.field(s);
+        // The keyboard is on the bar, so the compositor counts from its corner.
+        if let (true, Some(field)) = (self.borrowed_keyboard, &mut field) {
+            field.cursor_rect[0] += self.popup_at.0;
+            field.cursor_rect[1] += self.popup_at.1;
+        }
+        self.ime.update(field);
     }
 
     /// The surface that an input method writes to.
@@ -272,13 +280,34 @@ impl<A: App> State<A> {
             self.scaling.detach(Surf::Popup);
             self.popup = None;
             self.slots[Surf::Popup as usize] = Slot::default();
-            self.focus = Surf::Bar;
+            if std::mem::replace(&mut self.focus, Surf::Bar) == Surf::Popup {
+                self.app.focus(Surf::Bar, true);
+            }
         }
     }
 
     fn handle(&mut self, qh: &QueueHandle<Self>, s: Surf, ev: Ev, serial: u32) {
         let ask = self.app.event(s, ev);
         self.answer(qh, s, ask, Some(serial));
+    }
+
+    fn positioner(&self, x: i32) -> XdgPositioner {
+        let positioner = XdgPositioner::new(&self.xdg).unwrap();
+        positioner.set_size(POPUP.0 as i32, POPUP.1 as i32);
+        positioner.set_anchor_rect(x, 0, 1, BAR_H as i32);
+        positioner.set_anchor(PAnchor::Bottom);
+        positioner.set_gravity(Gravity::BottomLeft);
+        positioner
+    }
+
+    fn move_popup(&mut self, by: i32) {
+        let Some(popup) = self.popup.as_ref().map(|p| p.xdg_popup().clone()) else { return };
+        // Only xdg_popup 3 and later can move. Without it the popup has to close.
+        if popup.version() < 3 {
+            return self.close_popup();
+        }
+        self.popup_x += by;
+        popup.reposition(&self.positioner(self.popup_x), 0);
     }
 
     /// `serial` is that of the input event, and None if there was none.
@@ -292,11 +321,8 @@ impl<A: App> State<A> {
                     return self.close_popup();
                 }
                 self.clicked = Some(Instant::now());
-                let positioner = XdgPositioner::new(&self.xdg).unwrap();
-                positioner.set_size(POPUP.0 as i32, POPUP.1 as i32);
-                positioner.set_anchor_rect(x, 0, 1, BAR_H as i32);
-                positioner.set_anchor(PAnchor::Bottom);
-                positioner.set_gravity(Gravity::BottomLeft);
+                self.popup_x = x;
+                let positioner = self.positioner(x);
                 let surface = Surface::new(&self.compositor, qh).unwrap();
                 let popup =
                     Popup::from_surface(None, &positioner, qh, surface, &self.xdg).unwrap();
@@ -310,6 +336,10 @@ impl<A: App> State<A> {
                         self.borrowed_keyboard = true;
                         self.bar.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
                         self.bar.commit();
+                        // The bar may have the keyboard already, and then there is no new enter.
+                        self.app.focus(self.focus, false);
+                        self.focus = Surf::Popup;
+                        self.app.focus(Surf::Popup, true);
                     }
                 }
                 popup.wl_surface().commit();
@@ -337,6 +367,13 @@ impl<A: App> LayerShellHandler for State<A> {
     }
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, c: LayerSurfaceConfigure, _: u32) {
         let s = if layer.wl_surface() == self.bar.wl_surface() { Surf::Bar } else { Surf::Dock };
+        // The popup hangs below the right end of the bar, which moves when the width changes.
+        if s == Surf::Bar
+            && let Some((old, _)) = self.slots[s as usize].size
+            && old != c.new_size.0
+        {
+            self.move_popup(c.new_size.0 as i32 - old as i32);
+        }
         let slot = &mut self.slots[s as usize];
         (slot.size, slot.dirty) = (Some(c.new_size), true);
     }
@@ -383,9 +420,11 @@ impl<A: App> KeyboardHandler for State<A> {
         if self.borrowed_keyboard && self.popup.is_some() {
             self.focus = Surf::Popup;
         }
+        eprintln!("keyboard_enter surf={}", self.focus as usize);
         self.app.focus(self.focus, true);
     }
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        eprintln!("keyboard_leave surf={}", self.focus as usize);
         self.app.focus(self.focus, false);
     }
     fn press_key(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, key: KeyEvent) {
@@ -413,9 +452,18 @@ impl<A: App> PointerHandler for State<A> {
             let Some(s) = self.which(&e.surface) else { continue };
             let (x, y) = (e.position.0 as f32, e.position.1 as f32);
             let (ev, serial) = match e.kind {
-                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => (Ev::Motion(x, y), 0),
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    (Ev::Motion(x, y), 0)
+                }
                 PointerEventKind::Leave { .. } => (Ev::Leave, 0),
-                PointerEventKind::Press { serial, .. } => (Ev::Press(x, y), serial),
+                _ if matches!(e.kind, PointerEventKind::Enter { .. } | PointerEventKind::Leave { .. }) && {
+                    eprintln!("pointer surf={} enter={}", s as usize, matches!(e.kind, PointerEventKind::Enter { .. }));
+                    false
+                } => continue,
+                PointerEventKind::Press { serial, .. } => {
+                    eprintln!("press surf={} x={x} y={y}", s as usize);
+                    (Ev::Press(x, y), serial)
+                }
                 PointerEventKind::Release { serial, .. } => (Ev::Release(x, y), serial),
                 PointerEventKind::Axis { vertical, .. } => (Ev::Scroll(vertical.absolute as f32), 0),
             };
