@@ -13,18 +13,26 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use workspace_check::{checks, cli, io::Real, run};
+
+/// A signal came, and its thread ends the program.
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
 
 /// Ctrl+C and a logout reach only this process. The checks run in sessions of their own.
 fn end_on_signals() {
     if let Ok(mut signals) = Signals::new([SIGHUP, SIGINT, SIGTERM]) {
         std::thread::spawn(move || {
             if let Some(signal) = signals.forever().next() {
+                SIGNALLED.store(true, Ordering::SeqCst);
                 run::stop_all();
-                std::process::exit(128 + signal);
+                // As the signal would end it, without exit handlers: one of a graphics library
+                // must not run while the window still draws.
+                let _ = signal_hook::low_level::emulate_default_handler(signal);
+                signal_hook::low_level::exit(128 + signal);
             }
         });
     }
@@ -87,5 +95,9 @@ fn main() {
             eprintln!("Usage: workspace-check [--cli | --json]");
             std::process::exit(2);
         }
+    }
+    // The checks a signal stopped must not end the program with success.
+    while SIGNALLED.load(Ordering::SeqCst) {
+        std::thread::park();
     }
 }
