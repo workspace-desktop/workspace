@@ -14,6 +14,26 @@ search and on this page (`tests/catalog.rs`).
 - **Built** marks a page that the new app has. Every other page opens in the old app.
 - **Suggestion** marks an idea to join, move or rename something. Nothing of it is done.
 
+## The start page of the new app
+
+It has two views, and the app remembers which one was used last (in
+`$XDG_STATE_HOME/workspace/settings-view`):
+
+- **Categories**, the default: six large entries, each with its own pages behind it.
+- **All settings**: every page at once, in the same six groups.
+
+The new app gives the groups names that need no knowledge of Linux. The old app keeps its own,
+and the sections below use those.
+
+| Old app | New app |
+| --- | --- |
+| Connectivity | Network & Bluetooth |
+| Display & shell | Desktop & appearance |
+| Hardware | Devices & power |
+| Agentic computing | AI & assistants |
+| Security | Safety & backups |
+| System | Apps & system |
+
 ## Suggestions in short
 
 | # | Suggestion | Why |
@@ -27,6 +47,7 @@ search and on this page (`tests/catalog.rs`).
 | 7 | Move "Warn me when memory is almost full" to Power, next to the memory settings | It is about memory, not about apps' notifications |
 | 8 | Call the page "Bars and docks" and "Voice" | Shorter names, no "&" |
 | 9 | Move "Screen lock" rows from Privacy into Power | Lock, blank and sleep are now on two pages |
+| 10 | Show "Privacy & security" under "Safety & backups" | That is where people look for it |
 
 ## Connectivity
 
