@@ -1,0 +1,19 @@
+[package]
+name = "try-gpui"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+gpui = "=0.3.0"
+# Without this feature the program starts headless: it opens nothing and says nothing.
+gpui_platform = { version = "=0.3.0", features = ["wayland"] }
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[workspace]

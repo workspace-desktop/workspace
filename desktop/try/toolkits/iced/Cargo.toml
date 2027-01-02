@@ -1,0 +1,19 @@
+[package]
+name = "try-iced"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+iced = { version = "0.14", features = ["svg", "advanced"] }
+iced_layershell = "=0.19.1"
+iced_runtime = "0.14"
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[workspace]
