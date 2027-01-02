@@ -9,7 +9,7 @@ use workspace_kit::egui::{
 use workspace_kit::icon::Icon;
 use workspace_kit::style;
 
-const TILE: f32 = 88.0;
+const TILE: f32 = 84.0;
 const HIGH: f32 = 72.0;
 /// Between two tiles.
 const APART: f32 = 2.0;

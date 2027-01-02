@@ -257,15 +257,17 @@ impl Bars {
                 choice(ui, shared, &id, bar, ("mode", "Mode"), &MODES);
             });
             let ui_at = next();
-            mark.around(&mut ui[ui_at], &["bar-visibility"], |ui| {
+            mark.around(&mut ui[ui_at], &["bar-visibility", "visibility"], |ui| {
                 choice(ui, shared, &id, bar, ("reveal", "Visibility"), &REVEALS);
             });
             let ui_at = next();
-            self.screen(&mut ui[ui_at], shared, &id, bar);
+            mark.around(&mut ui[ui_at], &["screen"], |ui| {
+                self.screen(ui, shared, &id, bar);
+            });
             let mode = text("mode").unwrap_or("bar");
             let number = |key| bar.get(key).and_then(Value::as_f64);
             let ui_at = next();
-            mark.around(&mut ui[ui_at], &["bar-thickness"], |ui| {
+            mark.around(&mut ui[ui_at], &["bar-thickness", "thickness"], |ui| {
                 let auto = if matches!(mode, "dock" | "free") {
                     0.0
                 } else {
@@ -278,7 +280,7 @@ impl Bars {
                 }
             });
             let ui_at = next();
-            mark.around(&mut ui[ui_at], &["bar-corners"], |ui| {
+            mark.around(&mut ui[ui_at], &["bar-corners", "rounded-corners"], |ui| {
                 let usual = if matches!(mode, "dock" | "floating") {
                     12.0
                 } else {
@@ -312,9 +314,11 @@ impl Bars {
             .filter(|it| it.get("enabled") != Some(&Value::Bool(false)))
             .count();
         ui.horizontal_wrapped(|ui| {
-            ui.label(match placed {
-                1 => "1 widget".to_owned(),
-                n => format!("{n} widgets"),
+            mark.around(ui, &["widgets"], |ui| {
+                ui.label(match placed {
+                    1 => "1 widget".to_owned(),
+                    n => format!("{n} widgets"),
+                });
             });
             mark.around(ui, &["remove-a-bar", "remove-bar"], |ui| {
                 if remove.show(ui) {

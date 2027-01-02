@@ -288,7 +288,15 @@ impl Notifications {
     }
 
     fn apps(&mut self, ui: &mut Ui, shared: &mut Shared, mark: &mut Mark, service: &Service) {
-        mark.around(ui, &["per-app-rules"], |ui| {
+        let rows = [
+            "per-app-rules",
+            "allow-notifications",
+            "show-banners",
+            "play-sounds",
+            "show-on-lock-screen",
+            "priority",
+        ];
+        mark.around(ui, &rows, |ui| {
             heading(ui, "Apps");
             if service.apps.is_empty() {
                 hint(ui, "Apps appear here after sending a notification.");
