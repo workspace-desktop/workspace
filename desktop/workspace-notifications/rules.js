@@ -14,7 +14,11 @@ export function appKeyValid(key) {
         /^(?:(?:desktop|flatpak|snap|reported-desktop|reported-name|name):[^\p{Cc}]+|unknown)$/u.test(key);
 }
 
-// The zero width joiner and non-joiner (U+200C, U+200D) stay: Persian and Indic names need them.
+// The name in the key of a rule. Saved rules depend on it, so it must not change.
+const keyName = (name) => clampText(name, MAX_APP_NAME).replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim();
+
+// The name that people read. The zero width joiner and non-joiner (U+200C, U+200D) stay:
+// Persian and Indic names need them.
 const clean = (name) => clampText(name, MAX_APP_NAME).replace(/(?![\u200C\u200D])[\p{Cc}\p{Cf}]/gu, ' ').trim();
 
 // snapd names a snap's desktop files <snap>_<app>.desktop, with "+" before the instance key of
@@ -51,7 +55,8 @@ export function notificationApp(identity, desktopEntry, appName, desktopName = (
     const prefix = identity === 'host' ? '' : 'reported-';
     if (claimed.length <= 240 && /^[\w.-]+$/.test(claimed) && /[\w]/.test(claimed))
         return named(`${prefix}desktop:${claimed}`, [claimed], claimed);
-    if (sent) return { key: `${prefix}name:${sent}`, name: sent };
+    const forKey = keyName(appName);
+    if (forKey) return { key: `${prefix}name:${forKey}`, name: sent };
     return { key: 'unknown', name: 'Unknown app' };
 }
 

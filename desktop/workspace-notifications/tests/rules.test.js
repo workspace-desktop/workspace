@@ -136,6 +136,10 @@ check('joiners stay in names, other format characters do not',
     notificationApp('host', '', 'क्\u200Dष').name === 'क्\u200Dष' &&
     notificationApp('host', '', 'a\u202Eb').name === 'a b');
 
+const old = { apps: { 'name:می خوان': { allow: false }, 'reported-name:می خوان': { allow: false } } };
+check('a rule saved for a name with a joiner still counts',
+    ['host', 'unknown'].every((who) => !ruleFor(old, notificationApp(who, '', persian).key).allow));
+
 const dir = Gio.File.new_for_path(GLib.dir_make_tmp('notification-apps-XXXXXX'));
 const file = dir.get_child('apps.json');
 const seen = new SeenApps(file);
