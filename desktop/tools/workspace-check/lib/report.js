@@ -66,7 +66,7 @@ const DISTRIBUTIONS = `almalinux alpine arch archarm artix aurora bazzite bluefi
     pika pop raspbian rhel rocky slackware solus steamos ubuntu ultramarine void zorin`.split(/\s+/);
 const distribution = (v) => (DISTRIBUTIONS.includes(v) ? v : typeof v === 'string' ? 'other' : null);
 // A release, a nightly or preview build, or a commit, maybe after a release.
-const ourVersion = text(/^(v?\d{1,3}(\.\d{1,3}|-?(alpha|beta)(\.\d{1,3})?)?(\.r\d+\.g[0-9a-f]{7,10})?|(nightly|preview)(-\d{8}-[0-9a-f]{6,10})?|(?=[0-9a-f]{7,10}(-dirty)?$)[0-9a-f]+)(-\d+-g[0-9a-f]{7,10})?(-dirty)?$/);
+const ourVersion = text(/^(v?\d{1,3}(\.\d{1,3})?(-?(alpha|beta|rc)(\.\d{1,3})?)?(\.r\d+\.g[0-9a-f]{7,10})?|(nightly|preview)(-\d{8}-[0-9a-f]{6,10})?|(?=[0-9a-f]{7,10}(-dirty)?$)[0-9a-f]+)(-\d+-g[0-9a-f]{7,10})?(-dirty)?$/);
 
 const SYSTEM = {
     install: oneOf(['package', 'home', 'source']),

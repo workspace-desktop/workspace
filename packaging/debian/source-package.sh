@@ -24,7 +24,7 @@ RUST='cargo (>= 1.92), rustc (>= 1.92), clang, libclang-dev, gcc, pkgconf'
 if [ "$NAME" = workspace-desktop ]; then
     ARCHIVE="${ARCHIVE:-$("$HERE/../source.sh" "$VERSION" "$WORK/archive")}"
     # The same order as in build-deb.sh: 1~alpha is before 1.
-    DEB_VERSION="$(printf '%s' "$VERSION" | sed -E 's/-(alpha|beta)/~\1/')"
+    DEB_VERSION="$(printf '%s' "$VERSION" | sed -E 's/-(alpha|beta|rc)/~\1/')"
     BUILD_DEPENDS="$RUST, zstd, libdrm-dev, libgbm-dev, libinput-dev, libpipewire-0.3-dev, libpixman-1-dev, libseat-dev, libsqlite3-dev, libsystemd-dev, libudev-dev, libwayland-dev, libxkbcommon-dev"
     HOMEPAGE=https://github.com/workspace-desktop/workspace
     SUMMARY='Wayland desktop with a Rust compositor and a GTK shell'

@@ -30,8 +30,8 @@ function memTotal() {
 
 // "1 Alpha 2" for the release 1-alpha.2. Every other build keeps its label.
 const releaseName = (version) => version.replace(/^v(?=\d+(\.\d+)?$)/, '')
-    .replace(/^v?(\d+)-(alpha|beta)(?:\.(\d+))?$/, (_all, number, stage, again) =>
-        [number, stage === 'alpha' ? 'Alpha' : 'Beta', again].filter(Boolean).join(' '));
+    .replace(/^v?(\d+(?:\.\d+)?)-(alpha|beta|rc)(?:\.(\d+))?$/, (_all, number, stage, again) =>
+        [number, { alpha: 'Alpha', beta: 'Beta', rc: 'Release Candidate' }[stage], again].filter(Boolean).join(' '));
 
 // The version line for a BUILD-INFO file: key=value lines that the installer and
 // the release packaging write. null when the file names neither version nor commit.
