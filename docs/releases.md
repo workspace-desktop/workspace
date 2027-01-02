@@ -8,26 +8,40 @@ is the default branch and contains work accepted for integration.
 | --- | --- | --- |
 | `develop` | Integrate reviewed changes | Nightly at 03:30 UTC when the source commit has changed |
 | `preview` | Test a selected release candidate | A separate prerelease for each passing preview push |
-| `main` | Record accepted releases | A versioned release when a maintainer pushes a tag like `v1` or `v1.1`, or a prerelease for `v1-alpha` and `v1-beta` |
+| `main` | Record accepted releases | A versioned release when a maintainer pushes a tag like `v1` or `v1.1`, or a prerelease for `v1-alpha`, `v1-beta` and `v1-rc` |
 
 Nightly is a build channel, not a branch. Its rolling `nightly` tag is replaced
 on each successful publication. Preview tags include the full source commit and
 remain available for testers to identify their build. The workflow rejects a version
 tag when its commit is not on `main`.
 
-A version is one number, like in GNOME. Before it is finished it is an alpha, then a beta.
-The first of each has no number of its own, and fixes come after a dot:
+## Version numbers
+
+A version is one number, like in GNOME. Before it is finished it is an alpha, then a beta,
+then a release candidate. The first of each has no number of its own. The next smaller
+version has a number after a dot and goes through the same stages:
 
 | people read | tag | pacman | RPM and dpkg |
 | --- | --- | --- | --- |
 | Workspace 1 Alpha | `v1-alpha` | `1alpha` | `1~alpha` |
 | Workspace 1 Alpha 2 | `v1-alpha.2` | `1alpha.2` | `1~alpha.2` |
 | Workspace 1 Beta | `v1-beta` | `1beta` | `1~beta` |
+| Workspace 1 Release Candidate | `v1-rc` | `1rc` | `1~rc` |
 | Workspace 1 | `v1` | `1` | `1` |
+| Workspace 1.1 Alpha | `v1.1-alpha` | `1.1alpha` | `1.1~alpha` |
 | Workspace 1.1 | `v1.1` | `1.1` | `1.1` |
 | Workspace 2 Alpha | `v2-alpha` | `2alpha` | `2~alpha` |
 
 Every package manager sorts them in this order.
+
+Every project of the organization uses these numbers, also Filespace, the newsreader and
+each new app. The first version of an app is 1 Alpha, never 0.1.0.
+
+- `Cargo.toml` and `package.json` only accept three numbers. Write `1.0.0-alpha`,
+  `1.0.0-alpha.2`, `1.0.0-beta`, `1.0.0-rc`, `1.0.0` or `1.1.0-alpha` there. No window,
+  menu, file name, web page or text for people shows that form.
+- A program that is a part of Workspace has no version of its own. Its `Cargo.toml` says
+  `0.0.0`, and its About page shows the version of Workspace.
 
 All three branches run CI on pushes. Pull requests run CI against their proposed
 merge commit. Release builds run the same CI workflow against the exact source

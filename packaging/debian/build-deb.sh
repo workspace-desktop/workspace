@@ -8,7 +8,7 @@ umask 022
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 VERSION="${1:?version}"; OUT="$(mkdir -p "${2:?output folder}" && cd "$2" && pwd)"; shift 2
 # dpkg sorts 1~alpha before 1, and would take what follows a hyphen for a revision.
-VERSION="$(printf '%s' "$VERSION" | sed -E 's/-(alpha|beta)/~\1/')"
+VERSION="$(printf '%s' "$VERSION" | sed -E 's/-(alpha|beta|rc)/~\1/')"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 PKG="$WORK/pkg"; ARCH="$(dpkg --print-architecture)"
 

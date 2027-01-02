@@ -368,7 +368,7 @@ assert.equal(await from({ '/etc/os-release': 'ID=nixos\nVERSION_ID="26.11"\n', '
 assert.equal(await from({ '/etc/os-release': 'ID=arch\n', '/var/lib/pacman/sync/core.db': 1_777_000_000, '/var/lib/pacman/sync/extra.db': 1_777_636_800, '/var/lib/pacman/sync/extra.db.sig': 1_800_000_000 }), '2026-05-01');
 assert.equal(await from({ '/etc/os-release': 'ID=ubuntu\nVERSION_ID="26.04"\n', '/var/lib/dpkg/status': 1_777_636_800 }), '2026-05-01');
 assert.equal(await from({ '/etc/os-release': 'ID=void\n' }), null);
-for (const workspace of ['1', 'v1', '1.1', '1-alpha', 'v1-alpha.2', '1-alpha-12-gb984a9d9', '1alpha.r2411.gb984a9d', 'nightly-20260910-abc1234', 'preview-20261229-8d23d46ab3', 'nightly-7-gb984a9d9', 'b984a9d9', 'b984a9d9-dirty', 'v1-beta-3-g1234567-dirty']) {
+for (const workspace of ['1', 'v1', '1.1', '1-alpha', 'v1-alpha.2', 'v1-rc', '1.1-rc.2', '1.1-alpha', '1-alpha-12-gb984a9d9', '1alpha.r2411.gb984a9d', 'nightly-20260910-abc1234', 'preview-20261229-8d23d46ab3', 'nightly-7-gb984a9d9', 'b984a9d9', 'b984a9d9-dirty', 'v1-beta-3-g1234567-dirty']) {
     assert.equal(facts({ workspace }).workspace, workspace);
 }
 // The same facts alone, where the shape of a field could let a single word through.

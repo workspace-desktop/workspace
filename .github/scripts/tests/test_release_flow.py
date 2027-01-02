@@ -68,7 +68,9 @@ class ReleaseSourceTests(unittest.TestCase):
         self.assertEqual(result['channel'], 'stable')
 
     def test_versions_before_a_release_follow_the_same_rules(self):
-        for tag, name in (('v1-alpha', '1 Alpha'), ('v1-alpha.2', '1 Alpha 2'), ('v12-beta.10', '12 Beta 10')):
+        for tag, name in (('v1-alpha', '1 Alpha'), ('v1-alpha.2', '1 Alpha 2'), ('v12-beta.10', '12 Beta 10'),
+                          ('v1-rc', '1 Release Candidate'), ('v1-rc.2', '1 Release Candidate 2'), ('v1.1-alpha', '1.1 Alpha'),
+                          ('v1.10-rc.3', '1.10 Release Candidate 3')):
             with self.subTest(tag=tag):
                 self.git('tag', tag, self.main)
                 result = release_source.select('push', f'refs/tags/{tag}')
@@ -101,7 +103,7 @@ class ReleaseSourceTests(unittest.TestCase):
 
     def test_rejects_other_events_and_malformed_versions(self):
         for event, ref in [('pull_request', 'refs/heads/develop'), ('push', 'refs/heads/develop')] + [
-                ('push', f'refs/tags/{tag}') for tag in ('v1.2.3', 'v0', 'v01', 'v1.0', 'v1.01', 'v1.1-alpha', 'v1-rc', 'v1-gamma', 'v1-alpha1',
+                ('push', f'refs/tags/{tag}') for tag in ('v1.2.3', 'v0', 'v01', 'v1.0', 'v1.01', 'v1.0-alpha', 'v1.1.1-alpha', 'v1-rc1', 'v1-rc.1', 'v1-gamma', 'v1-alpha1',
                                                          'v1-alpha.0', 'v1-alpha.1', 'v1-alpha.02', 'v1-alpha.2.1', 'v1-alpha\n', 'v1\n', '1')]:
             with self.subTest(event=event, ref=ref), self.assertRaises(ValueError):
                 release_source.select(event, ref)
