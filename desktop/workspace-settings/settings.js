@@ -6,6 +6,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+import { passActivationToken } from './lib/activation.js';
 import { AskDialog } from './lib/dialog.js';
 import { installUserTheme } from '../workspace-theme/theme.js';
 import { holdClicks } from '../workspace-theme/clicks.js';
@@ -137,6 +138,7 @@ app.connect('command-line', (_a, commandLine) => {
     // row id argv[2] (`run-settings.sh bars bar-edge`). Only ids the pages and
     // search-index.json list are acted on; anything else opens nothing.
     const args = commandLine.get_arguments().slice(1);
+    passActivationToken(commandLine, win);
     app.activate();
     if (args[0] && selectPageById) selectPageById(args[0], args[1] ?? null);
     return 0;

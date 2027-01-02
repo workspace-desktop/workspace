@@ -322,6 +322,36 @@ function withExtraEnv(extraEnv = []) {
     return [...childEnv().filter((e) => !names.has(e.slice(0, e.indexOf('=')))), ...extra];
 }
 
+// Settings keeps running, so opening it again only asks the open window to show
+// itself. That window got no click, and the Core would judge the request by the
+// window in front. So the program that did get the click passes its own activation
+// token along, which GTK hands on to the running Settings. The overview closes too,
+// because the window would stay behind it. Returns the environment to add.
+function forSettings(argv) {
+    if (!argv[0]?.endsWith('/workspace-settings/run-settings.sh')) return [];
+    // The Core lets the bar, the grid and the launcher do this. Nothing else
+    // can be clicked while the overview is open.
+    try {
+        Gio.DBus.session.call('org.workspacedesktop.Core', '/org/workspacedesktop/Overview',
+            'org.workspacedesktop.Overview1', 'SetState', new GLib.Variant('(ub)', [0, true]), null,
+            Gio.DBusCallFlags.NO_AUTO_START, -1, null, (bus, res) => {
+                try {
+                    bus.call_finish(res);
+                } catch (e) { /* no Core, or not allowed */ }
+            });
+    } catch (e) { /* no session bus: Settings still starts */ }
+    try {
+        // Looked up here: most programs that import this file have no use for GDK.
+        imports.gi.versions.Gdk = '4.0';
+        const display = imports.gi.Gdk.Display.get_default();
+        const info = Gio.AppInfo.create_from_commandline('true', 'Settings', Gio.AppInfoCreateFlags.NONE);
+        const token = display?.get_app_launch_context().get_startup_notify_id(info, []);
+        return token ? [`XDG_ACTIVATION_TOKEN=${token}`] : [];
+    } catch (e) {
+        return [];
+    }
+}
+
 // `name` is what the user knows the app by, for the notice when it fails to start.
 export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, extraEnv = [], name = null) {
     // APP SURVIVAL: under a systemd session, launch into a transient app.slice
@@ -356,7 +386,7 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, ex
     const out = newLog();
     let pid = 0;
     try {
-        const env = withExtraEnv(extraEnv);
+        const env = withExtraEnv([...extraEnv, ...forSettings(argv)]);
         const flags = GLib.SpawnFlags.SEARCH_PATH | GLib.SpawnFlags.DO_NOT_REAP_CHILD;
         [, pid] = out
             ? GLib.spawn_async_with_fds(workDir, launchArgv, env, flags, null, -1, out.fd, out.fd)

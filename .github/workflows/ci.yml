@@ -358,6 +358,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-theme/tests/search-field.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-theme/tests/style-switch.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-launcher/tests/apps.test.js
+          $AS_RUNNER gjs -m desktop/workspace-settings/tests/activation.test.js
           $AS_RUNNER python3 -B desktop/workspace-settings/tests/private-buses.py --broadway gjs -m desktop/workspace-launcher/tests/launch-dialog.test.gjs
           $AS_RUNNER python3 -B desktop/workspace-settings/tests/private-buses.py --broadway gjs -m desktop/tools/workspace-monitor/tests/pages.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-launcher/tests/app-search-gio.test.js
