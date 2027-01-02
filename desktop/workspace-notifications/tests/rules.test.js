@@ -173,9 +173,10 @@ if (file.query_exists(null)) file.delete(null);
 dir.delete(null);
 // The other lists save after half a second. Their folder goes once that is done.
 const namedFiles = ['apps.json', 'snap.json', 'sent.json'].map((n) => namedDir.get_child(n));
+const allSaved = () => namedFiles.every((f) => f.query_exists(null) && new SeenApps(f).list().length > 0);
 const waitSave = new GLib.MainLoop(null, false);
 GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20, () => {
-    if (!namedFiles.every((f) => f.query_exists(null)) && retries++ < 500) return GLib.SOURCE_CONTINUE;
+    if (!allSaved() && retries++ < 500) return GLib.SOURCE_CONTINUE;
     waitSave.quit();
     return GLib.SOURCE_REMOVE;
 });
