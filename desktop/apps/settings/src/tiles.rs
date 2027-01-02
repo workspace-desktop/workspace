@@ -120,11 +120,8 @@ impl Tiles<'_> {
                 let accent = style::accent(visuals);
                 let outline = Stroke::new(3.0, accent);
                 painter.rect_stroke(picture, round, outline, StrokeKind::Outside);
-                // (in the corner, so that it does not cover the picture; a swatch has no corner)
-                let middle = match size.x > 60.0 {
-                    true => picture.right_bottom() - vec2(16.0, 16.0),
-                    false => picture.center(),
-                };
+                // (in the corner, so that it does not cover the picture)
+                let middle = picture.right_bottom() - vec2(16.0, 16.0);
                 let mark = Rect::from_center_size(middle, vec2(20.0, 20.0));
                 painter.circle_filled(middle, 10.0, accent);
                 // (white, unless it has less than 3:1 on this color)

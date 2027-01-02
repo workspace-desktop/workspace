@@ -24,7 +24,7 @@ use values::{ButtonSide, set_shell};
 use workspace_kit::egui::{self, Color32, Context, Ui, vec2};
 use workspace_kit::icon;
 use workspace_kit::look::{Look, look, set_look};
-use workspace_kit::parts::{self, Button, Check, Dialog, OneOf, Slider};
+use workspace_kit::parts::{self, Button, Check, Dialog, Drops, OneOf, Slider};
 use workspace_kit::style;
 
 /// From this width on, there are two columns.
@@ -331,27 +331,26 @@ impl Appearance {
                 };
                 all.push((name.to_owned(), now.clone()));
             }
-            let chosen = all.iter().position(|(_, hex)| *hex == now);
-            let tiles = Tiles {
-                name: "Accent color",
-                count: all.len(),
-                chosen,
-                size: vec2(34.0, 34.0),
-                caption: false,
-            };
-            ui.add_space(3.0);
-            let picked = tiles.show(
-                ui,
-                |n| all[n].0.clone(),
-                |ui, rect, n| {
-                    let fill = color(&all[n].1).unwrap_or_default();
-                    ui.painter().rect_filled(rect, 8.0, fill);
-                },
-            );
-            if let Some((name, _)) = chosen.and_then(|it| all.get(it)) {
-                ui.label(name);
+            // Colors that are written in two ways are one drop.
+            let mut drops: Vec<(Color32, &str, &str)> = Vec::new();
+            for (name, hex) in &all {
+                if let Some(color) = color(hex)
+                    && drops.iter().all(|(it, ..)| *it != color)
+                {
+                    drops.push((color, name, hex));
+                }
             }
-            if let Some(hex) = picked.map(|n| all[n].1.clone())
+            let mut picked = color(&now).unwrap_or_default();
+            let named = drops.iter().map(|&(color, name, _)| (color, name));
+            let is_changed = Drops::new("Accent color", &mut picked, named)
+                .bare()
+                .show(ui);
+            let found = drops.iter().find(|(it, ..)| *it == picked);
+            if let Some((_, name, _)) = found {
+                ui.label(*name);
+            }
+            if let Some(hex) = found.map(|(.., hex)| (*hex).to_owned())
+                && is_changed
                 && hex != now
             {
                 page.shared
@@ -505,7 +504,7 @@ impl Appearance {
             return;
         }
         let accent = color(&accent_of(shared.doc())).unwrap_or(Look::default().accent);
-        let plain = art::over(ui.visuals().panel_fill, accent, 0.35);
+        let plain = art::over(ui.visuals().window_fill, accent, 0.35);
         let halves: &[(&Option<String>, (f32, f32))] = match now.light == now.dark {
             true => &[(&now.light, (0.0, 1.0))],
             false => &[(&now.light, (0.0, 0.5)), (&now.dark, (0.5, 1.0))],
@@ -520,7 +519,7 @@ impl Appearance {
                     ui.painter(),
                     rect,
                     plain,
-                    art::over(plain, ui.visuals().panel_fill, 0.5),
+                    art::over(plain, ui.visuals().window_fill, 0.5),
                 ),
             }
         }
@@ -826,9 +825,10 @@ impl Appearance {
         let keep = Dialog::new("theme", &title)
             .action((), Button::new("Keep").important())
             .show(ctx, &mut is_open, |ui| {
-                ui.label(format!(
-                    "Your old setup comes back in {seconds} seconds. Cancel brings it back now."
-                ));
+                // (the number counts down, and the words around it stay where they are)
+                let words = format!("Your old setup comes back in {seconds} seconds.");
+                parts::steady_label(ui, &words, &TRIAL.as_secs().to_string());
+                ui.label("Cancel brings it back now.");
             });
         if keep.is_some() {
             self.trial = None;
