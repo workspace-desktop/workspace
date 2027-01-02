@@ -249,8 +249,9 @@ fn sleeps(io: &dyn Io) -> u64 {
         .unwrap_or(0)
 }
 
-/// What is there: the internet, outputs for sound and screens.
-fn look(io: &dyn Io) -> [(&'static str, u64); 3] {
+/// What is there: the internet, outputs for sound and screens. Without `network`, nothing is
+/// asked about the internet, so it counts as not there and can't get lost.
+pub(crate) fn look(io: &dyn Io, network: bool) -> [(&'static str, u64); 3] {
     let servers: Vec<&str> = SERVERS.iter().map(|(_, a)| *a).collect();
     let data = |id: &str| {
         checks::by_id(id)
@@ -258,11 +259,11 @@ fn look(io: &dyn Io) -> [(&'static str, u64); 3] {
             .unwrap_or_default()
     };
     let (net, sound, screens) = thread::scope(|scope| {
-        let net = scope.spawn(|| io.internet(&servers));
+        let net = scope.spawn(|| network.then(|| io.internet(&servers)));
         let sound = scope.spawn(|| data("sound"));
         let screens = data("screens");
         (
-            net.join().unwrap_or_default(),
+            net.join().ok().flatten().unwrap_or_default(),
             sound.join().unwrap_or_default(),
             screens,
         )
@@ -339,7 +340,8 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 /// Put the computer to sleep and look at what is back after it. A timer of systemd wakes it.
 /// `tell` is called with "by hand" when the computer cannot do that, a few seconds before it
 /// sleeps, and with "awake" when it is back. None when the person left before it slept.
-pub fn sleep_test(tell: impl Fn(&str), trial: &Trial) -> Option<Value> {
+/// `network` is whether the person allowed the network check.
+pub fn sleep_test(tell: impl Fn(&str), trial: &Trial, network: bool) -> Option<Value> {
     // One after the other: the end of a test takes its timer away, and that would be the one
     // of the next.
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -356,7 +358,7 @@ pub fn sleep_test(tell: impl Fn(&str), trial: &Trial) -> Option<Value> {
             json!({ "result": "held off", "by": by, "by_itself": null, "seconds": null, "lost": [] }),
         );
     }
-    let before = look(&io);
+    let before = look(&io, network);
     if trial.over() {
         return None;
     }
@@ -443,7 +445,7 @@ pub fn sleep_test(tell: impl Fn(&str), trial: &Trial) -> Option<Value> {
     let until = awake() + 25.0;
     let lost = loop {
         io.sleep(1500);
-        let now = look(&io);
+        let now = look(&io, network);
         let lost: Vec<&str> = before
             .iter()
             .zip(&now)

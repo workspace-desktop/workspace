@@ -3749,7 +3749,7 @@ dependencies = [
 [[package]]
 name = "workspace-kit"
 version = "0.1.0"
-source = "git+https://github.com/workspace-desktop/ux-guidelines?rev=d94f150a014a67445ab4dfa29273de61a23c7fe3#d94f150a014a67445ab4dfa29273de61a23c7fe3"
+source = "git+https://github.com/workspace-desktop/ux-guidelines?rev=a54a99799867c0346ad0b533c9a334dc30239e40#a54a99799867c0346ad0b533c9a334dc30239e40"
 dependencies = [
  "crossbeam-channel",
  "eframe",

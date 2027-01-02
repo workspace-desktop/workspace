@@ -17,7 +17,7 @@ rustix = { version = "1", features = ["process", "system", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 signal-hook = "0.3"
-workspace-kit = { git = "https://github.com/workspace-desktop/ux-guidelines", rev = "d94f150a014a67445ab4dfa29273de61a23c7fe3" }
+workspace-kit = { git = "https://github.com/workspace-desktop/ux-guidelines", rev = "a54a99799867c0346ad0b533c9a334dc30239e40" }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [lints.rust]

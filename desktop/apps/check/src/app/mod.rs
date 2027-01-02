@@ -13,10 +13,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 
 use serde_json::{Map, Value};
-use workspace_check::checks::{CHECKS, Outcome, State, system};
+use workspace_check::checks::{self, CHECKS, Outcome, State, system};
 use workspace_check::io::Real;
 use workspace_check::report::{Answers, Question, Results, questions_for};
-use workspace_check::runner::run_all;
+use workspace_check::runner::{not_asked, run_all, run_check};
 use workspace_check::send::{Sent, send};
 use workspace_check::trial::{self, Trial, Unfinished};
 use workspace_check::{cli, run};
@@ -58,6 +58,16 @@ enum Do {
     Close,
 }
 
+/// The network check asks servers, so it waits for a click.
+#[derive(Clone, Copy, PartialEq)]
+enum Network {
+    Waits,
+    /// It runs for the first time, beside the other checks.
+    Asking,
+    /// Allowed for as long as the window is open.
+    Allowed,
+}
+
 /// What the threads tell the window.
 enum Event {
     Checking(&'static str),
@@ -95,6 +105,7 @@ struct Window {
     page: Page,
     results: Results,
     checking: Option<&'static str>,
+    network: Network,
     facts: Option<Arc<Value>>,
     questions: Vec<&'static Question>,
     answers: Answers,
@@ -148,6 +159,7 @@ impl Window {
             page: Page::Overview,
             results: Results::new(),
             checking: None,
+            network: Network::Waits,
             facts: None,
             questions: Vec::new(),
             answers,
@@ -176,22 +188,43 @@ impl Window {
 
     /// Whether the checks are done.
     fn done(&self) -> bool {
-        self.facts.is_some()
+        self.facts.is_some() && self.network != Network::Asking
     }
 
     fn check(&mut self) {
         self.results.clear();
         self.facts = None;
         self.checking = Some(CHECKS[0].id);
+        let network = self.network == Network::Allowed;
+        if !network {
+            self.results.insert("network".into(), not_asked());
+        }
         let teller = self.teller();
         thread::spawn(move || {
             let results = run_all(
                 true,
+                network,
                 |c| teller.tell(Event::Checking(c.id)),
                 |c, o| teller.tell(Event::Found(c.id, o.clone())),
             );
             if results.is_some() {
                 teller.tell(Event::Checked(Arc::new(system(&Real::new(false)))));
+            }
+        });
+    }
+
+    /// The click that allows the network check.
+    fn check_network(&mut self) {
+        let Some(check) = checks::by_id("network").filter(|_| self.network == Network::Waits)
+        else {
+            return;
+        };
+        self.network = Network::Asking;
+        let teller = self.teller();
+        thread::spawn(move || {
+            let outcome = run_check(check, false);
+            if !run::stopped() {
+                teller.tell(Event::Found(check.id, outcome));
             }
         });
     }
@@ -205,6 +238,9 @@ impl Window {
         match event {
             Event::Checking(id) => self.checking = Some(id),
             Event::Found(id, outcome) => {
+                if id == "network" {
+                    self.network = Network::Allowed;
+                }
                 self.results.insert(id.into(), outcome);
             }
             Event::Checked(facts) => {

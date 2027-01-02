@@ -12,7 +12,7 @@ use workspace_check::report::{self, NOTE_MAX};
 use workspace_check::words::{listed, sleep_words, stop};
 use workspace_kit::egui::{self, Align, Layout, RichText, Ui, vec2};
 use workspace_kit::icon::{self, Icon};
-use workspace_kit::parts::{Button, Field, card, heading, line};
+use workspace_kit::parts::{Button, Field, card, heading, line, steady_label};
 use workspace_kit::style::{self, Kind};
 
 use super::pages::column;
@@ -362,7 +362,11 @@ impl Window {
         } else {
             " ".into()
         };
-        dim(ui, &left);
+        ui.scope(|ui| {
+            let color = style::dim(ui.visuals());
+            ui.visuals_mut().override_text_color = Some(color);
+            steady_label(ui, &left, "100 characters left");
+        });
     }
 
     fn right(&mut self, ui: &mut Ui, wrong: bool) {

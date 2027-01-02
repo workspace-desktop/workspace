@@ -9,11 +9,11 @@ use workspace_kit::egui::{
     vec2,
 };
 use workspace_kit::icon::{self, Icon};
-use workspace_kit::parts::{Button, banner};
+use workspace_kit::parts::{Button, banner, steady_label};
 use workspace_kit::style::{self, Kind};
 
 use super::paint::{self, bubble, mark_of};
-use super::{Do, Page, Window};
+use super::{Do, Network, Page, Window};
 
 const GAP: f32 = 10.0;
 /// A tile takes its share of the height, between these two.
@@ -21,6 +21,32 @@ const TILE: std::ops::RangeInclusive<f32> = 118.0..=140.0;
 /// The narrowest tile.
 const WIDE: f32 = 190.0;
 const TOP: f32 = 56.0;
+/// What the network tile says before the click.
+const ASKS: &str = "It asks your router, your DNS servers and the DNS servers of Cloudflare, Quad9 and Google. It sends nothing about you.";
+
+/// How many tiles wide. The network tile has room to say whom it asks, and for its button.
+fn span(id: &str) -> usize {
+    if id == "network" { 2 } else { 1 }
+}
+
+/// The tiles in their rows. Where the wide one does not fit at the end of a row, the next tile
+/// that fits goes there first.
+fn rows_of(columns: usize) -> Vec<Vec<&'static str>> {
+    let mut left = TILES.to_vec();
+    let mut rows = Vec::new();
+    while !left.is_empty() {
+        let (mut row, mut free) = (Vec::new(), columns);
+        while let Some(at) = left.iter().position(|id| span(id) <= free) {
+            free -= span(left[at]);
+            row.push(left.remove(at));
+        }
+        if row.is_empty() {
+            break;
+        }
+        rows.push(row);
+    }
+    rows
+}
 
 pub fn icon_of(id: &str) -> Icon {
     use egui_phosphor::regular as i;
@@ -71,23 +97,30 @@ impl Window {
         let width = ui.available_width().min(1400.0);
         let columns = (((width + GAP) / (WIDE + GAP)) as usize).clamp(2, 4);
         let each = ((width - GAP * (columns - 1) as f32) / columns as f32).floor();
-        let rows = TILES.len().div_ceil(columns) as f32;
+        let tiles = rows_of(columns);
+        let rows = tiles.len() as f32;
         let high = (((ui.available_height() - GAP * (rows - 1.0)) / rows).floor())
             .clamp(*TILE.start(), *TILE.end());
         let mut open = None;
-        for row in TILES.chunks(columns) {
+        let mut ask = false;
+        for row in tiles {
             ui.horizontal(|ui| {
                 for id in row {
-                    let tile = self.tile(ui, id, vec2(each, high));
+                    let wide = each * span(id) as f32 + GAP * (span(id) - 1) as f32;
+                    let (tile, asked) = self.tile(ui, id, vec2(wide, high));
+                    ask |= asked;
                     if self.focus == Some(id) {
                         tile.request_focus();
                         self.focus = None;
                     }
-                    if tile.clicked() && self.results.contains_key(*id) {
-                        open = Some(*id);
+                    if tile.clicked() && self.results.contains_key(id) {
+                        open = Some(id);
                     }
                 }
             });
+        }
+        if ask {
+            self.check_network();
         }
         if let Some(id) = open {
             self.go(Page::Details(id));
@@ -129,21 +162,23 @@ impl Window {
                 ui.horizontal(|ui| {
                     ui.set_height(24.0);
                     if bad.is_empty() {
-                        let below = if self.done() {
-                            "Select a tile for its details.".to_string()
-                        } else {
-                            format!(
-                                "{} of {} checked. Keep this window in view.",
-                                self.results.len(),
-                                checks::CHECKS.len()
-                            )
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(below).color(style::dim(ui.visuals())),
-                            )
-                            .truncate(),
-                        );
+                        let dim = style::dim(ui.visuals());
+                        ui.visuals_mut().override_text_color = Some(dim);
+                        if self.done() {
+                            ui.add(egui::Label::new("Select a tile for its details.").truncate());
+                            return;
+                        }
+                        // Until it is allowed and has run, what stands for the network check
+                        // does not count.
+                        let stands_in = usize::from(self.network != Network::Allowed);
+                        let checked = self.results.len().saturating_sub(stands_in);
+                        let all =
+                            checks::CHECKS.len() - usize::from(self.network == Network::Waits);
+                        // The words behind the number stay where they are while it grows.
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        steady_label(ui, &checked.to_string(), &all.to_string());
+                        let rest = format!(" of {all} checked. Keep this window in view.");
+                        ui.add(egui::Label::new(rest).truncate());
                         return;
                     }
                     for (n, (id, title)) in bad.iter().enumerate() {
@@ -187,14 +222,22 @@ impl Window {
         }
     }
 
-    fn tile(&self, ui: &mut Ui, id: &'static str, size: egui::Vec2) -> Response {
+    /// One tile, and whether the button that allows the network check was clicked.
+    fn tile(&self, ui: &mut Ui, id: &'static str, size: egui::Vec2) -> (Response, bool) {
         let title = checks::by_id(id).map_or(id, |c| c.title);
-        let result = self.results.get(id);
+        let network = (id == "network").then_some(self.network);
+        let asks = network == Some(Network::Waits);
+        let busy = self.checking == Some(id) || network == Some(Network::Asking);
+        let result = self
+            .results
+            .get(id)
+            .filter(|_| network != Some(Network::Asking));
+        let opens = result.is_some() && !asks;
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let item = ui.interact(
             rect,
             ui.scope_id().with(id),
-            if result.is_some() {
+            if opens {
                 Sense::click()
             } else {
                 Sense::hover()
@@ -202,14 +245,15 @@ impl Window {
         );
         let words = result.map(|r| words_of(id, r));
         let says = match (result, &words) {
+            (Some(r), _) if asks => format!("{title}: {}. {ASKS}", r.state.words()),
             (Some(r), Some((large, small))) => {
                 format!("{title}: {}. {large}. {small}", r.state.words())
             }
             _ => format!("{title}: checking"),
         };
-        item.widget_info(|| WidgetInfo::labeled(Role::Button, result.is_some(), &says));
+        item.widget_info(|| WidgetInfo::labeled(Role::Button, opens, &says));
         if !ui.is_rect_visible(rect) {
-            return item;
+            return (item, false);
         }
         let visuals = ui.visuals().clone();
         let painter = ui.painter_at(rect);
@@ -217,7 +261,7 @@ impl Window {
         let state = result.map(|r| r.state);
         let part = if item.is_pointer_button_down_on() {
             0.04
-        } else if item.hovered() && result.is_some() {
+        } else if item.hovered() && opens {
             0.13
         } else {
             0.07
@@ -255,25 +299,23 @@ impl Window {
                 let (icon, kind) = mark_of(state);
                 icon.paint(&painter, at, 18.0, style::color(&visuals, kind));
             }
-            None if self.checking == Some(id) => paint::ring(ui, at.center(), 7.0),
+            None if busy => paint::ring(ui, at.center(), 7.0),
             None => {}
         }
         let mut top = inside.top() + 26.0;
+        if asks {
+            let text = paint::lines(&painter, ASKS, 12.5, dim, inside.width(), 2);
+            painter.galley(pos2(inside.left(), top), text, dim);
+            let at = Rect::from_min_max(pos2(inside.left(), inside.bottom() - 34.0), inside.max);
+            let mut below = ui.new_child(egui::UiBuilder::new().max_rect(at));
+            let asked = Button::new("Check the network").show(&mut below);
+            return (item, asked);
+        }
         let (large, small) = match words {
             Some(words) => words,
             None => {
-                let large = if self.checking == Some(id) {
-                    "Checking"
-                } else {
-                    "Waiting"
-                };
-                // The checks start by themselves, so this says what goes out.
-                let small = if id == "network" {
-                    "It asks your router, Cloudflare, Quad9 and Google"
-                } else {
-                    ""
-                };
-                (large.into(), small.into())
+                let large = if busy { "Checking" } else { "Waiting" };
+                (large.into(), String::new())
             }
         };
         let color = if result.is_some() {
@@ -290,7 +332,7 @@ impl Window {
         let small = small.lines().take(rows).collect::<Vec<_>>().join("\n");
         let small = paint::lines(&painter, &held(&small), 12.5, dim, inside.width(), rows);
         painter.galley(pos2(inside.left(), top), small, dim);
-        item
+        (item, false)
     }
 }
 
@@ -333,4 +375,26 @@ fn chip(ui: &mut Ui, title: &str) -> Response {
         visuals.text_color(),
     );
     item.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tile_has_one_place_in_rows_that_fit() {
+        for columns in 2..=4 {
+            let rows = rows_of(columns);
+            assert!(
+                rows.iter()
+                    .all(|r| r.iter().map(|id| span(id)).sum::<usize>() <= columns)
+            );
+            let mut all: Vec<_> = rows.into_iter().flatten().collect();
+            all.sort_unstable();
+            let mut tiles = TILES.to_vec();
+            tiles.sort_unstable();
+            assert_eq!(all, tiles);
+        }
+        assert_eq!(rows_of(4)[1], ["recording", "network", "firmware"]);
+    }
 }

@@ -22,16 +22,32 @@ pub fn run_check(check: &Check, moving: bool) -> Outcome {
         .unwrap_or_else(|_| untested("This check stopped with an error"))
 }
 
-/// All checks in order. None when the window closed first.
+/// What stands for the network check while nobody has allowed it.
+pub fn not_asked() -> Outcome {
+    untested("The network was not checked")
+}
+
+/// All checks in order. None when the window closed first. Without `network`, the network check
+/// is left out, and nothing is asked anywhere.
 pub fn run_all(
     moving: bool,
+    network: bool,
+    started: impl FnMut(&Check),
+    found: impl FnMut(&Check, &Outcome),
+) -> Option<Results> {
+    run_each(network, |c| run_check(c, moving), started, found)
+}
+
+fn run_each(
+    network: bool,
+    mut one: impl FnMut(&Check) -> Outcome,
     mut started: impl FnMut(&Check),
     mut found: impl FnMut(&Check, &Outcome),
 ) -> Option<Results> {
     let mut results = Results::new();
-    for check in &CHECKS {
+    for check in CHECKS.iter().filter(|c| network || c.id != "network") {
         started(check);
-        let outcome = run_check(check, moving);
+        let outcome = one(check);
         if stopped() {
             return None;
         }
@@ -39,4 +55,29 @@ pub fn run_all(
         results.insert(check.id.into(), outcome);
     }
     Some(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::quiet::Quiet;
+
+    /// Runs the real checks and the look of the sleep test on an empty computer that counts
+    /// how often it is asked to connect.
+    #[test]
+    fn nothing_connects_before_the_click() {
+        let computer = Quiet::default();
+        let checks = |network| {
+            let run = |c: &Check| (c.run)(&computer);
+            run_each(network, run, |_| {}, |_, _| {}).unwrap_or_default()
+        };
+        let results = checks(false);
+        crate::trial::look(&computer, false);
+        assert_eq!(computer.connections(), 0);
+        assert_eq!(results.len(), CHECKS.len() - 1);
+        assert!(!results.contains_key("network"));
+
+        assert_eq!(checks(true).len(), CHECKS.len());
+        assert!(computer.connections() > 0);
+    }
 }

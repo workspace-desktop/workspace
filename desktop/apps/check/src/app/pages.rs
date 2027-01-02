@@ -14,7 +14,7 @@ use workspace_kit::style::{self, Kind};
 
 use super::overview::icon_of;
 use super::paint::{self, bubble};
-use super::{Event, Teller, Trying, Window};
+use super::{Event, Network, Teller, Trying, Window};
 
 /// A column in the middle of the page.
 pub fn column<R>(ui: &mut Ui, most: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -76,7 +76,7 @@ fn question_icon(id: &str) -> Icon {
 }
 
 /// What runs after the button, on a thread of its own.
-fn try_out(id: &'static str, number: u64, trial: Trial, teller: Teller) {
+fn try_out(id: &'static str, number: u64, trial: Trial, teller: Teller, network: bool) {
     let tell = |words: &str| teller.tell(Event::Told(number, words.into()));
     match id {
         "sound" => {
@@ -133,7 +133,7 @@ fn try_out(id: &'static str, number: u64, trial: Trial, teller: Teller) {
                 });
             };
             // Also when the person has left the page: it slept, and that is a result.
-            if let Some(found) = trial::sleep_test(say, &trial) {
+            if let Some(found) = trial::sleep_test(say, &trial, network) {
                 tell(&sleep_words(&found));
                 teller.tell(Event::Tested("sleep", found));
             }
@@ -344,7 +344,9 @@ impl Window {
         let number = self.trying.as_ref().map_or(1, |t| t.number + 1);
         let (trial, teller) = (Trial::default(), self.teller());
         let own = trial.clone();
-        let thread = thread::spawn(move || try_out(id, number, own, teller));
+        // The sleep test looks at the internet only where the network check may.
+        let network = self.network == Network::Allowed;
+        let thread = thread::spawn(move || try_out(id, number, own, teller, network));
         // The last one has been told to stop and ends by itself. The sleep test may go on.
         let thread = (id != "sleep").then_some(thread);
         self.trying = Some(Trying {

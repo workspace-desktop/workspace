@@ -490,6 +490,87 @@ pub fn monotonic() -> i64 {
     now.tv_sec * 1_000_000 + now.tv_nsec / 1000
 }
 
+/// A computer with nothing on it that counts how often it is asked to connect.
+#[cfg(test)]
+pub(crate) mod quiet {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Quiet {
+        connections: AtomicUsize,
+        time: AtomicI64,
+    }
+
+    impl Quiet {
+        pub fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Io for Quiet {
+        fn root(&self) -> &str {
+            "/nowhere"
+        }
+        fn log(&self) -> &str {
+            "/nowhere/session.log"
+        }
+        fn moving(&self) -> bool {
+            false
+        }
+        fn read(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn list(&self, _: &str) -> Vec<String> {
+            Vec::new()
+        }
+        fn changed(&self, _: &str) -> Option<u64> {
+            None
+        }
+        fn link(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn has(&self, _: &str) -> bool {
+            false
+        }
+        fn run(&self, _: &[&str], _: u64) -> Ran {
+            Ran::default()
+        }
+        /// A second goes by with every look, so nothing waits forever.
+        fn monotonic(&self) -> i64 {
+            self.time.fetch_add(1_000_000, Ordering::SeqCst)
+        }
+        fn sleep(&self, _: u64) {}
+        fn call(&self, _: Bus, _: &str, _: &str, _: &str, _: &str, _: &[&str]) -> Option<Value> {
+            None
+        }
+        fn answers(&self, _: &str) -> Option<f64> {
+            self.connections.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+        fn internet(&self, _: &[&str]) -> Internet {
+            self.connections.fetch_add(1, Ordering::SeqCst);
+            Internet::default()
+        }
+        fn versions(&self) -> (Option<String>, Option<String>) {
+            (None, None)
+        }
+        fn shell_memory(&self) -> Vec<Option<Memory>> {
+            Vec::new()
+        }
+        fn agent_installed(&self) -> bool {
+            false
+        }
+        fn owner(&self) -> Owner {
+            Owner::default()
+        }
+        fn config(&self) -> Value {
+            Value::Null
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

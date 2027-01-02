@@ -32,7 +32,10 @@ Sending is tested against a server on 127.0.0.1. `WORKSPACE_CHECK_URL` takes onl
 
 ## Differences from the old check
 
-- The checks start when the window opens, and there is no Start page. Until the network result is
-  there, its tile says whom the check asks.
+- The checks start when the window opens, and there is no Start page. The network check alone
+  waits for a click on its tile, which says whom it asks. Until then nothing is sent anywhere, the
+  report says "untested" for the network, and the sleep test does not look at the internet. "Check
+  again" includes the network once it was allowed in this window. `--cli` and `--json` run it right
+  away.
 - `curl` sends the report instead of libsoup.
 - A second start opens a second window.

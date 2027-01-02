@@ -32,7 +32,7 @@ fn report_of(results: &Results, asleep: Option<&Unfinished>) -> String {
 }
 
 pub fn json() {
-    if let Some(results) = run_all(false, |_| {}, |_, _| {}) {
+    if let Some(results) = run_all(false, true, |_| {}, |_, _| {}) {
         say(report_of(&results, last_sleep().as_ref()).trim_end());
     }
 }
@@ -45,6 +45,7 @@ pub fn text() {
     let width = CHECKS.iter().map(|c| c.title.len()).max().unwrap_or(0);
     let results = run_all(
         false,
+        true,
         |_| {},
         |check, r| {
             say(&format!(
