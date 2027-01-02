@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="back-left" gradientUnits="userSpaceOnUse" x1="8" y1="0" x2="64" y2="0"><stop stop-color="#0a6123"/><stop offset="1" stop-color="#004514"/></linearGradient>
+    <linearGradient id="back-right" gradientUnits="userSpaceOnUse" x1="64" y1="0" x2="120" y2="0"><stop stop-color="#278036"/><stop offset="1" stop-color="#4d9748"/></linearGradient>
+    <linearGradient id="front-left" gradientUnits="userSpaceOnUse" x1="8" y1="0" x2="64" y2="0"><stop stop-color="#1a7a31"/><stop offset="1" stop-color="#04571d"/></linearGradient>
+    <linearGradient id="front-right" gradientUnits="userSpaceOnUse" x1="64" y1="0" x2="120" y2="0"><stop stop-color="#5aa04f"/><stop offset="1" stop-color="#87c16b"/></linearGradient>
+  </defs>
+  <g transform="translate(64) skewY(-9) scale(.96 1) translate(-64)">
+    <path fill="#519a4a" d="M23.29 8.89L63.29 4.09A6 6 0 0 1 64 4.04V103.73A6 6 0 0 1 62.17 103.45A66.24 66.24 0 0 1 18.19 56.92A6 6 0 0 1 18 55.42V14.84A6 6 0 0 1 23.29 8.89Z"/>
+    <path fill="url(#back-left)" d="M23.29 16.89L63.29 12.09A6 6 0 0 1 64 12.04V103.73A6 6 0 0 1 62.17 103.45A66.24 66.24 0 0 1 18.19 56.92A6 6 0 0 1 18 55.42V22.84A6 6 0 0 1 23.29 16.89Z"/>
+    <path fill="#7bb863" d="M23.29 26.89L63.29 22.09A6 6 0 0 1 64 22.04V121.73A6 6 0 0 1 62.17 121.45A66.24 66.24 0 0 1 18.19 74.92A6 6 0 0 1 18 73.42V32.84A6 6 0 0 1 23.29 26.89Z"/>
+    <path fill="url(#front-left)" d="M23.29 34.89L63.29 30.09A6 6 0 0 1 64 30.04V121.73A6 6 0 0 1 62.17 121.45A66.24 66.24 0 0 1 18.19 74.92A6 6 0 0 1 18 73.42V40.84A6 6 0 0 1 23.29 34.89Z"/>
+  </g>
+  <g transform="translate(64) skewY(9) scale(.96 1) translate(-64)">
+    <path fill="#95c97c" d="M64 4.04A6 6 0 0 1 64.71 4.09L104.71 8.89A6 6 0 0 1 110 14.84V55.42A6 6 0 0 1 109.81 56.92A66.24 66.24 0 0 1 65.83 103.45A6 6 0 0 1 64 103.73Z"/>
+    <path fill="url(#back-right)" d="M64 12.04A6 6 0 0 1 64.71 12.09L104.71 16.89A6 6 0 0 1 110 22.84V55.42A6 6 0 0 1 109.81 56.92A66.24 66.24 0 0 1 65.83 103.45A6 6 0 0 1 64 103.73Z"/>
+    <path fill="#c2e3b4" d="M64 22.04A6 6 0 0 1 64.71 22.09L104.71 26.89A6 6 0 0 1 110 32.84V73.42A6 6 0 0 1 109.81 74.92A66.24 66.24 0 0 1 65.83 121.45A6 6 0 0 1 64 121.73Z"/>
+    <path fill="url(#front-right)" d="M64 30.04A6 6 0 0 1 64.71 30.09L104.71 34.89A6 6 0 0 1 110 40.84V73.42A6 6 0 0 1 109.81 74.92A66.24 66.24 0 0 1 65.83 121.45A6 6 0 0 1 64 121.73Z"/>
+  </g>
+</svg>

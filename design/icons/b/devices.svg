@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <path id="back" d="M72.93 5.04A37.9 37.9 0 0 1 102 41.9V82.1A37.9 37.9 0 0 1 64.1 120H63.9A37.9 37.9 0 0 1 26 82.1V41.9A37.9 37.9 0 0 1 55.07 5.04A4 4 0 0 1 60 8.93V62H68V8.93A4 4 0 0 1 72.93 5.04Z"/>
+    <path id="front" d="M102 58V82.1A37.9 37.9 0 0 1 64.1 120H63.9A37.9 37.9 0 0 1 26 82.1V58A6 6 0 0 1 32 52H96A6 6 0 0 1 102 58Z"/>
+    <path id="marks" d="M66.96 73.32L66.06 79.91A1 1 0 0 0 67.05 81.04H72.86A2.5 2.5 0 0 1 74.92 84.96L65.57 98.44A2.5 2.5 0 0 1 61.04 96.68L61.94 90.09A1 1 0 0 0 60.95 88.96H55.14A2.5 2.5 0 0 1 53.08 85.04L62.43 71.56A2.5 2.5 0 0 1 66.96 73.32Z"/>
+    <clipPath id="on-back"><use href="#back"/></clipPath>
+    <clipPath id="on-front"><use href="#front"/></clipPath>
+    <linearGradient id="back-face" gradientUnits="userSpaceOnUse" x1="0" y1="4.93" x2="0" y2="120"><stop stop-color="#1c622a"/><stop offset="1" stop-color="#074116"/></linearGradient>
+    <linearGradient id="back-rim" gradientUnits="userSpaceOnUse" x1="0" y1="4.93" x2="0" y2="120"><stop stop-color="#b0d99d" stop-opacity="0.9"/><stop offset="0.3" stop-color="#83be68" stop-opacity="0.32"/><stop offset="0.8" stop-color="#62a654" stop-opacity="0.18"/><stop offset="1" stop-color="#73b25e" stop-opacity="0.35"/></linearGradient>
+    <linearGradient id="front-side" gradientUnits="userSpaceOnUse" x1="0" y1="52" x2="0" y2="120"><stop stop-color="#17772f"/><stop offset="1" stop-color="#04571d"/></linearGradient>
+    <linearGradient id="front-face" gradientUnits="userSpaceOnUse" x1="0" y1="52" x2="0" y2="120"><stop stop-color="#6faf5b"/><stop offset="0.5" stop-color="#499446"/><stop offset="1" stop-color="#429042"/></linearGradient>
+    <radialGradient id="front-glow" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="47.12" gradientTransform="translate(64 120) scale(1 0.89)"><stop stop-color="#b9dea9" stop-opacity=".75"/><stop offset=".5" stop-color="#95c97c" stop-opacity=".38"/><stop offset="1" stop-color="#73b25e" stop-opacity="0"/></radialGradient>
+    <linearGradient id="front-rim" gradientUnits="userSpaceOnUse" x1="0" y1="52" x2="0" y2="120"><stop stop-color="#eef9e9"/><stop offset="0.22" stop-color="#c2e3b4" stop-opacity="0.7"/><stop offset="0.6" stop-color="#b0d99d" stop-opacity="0.38"/><stop offset="1" stop-color="#dff2d7" stop-opacity="0.85"/></linearGradient>
+    <clipPath id="not-cut"><path clip-rule="evenodd" d="M-9-9H137V137H-9ZM66.96 73.32L66.06 79.91A1 1 0 0 0 67.05 81.04H72.86A2.5 2.5 0 0 1 74.92 84.96L65.57 98.44A2.5 2.5 0 0 1 61.04 96.68L61.94 90.09A1 1 0 0 0 60.95 88.96H55.14A2.5 2.5 0 0 1 53.08 85.04L62.43 71.56A2.5 2.5 0 0 1 66.96 73.32Z"/></clipPath>
+  </defs>
+  <g clip-path="url(#not-cut)">
+  <use href="#back" y="2.6" fill="#002206"/>
+  <g clip-path="url(#on-back)">
+    <use href="#back" fill="url(#back-face)"/>
+    <g fill="none" stroke="#000" stroke-linejoin="round">
+      <use href="#front" y="5" stroke-width="2" stroke-opacity="0.05"/>
+      <use href="#front" y="5" stroke-width="5" stroke-opacity="0.06"/>
+      <use href="#front" y="5" stroke-width="9" stroke-opacity="0.06"/>
+      <use href="#front" y="5" stroke-width="14" stroke-opacity="0.055"/>
+      <use href="#front" y="5" stroke-width="20" stroke-opacity="0.045"/>
+      <use href="#front" y="5" stroke-width="27" stroke-opacity="0.035"/>
+      <use href="#front" y="5" stroke-width="35" stroke-opacity="0.025"/>
+    </g>
+    <use href="#back" fill="none" stroke="url(#back-rim)" stroke-width="5"/>
+    <use href="#back" fill="none" stroke="#00390f" stroke-width="1.8"/>
+  </g>
+  <use href="#front" y="3.2" fill="url(#front-side)"/>
+  <g clip-path="url(#on-front)">
+    <use href="#front" fill="url(#front-face)"/>
+    <use href="#front" fill="url(#front-glow)"/>
+    <use href="#front" fill="none" stroke="url(#front-rim)" stroke-width="5.4"/>
+    <use href="#front" fill="none" stroke="#36893c" stroke-width="1.8"/>
+  </g>
+  <use href="#marks" y="1.6" fill="#d5edcb" fill-opacity=".75"/>
+  </g>
+  <path fill="#004b17" d="M66.96 73.32L66.72 75.07A2.5 2.5 0 0 0 62.43 74.76L53.21 88.05A2.5 2.5 0 0 1 53.08 85.04L62.43 71.56A2.5 2.5 0 0 1 66.96 73.32ZM66.38 80.78A1 1 0 0 0 67.05 81.04H72.86A2.5 2.5 0 0 1 74.92 84.96L74.79 85.15A2.5 2.5 0 0 0 72.86 84.24H67.05A1 1 0 0 1 66.06 83.11ZM61.28 98.13A2.5 2.5 0 0 1 61.04 96.68L61.62 92.42A1 1 0 0 1 61.94 93.29Z"/>
+</svg>

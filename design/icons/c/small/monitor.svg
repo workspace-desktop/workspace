@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="front-left" gradientUnits="userSpaceOnUse" x1="8" y1="0" x2="64" y2="0"><stop stop-color="#1a7a31"/><stop offset="1" stop-color="#04571d"/></linearGradient>
+    <linearGradient id="front-right" gradientUnits="userSpaceOnUse" x1="64" y1="0" x2="120" y2="0"><stop stop-color="#5aa04f"/><stop offset="1" stop-color="#87c16b"/></linearGradient>
+  </defs>
+  <g transform="translate(64) skewY(-9) scale(.96 1) translate(-64)">
+    <path fill="#7bb863" d="M12 12H64V45.23L57.09 31.41A3 3 0 0 0 51.85 31.18L34.69 59.07A3 3 0 0 1 32.13 60.5H24A3 3 0 0 0 21 63.5V64.5A3 3 0 0 0 24 67.5H40.51A3 3 0 0 0 43.07 66.07L50.49 54.01A3 3 0 0 1 55.73 54.24L64 70.77V104H12A8 8 0 0 1 4 96V20A8 8 0 0 1 12 12Z"/>
+    <path fill="url(#front-left)" d="M12 20H64V45.23L57.09 31.41A3 3 0 0 0 51.85 31.18L34.69 59.07A3 3 0 0 1 32.13 60.5H24A3 3 0 0 0 21 63.5V72.5A3 3 0 0 0 24 75.5H40.51A3 3 0 0 0 43.07 74.07L50.49 62.01A3 3 0 0 1 55.73 62.24L64 78.77V104H12A8 8 0 0 1 4 96V28A8 8 0 0 1 12 20Z"/>
+  </g>
+  <g transform="translate(64) skewY(9) scale(.96 1) translate(-64)">
+    <path fill="#c2e3b4" d="M64 12H116A8 8 0 0 1 124 20V96A8 8 0 0 1 116 104H64V70.77L73.01 88.79A3 3 0 0 0 78.29 88.96L93.44 62.99A3 3 0 0 1 96.03 61.5H104A3 3 0 0 0 107 58.5V57.5A3 3 0 0 0 104 54.5H87.42A3 3 0 0 0 84.82 55.99L79.3 65.45A3 3 0 0 1 74.03 65.28L64 45.23Z"/>
+    <path fill="url(#front-right)" d="M64 20H116A8 8 0 0 1 124 28V96A8 8 0 0 1 116 104H64V78.77L73.01 96.79A3 3 0 0 0 78.29 96.96L93.44 70.99A3 3 0 0 1 96.03 69.5H104A3 3 0 0 0 107 66.5V57.5A3 3 0 0 0 104 54.5H87.42A3 3 0 0 0 84.82 55.99L79.3 65.45A3 3 0 0 1 74.03 65.28L64 45.23Z"/>
+  </g>
+</svg>

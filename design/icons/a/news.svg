@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="back" gradientUnits="userSpaceOnUse" x1="8" y1="40" x2="120" y2="80"><stop stop-color="#197a31"/><stop offset="1" stop-color="#004e18"/></linearGradient>
+    <linearGradient id="front" gradientUnits="userSpaceOnUse" x1="8" y1="40" x2="120" y2="80"><stop stop-color="#86c06a"/><stop offset="1" stop-color="#006e25"/></linearGradient>
+  </defs>
+  <path fill="url(#back)" d="M16 10H92A6 6 0 0 1 98 16V17A3 3 0 0 1 95 20H27A5 5 0 0 0 22 25V95A3 3 0 0 1 19 98H16A6 6 0 0 1 10 92V16A6 6 0 0 1 16 10Z"/>
+  <path fill="url(#front)" d="M36 28H112A6 6 0 0 1 118 34V112A6 6 0 0 1 112 118H36A6 6 0 0 1 30 112V34A6 6 0 0 1 36 28ZM45.5 42A2.5 2.5 0 0 0 43 44.5V51.5A2.5 2.5 0 0 0 45.5 54H102.5A2.5 2.5 0 0 0 105 51.5V44.5A2.5 2.5 0 0 0 102.5 42ZM45.5 65A2.5 2.5 0 0 0 43 67.5V101.5A2.5 2.5 0 0 0 45.5 104H68.5A2.5 2.5 0 0 0 71 101.5V67.5A2.5 2.5 0 0 0 68.5 65ZM82.5 65A2.5 2.5 0 0 0 80 67.5V70.5A2.5 2.5 0 0 0 82.5 73H102.5A2.5 2.5 0 0 0 105 70.5V67.5A2.5 2.5 0 0 0 102.5 65ZM82.5 80.5A2.5 2.5 0 0 0 80 83V86A2.5 2.5 0 0 0 82.5 88.5H102.5A2.5 2.5 0 0 0 105 86V83A2.5 2.5 0 0 0 102.5 80.5ZM82.5 96A2.5 2.5 0 0 0 80 98.5V101.5A2.5 2.5 0 0 0 82.5 104H102.5A2.5 2.5 0 0 0 105 101.5V98.5A2.5 2.5 0 0 0 102.5 96Z"/>
+</svg>

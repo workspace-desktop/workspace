@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="front-left" gradientUnits="userSpaceOnUse" x1="8" y1="0" x2="64" y2="0"><stop stop-color="#1a7a31"/><stop offset="1" stop-color="#04571d"/></linearGradient>
+    <linearGradient id="front-right" gradientUnits="userSpaceOnUse" x1="64" y1="0" x2="120" y2="0"><stop stop-color="#5aa04f"/><stop offset="1" stop-color="#87c16b"/></linearGradient>
+  </defs>
+  <g transform="translate(64) skewY(-9) scale(.96 1) translate(-64)">
+    <path fill="#7bb863" d="M17 6H64V28H26A2 2 0 0 0 24 30V32A2 2 0 0 0 26 34H64V108H17A5 5 0 0 1 12 103V11A5 5 0 0 1 17 6ZM26 56A2 2 0 0 0 24 58V84A2 2 0 0 0 26 86H52A2 2 0 0 0 54 84V58A2 2 0 0 0 52 56Z"/>
+    <path fill="url(#front-left)" d="M17 14H64V28H26A2 2 0 0 0 24 30V40A2 2 0 0 0 26 42H64V108H17A5 5 0 0 1 12 103V19A5 5 0 0 1 17 14ZM26 56A2 2 0 0 0 24 58V92A2 2 0 0 0 26 94H52A2 2 0 0 0 54 92V58A2 2 0 0 0 52 56Z"/>
+  </g>
+  <g transform="translate(64) skewY(9) scale(.96 1) translate(-64)">
+    <path fill="#c2e3b4" d="M64 6H111A5 5 0 0 1 116 11V103A5 5 0 0 1 111 108H64V34H102A2 2 0 0 0 104 32V30A2 2 0 0 0 102 28H64ZM76 56A2 2 0 0 0 74 58A2 2 0 0 0 76 60H102A2 2 0 0 0 104 58A2 2 0 0 0 102 56ZM76 82A2 2 0 0 0 74 84A2 2 0 0 0 76 86H102A2 2 0 0 0 104 84A2 2 0 0 0 102 82Z"/>
+    <path fill="url(#front-right)" d="M64 14H111A5 5 0 0 1 116 19V103A5 5 0 0 1 111 108H64V42H102A2 2 0 0 0 104 40V30A2 2 0 0 0 102 28H64ZM76 56A2 2 0 0 0 74 58V66A2 2 0 0 0 76 68H102A2 2 0 0 0 104 66V58A2 2 0 0 0 102 56ZM76 82A2 2 0 0 0 74 84V92A2 2 0 0 0 76 94H102A2 2 0 0 0 104 92V84A2 2 0 0 0 102 82Z"/>
+  </g>
+</svg>

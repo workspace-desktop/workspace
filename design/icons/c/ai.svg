@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="back-left" gradientUnits="userSpaceOnUse" x1="8" y1="0" x2="64" y2="0"><stop stop-color="#0a6123"/><stop offset="1" stop-color="#004514"/></linearGradient>
+    <linearGradient id="back-right" gradientUnits="userSpaceOnUse" x1="64" y1="0" x2="120" y2="0"><stop stop-color="#278036"/><stop offset="1" stop-color="#4d9748"/></linearGradient>
+    <linearGradient id="front-left" gradientUnits="userSpaceOnUse" x1="8" y1="0" x2="64" y2="0"><stop stop-color="#1a7a31"/><stop offset="1" stop-color="#04571d"/></linearGradient>
+    <linearGradient id="front-right" gradientUnits="userSpaceOnUse" x1="64" y1="0" x2="120" y2="0"><stop stop-color="#5aa04f"/><stop offset="1" stop-color="#87c16b"/></linearGradient>
+  </defs>
+  <g transform="translate(64) skewY(-14) scale(.96 1) translate(-64)">
+    <path fill="#519a4a" d="M26 8H64V73H57.5V63.9A5.4 5.4 0 0 0 52.1 58.5H51.9A5.4 5.4 0 0 0 46.5 63.9V73H26A20 20 0 0 1 6 53V28A20 20 0 0 1 26 8Z"/>
+    <path fill="url(#back-left)" d="M26 14H64V73H57.5V63.9A5.4 5.4 0 0 0 52.1 58.5H51.9A5.4 5.4 0 0 0 46.5 63.9V73H26A20 20 0 0 1 6 53V34A20 20 0 0 1 26 14Z"/>
+    <path fill="#7bb863" d="M44 33H64V99.31A4 4 0 0 0 63.01 99.9L44.17 115.32A5 5 0 0 1 36 111.45V99.78A4 4 0 0 0 34 96.32A20 20 0 0 1 24 79V53A20 20 0 0 1 44 33ZM51.9 58.5A5.4 5.4 0 0 0 46.5 63.9V68.1A5.4 5.4 0 0 0 51.9 73.5H52.1A5.4 5.4 0 0 0 57.5 68.1V63.9A5.4 5.4 0 0 0 52.1 58.5Z"/>
+    <path fill="url(#front-left)" d="M44 39H64V99.31A4 4 0 0 0 63.01 99.9L44.17 115.32A5 5 0 0 1 36 111.45V99.78A4 4 0 0 0 34 96.32A20 20 0 0 1 24 79V59A20 20 0 0 1 44 39ZM51.9 58.5A5.4 5.4 0 0 0 46.5 63.9V74.1A5.4 5.4 0 0 0 51.9 79.5H52.1A5.4 5.4 0 0 0 57.5 74.1V63.9A5.4 5.4 0 0 0 52.1 58.5Z"/>
+  </g>
+  <g transform="translate(64) skewY(14) scale(.96 1) translate(-64)">
+    <path fill="#95c97c" d="M64 8H72A20 20 0 0 1 92 28V53A20 20 0 0 1 90.96 59.37A5.4 5.4 0 0 0 88.5 63.9V64.3A20 20 0 0 1 72 73H64Z"/>
+    <path fill="url(#back-right)" d="M64 14H72A20 20 0 0 1 92 34V53A20 20 0 0 1 90.96 59.37A5.4 5.4 0 0 0 88.5 63.9V64.3A20 20 0 0 1 72 73H64Z"/>
+    <path fill="#c2e3b4" d="M64 33H102A20 20 0 0 1 122 53V79A20 20 0 0 1 102 99H65.54A4 4 0 0 0 64 99.31ZM93.9 58.5A5.4 5.4 0 0 0 88.5 63.9V68.1A5.4 5.4 0 0 0 93.9 73.5H94.1A5.4 5.4 0 0 0 99.5 68.1V63.9A5.4 5.4 0 0 0 94.1 58.5Z"/>
+    <path fill="url(#front-right)" d="M64 39H102A20 20 0 0 1 122 59V79A20 20 0 0 1 102 99H65.54A4 4 0 0 0 64 99.31ZM93.9 58.5A5.4 5.4 0 0 0 88.5 63.9V74.1A5.4 5.4 0 0 0 93.9 79.5H94.1A5.4 5.4 0 0 0 99.5 74.1V63.9A5.4 5.4 0 0 0 94.1 58.5Z"/>
+  </g>
+</svg>

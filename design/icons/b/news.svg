@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <path id="back" d="M19 9H89A8 8 0 0 1 97 17V87A8 8 0 0 1 89 95H19A8 8 0 0 1 11 87V17A8 8 0 0 1 19 9Z"/>
+    <path id="front" d="M36 24H110A8 8 0 0 1 118 32V104A8 8 0 0 1 110 112H36A8 8 0 0 1 28 104V32A8 8 0 0 1 36 24Z"/>
+    <path id="marks" d="M45 38H101A3 3 0 0 1 104 41V48A3 3 0 0 1 101 51H45A3 3 0 0 1 42 48V41A3 3 0 0 1 45 38ZM45 62H66A3 3 0 0 1 69 65V95A3 3 0 0 1 66 98H45A3 3 0 0 1 42 95V65A3 3 0 0 1 45 62ZM82 62H101A3 3 0 0 1 104 65V67.5A3 3 0 0 1 101 70.5H82A3 3 0 0 1 79 67.5V65A3 3 0 0 1 82 62ZM82 76H101A3 3 0 0 1 104 79V81.5A3 3 0 0 1 101 84.5H82A3 3 0 0 1 79 81.5V79A3 3 0 0 1 82 76ZM82 89.5H101A3 3 0 0 1 104 92.5V95A3 3 0 0 1 101 98H82A3 3 0 0 1 79 95V92.5A3 3 0 0 1 82 89.5Z"/>
+    <clipPath id="on-back"><use href="#back"/></clipPath>
+    <clipPath id="on-front"><use href="#front"/></clipPath>
+    <linearGradient id="back-face" gradientUnits="userSpaceOnUse" x1="0" y1="9" x2="0" y2="95"><stop stop-color="#1c622a"/><stop offset="1" stop-color="#074116"/></linearGradient>
+    <linearGradient id="back-rim" gradientUnits="userSpaceOnUse" x1="0" y1="9" x2="0" y2="95"><stop stop-color="#b0d99d" stop-opacity="0.9"/><stop offset="0.3" stop-color="#83be68" stop-opacity="0.32"/><stop offset="0.8" stop-color="#62a654" stop-opacity="0.18"/><stop offset="1" stop-color="#73b25e" stop-opacity="0.35"/></linearGradient>
+    <linearGradient id="front-side" gradientUnits="userSpaceOnUse" x1="0" y1="24" x2="0" y2="112"><stop stop-color="#17772f"/><stop offset="1" stop-color="#04571d"/></linearGradient>
+    <linearGradient id="front-face" gradientUnits="userSpaceOnUse" x1="0" y1="24" x2="0" y2="112"><stop stop-color="#6faf5b"/><stop offset="0.5" stop-color="#499446"/><stop offset="1" stop-color="#429042"/></linearGradient>
+    <radialGradient id="front-glow" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="55.8" gradientTransform="translate(73 112) scale(1 0.98)"><stop stop-color="#b9dea9" stop-opacity=".75"/><stop offset=".5" stop-color="#95c97c" stop-opacity=".38"/><stop offset="1" stop-color="#73b25e" stop-opacity="0"/></radialGradient>
+    <linearGradient id="front-rim" gradientUnits="userSpaceOnUse" x1="0" y1="24" x2="0" y2="112"><stop stop-color="#eef9e9"/><stop offset="0.22" stop-color="#c2e3b4" stop-opacity="0.7"/><stop offset="0.6" stop-color="#b0d99d" stop-opacity="0.38"/><stop offset="1" stop-color="#dff2d7" stop-opacity="0.85"/></linearGradient>
+    <clipPath id="not-cut"><path clip-rule="evenodd" d="M-9-9H137V137H-9ZM45 38H101A3 3 0 0 1 104 41V48A3 3 0 0 1 101 51H45A3 3 0 0 1 42 48V41A3 3 0 0 1 45 38ZM45 62H66A3 3 0 0 1 69 65V95A3 3 0 0 1 66 98H45A3 3 0 0 1 42 95V65A3 3 0 0 1 45 62ZM82 62H101A3 3 0 0 1 104 65V67.5A3 3 0 0 1 101 70.5H82A3 3 0 0 1 79 67.5V65A3 3 0 0 1 82 62ZM82 76H101A3 3 0 0 1 104 79V81.5A3 3 0 0 1 101 84.5H82A3 3 0 0 1 79 81.5V79A3 3 0 0 1 82 76ZM82 89.5H101A3 3 0 0 1 104 92.5V95A3 3 0 0 1 101 98H82A3 3 0 0 1 79 95V92.5A3 3 0 0 1 82 89.5Z"/></clipPath>
+  </defs>
+  <g clip-path="url(#not-cut)">
+  <use href="#back" y="2.6" fill="#002206"/>
+  <g clip-path="url(#on-back)">
+    <use href="#back" fill="url(#back-face)"/>
+    <g fill="none" stroke="#000" stroke-linejoin="round">
+      <use href="#front" y="5" stroke-width="2" stroke-opacity="0.05"/>
+      <use href="#front" y="5" stroke-width="5" stroke-opacity="0.06"/>
+      <use href="#front" y="5" stroke-width="9" stroke-opacity="0.06"/>
+      <use href="#front" y="5" stroke-width="14" stroke-opacity="0.055"/>
+      <use href="#front" y="5" stroke-width="20" stroke-opacity="0.045"/>
+      <use href="#front" y="5" stroke-width="27" stroke-opacity="0.035"/>
+      <use href="#front" y="5" stroke-width="35" stroke-opacity="0.025"/>
+    </g>
+    <use href="#back" fill="none" stroke="url(#back-rim)" stroke-width="5"/>
+    <use href="#back" fill="none" stroke="#00390f" stroke-width="1.8"/>
+  </g>
+  <use href="#front" y="3.2" fill="url(#front-side)"/>
+  <g clip-path="url(#on-front)">
+    <use href="#front" fill="url(#front-face)"/>
+    <use href="#back" y="-3" fill="#004514" fill-opacity=".22" stroke="#cce8bf" stroke-width="1.6" stroke-opacity=".16"/>
+    <use href="#front" fill="url(#front-glow)"/>
+    <use href="#front" fill="none" stroke="url(#front-rim)" stroke-width="5.4"/>
+    <use href="#front" fill="none" stroke="#36893c" stroke-width="1.8"/>
+  </g>
+  <use href="#marks" y="1.6" fill="#d5edcb" fill-opacity=".75"/>
+  </g>
+  <path fill="#004b17" d="M45 38H101A3 3 0 0 1 104 41V44.2A3 3 0 0 0 101 41.2H45A3 3 0 0 0 42 44.2V41A3 3 0 0 1 45 38ZM45 62H66A3 3 0 0 1 69 65V68.2A3 3 0 0 0 66 65.2H45A3 3 0 0 0 42 68.2V65A3 3 0 0 1 45 62ZM82 62H101A3 3 0 0 1 104 65V67.5A3 3 0 0 1 103.98 67.85A3 3 0 0 0 101 65.2H82A3 3 0 0 0 79.02 67.85A3 3 0 0 1 79 67.5V65A3 3 0 0 1 82 62ZM82 76H101A3 3 0 0 1 104 79V81.5A3 3 0 0 1 103.98 81.85A3 3 0 0 0 101 79.2H82A3 3 0 0 0 79.02 81.85A3 3 0 0 1 79 81.5V79A3 3 0 0 1 82 76ZM82 89.5H101A3 3 0 0 1 104 92.5V95A3 3 0 0 1 103.98 95.35A3 3 0 0 0 101 92.7H82A3 3 0 0 0 79.02 95.35A3 3 0 0 1 79 95V92.5A3 3 0 0 1 82 89.5Z"/>
+</svg>

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <path id="back" d="M117 76.78V94.68A20.82 20.82 0 0 1 96.18 115.5H31.82A20.82 20.82 0 0 1 11 94.68V76.78A4.5 4.5 0 0 1 19.58 74.88L27.76 92.43A4.5 4.5 0 0 0 31.84 95.02H48.02A4.5 4.5 0 0 0 52.47 91.22L60.55 39.31A3.28 3.28 0 0 1 63.79 36.54H64.21A3.28 3.28 0 0 1 67.45 39.31L75.53 91.22A4.5 4.5 0 0 0 79.98 95.02L96.16 95.03A4.5 4.5 0 0 0 100.24 92.43L108.42 74.88A4.5 4.5 0 0 1 117 76.78Z"/>
+    <path id="front" d="M31.82 9.5H96.18A20.82 20.82 0 0 1 117 30.32V31.86A4.5 4.5 0 0 1 116.58 33.76L93.87 82.43A4.5 4.5 0 0 1 89.79 85.02H88.54A4.5 4.5 0 0 1 84.1 81.22L76.18 30.34A4.5 4.5 0 0 0 71.73 26.54H56.27A4.5 4.5 0 0 0 51.82 30.34L43.9 81.22A4.5 4.5 0 0 1 39.46 85.02H38.21A4.5 4.5 0 0 1 34.13 82.43L11.42 33.76A4.5 4.5 0 0 1 11 31.86V30.32A20.82 20.82 0 0 1 31.82 9.5Z"/>
+    <clipPath id="on-back"><use href="#back"/></clipPath>
+    <clipPath id="on-front"><use href="#front"/></clipPath>
+    <linearGradient id="back-face" gradientUnits="userSpaceOnUse" x1="0" y1="36.54" x2="0" y2="115.5"><stop stop-color="#1c622a"/><stop offset="1" stop-color="#074116"/></linearGradient>
+    <linearGradient id="back-rim" gradientUnits="userSpaceOnUse" x1="0" y1="36.54" x2="0" y2="115.5"><stop stop-color="#b0d99d" stop-opacity="0.9"/><stop offset="0.3" stop-color="#83be68" stop-opacity="0.32"/><stop offset="0.8" stop-color="#62a654" stop-opacity="0.18"/><stop offset="1" stop-color="#73b25e" stop-opacity="0.35"/></linearGradient>
+    <linearGradient id="front-side" gradientUnits="userSpaceOnUse" x1="0" y1="9.5" x2="0" y2="85.02"><stop stop-color="#17772f"/><stop offset="1" stop-color="#04571d"/></linearGradient>
+    <linearGradient id="front-face" gradientUnits="userSpaceOnUse" x1="0" y1="9.5" x2="0" y2="85.02"><stop stop-color="#6faf5b"/><stop offset="0.5" stop-color="#499446"/><stop offset="1" stop-color="#429042"/></linearGradient>
+    <radialGradient id="front-glow" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="65.72" gradientTransform="translate(64 85.02) scale(1 0.71)"><stop stop-color="#b9dea9" stop-opacity=".75"/><stop offset=".5" stop-color="#95c97c" stop-opacity=".38"/><stop offset="1" stop-color="#73b25e" stop-opacity="0"/></radialGradient>
+    <linearGradient id="front-rim" gradientUnits="userSpaceOnUse" x1="0" y1="9.5" x2="0" y2="85.02"><stop stop-color="#eef9e9"/><stop offset="0.22" stop-color="#c2e3b4" stop-opacity="0.7"/><stop offset="0.6" stop-color="#b0d99d" stop-opacity="0.38"/><stop offset="1" stop-color="#dff2d7" stop-opacity="0.85"/></linearGradient>
+  </defs>
+  <use href="#back" y="4" fill="#002206"/>
+  <g clip-path="url(#on-back)">
+    <use href="#back" fill="url(#back-face)"/>
+    <g fill="none" stroke="#000" stroke-linejoin="round">
+      <use href="#front" y="5" stroke-width="6" stroke-opacity="0.16"/>
+      <use href="#front" y="5" stroke-width="16" stroke-opacity="0.12"/>
+    </g>
+    <use href="#back" fill="none" stroke="url(#back-rim)" stroke-width="5"/>
+  </g>
+  <use href="#front" y="5" fill="url(#front-side)"/>
+  <g clip-path="url(#on-front)">
+    <use href="#front" fill="url(#front-face)"/>
+    <use href="#front" fill="url(#front-glow)"/>
+    <use href="#front" fill="none" stroke="url(#front-rim)" stroke-width="6"/>
+  </g>
+</svg>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="back" gradientUnits="userSpaceOnUse" x1="8" y1="40" x2="120" y2="80"><stop stop-color="#197a31"/><stop offset="1" stop-color="#004e18"/></linearGradient>
+    <linearGradient id="front" gradientUnits="userSpaceOnUse" x1="8" y1="40" x2="120" y2="80"><stop stop-color="#86c06a"/><stop offset="1" stop-color="#006e25"/></linearGradient>
+  </defs>
+  <path fill="url(#back)" d="M14 8H93A3 3 0 0 1 96 11V21A3 3 0 0 1 93 24H28A4 4 0 0 0 24 28V93A3 3 0 0 1 21 96H11A3 3 0 0 1 8 93V14A6 6 0 0 1 14 8Z"/>
+  <path fill="url(#front)" d="M38 32H114A6 6 0 0 1 120 38V114A6 6 0 0 1 114 120H38A6 6 0 0 1 32 114V38A6 6 0 0 1 38 32ZM50 48A2 2 0 0 0 48 50V62A2 2 0 0 0 50 64H102A2 2 0 0 0 104 62V50A2 2 0 0 0 102 48ZM50 80A2 2 0 0 0 48 82V102A2 2 0 0 0 50 104H70A2 2 0 0 0 72 102V82A2 2 0 0 0 70 80ZM86 80A2 2 0 0 0 84 82V86A2 2 0 0 0 86 88H102A2 2 0 0 0 104 86V82A2 2 0 0 0 102 80ZM86 96A2 2 0 0 0 84 98V102A2 2 0 0 0 86 104H102A2 2 0 0 0 104 102V98A2 2 0 0 0 102 96Z"/>
+</svg>
