@@ -292,6 +292,8 @@ impl Skia {
 }
 
 impl App for Skia {
+    type Msg = ();
+
     fn event(&mut self, s: Surf, ev: Ev) -> Ask {
         let i = s as usize;
         match ev {
@@ -352,5 +354,5 @@ impl App for Skia {
 }
 
 fn main() {
-    try_shell::run(|_, shm| Skia::new(shm));
+    try_shell::run(|_, shm, _| Skia::new(shm));
 }

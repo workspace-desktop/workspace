@@ -10,6 +10,7 @@ pub use wayland_client;
 use sctk::compositor::{CompositorHandler, CompositorState, Surface};
 use sctk::output::{OutputHandler, OutputState};
 use sctk::reexports::calloop::EventLoop;
+use sctk::reexports::calloop::channel::Event;
 use sctk::reexports::calloop::timer::{TimeoutAction, Timer};
 use sctk::reexports::calloop_wayland_source::WaylandSource;
 use sctk::registry::{ProvidesRegistryState, RegistryState};
@@ -56,7 +57,22 @@ pub enum Ask {
     ClosePopup,
 }
 
+/// Lets another thread wake the loop with a message for one surface.
+pub type Wake<M> = sctk::reexports::calloop::channel::Sender<(Surf, M)>;
+
 pub trait App: 'static {
+    /// What other threads send to the loop.
+    type Msg: Send + 'static;
+
+    fn message(&mut self, _: Surf, _: Self::Msg) -> Ask {
+        Ask::Nothing
+    }
+    /// The surface got or lost the keyboard.
+    fn focus(&mut self, _: Surf, _: bool) {}
+    /// Something that came up while drawing, such as a click by a screen reader.
+    fn take_ask(&mut self) -> Option<Ask> {
+        None
+    }
     fn event(&mut self, s: Surf, ev: Ev) -> Ask;
     /// Draw and commit. Returns true while something moves.
     fn draw(&mut self, s: Surf, wl: &wl_surface::WlSurface, size: (u32, u32)) -> bool;
@@ -89,9 +105,12 @@ struct State<A> {
     focus: Surf,
     clicked: Option<Instant>,
     first: bool,
+    /// The popup was opened without an input event, so it has no grab and no keyboard of its own.
+    /// The bar takes the keyboard for it.
+    borrowed_keyboard: bool,
 }
 
-pub fn run<A: App>(make: impl FnOnce(&Connection, &Shm) -> A) {
+pub fn run<A: App>(make: impl FnOnce(&Connection, &Shm, Wake<A::Msg>) -> A) {
     let conn = Connection::connect_to_env().expect("no Wayland display");
     let (globals, queue) = registry_queue_init::<State<A>>(&conn).unwrap();
     let qh = queue.handle();
@@ -110,7 +129,8 @@ pub fn run<A: App>(make: impl FnOnce(&Connection, &Shm) -> A) {
     };
     let bar = layer(Anchor::TOP);
     let dock = std::env::var_os("DOCK").map(|_| layer(Anchor::BOTTOM));
-    let app = make(&conn, &shm);
+    let (wake, woken) = sctk::reexports::calloop::channel::channel();
+    let app = make(&conn, &shm, wake);
     let mut state = State {
         app,
         registry: RegistryState::new(&globals),
@@ -129,6 +149,7 @@ pub fn run<A: App>(make: impl FnOnce(&Connection, &Shm) -> A) {
         focus: Surf::Bar,
         clicked: None,
         first: true,
+        borrowed_keyboard: false,
     };
     eprintln!("pid={}", std::process::id());
     let mut events = EventLoop::<State<A>>::try_new().unwrap();
@@ -143,6 +164,16 @@ pub fn run<A: App>(make: impl FnOnce(&Connection, &Shm) -> A) {
         .insert_source(Timer::from_duration(to_minute()), move |_, _, state| {
             state.slots[Surf::Bar as usize].dirty = true;
             TimeoutAction::ToDuration(to_minute())
+        })
+        .unwrap();
+    let from_thread = qh.clone();
+    events
+        .handle()
+        .insert_source(woken, move |event, _, state| {
+            if let Event::Msg((s, msg)) = event {
+                let ask = state.app.message(s, msg);
+                state.answer(&from_thread, s, ask, None);
+            }
         })
         .unwrap();
     loop {
@@ -179,6 +210,9 @@ impl<A: App> State<A> {
                 self.slots[s as usize].dirty = true;
             }
             spec::log_frame(start);
+            if let Some(ask) = self.app.take_ask() {
+                self.answer(qh, s, ask, None);
+            }
             if s == Surf::Bar && std::mem::take(&mut self.first) {
                 spec::log_start();
             }
@@ -191,6 +225,10 @@ impl<A: App> State<A> {
     }
 
     fn close_popup(&mut self) {
+        if std::mem::take(&mut self.borrowed_keyboard) {
+            self.bar.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+            self.bar.commit();
+        }
         if self.popup.is_some() {
             self.app.closed(Surf::Popup);
             self.popup = None;
@@ -200,7 +238,13 @@ impl<A: App> State<A> {
     }
 
     fn handle(&mut self, qh: &QueueHandle<Self>, s: Surf, ev: Ev, serial: u32) {
-        match self.app.event(s, ev) {
+        let ask = self.app.event(s, ev);
+        self.answer(qh, s, ask, Some(serial));
+    }
+
+    /// `serial` is that of the input event, and None if there was none.
+    fn answer(&mut self, qh: &QueueHandle<Self>, s: Surf, ask: Ask, serial: Option<u32>) {
+        match ask {
             Ask::Nothing => {}
             Ask::Redraw => self.slots[s as usize].dirty = true,
             Ask::ClosePopup => self.close_popup(),
@@ -218,8 +262,15 @@ impl<A: App> State<A> {
                 let popup =
                     Popup::from_surface(None, &positioner, qh, surface, &self.xdg).unwrap();
                 self.bar.get_popup(popup.xdg_popup());
-                if let Some(seat) = &self.seat {
-                    popup.xdg_popup().grab(seat, serial);
+                match (&self.seat, serial) {
+                    (Some(seat), Some(serial)) => popup.xdg_popup().grab(seat, serial),
+                    // A grab needs an input event. Without one the compositor would dismiss the
+                    // popup, so the bar takes the keyboard while it is open.
+                    _ => {
+                        self.borrowed_keyboard = true;
+                        self.bar.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+                        self.bar.commit();
+                    }
                 }
                 popup.wl_surface().commit();
                 self.popup = Some(popup);
@@ -287,8 +338,14 @@ impl<A: App> SeatHandler for State<A> {
 impl<A: App> KeyboardHandler for State<A> {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, wl: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
         self.focus = self.which(wl).unwrap_or(Surf::Bar);
+        if self.borrowed_keyboard && self.popup.is_some() {
+            self.focus = Surf::Popup;
+        }
+        self.app.focus(self.focus, true);
     }
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        self.app.focus(self.focus, false);
+    }
     fn press_key(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, key: KeyEvent) {
         let ev = match key.keysym {
             Keysym::Escape => Ev::Escape,
@@ -298,6 +355,9 @@ impl<A: App> KeyboardHandler for State<A> {
                 _ => return,
             },
         };
+        if self.borrowed_keyboard && self.popup.is_some() {
+            self.focus = Surf::Popup;
+        }
         self.handle(qh, self.focus, ev, serial);
     }
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}

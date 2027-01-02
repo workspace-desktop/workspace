@@ -12,6 +12,9 @@ egui_glow = { version = "0.38", default-features = false }
 egui_system_font_provider = "0.38"
 glutin = { version = "0.32", default-features = false, features = ["egl", "wayland"] }
 raw-window-handle = "0.6"
+# The versions that egui 0.38.1 goes with.
+accesskit = "0.25"
+accesskit_unix = "0.24"
 
 [profile.release]
 lto = true

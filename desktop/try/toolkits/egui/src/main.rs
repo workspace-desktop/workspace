@@ -1,5 +1,7 @@
 //! Throwaway: the test program with egui, drawn with glow into surfaces of smithay-client-toolkit.
 
+mod a11y;
+
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, ViewportId, pos2, vec2};
 use egui_glow::glow::{self, HasContext};
 use glutin::config::{ConfigSurfaceTypes, ConfigTemplateBuilder};
@@ -14,7 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use try_shell::spec::{self, *};
 use try_shell::wayland_client::{Connection, Proxy, protocol::wl_surface::WlSurface};
-use try_shell::{App, Ask, Ev, Surf};
+use try_shell::{App, Ask, Ev, Surf, Wake};
 
 struct Gl {
     display: Display,
@@ -38,6 +40,8 @@ struct Egui {
     start: Instant,
     opened: bool,
     width: f32,
+    a11y: a11y::Adapters,
+    ask: Option<Ask>,
 }
 
 fn panel() -> Color32 {
@@ -45,7 +49,7 @@ fn panel() -> Color32 {
 }
 
 impl Egui {
-    fn new(conn: &Connection) -> Self {
+    fn new(conn: &Connection, wake: Wake<a11y::Msg>) -> Self {
         let display = NonNull::new(conn.backend().display_ptr().cast()).unwrap();
         // SAFETY: the connection lives as long as the program.
         let display = unsafe {
@@ -82,6 +86,8 @@ impl Egui {
             start: Instant::now(),
             opened: false,
             width: 0.0,
+            a11y: a11y::Adapters::new(wake),
+            ask: None,
         }
     }
 
@@ -101,6 +107,8 @@ impl Egui {
     fn ui(&mut self, s: Surf, ui: &mut egui::Ui) -> bool {
         let area = ui.max_rect();
         ui.painter().rect_filled(area, CornerRadius::same(RADIUS as u8), panel());
+        let name = ["Bar", "Dock", "Popup"][s as usize];
+        ui.ctx().accesskit_node_builder(egui::accesskit_root_id(), |node| node.set_label(name));
         if s == Surf::Popup {
             return self.popup(ui);
         }
@@ -120,7 +128,13 @@ impl Egui {
         if s == Surf::Bar {
             let (x, w) = clock(area.width());
             let rect = Rect::from_min_size(pos2(x, 0.0), vec2(w, area.height()));
-            ui.put(rect, egui::Button::new(spec::clock_text()).frame(false));
+            let button = ui.put(rect, egui::Button::new(spec::clock_text()).frame(false));
+            // A click by the pointer already opened the popup when it was pressed.
+            let click = egui::accesskit::Action::Click;
+            if ui.input(|i| i.has_accesskit_action_request(button.id, click)) {
+                self.opened = true;
+                self.ask = Some(Ask::OpenPopup(self.width as i32 - 8));
+            }
         }
         moving
     }
@@ -133,6 +147,7 @@ impl Egui {
                 .hint_text("Search")
                 .desired_width(f32::INFINITY),
         );
+        ui.ctx().accesskit_node_builder(field.id, |node| node.set_label("Search"));
         if self.opened {
             field.request_focus();
             self.opened = false;
@@ -158,6 +173,28 @@ impl Egui {
 }
 
 impl App for Egui {
+    type Msg = a11y::Msg;
+
+    fn message(&mut self, s: Surf, msg: a11y::Msg) -> Ask {
+        match msg {
+            a11y::Msg::On => self.ctx.enable_accesskit(),
+            // Building trees stays on: another surface may still have a reader.
+            a11y::Msg::Off => return Ask::Nothing,
+            a11y::Msg::Action(request) => {
+                self.events[s as usize].push(egui::Event::AccessKitActionRequest(request));
+            }
+        }
+        Ask::Redraw
+    }
+
+    fn focus(&mut self, s: Surf, focused: bool) {
+        self.a11y.focus(s, focused);
+    }
+
+    fn take_ask(&mut self) -> Option<Ask> {
+        self.ask.take()
+    }
+
     fn event(&mut self, s: Surf, ev: Ev) -> Ask {
         let i = s as usize;
         let button = |x, y, pressed| egui::Event::PointerButton {
@@ -216,6 +253,7 @@ impl App for Egui {
 
     fn draw(&mut self, s: Surf, wl: &WlSurface, (w, h): (u32, u32)) -> bool {
         let i = s as usize;
+        self.a11y.open(s);
         let (nw, nh) = (NonZeroU32::new(w).unwrap(), NonZeroU32::new(h).unwrap());
         if s != Surf::Popup {
             self.width = w as f32;
@@ -263,6 +301,7 @@ impl App for Egui {
             .viewport_output
             .get(&id)
             .is_some_and(|v| v.repaint_delay.is_zero());
+        self.a11y.update(s, output.platform_output.accesskit_update.take());
         let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
 
         let painter = self.gl.painter.as_mut().unwrap();
@@ -275,6 +314,7 @@ impl App for Egui {
     }
 
     fn closed(&mut self, s: Surf) {
+        self.a11y.close(s);
         self.gl.surfaces[s as usize] = None;
         if let (Some(context), Some(bar)) = (&self.gl.context, &self.gl.surfaces[0]) {
             let _ = context.make_current(bar);
@@ -284,5 +324,5 @@ impl App for Egui {
 }
 
 fn main() {
-    try_shell::run(|conn, _| Egui::new(conn));
+    try_shell::run(|conn, _, wake| Egui::new(conn, wake));
 }
