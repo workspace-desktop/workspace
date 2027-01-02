@@ -27,6 +27,7 @@ import {
 import { holdClicks } from '../../../workspace-theme/clicks.js';
 import { pathTip, wrapTip } from '../../../workspace-theme/tooltip.js';
 import { sizeDockButton } from '../../indicators.js';
+import { schedulePopoverGc } from '../../popover.js';
 import { Thumbnails } from '../../thumbs.js';
 
 const LENSES = [
@@ -783,6 +784,7 @@ export function enable(ctx) {
         filterToggle.set_active(false);
         // The app list is read again on every open, so it need not stay in memory.
         apps = [];
+        schedulePopoverGc();
     });
     ctx.connect(btn, 'clicked', () => {
         if (pop.get_visible()) {

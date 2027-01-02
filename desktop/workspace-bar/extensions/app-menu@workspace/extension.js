@@ -572,11 +572,14 @@ export function enable(ctx) {
                 rh.set_tooltip_text(null);
             }
         });
-        ctx.connect(factory, 'unbind', (_f, item) => {
-            boundItems.delete(item);
-        });
         const refreshIcons = () => {
-            for (const { icon, info } of boundItems.values()) setAppImage(icon, info);
+            for (const [item, { icon, info }] of boundItems) {
+                if (!item.get_item()) {
+                    boundItems.delete(item);
+                    continue;
+                }
+                setAppImage(icon, info);
+            }
         };
         liveLists.add(refreshIcons);
         ctx.onCleanup(() => {

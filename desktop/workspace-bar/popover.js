@@ -37,6 +37,41 @@ export function gapOffset(Gtk, pop, gap = MENU_GAP) {
     }
 }
 
+let _gcMod = null;
+let _gcLoading = null;
+let _gcIdle = 0;
+
+function queuePopoverGc([GLib, System]) {
+    if (!GLib || !System || _gcIdle) return;
+    _gcIdle = GLib.idle_add(GLib.PRIORITY_LOW, () => {
+        _gcIdle = 0;
+        System.gc();
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
+/**
+ * Collect detached GTK widget wrappers on a low-priority idle after a popover
+ * closes. SpiderMonkey sees only the small JS wrapper, not the C widget tree
+ * behind it, so repeated menu opens otherwise grow glibc's main heap before GC
+ * runs and leave freed holes pinned below the break.
+ */
+export function schedulePopoverGc() {
+    if (_gcIdle) return;
+    if (_gcMod) {
+        queuePopoverGc(_gcMod);
+        return;
+    }
+    _gcLoading ??= Promise.all([
+        import('gi://GLib').then((m) => m.default, () => null),
+        import('system').then((m) => m.default, () => null),
+    ]).then((pair) => {
+        _gcMod = pair;
+        return pair;
+    });
+    _gcLoading.then(queuePopoverGc);
+}
+
 /**
  * A menu of the bar. It has no arrow, because it does not touch the bar.
  * `gap` returns the space to the bar, for the one menu that sits on it.
@@ -52,6 +87,7 @@ export function barPopover(Gtk, { gap = () => MENU_GAP, ...options } = {}) {
     // button or the side changed since the last time. The bar's editor changes
     // the side while it is open.
     for (const signal of ['realize', 'show', 'notify::position', 'notify::pointing-to']) pop.connect(signal, place);
+    pop.connect('closed', schedulePopoverGc);
     return pop;
 }
 
