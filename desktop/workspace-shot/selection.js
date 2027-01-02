@@ -40,11 +40,12 @@ export function keyAction(keyval, keys, ctrl = false) {
  * The pill's line under the mode buttons. `mode` is 'screen', 'window' or 'region';
  * `video` whether the shutter records; `region` the selection's size `{ w, h }` or
  * null; `screen` the chosen screen's number when there are several screens to pick
- * from, else null. The only source of this text, so `hintSamples` can list every
- * shape it takes.
+ * from, else null; `tooSmall` whether the selection is too small to record. The only
+ * source of this text, so `hintSamples` can list every shape it takes.
  */
-export function hintText(mode, video, region = null, screen = null) {
+export function hintText(mode, video, region = null, screen = null, tooSmall = false) {
     if (video) {
+        if (tooSmall) return 'Records the selected area. Make it larger to start.';
         const what = mode === 'region' ? 'the selected area' : mode === 'window' ? 'the highlighted window' : 'the whole screen';
         return `Records ${what}. Press Enter to start, and the screenshot key or the stop button to stop.`;
     }
@@ -74,6 +75,7 @@ export function hintSamples() {
         for (const video of [false, true]) {
             out.push(hintText(mode, video));
             out.push(hintText(mode, video, { w: HINT_WIDEST_SIDE, h: HINT_WIDEST_SIDE }, HINT_WIDEST_SCREEN));
+            out.push(hintText(mode, video, null, null, true));
         }
     }
     return [...new Set(out)];
@@ -249,6 +251,48 @@ export function fitRegion(r, width, height) {
 /** Whether a dragged rectangle is big enough to be a selection. */
 export function bigEnough(r) {
     return !!r && r.w >= MIN_REGION && r.h >= MIN_REGION;
+}
+
+/** The Core's smallest recording side, in logical pixels (recording.rs, MIN_SIDE). */
+const MIN_RECORD_SIDE = 64;
+
+/** The Core drops the last row or column of an odd picture (recording.rs, even_size). */
+const even = (v) => v - (v % 2);
+
+/**
+ * The answer of `run-recorder.sh --probe-min`, `{ w, h }` in pixels: the smallest
+ * picture any working encoder takes. No limit for anything else.
+ */
+export function parseMinimum(text) {
+    const m = /^(\d{1,5}) (\d{1,5})$/.exec(String(text ?? '').trim());
+    return { w: Number(m?.[1] ?? 0), h: Number(m?.[2] ?? 0) };
+}
+
+/**
+ * Null when the area `r`, in logical pixels on a screen with `scale`, can be
+ * recorded. Else the smallest that can, `{ w, h }` in pixels of the screen. `min` is
+ * the encoders' smallest picture (parseMinimum).
+ */
+export function tooSmallToRecord(r, scale, min) {
+    const pixels = (side) => even(Math.round(side * scale));
+    const need = (side) => Math.max(side + (side % 2), pixels(MIN_RECORD_SIDE));
+    const w = need(min.w);
+    const h = need(min.h);
+    const fits = r.w >= MIN_RECORD_SIDE && r.h >= MIN_RECORD_SIDE && pixels(r.w) >= w && pixels(r.h) >= h;
+    return fits ? null : { w, h };
+}
+
+/**
+ * Where the note about a too small area goes, `{ x, y }`: under the area `r`, else
+ * above it, else inside it, always on the screen and clear of `avoid` (the pill, or
+ * null). `size` is the note's `{ w, h }`, `screen` the screen's.
+ */
+export function notePlace(r, size, screen, avoid = null, gap = 10) {
+    const x = Math.round(clampTo(r.x + r.w / 2 - size.w / 2, gap, screen.w - size.w - 2 * gap));
+    const free = (y) => y >= gap && y + size.h <= screen.h - gap && !(avoid &&
+        x < avoid.x + avoid.w && x + size.w > avoid.x && y < avoid.y + avoid.h && y + size.h > avoid.y);
+    const y = [r.y + r.h + gap, r.y - size.h - gap, r.y + gap].find(free) ?? gap;
+    return { x, y: Math.round(y) };
 }
 
 /**

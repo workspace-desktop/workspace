@@ -81,11 +81,14 @@ import {
     hintText,
     keyAction,
     nextWindow,
+    notePlace,
     nudgeKey,
+    parseMinimum,
     parseSettings,
     pickSavedRegion,
     regionHit,
     rememberRegionIn,
+    tooSmallToRecord,
     windowAt,
     windowsOnScreen,
 } from './selection.js';
@@ -169,8 +172,9 @@ let recording = false;
 let recordingWatch = null; // the REC_STATE poll while recording (watchRecording)
 let indicator = null; // { win, time }: the stop control, see showIndicator
 // The recorder's encoder check (run-recorder.sh --probe), once per process:
-// { state: 'unknown' | 'probing' | 'ok' | 'none', detail }.
-const recorderProbe = { state: 'unknown', detail: '' };
+// { state: 'unknown' | 'probing' | 'ok' | 'none', detail, min }. `min` is the smallest
+// picture in pixels that any working encoder takes (--probe-min).
+const recorderProbe = { state: 'unknown', detail: '', min: parseMinimum('') };
 // Which sound choices can work (run-recorder.sh --probe-audio), checked when video
 // mode is active for an opening, since a microphone can come and go: choice id ->
 // null or the reason it cannot. Until the check answers, every choice is offered;
@@ -1533,6 +1537,73 @@ function showRect(o, r, s, handles) {
         if (on.has(t)) placeRubber(t.ov, t === s ? r : shiftRegion(r, s.origin, t.origin));
         showRubber(t.ov, on.has(t), handles);
     }
+    // A press that has not dragged yet is no area, and does not turn red.
+    const need = bigEnough(r) ? recordNeeds(r, s) : null;
+    for (const t of o.screens) showRecordLimit(t.ov, t === s ? need : null, r);
+    showShutter(need);
+}
+
+/** The physical pixels per logical pixel of screen `s`. */
+function scaleOf(s) {
+    return s.target?.output?.scale || s.ov.monitor?.get_scale?.() || 1;
+}
+
+/** What an area `r` on screen `s` needs to be recorded, or null when it is fine. */
+function recordNeeds(r, s) {
+    return videoMode ? tooSmallToRecord(r, scaleOf(s), recorderProbe.min) : null;
+}
+
+function noteText(need) {
+    return `At least ${need.w} × ${need.h} pixels`;
+}
+
+/**
+ * The frame of a selection too small to record: red, with a note beside it that says
+ * how large it has to be. `need` null takes both away. A screen reader hears the note
+ * when it appears.
+ */
+function showRecordLimit(ov, need, r = null) {
+    const was = ov.note.get_visible();
+    if (!need) {
+        if (!was) return;
+        ov.note.set_visible(false);
+        ov.canvas.remove_css_class('shot-too-small');
+        return;
+    }
+    ov.canvas.add_css_class('shot-too-small');
+    const text = noteText(need);
+    const changed = !was || ov.note.get_label() !== text;
+    ov.note.set_label(text);
+    ov.note.set_visible(true);
+    const natural = (o) => ov.note.measure(o, -1)[1];
+    // The margins count into the measured size.
+    const size = {
+        w: natural(Gtk.Orientation.HORIZONTAL) - ov.note.margin_start,
+        h: natural(Gtk.Orientation.VERTICAL) - ov.note.margin_top,
+    };
+    const [has, b] = ov.pill ? ov.pill.box.compute_bounds(ov.root) : [false, null];
+    const avoid = has ? { x: b.get_x(), y: b.get_y(), w: b.get_width(), h: b.get_height() } : null;
+    const at = notePlace(r, size, { w: ov.canvas.get_width(), h: ov.canvas.get_height() }, avoid);
+    ov.note.set_margin_start(at.x);
+    ov.note.set_margin_top(at.y);
+    if (changed) announce(ov.note, text);
+}
+
+/** Have a screen reader say `text` now (GTK 4.14). */
+function announce(widget, text) {
+    widget.announce?.(text, Gtk.AccessibleAnnouncementPriority.MEDIUM);
+}
+
+/** The shutter cannot start a recording of an area that is too small (`need`). */
+function showShutter(need) {
+    if (!pill || !videoMode) return;
+    const { snap, hint } = pill;
+    // Only a selection can be too small, so this is the hint of Region mode.
+    hint.set_label(hintText('region', true, null, null, !!need));
+    snap.set_sensitive(!need);
+    snap.set_tooltip_text(need ? noteText(need) : 'Start recording (Enter)');
+    if (need) snap.update_property([Gtk.AccessibleProperty.DESCRIPTION], [noteText(need)]);
+    else snap.reset_property(Gtk.AccessibleProperty.DESCRIPTION);
 }
 
 /**
@@ -1606,6 +1677,7 @@ function placeRubber(ov, r) {
 
 /** Show or hide the selection on `ov`, and its handles. */
 function showRubber(ov, on, handles = on) {
+    if (!on) showRecordLimit(ov, null);
     if (ov.selOn === on && ov.selHandles === (on && handles)) return;
     ov.selOn = on;
     ov.selHandles = on && handles;
@@ -1814,6 +1886,13 @@ function probeRecorder() {
         if (ok && out) {
             recorderProbe.state = 'ok';
             recorderProbe.detail = out;
+            // Only the graphics card's encoder has a smallest size above the Core's.
+            if (out === 'vah264enc') {
+                runRecorderProbe('--probe-min', (_ok, min) => {
+                    recorderProbe.min = parseMinimum(min);
+                    if (open) refreshUi();
+                });
+            }
         } else {
             recorderProbe.state = 'none';
             recorderProbe.detail = out.replace(/^none:\s*/, '') || 'the recorder could not run';
@@ -1860,9 +1939,8 @@ function recordRequest(o) {
     if (mode === 'region') {
         const r = ensureRegion(o);
         if (r) {
-            if (r.w < MIN_RECORD || r.h < MIN_RECORD) {
-                return { error: `Select an area of at least ${MIN_RECORD} × ${MIN_RECORD} to record.` };
-            }
+            const need = recordNeeds(r, r.s);
+            if (need) return { error: `Select an area of at least ${need.w} × ${need.h} pixels to record.` };
             rememberRegion();
             const g = regionToGlobal(r.s.origin, r);
             return { line: `REC ${flag}AREA ${g.x} ${g.y} ${g.w} ${g.h}` };
@@ -1872,9 +1950,6 @@ function recordRequest(o) {
     if (!screen) return { error: 'No screen to record.' };
     return { line: `REC ${flag}FULL ${screen}` };
 }
-
-/** The Core's smallest recording (recording.rs, MIN_SIDE). */
-const MIN_RECORD = 64;
 
 function startRecording(o) {
     const req = recordRequest(o);
@@ -2231,6 +2306,16 @@ function makeOverlay(target, monitor, home, layered) {
     badgeName.add_css_class('identify-name');
     badge.append(badgeName);
     root.add_overlay(badge);
+    // Says why a selection cannot be recorded (showRecordLimit). Under the pill, so it
+    // never covers a control.
+    const note = new Gtk.Label({
+        halign: Gtk.Align.START,
+        valign: Gtk.Align.START,
+        visible: false,
+        can_target: false,
+    });
+    note.add_css_class('shot-limit');
+    root.add_overlay(note);
     if (home) {
         ov.pill = buildPill();
         root.add_overlay(ov.pill.box);
@@ -2245,7 +2330,7 @@ function makeOverlay(target, monitor, home, layered) {
         });
     });
     Object.assign(ov, {
-        win, root, picture, veil, canvas, frame, badge, badgeNumber, badgeName,
+        win, root, picture, veil, canvas, frame, badge, badgeNumber, badgeName, note,
         sel: null, // the selection drawn here (placeRubber)
         selOn: false,
         selHandles: false,
@@ -2359,6 +2444,13 @@ function makeOverlay(target, monitor, home, layered) {
     canvas.connect('resize', (_a, width, height) => {
         const s = ov.current;
         if (!s || s.opening !== open || region?.s !== s || width <= 0 || height <= 0) return;
+        // The note beside a too small selection has its place once everything has a size.
+        if (ov.note.get_visible()) {
+            GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                if (ov.current === s && s.opening === open) showRegion();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
         if (region.x + region.w <= width && region.y + region.h <= height) return;
         if (partsOf(open, region, s).length > 1) return;
         region = { s, ...fitRegion(region, width, height) };
@@ -2713,8 +2805,10 @@ function refreshUi() {
         windowRow.append(name);
     }
     const chosenTarget = targets.find((t) => t.name === chosen);
-    // Every mode always has something to capture (captureNow).
+    // Every mode always has something to capture (captureNow). A recording of a region
+    // can be too small (showRect).
     snap.set_sensitive(true);
+    snap.reset_property(Gtk.AccessibleProperty.DESCRIPTION);
     // Recording: only with an encoder (run-recorder.sh --probe), else the button
     // says what is missing.
     const canRecord = recorderProbe.state === 'ok';
@@ -2889,6 +2983,12 @@ app.connect('activate', () => {
         /* Region and Window mode: the canvas draws the dim and the selection in the accent
          * (drawSelection reads this colour), so the window's own dim is off. */
         .shot-canvas { color: @workspace_accent; }
+        /* A selection too small to record, and the note that says so, in the red the
+         * GTK theme has for errors. */
+        .shot-canvas.shot-too-small { color: @error_color; }
+        .shot-limit { background: @error_color; color: #ffffff; border-radius: 99px;
+                      padding: 4px 12px; font-size: 12px; font-weight: 700;
+                      font-feature-settings: "tnum"; }
         window.workspace-shot.shot-canvas-dim { background: none; }
         /* Screen mode on several screens: the chosen one is framed in the accent,
          * the others sit under a veil. */

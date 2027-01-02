@@ -27,12 +27,15 @@ import {
     hintText,
     keyAction,
     nextWindow,
+    notePlace,
     nudgeKey,
+    parseMinimum,
     parseSettings,
     pickSavedRegion,
     regionHit,
     rememberRegionIn,
     restoreRegion,
+    tooSmallToRecord,
     windowAt,
     windowsOnScreen,
 } from '../selection.js';
@@ -304,8 +307,57 @@ for (const m of ['screen', 'window', 'region']) {
 check('the samples cover every hint', covered);
 check('a region hint shows its size', hintText('region', false, { w: 500, h: 300 }).startsWith('500 × 300.'));
 check('video mode says what it records', hintText('window', true).includes('the highlighted window'));
+check('an area too small to record does not offer to start', !hintText('region', true, null, null, true).includes('Press Enter'));
 check('several screens name the chosen one', hintText('screen', false, null, 2).includes('screen 2'));
 check('one screen does not', hintText('screen', false) === 'Captures the whole screen. Press Enter to capture.');
+
+// A recording has a smallest size, in pixels of the screen: the smallest that a
+// working encoder takes (run-recorder.sh --probe-min), and never less than the
+// Core's 64 logical pixels.
+const software = parseMinimum('0 0\n');
+const card = parseMinimum('128 128\n');
+check('the minimum is read', card.w === 128 && card.h === 128 && software.w === 0 && parseMinimum('none').h === 0);
+const need = (w, h, scale, min) => {
+    const n = tooSmallToRecord({ w, h }, scale, min);
+    return n ? `${n.w}x${n.h}` : 'ok';
+};
+check('471 x 86 records with a software encoder', need(471, 86, 1, software) === 'ok');
+check('and not with the graphics card only', need(471, 86, 1, card) === '128x128');
+for (const [w, h, scale, min, want] of [
+    [64, 64, 1, software, 'ok'],
+    [63, 64, 1, software, '64x64'],
+    [128, 128, 1, card, 'ok'],
+    // An odd side loses a pixel, so 129 is 128 in the video.
+    [129, 128, 1, card, 'ok'],
+    [127, 200, 1, card, '128x128'],
+    [200, 127, 1, card, '128x128'],
+    // At 150 % 64 logical pixels are 96 of the screen, and 86 are 129, so 128.
+    [64, 64, 1.5, software, 'ok'],
+    [63, 200, 1.5, software, '96x96'],
+    [86, 86, 1.5, card, 'ok'],
+    [84, 86, 1.5, card, '128x128'],
+    [471, 86, 1.5, card, 'ok'],
+    // 64 x 1.333 is 85, 84 in the video. 63 logical pixels are 84 too, but the Core
+    // takes 64 only.
+    [64, 64, 4 / 3, software, 'ok'],
+    [63, 64, 4 / 3, software, '84x84'],
+]) {
+    const got = need(w, h, scale, min);
+    check(`${w} x ${h} at ${scale} with a minimum of ${min.w}`, got === want, got);
+}
+
+// The note about it is under the area, else above it, else inside, and never under
+// the pill.
+const note = { w: 200, h: 24 };
+const monitor = { w: 1920, h: 1080 };
+const pillAt = { x: 660, y: 830, w: 600, h: 200 };
+const at = (r, avoid = pillAt) => JSON.stringify(notePlace(r, note, monitor, avoid));
+check('under the area', at({ x: 400, y: 100, w: 100, h: 60 }) === '{"x":350,"y":170}', at({ x: 400, y: 100, w: 100, h: 60 }));
+check('above it at the bottom', at({ x: 400, y: 1020, w: 100, h: 60 }) === '{"x":350,"y":986}');
+check('above it over the pill', at({ x: 900, y: 780, w: 100, h: 60 }) === '{"x":850,"y":746}');
+check('on the screen at the left edge', at({ x: 0, y: 100, w: 20, h: 20 }) === '{"x":10,"y":130}');
+check('and at the right edge', at({ x: 1900, y: 100, w: 20, h: 20 }) === '{"x":1710,"y":130}');
+check('inside an area as high as the screen', at({ x: 0, y: 0, w: 60, h: 1080 }) === '{"x":10,"y":10}');
 
 print(`selection: ${passes} passed, ${failures} failed`);
 if (failures) System.exit(1);
