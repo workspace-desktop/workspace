@@ -3433,8 +3433,12 @@ delegate_seat!(WorkspaceCore);
 /// reservation arms in smithay's zone subtraction:
 ///   0: reserves HEIGHT (a top/bottom bar) — claims the full edge first
 ///   1: reserves WIDTH (a side dock) — tucks between the horizontal bars
-///   2: zone-respecting (`exclusive: 0`) — fits the remaining usable area
-///   3: zone-ignoring (`exclusive: -1`, free bars / overlays) — full screen
+///   2: notifications — zone-respecting too, but under the others of their layer
+///   3: zone-respecting (`exclusive: 0`) — fits the remaining usable area
+///   4: zone-ignoring (`exclusive: -1`, free bars / overlays) — full screen
+///
+/// The map's order is also the stacking order of a layer, later ones in front. So a
+/// notification never covers a recording's stop button or a panel there.
 fn layer_arrange_rank(layer: &LayerSurface) -> u8 {
     use smithay::wayland::shell::wlr_layer::{Anchor, ExclusiveZone, LayerSurfaceCachedState};
     let data = with_states(layer.wl_surface(), |states| {
@@ -3464,11 +3468,12 @@ fn layer_arrange_rank(layer: &LayerSurface) -> u8 {
             } else if a.contains(Anchor::TOP) || a.contains(Anchor::BOTTOM) {
                 0
             } else {
-                2 // exclusive without anchors reserves nothing in arrange()
+                3 // exclusive without anchors reserves nothing in arrange()
             }
         }
-        ExclusiveZone::Neutral => 2,
-        ExclusiveZone::DontCare => 3,
+        ExclusiveZone::Neutral if layer.namespace() == "workspace-notifications" => 2,
+        ExclusiveZone::Neutral => 3,
+        ExclusiveZone::DontCare => 4,
     }
 }
 

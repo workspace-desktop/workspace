@@ -1,4 +1,6 @@
-import { DEFAULT_RULE, MAX_APPS, notificationApp, ruleFor, showsCards, soundsEnabled, deliveryFor } from '../rules.js';
+import {
+    DEFAULT_RULE, MAX_APPS, notificationApp, ruleFor, showsCards, showsOverFullscreen, soundsEnabled, deliveryFor,
+} from '../rules.js';
 import { MAX_THEME_CACHE, OWN_SOUND, SoundPlayer, resolveThemeSound, soundRequest } from '../sound.js';
 import { SeenApps } from '../seen-apps.js';
 import GLib from 'gi://GLib';
@@ -43,6 +45,8 @@ check('unconfigured apps reuse the frozen default rule',
     ruleFor({}, 'name:Unconfigured') === DEFAULT_RULE && ruleFor({ apps: { 'name:Bad': null } }, 'name:Bad') === DEFAULT_RULE);
 check('an explicit switch setting takes precedence over a legacy silent alert',
     !soundsEnabled({}, 'none') && soundsEnabled({ sounds: true }, 'none') && !soundsEnabled({ sounds: false }));
+check('notifications show over fullscreen apps unless the person turned that off',
+    showsOverFullscreen({}) && showsOverFullscreen(undefined) && !showsOverFullscreen({ overFullscreen: false }));
 check('the default sound is our own',
     [{}, { alertSound: 'default' }].every((r) => soundRequest(r).file === OWN_SOUND) && GLib.file_test(OWN_SOUND, GLib.FileTest.IS_REGULAR));
 check('app sound name takes precedence over the configured default',

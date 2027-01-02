@@ -143,3 +143,46 @@ fn a_covered_bar_that_moves_what_shows_repaints_the_screen() {
     assert_eq!(top(&mut desk), 32);
     assert!(desk.repaints(), "the one in front made room");
 }
+
+impl Desk {
+    /// A box of 300 by 60 in the top right corner of the main screen, on the layer in
+    /// front of everything, as notifications and the recording's stop control are.
+    fn corner(&mut self, name: &str) -> (WlSurface, ZwlrLayerSurfaceV1) {
+        use zwlr_layer_surface_v1::Anchor;
+        let q = self.queue.handle();
+        let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
+        let shell = self.app.layers.as_ref().unwrap();
+        let layer = shell.get_layer_surface(&surface, None, Layer::Overlay, name.into(), &q, ());
+        layer.set_anchor(Anchor::Top | Anchor::Right);
+        layer.set_size(300, 60);
+        surface.commit();
+        self.pump();
+        let format = wl_shm::Format::Xrgb8888;
+        let buffer = self.pool.create_buffer(0, 300, 60, 1200, format, &q, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        self.pump();
+        (surface, layer)
+    }
+}
+
+#[test]
+fn a_notification_lies_under_the_rest_of_its_layer() {
+    // Whichever comes first, a notification never takes the clicks of another one there.
+    for toast_first in [true, false] {
+        let mut desk = Desk::new("floating");
+        let mut names = ["workspace-notifications", "workspace-shot"];
+        if !toast_first {
+            names.reverse();
+        }
+        let _open: Vec<_> = names.iter().map(|name| desk.corner(name)).collect();
+        let output = desk.state().primary_output().unwrap();
+        let map = smithay::desktop::layer_map_for_output(&output);
+        let front = map.layer_under(WlrLayer::Overlay, (1200.0, 30.0)).unwrap();
+        assert_eq!(
+            front.namespace(),
+            "workspace-shot",
+            "notification first: {toast_first}"
+        );
+    }
+}

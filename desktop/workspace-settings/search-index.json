@@ -1327,6 +1327,16 @@
      ]
     },
     {
+     "id": "show-over-fullscreen-apps",
+     "title": "Show over fullscreen apps",
+     "keywords": [
+      "full screen",
+      "game",
+      "film",
+      "video"
+     ]
+    },
+    {
      "id": "warn-me-when-memory-is-almost-full",
      "title": "Warn me when memory is almost full",
      "keywords": [
