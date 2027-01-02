@@ -352,6 +352,52 @@ async function runChild() {
         assert(now[1] === first[0], 'the surviving window keeps its button');
         assert(now[0] !== first[1] && now[0].get_tooltip_text() === 'three', 'the new window is first');
 
+        // The tooltip of an app with several windows is its list, built anew after a change.
+        {
+            const custom = Gtk.Tooltip.prototype.set_custom;
+            let shown = null;
+            Gtk.Tooltip.prototype.set_custom = function (w) {
+                shown = w;
+                custom.call(this, w);
+            };
+            const hover = (button) => {
+                shown = null;
+                button.emit('query-tooltip', 0, 0, false, new Gtk.Tooltip());
+                if (!shown) return null;
+                const texts = [];
+                for (let c = shown.get_first_child(); c; c = c.get_next_sibling()) texts.push(c.get_label());
+                return texts.join('|');
+            };
+            // A taskbar of its own, which groups the windows of an app.
+            const dir = GLib.build_filenamev([state, 'group-data']);
+            GLib.mkdir_with_parents(dir, 0o700);
+            GLib.file_set_contents(GLib.build_filenamev([dir, 'settings.json']), '{"group":true}');
+            let grouped = null;
+            const show = async (list) => {
+                await setWindows(list);
+                grouped ??= enable({ ...ctx, dataDir: dir }).widget;
+                await emit(1);
+                await wait(200);
+                const button = grouped.get_first_child();
+                assert(button && !button.get_next_sibling(), 'one button for one app');
+                return button;
+            };
+            const button = await show([win(5, 'foot', 'shell'), win(6, 'foot', 'editor')]);
+            assert(hover(button) === 'shell|editor', `two windows: ${shown && hover(button)}`);
+            const list = shown;
+            hover(button);
+            assert(shown === list, 'unchanged windows keep their list');
+            await show([win(5, 'foot', 'shell, retitled'), win(6, 'foot', 'editor')]);
+            assert(hover(button) === 'shell, retitled|editor', 'a changed title makes a new list');
+            await show([win(6, 'foot', 'editor')]);
+            assert(hover(button) === null, 'one window has the plain tooltip, not a list');
+            assert(button.get_tooltip_text() === 'editor', `one window: ${button.get_tooltip_text()}`);
+            Gtk.Tooltip.prototype.set_custom = custom;
+            await setWindows(windows);
+            await emit(1);
+            await wait(200);
+        }
+
         // Windows of one app in a list: one line each, whatever their titles hold.
         const { windowList } = await import('../window-list.js');
         const titles = [`${'a long page title '.repeat(20)}- Browser`, 'two\nlines\u2028here', '漢'.repeat(200)];
