@@ -313,22 +313,20 @@ impl Bars {
         let placed = (items.into_iter().flatten())
             .filter(|it| it.get("enabled") != Some(&Value::Bool(false)))
             .count();
-        ui.horizontal_wrapped(|ui| {
-            mark.around(ui, &["widgets"], |ui| {
-                ui.label(match placed {
-                    1 => "1 widget".to_owned(),
-                    n => format!("{n} widgets"),
+        mark.around(ui, &["widgets"], |ui| {
+            ui.label(match placed {
+                1 => "1 widget".to_owned(),
+                n => format!("{n} widgets"),
+            });
+        });
+        mark.around(ui, &["remove-a-bar", "remove-bar"], |ui| {
+            if remove.show(ui) {
+                self.removing = Some(Doomed {
+                    at: n,
+                    bar: bar.clone(),
+                    status,
                 });
-            });
-            mark.around(ui, &["remove-a-bar", "remove-bar"], |ui| {
-                if remove.show(ui) {
-                    self.removing = Some(Doomed {
-                        at: n,
-                        bar: bar.clone(),
-                        status,
-                    });
-                }
-            });
+            }
         });
     }
 

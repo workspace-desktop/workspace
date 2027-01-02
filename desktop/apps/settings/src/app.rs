@@ -250,8 +250,12 @@ impl Settings {
         let matches = catalog::find(self.search.text());
         let mut found: Vec<Found<'static, Hit>> = Vec::new();
         let color = style::dim(ui.visuals());
+        // After settings, only pages whose name fits: the others are marked below anyway.
+        let query = self.search.text().trim().to_lowercase();
+        let is_listed =
+            |p: usize| !matches.setting_first || PAGES[p].title.to_lowercase().contains(&query);
         let pages = |found: &mut Vec<Found<'static, Hit>>| {
-            for &p in matches.pages.iter().take(6) {
+            for &p in matches.pages.iter().filter(|p| is_listed(**p)).take(6) {
                 let page = &PAGES[p];
                 let picture = Picture::Icon(Icon(page.icon), color);
                 let place = catalog::GROUPS[page.group];

@@ -209,14 +209,14 @@ impl Notifications {
             }
             Some(_) => {}
         }
-        if ui.available_width() < 860.0 {
+        if ui.available_width() < 900.0 {
             self.general(ui, shared, mark, &service);
             parts::line(ui);
             self.apps(ui, shared, mark, &service);
         } else {
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 48.0;
-                ui.allocate_ui(egui::vec2(300.0, 0.0), |ui| {
+                ui.spacing_mut().item_spacing.x = 32.0;
+                ui.allocate_ui(egui::vec2(260.0, 0.0), |ui| {
                     ui.vertical(|ui| self.general(ui, shared, mark, &service));
                 });
                 ui.vertical(|ui| self.apps(ui, shared, mark, &service));
@@ -303,13 +303,13 @@ impl Notifications {
                 return;
             }
             hint(ui, "Urgent banners appear during Do not disturb too.");
-            let is_wide = ui.available_width() >= 640.0;
+            let is_wide = ui.available_width() >= 660.0;
             for app in &service.apps {
                 parts::line(ui);
                 ui.push_id(&app.key, |ui| {
                     if is_wide {
                         ui.horizontal(|ui| {
-                            let size = egui::vec2(180.0, 24.0);
+                            let size = egui::vec2(160.0, 24.0);
                             let name = egui::Label::new(&app.name).truncate();
                             ui.allocate_ui(size, |ui| {
                                 ui.set_width(size.x);
