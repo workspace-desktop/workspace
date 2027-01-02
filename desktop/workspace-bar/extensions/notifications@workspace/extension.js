@@ -1,4 +1,4 @@
-import { barPopover } from '../../popover.js';
+import { barPopover, schedulePopoverGc } from '../../popover.js';
 
 // Notifications — the bell. Talks to workspace-notifications daemon over
 // org.workspacedesktop.Notifications1 (on the daemon's own name, org.workspacedesktop.Notifications
@@ -138,7 +138,10 @@ export function enable(ctx) {
             popover = barPopover(Gtk);
             popover.add_css_class('workspace-menu');
             popover.set_parent(button);
-            ctx.connect(popover, 'closed', () => popover?.set_child(null));
+            ctx.connect(popover, 'closed', () => {
+                popover?.set_child(null);
+                schedulePopoverGc();
+            });
         }
         const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12 });
         v.add_css_class('notif-center');

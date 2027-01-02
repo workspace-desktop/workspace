@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { acrossBar, barPopover, gapOffset, MENU_GAP } from '../popover.js';
+import { acrossBar, barPopover, dropOnClose, gapOffset, MENU_GAP } from '../popover.js';
 
 const Gtk = { PositionType: { LEFT: 'left', RIGHT: 'right', TOP: 'top', BOTTOM: 'bottom' } };
 class Widget {
@@ -22,23 +22,29 @@ Gtk.Popover = class extends Widget {
         this.options = options;
         this.offset = [0, 0];
         this.signals = {};
+        this.calls = [];
         this.side = 'bottom';
         this.pointing = null;
     }
-    connect(name, cb) { this.signals[name] = cb; }
+    connect(name, cb) {
+        (this.signals[name] ??= []).push(cb);
+    }
+    emit(name) { for (const cb of this.signals[name] ?? []) cb(this); }
     get_position() { return this.side; }
     get_pointing_to() { return [!!this.pointing, this.pointing]; }
     get_offset() { return this.offset; }
     set_offset(x, y) { this.offset = [x, y]; this.moved = (this.moved ?? 0) + 1; }
+    set_child(child) { this.child = child; this.calls.push(['set_child', child]); }
+    unparent() { this.parent = null; this.calls.push(['unparent']); }
 };
 
 const open = (parent, side, pointing = null) => {
     const pop = barPopover(Gtk, { autohide: false, has_arrow: true });
     Object.assign(pop, { parent, side, pointing });
-    pop.signals.realize();
-    pop.signals.show();
-    pop.signals['notify::position']();
-    pop.signals['notify::pointing-to']();
+    pop.emit('realize');
+    pop.emit('show');
+    pop.emit('notify::position');
+    pop.emit('notify::pointing-to');
     assert.equal(pop.moved ?? 0, pop.offset.some(Boolean) ? 1 : 0, 'it moves at most once per opening');
     return pop;
 };
@@ -57,9 +63,22 @@ assert.equal(open(button, 'bottom').options.autohide, false);
 {
     const pop = barPopover(Gtk, { gap: () => 0 });
     Object.assign(pop, { parent: button, side: 'top' });
-    pop.signals.realize();
+    pop.emit('realize');
     assert.deepEqual(pop.offset, [0, -4]);
     assert.equal('gap' in pop.options, false, 'GTK does not know this option');
+    assert.equal('closed' in pop.signals, false, 'barPopover does not schedule GC for every popover');
+}
+
+// One-shot popovers drop their child before unparenting on close.
+{
+    const pop = barPopover(Gtk);
+    pop.parent = button;
+    pop.child = new Widget(pop, [0, 0, 10, 10]);
+    dropOnClose(pop);
+    pop.emit('closed');
+    assert.deepEqual(pop.calls, [['set_child', null], ['unparent']]);
+    assert.equal(pop.child, null);
+    assert.equal(pop.parent, null);
 }
 
 const side = new Widget(null, [0, 0, 60, 800], ['bar-surface']);

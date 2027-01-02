@@ -1,4 +1,4 @@
-import { barPopover } from '../../popover.js';
+import { barPopover, clearPopoverChild, dropOnClose, schedulePopoverGc } from '../../popover.js';
 import { pipedProcess } from '../../../workspace-launcher/apps.js';
 
 // Script Widget — the ecosystem escape hatch, modeled on GNOME's Argos
@@ -132,16 +132,25 @@ export function enable(ctx) {
         }
     };
 
+    const dropPopover = (ui) => {
+        if (!ui.popover) return;
+        const p = ui.popover;
+        ui.popover = null;
+        p.popdown();
+        clearPopoverChild(p);
+        if (p.get_parent()) p.unparent();
+    };
+
     const openMenu = (path, ui) => {
         if (!ui.menu.length) { runScript(path, ui); return; }
-        // One popover per item, rebuilt per open — a new popover per click
-        // would pile up as hidden children of the button (leak).
-        if (ui.popover) {
-            ui.popover.unparent();
-            ui.popover = null;
-        }
+        dropPopover(ui);
         const pop = barPopover(Gtk);
         ui.popover = pop;
+        dropOnClose(pop);
+        pop.connect('closed', (p) => {
+            if (ui.popover === p) ui.popover = null;
+            schedulePopoverGc();
+        });
         pop.add_css_class('workspace-menu');
         const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
         for (const entry of ui.menu.slice(0, 20)) {
@@ -220,6 +229,7 @@ export function enable(ctx) {
         }
         for (const [path, ui] of items) {
             if (!seen.has(path)) {
+                dropPopover(ui);
                 box.remove(ui.button);
                 items.delete(path);
             }
@@ -234,6 +244,9 @@ export function enable(ctx) {
 
     rescan();
     ctx.timeoutAddSeconds(10, () => { rescan(); return GLib.SOURCE_CONTINUE; });
+    ctx.onCleanup(() => {
+        for (const ui of items.values()) dropPopover(ui);
+    });
 
     return {
         widget: box,

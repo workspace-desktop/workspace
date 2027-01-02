@@ -37,27 +37,27 @@ export function gapOffset(Gtk, pop, gap = MENU_GAP) {
     }
 }
 
+const GC_DELAY_MS = 500;
 let _gcMod = null;
 let _gcLoading = null;
-let _gcIdle = 0;
+let _gcTimer = 0;
 
 function queuePopoverGc([GLib, System]) {
-    if (!GLib || !System || _gcIdle) return;
-    _gcIdle = GLib.idle_add(GLib.PRIORITY_LOW, () => {
-        _gcIdle = 0;
+    if (!GLib || !System) return;
+    if (_gcTimer) GLib.source_remove(_gcTimer);
+    _gcTimer = GLib.timeout_add(GLib.PRIORITY_LOW, GC_DELAY_MS, () => {
+        _gcTimer = 0;
         System.gc();
         return GLib.SOURCE_REMOVE;
     });
 }
 
 /**
- * Collect detached GTK widget wrappers on a low-priority idle after a popover
- * closes. SpiderMonkey sees only the small JS wrapper, not the C widget tree
- * behind it, so repeated menu opens otherwise grow glibc's main heap before GC
- * runs and leave freed holes pinned below the break.
+ * Collect detached GTK widget wrappers after a menu that drops its content
+ * closes. Waits 500 ms so close animations finish first, and restarts the wait
+ * on each new close.
  */
 export function schedulePopoverGc() {
-    if (_gcIdle) return;
     if (_gcMod) {
         queuePopoverGc(_gcMod);
         return;
@@ -73,21 +73,63 @@ export function schedulePopoverGc() {
 }
 
 /**
+ * Detach a popover's child tree using official container APIs so nested boxes
+ * captured in button click handlers cannot keep buttons rooted as GObjects
+ * after the popover closes.
+ */
+export function clearPopoverChild(pop) {
+    const clearSubtree = (w) => {
+        if (!w) return;
+        if (typeof w.remove === 'function') {
+            for (let c = w.get_first_child(); c;) {
+                const next = c.get_next_sibling();
+                clearSubtree(c);
+                w.remove(c);
+                c = next;
+            }
+        } else if (typeof w.set_child === 'function') {
+            const c = w.get_child?.();
+            if (c) {
+                w.set_child(null);
+                clearSubtree(c);
+            }
+        }
+    };
+    const child = pop.get_child?.();
+    pop.set_child(null);
+    clearSubtree(child);
+}
+
+/**
+ * Clear a one-shot popover's child tree before unparenting it on close.
+ * Menu entries refer back to the popover (and their enclosing box) so they
+ * can close it; detaching the tree breaks those cycles.
+ */
+export function dropOnClose(pop) {
+    pop.connect('closed', (p) => {
+        clearPopoverChild(p);
+        p.unparent();
+    });
+}
+
+/**
  * A menu of the bar. It has no arrow, because it does not touch the bar.
  * `gap` returns the space to the bar, for the one menu that sits on it.
  */
 export function barPopover(Gtk, { gap = () => MENU_GAP, ...options } = {}) {
     const pop = new Gtk.Popover({ ...options, has_arrow: false });
-    const place = () => {
-        const [x, y] = gapOffset(Gtk, pop, gap());
-        const [oldX, oldY] = pop.get_offset();
-        if (x !== oldX || y !== oldY) pop.set_offset(x, y);
+    // Take the popover from the signal argument instead of closing over `pop`:
+    // a signal closure that captures its own widget forms a GObject/JS cycle
+    // that keeps one-shot popovers alive after unparent().
+    const place = (p) => {
+        const [x, y] = gapOffset(Gtk, p, gap());
+        const [oldX, oldY] = p.get_offset();
+        if (x !== oldX || y !== oldY) p.set_offset(x, y);
     };
     // Before GTK places it for the first time, and again whenever the bar, the
     // button or the side changed since the last time. The bar's editor changes
     // the side while it is open.
     for (const signal of ['realize', 'show', 'notify::position', 'notify::pointing-to']) pop.connect(signal, place);
-    pop.connect('closed', schedulePopoverGc);
     return pop;
 }
 

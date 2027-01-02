@@ -1,5 +1,5 @@
 import { dockItemAt } from '../../indicators.js';
-import { barPopover } from '../../popover.js';
+import { barPopover, clearPopoverChild } from '../../popover.js';
 
 // System tray — StatusNotifierItem / KStatusNotifierItem / AppIndicator host.
 //
@@ -526,7 +526,20 @@ export function enable(ctx) {
         sniCall(it, 'Activate');
     };
 
+    let overflowMore = null;
+    const clearOverflow = () => {
+        if (!overflowMore) return;
+        const pop = overflowMore.get_popover();
+        if (pop) {
+            pop.popdown();
+            clearPopoverChild(pop);
+            overflowMore.set_popover(null);
+        }
+        overflowMore = null;
+    };
+
     render = () => {
+        clearOverflow();
         for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
         const all = [...items.entries()];
         visibleOrder = all.map(([k]) => k);
@@ -576,6 +589,7 @@ export function enable(ctx) {
             }
             pop.set_child(list);
             more.set_popover(pop);
+            overflowMore = more;
             box.append(more);
         }
     };
@@ -589,6 +603,7 @@ export function enable(ctx) {
         // removeItem loop below (which calls scheduleRender) can't leave a timer that
         // fires ~30ms later into a disposed widget tree.
         disposed = true;
+        clearOverflow();
         if (renderPending) {
             GLib.source_remove(renderPending);
             renderPending = 0;

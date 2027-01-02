@@ -1,5 +1,5 @@
 import { FIRST_FAVORITES } from '../../first-apps.js';
-import { MENU_GAP, barPopover, positionAway } from '../../popover.js';
+import { MENU_GAP, barPopover, positionAway, schedulePopoverGc } from '../../popover.js';
 import { powerMenu } from '../../power-menu.js';
 import { isClosedError } from '../../subprocess.js';
 
@@ -572,14 +572,11 @@ export function enable(ctx) {
                 rh.set_tooltip_text(null);
             }
         });
+        ctx.connect(factory, 'unbind', (_f, item) => {
+            boundItems.delete(item);
+        });
         const refreshIcons = () => {
-            for (const [item, { icon, info }] of boundItems) {
-                if (!item.get_item()) {
-                    boundItems.delete(item);
-                    continue;
-                }
-                setAppImage(icon, info);
-            }
+            for (const { icon, info } of boundItems.values()) setAppImage(icon, info);
         };
         liveLists.add(refreshIcons);
         ctx.onCleanup(() => {
@@ -1201,6 +1198,7 @@ export function enable(ctx) {
         // The search popover shares the inventory; keep it while that one is open.
         if (!searchPop?.get_visible()) apps = [];
         syncAccentSub();
+        schedulePopoverGc();
     });
 
     // "centered": point the popover at the middle of the bar's screen instead of
@@ -1326,6 +1324,7 @@ export function enable(ctx) {
             clear(results);
             if (!pop.get_visible()) apps = [];
             syncAccentSub();
+            schedulePopoverGc();
         });
         ctx.connect(field, 'clicked', () => {
             if (spop.get_visible()) {

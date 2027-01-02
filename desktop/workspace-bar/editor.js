@@ -1,4 +1,4 @@
-import { barPopover, positionAway } from './popover.js';
+import { barPopover, dropOnClose, positionAway, schedulePopoverGc } from './popover.js';
 
 // Bar editor — right-click the bar BACKGROUND to edit its edge / mode / thickness with a
 // LIVE PREVIEW: every click re-arranges the bar immediately (not saved), and you commit with
@@ -200,7 +200,8 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
                 confirm.add_css_class('workspace-menu');
                 confirm.set_parent(deleteBtn);
                 confirm.set_autohide(true);
-                confirm.connect('closed', () => confirm.unparent());
+                dropOnClose(confirm);
+                confirm.connect('closed', schedulePopoverGc);
                 const cbox = new Gtk.Box({
                     orientation: Gtk.Orientation.VERTICAL, spacing: 8,
                     margin_top: 8, margin_bottom: 8, margin_start: 8, margin_end: 8,
@@ -617,9 +618,8 @@ function appendExtensions(box, c, actions, set) {
         pop.add_css_class('workspace-menu');
         pop.set_parent(addBtn);
         pop.set_autohide(true);
-        // Release the transient picker when it closes (click-outside cancel OR select-then-popdown),
-        // so repeated opens don't leak parented popovers on the button.
-        pop.connect('closed', () => pop.unparent());
+        dropOnClose(pop);
+        pop.connect('closed', schedulePopoverGc);
         const list = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
             spacing: 2,
