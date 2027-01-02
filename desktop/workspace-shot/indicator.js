@@ -13,8 +13,14 @@ import Gio from 'gi://Gio';
 
 /** Owned while the stop control is on screen, so that notifications keep out of its corner. */
 export const INDICATOR_NAME = 'org.workspacedesktop.RecordingIndicator';
-/** How far the stop control reaches down from the corner: its top margin and its height. */
-export const INDICATOR_HEIGHT = 52;
+const INDICATOR_PATH = '/org/workspacedesktop/RecordingIndicator';
+const INDICATOR_IFACE = 'org.workspacedesktop.RecordingIndicator1';
+/** Bottom: how far the stop control reaches down from the corner. Large text makes it taller. */
+const INDICATOR_XML = `<node><interface name="${INDICATOR_IFACE}">
+    <property name="Bottom" type="u" access="read"/></interface></node>`;
+/** Nobody gets to push the notifications further down than this. Any program can take the name. */
+const MAX_BOTTOM = 200;
+const TOP_MARGIN = 10;
 
 /** How often the stop control asks the Core whether the recording still runs. */
 const POLL_MS = 1000;
@@ -61,7 +67,7 @@ export function buildIndicator({ Gtk, LayerShell, app = null, monitor = null, on
         LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
         LayerShell.set_anchor(win, LayerShell.Edge.TOP, true);
         LayerShell.set_anchor(win, LayerShell.Edge.RIGHT, true);
-        LayerShell.set_margin(win, LayerShell.Edge.TOP, 10);
+        LayerShell.set_margin(win, LayerShell.Edge.TOP, TOP_MARGIN);
         LayerShell.set_margin(win, LayerShell.Edge.RIGHT, 10);
         LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE);
         if (monitor) LayerShell.set_monitor(win, monitor);
@@ -100,12 +106,21 @@ export function buildIndicator({ Gtk, LayerShell, app = null, monitor = null, on
             return GLib.SOURCE_REMOVE;
         });
     });
+    const bottom = () => TOP_MARGIN + box.measure(Gtk.Orientation.VERTICAL, -1)[1];
+    const shared = Gio.DBusExportedObject.wrapJSObject(INDICATOR_XML, { get Bottom() { return bottom(); } });
     let owned = 0;
+    win.connect('realize', () => win.get_surface()?.connect('notify::height', () => {
+        if (owned) shared.emit_property_changed('Bottom', new GLib.Variant('u', bottom()));
+    }));
     win.connect('map', () => {
-        owned ||= Gio.bus_own_name(Gio.BusType.SESSION, INDICATOR_NAME, Gio.BusNameOwnerFlags.NONE, null, null, null);
+        if (owned) return;
+        shared.export(Gio.DBus.session, INDICATOR_PATH);
+        owned = Gio.bus_own_name(Gio.BusType.SESSION, INDICATOR_NAME, Gio.BusNameOwnerFlags.NONE, null, null, null);
     });
     win.connect('unmap', () => {
-        if (owned) Gio.bus_unown_name(owned);
+        if (!owned) return;
+        Gio.bus_unown_name(owned);
+        shared.unexport();
         owned = 0;
     });
     win.connect('destroy', () => {
@@ -113,6 +128,22 @@ export function buildIndicator({ Gtk, LayerShell, app = null, monitor = null, on
         if (moving) GLib.source_remove(moving);
     });
     return { win, time };
+}
+
+/** Call `then` with how far down the stop control reaches, and with 0 when it goes. */
+export function watchIndicator(then) {
+    Gio.DBusProxy.new_for_bus(Gio.BusType.SESSION, Gio.DBusProxyFlags.DO_NOT_AUTO_START, null,
+        INDICATOR_NAME, INDICATOR_PATH, INDICATOR_IFACE, null, (_source, result) => {
+            const proxy = Gio.DBusProxy.new_for_bus_finish(result);
+            const tell = () => {
+                const bottom = proxy.g_name_owner ? proxy.get_cached_property('Bottom')?.deepUnpack() : 0;
+                then(Math.min(Number(bottom) || 0, MAX_BOTTOM));
+            };
+            // The handlers keep the proxy.
+            proxy.connect('notify::g-name-owner', tell);
+            proxy.connect('g-properties-changed', tell);
+            tell();
+        });
 }
 
 /**

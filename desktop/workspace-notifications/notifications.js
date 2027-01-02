@@ -56,7 +56,7 @@ import { askCovered } from './fullscreen.js';
 import {
     TOAST_MARGIN, TOAST_SPACING, toastStacks, openStackWindow, closeStackWindow, setNormalLayer, stackTop,
 } from './toast-windows.js';
-import { INDICATOR_NAME } from '../workspace-shot/indicator.js';
+import { watchIndicator } from '../workspace-shot/indicator.js';
 import { SeenApps } from './seen-apps.js';
 import { SoundPlayer, soundRequest } from './sound.js';
 
@@ -193,7 +193,8 @@ let shellImpl = null;
 // its last. The config sets the normal stack's layer.
 const stacks = toastStacks(LayerShell);
 // A screen recording's stop control sits in the toasts' corner: they start below it.
-let recording = false;
+// How far down it reaches, 0 while nothing records.
+let controlBottom = 0;
 // id -> { widget, appKey, timer, critical, shown, remainingMs, since }, in arrival
 // order. A toast is in here from Notify until it closes, whether it is on
 // screen (shown) or waiting for room (see fitToasts). remainingMs is what is
@@ -203,7 +204,7 @@ const liveToasts = new Map();
 
 function ensureToastWindow(stack) {
     if (stack.win) return;
-    const win = openStackWindow({ Gtk, LayerShell, app, stack, top: stackTop(recording) });
+    const win = openStackWindow({ Gtk, LayerShell, app, stack, top: stackTop(controlBottom) });
     // A theme or font change makes the toasts taller or shorter.
     win.connect('realize', () => win.get_surface()?.connect('notify::height', scheduleFit));
     // Presented by fitToasts once a toast is on it: the window is also where
@@ -235,8 +236,8 @@ function placeStacks() {
         if (win && LayerShell.get_margin(win, LayerShell.Edge.TOP) !== top)
             LayerShell.set_margin(win, LayerShell.Edge.TOP, top);
     };
-    place(stacks.critical.win, stackTop(recording));
-    place(stacks.normal.win, stackTop(recording) + criticalOffset());
+    place(stacks.critical.win, stackTop(controlBottom));
+    place(stacks.normal.win, stackTop(controlBottom) + criticalOffset());
 }
 
 // ---- fitting the stack on screen -------------------------------------------------------
@@ -368,7 +369,7 @@ function fitToastsNow() {
     const shownNow = normals.filter(([, t]) => t.shown).length;
     // The probe starts at the top margin; the stacks start lower while a recording runs.
     const free = fitProbe.height > 0
-        ? fitProbe.height - (stackTop(recording) - TOAST_MARGIN) - criticalOffset() : null;
+        ? fitProbe.height - (stackTop(controlBottom) - TOAST_MARGIN) - criticalOffset() : null;
     let heights = normals.map(() => 0);
     if (free !== null && normals.length) {
         // Measured in the stack's own box, where the theme applies.
@@ -1130,9 +1131,11 @@ app.connect('startup', () => {
     _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, {
         translucent: true, onConfig: reloadNotificationConfig,
     });
-    const record = (on) => { recording = on; scheduleFit(); };
-    Gio.bus_watch_name(Gio.BusType.SESSION, INDICATOR_NAME, Gio.BusNameWatcherFlags.NONE,
-        () => record(true), () => record(false));
+    watchIndicator((bottom) => {
+        if (bottom === controlBottom) return;
+        controlBottom = bottom;
+        scheduleFit();
+    });
     // Built-in toast styling (theme.css overrides at USER priority). The card
     // takes the shared panel color and transparency from workspace-theme.
     const css = new Gtk.CssProvider();

@@ -6,7 +6,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import System from 'system';
 import { toastStacks, openStackWindow, setNormalLayer, stackTop, TOAST_MARGIN } from '../toast-windows.js';
-import { buildIndicator, INDICATOR_NAME, INDICATOR_HEIGHT } from '../../workspace-shot/indicator.js';
+import { buildIndicator, INDICATOR_NAME } from '../../workspace-shot/indicator.js';
 
 let failures = 0;
 let passes = 0;
@@ -42,7 +42,7 @@ const LayerShell = {
     set_margin(win, edge, value) { win.asked.margin[edge] = value; },
     set_exclusive_zone(win, zone) { win.asked.zone = zone; },
 };
-const open = (stack) => openStackWindow({ Gtk, LayerShell, app: null, stack, top: stackTop(false) });
+const open = (stack) => openStackWindow({ Gtk, LayerShell, app: null, stack, top: stackTop(0) });
 
 const stacks = toastStacks(LayerShell);
 setNormalLayer(LayerShell, stacks.normal, {});
@@ -62,7 +62,7 @@ check('with the setting off, normal toasts go below fullscreen apps', normal.ask
 check('urgent toasts stay above', open(stacks.critical).asked.layer === 'overlay');
 setNormalLayer(LayerShell, stacks.normal, {});
 check('back on, they are above again', open(stacks.normal).asked.layer === 'overlay');
-check('they start below a recording\'s stop control', stackTop(true) > INDICATOR_HEIGHT, `${stackTop(true)}`);
+check('they start below a recording\'s stop control', stackTop(52) > 52 && stackTop(129) > 129);
 
 // The stop control owns its name only while it is on screen.
 {

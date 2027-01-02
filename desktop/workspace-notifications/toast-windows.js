@@ -3,7 +3,6 @@
 // tests can load this without a display.
 
 import { showsOverFullscreen } from './rules.js';
-import { INDICATOR_HEIGHT } from '../workspace-shot/indicator.js';
 
 export const TOAST_MARGIN = 12;
 export const TOAST_SPACING = 8;
@@ -16,9 +15,9 @@ export function toastStacks(LayerShell) {
     };
 }
 
-/** How far down from the top the toasts start; a recording's stop control takes the corner. */
-export function stackTop(recording) {
-    return recording ? INDICATOR_HEIGHT + TOAST_SPACING : TOAST_MARGIN;
+/** How far down from the top the toasts start. A recording's stop control reaches down to `control`, 0 without one. */
+export function stackTop(control) {
+    return control ? control + TOAST_SPACING : TOAST_MARGIN;
 }
 
 /** Open the window of `stack` on its layer, `top` down from the corner, with an empty box for cards. */

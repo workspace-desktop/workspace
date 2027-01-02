@@ -35,7 +35,10 @@ export function askCovered(bus, then) {
         property('Windows', 'Windows'),
         property('Workspaces', 'ActiveWorkspace'),
         call('Outputs', `${IFACE}.Outputs1`, 'GetState', null),
+        property('Overview', 'State'),
     ]).then(
-        ([windows, workspace, state]) => coversNotifications(windows, workspace, JSON.parse(state).outputs),
+        // The open overview brings back what a fullscreen window covers.
+        ([windows, workspace, state, overview]) => overview === 0 &&
+            coversNotifications(windows, workspace, JSON.parse(state).outputs),
     ).catch(() => false).then(then);
 }

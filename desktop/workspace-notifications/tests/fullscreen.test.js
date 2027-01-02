@@ -30,6 +30,7 @@ const ask = () => {
 check('without a Core nothing covers them', ask() === false);
 
 let states = ['fullscreen'];
+let overview = 0;
 const fake = (path, xml, impl) => Gio.DBusExportedObject
     .wrapJSObject(`<node><interface name="org.workspacedesktop.${path}1">${xml}</interface></node>`, impl)
     .export(bus, `/org/workspacedesktop/${path}`);
@@ -42,6 +43,7 @@ fake('Windows', '<property name="Windows" type="aa{sv}" access="read"/>', {
     },
 });
 fake('Workspaces', '<property name="ActiveWorkspace" type="u" access="read"/>', { ActiveWorkspace: 1 });
+fake('Overview', '<property name="State" type="u" access="read"/>', { get State() { return overview; } });
 fake('Outputs', '<method name="GetState"><arg type="s" direction="out"/></method>', {
     GetState: () => JSON.stringify({ outputs: screens }),
 });
@@ -51,6 +53,9 @@ Gio.bus_own_name_on_connection(bus, 'org.workspacedesktop.Core', Gio.BusNameOwne
 owned.run();
 
 check('the Core\'s fullscreen window covers them', ask() === true);
+overview = 1;
+check('not while the overview is open, where they show', ask() === false);
+overview = 0;
 states = ['tiled'];
 check('a tiled one does not', ask() === false);
 

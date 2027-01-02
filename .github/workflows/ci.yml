@@ -379,6 +379,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/selection.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/save.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/indicator.test.js
+          $AS_RUNNER python3 -B desktop/workspace-settings/tests/private-buses.py --broadway gjs -m desktop/workspace-shot/tests/indicator-height.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/audio.test.js
           $AS_RUNNER bash desktop/workspace-shot/tests/rec-pipeline.test.sh
           $AS_RUNNER python3 -B desktop/workspace-portal/tests/polkit.test.py
