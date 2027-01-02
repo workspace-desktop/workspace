@@ -29,10 +29,12 @@ cp "$HERE/daemon-caller.js" "$ROOT/workspace-bar/bar.js"
 
 # A private state dir: the daemon shows a crash notice when it finds a crash
 # marker there, and the user's real one must not be read or consumed.
-mkdir -p "$ROOT/state" "$ROOT/config"
+mkdir -p "$ROOT/state" "$ROOT/config" "$ROOT/data/applications"
+printf '[Desktop Entry]\nType=Application\nName=Example Sandboxed\nExec=true\n' \
+    >"$ROOT/data/applications/org.example.Sandboxed.desktop"
 printf '{}\n' > "$ROOT/config.json"
 start_daemon() {
-    XDG_STATE_HOME="$ROOT/state" XDG_CONFIG_HOME="$ROOT/config" WORKSPACE_ROOT="$ROOT" \
+    XDG_STATE_HOME="$ROOT/state" XDG_CONFIG_HOME="$ROOT/config" XDG_DATA_HOME="$ROOT/data" WORKSPACE_ROOT="$ROOT" \
         WORKSPACE_CONFIG="$ROOT/config.json" gjs -m "$HERE/../notifications.js" &
     DAEMON=$!
     gdbus wait --session --timeout 15 org.freedesktop.Notifications
@@ -122,6 +124,8 @@ if command -v bwrap >/dev/null && sandboxed true 2>/dev/null; then
     check "the host notification is unchanged" "host shared" "$hist"
     check "the sandboxed update is in history" "sandbox again" "$hist"
     check_not "the first sandboxed text was replaced" '"sandbox shared"' "$hist"
+    check "a sandboxed app is named by its desktop file" '"app":"Example Sandboxed"' "$hist"
+    check "its rules stay under its ID" '"appKey":"flatpak:org.example.Sandboxed"' "$hist"
 else
     echo "skip sandboxed caller checks: bwrap cannot run here"
 fi

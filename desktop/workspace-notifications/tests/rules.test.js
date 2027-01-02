@@ -69,6 +69,77 @@ check('unverified senders cannot copy a verified app key',
     notificationApp('host', 'org.example.Mail', 'Mail').key !==
     notificationApp('unknown', 'org.example.Mail', 'Mail').key);
 
+const installed = (files) => (id) => files[id] ?? null;
+const discord = installed({ 'com.discordapp.Discord': 'Discord' });
+const flatpak = (sentName, lookup = discord) =>
+    notificationApp('flatpak:com.discordapp.Discord', '', sentName, lookup);
+check('a Flatpak with a desktop file has its name, under the same rules key',
+    flatpak('').name === 'Discord' && flatpak('').key === 'flatpak:com.discordapp.Discord');
+check('the desktop file wins over a wrong name, and over the ID as a name',
+    flatpak('Bank').name === 'Discord' && flatpak('com.discordapp.Discord').name === 'Discord');
+check('what a Flatpak says about its desktop file does not count',
+    notificationApp('flatpak:org.example.Bad', 'com.discordapp.Discord', '', discord).name === 'org.example.Bad');
+check('without a desktop file the sent name shows, and the ID last',
+    flatpak('Disc\ncord', installed({})).name === 'Disc cord' &&
+    flatpak(' ', installed({})).name === 'com.discordapp.Discord');
+const snaps = installed({
+    firefox_firefox: 'Firefox', 'vlc+test_vlc': 'VLC test', tool_extra: 'Extra', evil_evil: 'Evil',
+});
+const snap = (instance, hint) => notificationApp(`snap:${instance}`, hint, 'sent', snaps).name;
+check('a snap takes its own desktop files, also of a parallel install',
+    snap('firefox', '') === 'Firefox' && snap('vlc_test', '') === 'VLC test' && snap('tool', 'tool_extra') === 'Extra');
+check('a snap cannot take the desktop file of another snap',
+    snap('tool', 'evil_evil') === 'sent' && snap('firefox', 'evil_evil.desktop') === 'Firefox');
+const firefox = installed({ firefox: 'Firefox' });
+check('a host app with a desktop entry has the name of its desktop file',
+    notificationApp('host', 'firefox.desktop', 'Mozilla', firefox).name === 'Firefox' &&
+    notificationApp('host', 'firefox', '', firefox).key === 'desktop:firefox' &&
+    notificationApp('host', 'gone', '', firefox).name === 'gone');
+const asked = [];
+notificationApp('host', '../etc/passwd', 'x', (id) => asked.push(id));
+check('a desktop entry with a path is never looked up', asked.length === 0);
+
+const namedDir = Gio.File.new_for_path(GLib.dir_make_tmp('notification-names-XXXXXX'));
+const namedFile = namedDir.get_child('apps.json');
+const named = new SeenApps(namedFile);
+const noRule = () => false;
+const id = 'com.discordapp.Discord';
+const key = `flatpak:${id}`;
+check('a remembered ID gives way to a sent name, but one sent name not to another',
+    named.remember({ key, name: id }, noRule) && named.remember({ key, name: 'Disc' }, noRule) &&
+    !named.remember({ key, name: 'Bank' }, noRule) && named.list()[0].name === 'Disc');
+check('the name of the desktop file replaces a remembered one',
+    named.remember({ key, name: 'Discord', fromDesktop: true }, noRule) &&
+    !named.remember({ key, name: 'Discord', fromDesktop: true }, noRule) &&
+    JSON.stringify(named.list()) === JSON.stringify([{ key, name: 'Discord', fromDesktop: true }]));
+
+const suite = installed({ office_office: 'Office', office_writer: 'Writer', office_calc: 'Calc' });
+const office = (hint) => notificationApp('snap:office', hint, 'sent', suite);
+const suiteApps = new SeenApps(namedDir.get_child('snap.json'));
+const post = (hint) => suiteApps.remember(office(hint), noRule);
+const listed = () => suiteApps.list()[0].name;
+check('a snap\'s other apps are told apart from its main one',
+    office('office_writer').otherApp && !office('office_office').otherApp && !office('').otherApp);
+check('one app of a snap does not take the name from another',
+    post('office_writer') && !post('office_calc') && listed() === 'Writer');
+check('the main app of the snap takes it, and keeps it',
+    post('') && listed() === 'Office' && !post('office_writer') && !post('office_calc') && listed() === 'Office');
+const sentFirst = new SeenApps(namedDir.get_child('sent.json'));
+sentFirst.remember({ key: 'snap:office', name: 'Office' }, noRule);
+sentFirst.remember(office(''), noRule);
+check('a sent name that the main desktop file confirms stays too',
+    !sentFirst.remember(office('office_writer'), noRule) && sentFirst.list()[0].name === 'Office');
+
+const persian = 'می\u200Cخوان';
+check('joiners stay in names, other format characters do not',
+    notificationApp('host', 'reader', '', installed({ reader: persian })).name === persian &&
+    notificationApp('host', '', 'क्\u200Dष').name === 'क्\u200Dष' &&
+    notificationApp('host', '', 'a\u202Eb').name === 'a b');
+
+const old = { apps: { 'name:می خوان': { allow: false }, 'reported-name:می خوان': { allow: false } } };
+check('a rule saved for a name with a joiner still counts',
+    ['host', 'unknown'].every((who) => !ruleFor(old, notificationApp(who, '', persian).key).allow));
+
 const dir = Gio.File.new_for_path(GLib.dir_make_tmp('notification-apps-XXXXXX'));
 const file = dir.get_child('apps.json');
 const seen = new SeenApps(file);
@@ -100,6 +171,20 @@ const mode = file.query_exists(null)
 check('the app list is private', mode !== 0 && (mode & 0o077) === 0);
 if (file.query_exists(null)) file.delete(null);
 dir.delete(null);
+// The other lists save after half a second. Their folder goes once that is done.
+const namedFiles = ['apps.json', 'snap.json', 'sent.json'].map((n) => namedDir.get_child(n));
+const allSaved = () => namedFiles.every((f) => f.query_exists(null) && new SeenApps(f).list().length > 0);
+const waitSave = new GLib.MainLoop(null, false);
+GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20, () => {
+    if (!allSaved() && retries++ < 500) return GLib.SOURCE_CONTINUE;
+    waitSave.quit();
+    return GLib.SOURCE_REMOVE;
+});
+waitSave.run();
+check('a restart still knows that a name is a desktop file\'s',
+    !new SeenApps(namedDir.get_child('snap.json')).remember(office('office_writer'), noRule));
+for (const f of namedFiles) if (f.query_exists(null)) f.delete(null);
+namedDir.delete(null);
 
 const soundRoot = GLib.dir_make_tmp('notification-sounds-XXXXXX');
 const stereoDir = GLib.build_filenamev([soundRoot, 'freedesktop', 'stereo']);
