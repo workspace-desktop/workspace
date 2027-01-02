@@ -1,6 +1,6 @@
 [package]
 name = "workspace-setup"
-version = "0.1.0"
+version = "0.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "The first setup of Workspace"
@@ -15,7 +15,7 @@ jpeg-decoder = { version = "0.3", default-features = false }
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 # The parts all Workspace apps share. It brings egui and eframe.
-workspace-kit = { git = "https://github.com/workspace-desktop/ux-guidelines", rev = "d94f150a014a67445ab4dfa29273de61a23c7fe3" }
+workspace-kit = { git = "https://github.com/workspace-desktop/ux-guidelines", rev = "a54a99799867c0346ad0b533c9a334dc30239e40" }
 # The kit already has it. For the Core and the file chooser portal.
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 

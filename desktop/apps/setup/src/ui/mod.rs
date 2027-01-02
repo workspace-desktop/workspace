@@ -37,6 +37,8 @@ const EXTRAS: usize = 4;
 const DONE: usize = 5;
 /// Tiles of pictures, with the one for no picture.
 const PICTURES: usize = 11;
+/// How wide the content gets. In a wider window it stays in the middle.
+const WIDEST: f32 = 840.0;
 /// How long one page takes to make way for the next, in seconds.
 const MOVE: f32 = 0.16;
 const DEFAULT_ACCENT: &str = "#3a944a";
@@ -507,7 +509,7 @@ impl Wizard {
     /// The way back, how far this is, and the way forward.
     fn footer(&mut self, ui: &mut Ui) {
         let (back, dots, next) = (self.page > WELCOME && self.page < DONE, PAGES, self.page);
-        let row = ui.max_rect().shrink2(vec2(24.0, 14.0));
+        let row = middle(ui.max_rect()).shrink2(vec2(24.0, 14.0));
         let left = UiBuilder::new()
             .max_rect(row)
             .layout(Layout::left_to_right(Align::Center));
@@ -541,6 +543,12 @@ impl Wizard {
             self.next(ui.ctx());
         }
     }
+}
+
+/// The part of `area` that the content uses.
+fn middle(area: Rect) -> Rect {
+    let side = ((area.width() - WIDEST) / 2.0).max(0.0);
+    area.shrink2(vec2(side, 0.0))
 }
 
 /// What of a page fits into `body` without scrolling.
@@ -654,9 +662,12 @@ impl workspace_kit::App for Wizard {
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     let margin = Margin::symmetric(24, welcome::PAGE_TOP as i8);
-                    Frame::NONE.inner_margin(margin).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        pages::show(self, ui, page, page_height(body));
+                    let column = middle(ui.available_rect_before_wrap());
+                    ui.scope_builder(UiBuilder::new().max_rect(column), |ui| {
+                        Frame::NONE.inner_margin(margin).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            pages::show(self, ui, page, page_height(body));
+                        });
                     });
                 });
         });

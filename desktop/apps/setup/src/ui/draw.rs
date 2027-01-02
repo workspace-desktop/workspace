@@ -1,5 +1,5 @@
 //! What the kit does not have: a small picture of the desktop, a choice that is shown as
-//! a picture, color swatches and key caps.
+//! a picture, and key caps.
 
 use serde_json::Value;
 use workspace_kit::egui::epaint::RectShape;
@@ -8,7 +8,6 @@ use workspace_kit::egui::{
     Role, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 use workspace_kit::style::{self, Kind, Lift};
-use workspace_kit::tip::Tip;
 use workspace_kit::{egui_phosphor, icon};
 use workspace_setup::answers::{Part, layout_picture};
 
@@ -258,41 +257,6 @@ fn check(painter: &Painter, visuals: &egui::Visuals, at: egui::Pos2) {
     let round = CornerRadius::same(10);
     let ink = style::block(painter, visuals, rect, round, Kind::Accent, Lift::Rest);
     icon::Icon(egui_phosphor::regular::CHECK).paint(painter, rect, 13.0, ink);
-}
-
-/// A dot of one accent color.
-pub fn swatch(
-    ui: &mut Ui,
-    id: Id,
-    name: &str,
-    color: Color32,
-    on: bool,
-    tab_stop: bool,
-) -> Response {
-    const SIZE: f32 = 36.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(SIZE), Sense::hover());
-    let item = ui.interact(rect, id, sense(tab_stop));
-    item.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, name));
-    let (painter, visuals) = (ui.painter(), ui.visuals());
-    let middle = rect.center();
-    painter.circle_filled(middle, 12.0, color);
-    if on {
-        painter.circle_stroke(middle, 16.0, Stroke::new(2.0, visuals.text_color()));
-        let light = color.r() as u32 * 3 + color.g() as u32 * 6 + color.b() as u32;
-        let ink = if light > 1500 {
-            Color32::BLACK
-        } else {
-            Color32::WHITE
-        };
-        icon::Icon(egui_phosphor::regular::CHECK).paint(painter, rect, 14.0, ink);
-    } else if item.hovered() {
-        painter.circle_stroke(middle, 15.0, Stroke::new(1.5, style::mark(visuals, 0.45)));
-    }
-    if style::has_ring(&item) {
-        painter.circle_stroke(middle, 19.0, style::ring(visuals));
-    }
-    item.clone().tip(name);
-    item
 }
 
 /// The name of a key as it is on the keyboard.

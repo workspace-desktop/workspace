@@ -180,11 +180,13 @@ fn veil(painter: &Painter, area: Rect, corner: f32, logo: f32, dark: bool) {
         let [r, g, b] = base;
         Color32::from_rgba_unmultiplied(r, g, b, (alpha * 255.0) as u8)
     };
+    // The layer starts higher in a tall window, so that no edge shows.
+    let ramp = (area.height() * 0.3).clamp(130.0, 320.0);
     // Where, and how solid.
     let stops = [
         (area.top(), 0.0),
-        (logo - 130.0, 0.0),
-        (logo - 50.0, 0.5),
+        (logo - ramp, 0.0),
+        (logo - ramp * 0.4, 0.5),
         (logo + 6.0, 0.84),
         (logo + 64.0, 0.93),
         (area.bottom(), 0.96),

@@ -7,7 +7,7 @@ use workspace_kit::egui::{
     self, Align, Color32, CornerRadius, FontId, Id, Key, Layout, Painter, Rect, Response, RichText,
     Role, Sense, Ui, Vec2, ViewportCommand, WidgetInfo, vec2,
 };
-use workspace_kit::parts::{self, Button, Check, OneOf};
+use workspace_kit::parts::{self, Button, Check, Drops, OneOf};
 use workspace_kit::tip::Tip;
 use workspace_kit::{egui_phosphor, icon, style};
 use workspace_setup::answers;
@@ -228,38 +228,40 @@ fn colors(w: &mut Wizard, ui: &mut Ui) {
     }
 
     ui.add_space(12.0);
-    ui.label("Accent color");
-    let group = Id::unique("accent");
-    let hex = w.accent_hex();
-    let mut now = w
-        .accents
-        .iter()
-        .position(|(.., h)| h.eq_ignore_ascii_case(hex));
-    let mut picked = draw::arrows(ui, group, w.accents.len(), w.accents.len());
-    now = picked.or(now);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for (n, (name, color, _)) in w.accents.iter().enumerate() {
-            let chosen = now == Some(n);
-            let tab_stop = n == now.unwrap_or(0);
-            let item = draw::swatch(ui, group.with(n), name, *color, chosen, tab_stop);
-            if chosen && entered(ui, &item) && picked.is_none() {
-                on = true;
-            } else if item.clicked() {
-                picked = Some(n);
-            }
-        }
-    });
-    if let Some(n) = picked
-        && let Some((.., hex)) = w.accents.get(n)
-    {
-        w.answers.choice.accent = Some(hex.clone());
-        w.answers.touched.accent = true;
-        w.answered(ui.ctx());
+    if accent(w, ui) {
+        on = true;
     }
     if on {
         w.next(ui.ctx());
     }
+}
+
+/// The accent colors as the kit's drops of glass. Returns whether Enter was pressed on
+/// one that was chosen already, which goes on.
+fn accent(w: &mut Wizard, ui: &mut Ui) -> bool {
+    let chosen = w.accent();
+    let mut color = chosen;
+    let all = w
+        .accents
+        .iter()
+        .map(|(name, color, _)| (*color, name.clone()));
+    let top = ui.cursor().top();
+    let changed = Drops::new("Accent color", &mut color, all).show(ui);
+    if changed {
+        if let Some((.., hex)) = w.accents.iter().find(|(_, c, _)| *c == color) {
+            w.answers.choice.accent = Some(hex.clone());
+            w.answers.touched.accent = true;
+            w.answered(ui.ctx());
+        }
+        return false;
+    }
+    let bottom = ui.min_rect().bottom();
+    let focused = ui.memory(|m| m.focused());
+    let item = focused.and_then(|id| ui.ctx().read_response(id));
+    item.is_some_and(|item| {
+        let here = item.rect.center().y > top && item.rect.center().y < bottom;
+        here && item.clicked() && ui.input(|i| i.key_pressed(Key::Enter))
+    })
 }
 
 /// The sun or the moon on a picture that is for one mode only.
