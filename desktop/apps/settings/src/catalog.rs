@@ -2,10 +2,23 @@
 
 pub use crate::pages::{GROUPS, PAGES};
 
+/// One of the categories of the start page.
+pub struct Group {
+    pub name: &'static str,
+    /// What people can do there, in one line.
+    pub about: &'static str,
+    /// A Phosphor icon.
+    pub icon: &'static str,
+    /// A drawn icon, as PNG. See `icons/gen.py`.
+    pub picture: &'static [u8],
+}
+
 pub struct Page {
     /// As the old Settings calls it.
     pub id: &'static str,
     pub title: &'static str,
+    /// What is there, in one line.
+    pub about: &'static str,
     /// Which of [`GROUPS`].
     pub group: usize,
     /// A Phosphor icon.
@@ -75,7 +88,7 @@ pub fn find(query: &str) -> Matches {
     let mut pages = Vec::new();
     let mut settings = Vec::new();
     for (p, page) in PAGES.iter().enumerate() {
-        let group = GROUPS[page.group];
+        let group = GROUPS[page.group].name;
         let words: Vec<&str> = page.words.iter().copied().chain([group]).collect();
         if let Some(at) = rank(page.title, &words, &query) {
             pages.push((at, p));

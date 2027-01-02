@@ -1,6 +1,6 @@
-//! The start page: every page at once, as icons with names in groups. (F6)
+//! The view "All settings": every page at once, as icons with names in groups. (F6)
 
-use crate::catalog::{GROUPS, PAGES, Page};
+use crate::catalog::{GROUPS, Group, PAGES, Page};
 use workspace_kit::egui::text::{LayoutJob, TextWrapping};
 use workspace_kit::egui::{
     self, Align, Align2, Color32, FontId, Rect, Role, Sense, Stroke, StrokeKind, TextStyle, Ui,
@@ -23,7 +23,7 @@ pub fn show(ui: &mut Ui, marked: Option<&[bool]>) -> Option<usize> {
     // (names go above their group if there would be room for fewer than six tiles beside them)
     let is_wide = ui.available_width() >= NAMES + 6.0 * (TILE + APART);
     ui.spacing_mut().item_spacing = vec2(APART, 0.0);
-    for (group, name) in GROUPS.iter().enumerate() {
+    for (group, Group { name, .. }) in GROUPS.iter().enumerate() {
         let pages: Vec<usize> = (0..PAGES.len())
             .filter(|&p| PAGES[p].group == group)
             .collect();

@@ -4,6 +4,16 @@
 use serde_json::Value;
 use workspace_settings_app::catalog::{GROUPS, PAGES};
 
+/// (old name, new name)
+const NAMES: [(&str, &str); 6] = [
+    ("Connectivity", "Network & Bluetooth"),
+    ("Display & shell", "Desktop & appearance"),
+    ("Hardware", "Devices & power"),
+    ("Agentic Computing", "AI & assistants"),
+    ("Security", "Safety & backups"),
+    ("System", "Apps & system"),
+];
+
 #[test]
 fn every_row_of_the_old_search_is_here() {
     let index = include_str!("../../../workspace-settings/search-index.json");
@@ -16,9 +26,10 @@ fn every_row_of_the_old_search_is_here() {
             missing.push(format!("page {id}"));
             continue;
         };
-        // (in sentence case here)
+        // The categories have plainer names here, but hold the same pages.
         let group = old["group"].as_str().unwrap();
-        assert!(GROUPS[page.group].eq_ignore_ascii_case(group), "{id}");
+        let (_, name) = NAMES.iter().find(|(old, _)| *old == group).unwrap();
+        assert_eq!(GROUPS[page.group].name, *name, "{id}");
         for row in old["rows"].as_array().unwrap() {
             let (row_id, title) = (row["id"].as_str().unwrap(), row["title"].as_str().unwrap());
             if !page.settings.iter().any(|it| it.row == row_id) {

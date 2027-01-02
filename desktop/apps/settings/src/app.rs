@@ -1,11 +1,13 @@
-//! The window: the header bar, and below it the start page, a page or the search.
+//! The window: the header bar, and below it the start page, a category, a page or the search.
 
 use crate::appearance::Appearance;
 use crate::bars::Bars;
 use crate::catalog::{self, PAGES};
+use crate::categories::{self, Pictures};
 use crate::mark::Mark;
 use crate::notifications::Notifications;
 use crate::shared::{Files, Shared};
+use crate::view::{self, View};
 use crate::worker::{Desktop, Event, Events, Worker};
 use crate::{old, paths, start, watch};
 use std::sync::mpsc::Receiver;
@@ -15,6 +17,7 @@ use workspace_kit::egui::{
 use workspace_kit::header::Header;
 use workspace_kit::icon::{self, Icon};
 use workspace_kit::menu::{Command, Item};
+use workspace_kit::parts::OneOf;
 use workspace_kit::search::{Found, Search};
 use workspace_kit::style::{self, Kind};
 use workspace_kit::{App, parts::Picture};
@@ -38,14 +41,24 @@ enum Hit {
     Setting(usize, usize),
 }
 
+/// Where the person is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Start,
+    /// One of the categories.
+    Group(usize),
+    Page(usize),
+}
+
 pub struct Settings {
     shared: Shared,
     from: Receiver<Event>,
     search: Search,
-    /// The open page, `None` for the start page.
-    page: Option<usize>,
-    before: Vec<Option<usize>>,
-    after: Vec<Option<usize>>,
+    place: Place,
+    before: Vec<Place>,
+    after: Vec<Place>,
+    view: View,
+    pictures: Pictures,
     mark: Mark,
     appearance: Appearance,
     bars: Bars,
@@ -89,9 +102,11 @@ impl Settings {
             shared,
             from,
             search: Search::default(),
-            page: None,
+            place: Place::Start,
             before: Vec::new(),
             after: Vec::new(),
+            view: view::read(),
+            pictures: Pictures::default(),
             mark: Mark::default(),
             appearance: Appearance::default(),
             bars: Bars::default(),
@@ -101,7 +116,7 @@ impl Settings {
             let settings = PAGES[found].settings;
             let row = row.and_then(|row| settings.iter().find(|it| it.row == row));
             if is_built(found) {
-                app.page = Some(found);
+                app.place = Place::Page(found);
                 app.mark.set(row.map_or("", |it| it.row));
             } else {
                 app.open_old(found, row.map_or("", |it| it.row));
@@ -151,18 +166,18 @@ impl Settings {
         }
     }
 
-    fn go(&mut self, page: Option<usize>) {
-        if page != self.page {
-            self.before.push(self.page);
+    fn go(&mut self, place: Place) {
+        if place != self.place {
+            self.before.push(self.place);
             self.after.clear();
-            self.show(page);
+            self.show(place);
         }
     }
 
-    fn show(&mut self, page: Option<usize>) {
-        if self.page != page {
+    fn show(&mut self, place: Place) {
+        if self.place != place {
             self.appearance.leave(&mut self.shared);
-            self.page = page;
+            self.place = place;
         }
         self.mark.clear();
     }
@@ -170,7 +185,7 @@ impl Settings {
     /// Open a page, here or in the old app.
     fn open(&mut self, page: usize, row: &'static str) {
         if is_built(page) {
-            self.go(Some(page));
+            self.go(Place::Page(page));
             self.mark.set(row);
         } else {
             self.open_old(page, row);
@@ -181,23 +196,23 @@ impl Settings {
         match cmd {
             Cmd::Start => {
                 self.search.close(ctx);
-                self.go(None);
+                self.go(Place::Start);
             }
             Cmd::Search => self.search.open(),
             Cmd::Back => {
-                if let Some(page) = self.before.pop() {
-                    self.after.push(self.page);
-                    self.show(page);
+                if let Some(place) = self.before.pop() {
+                    self.after.push(self.place);
+                    self.show(place);
                 }
             }
             Cmd::Forward => {
-                if let Some(page) = self.after.pop() {
-                    self.before.push(self.page);
-                    self.show(page);
+                if let Some(place) = self.after.pop() {
+                    self.before.push(self.place);
+                    self.show(place);
                 }
             }
             Cmd::OpenOld => {
-                if let Some(page) = self.page {
+                if let Place::Page(page) = self.place {
                     self.open_old(page, "");
                 }
             }
@@ -206,7 +221,7 @@ impl Settings {
     }
 
     fn header(&mut self, ui: &mut Ui) -> Option<Cmd> {
-        let start = Command::new(Cmd::Start, "All settings")
+        let start = Command::new(Cmd::Start, "Start page")
             .icon(icon::TILES)
             .keys(Modifiers::ALT, Key::Home);
         let search = Command::new(Cmd::Search, "Search all settings")
@@ -222,7 +237,7 @@ impl Settings {
             .needs(!self.after.is_empty(), "There is no page to go forward to");
         let old = Command::new(Cmd::OpenOld, "Open in the old Settings")
             .icon(Icon(workspace_kit::egui_phosphor::regular::ARROW_UP_RIGHT))
-            .needs(self.page.is_some(), "Open a page first");
+            .needs(matches!(self.place, Place::Page(_)), "Open a page first");
         let quit = Command::new(Cmd::Quit, "Quit")
             .icon(icon::CLOSE)
             .keys(Modifiers::COMMAND, Key::Q);
@@ -234,12 +249,16 @@ impl Settings {
             Item::Line,
             quit.into(),
         ];
-        let title = match self.page {
-            Some(page) => PAGES[page].title,
-            None => "All settings",
+        let title = match self.place {
+            Place::Page(page) => PAGES[page].title,
+            Place::Group(group) => catalog::GROUPS[group].name,
+            Place::Start => match self.view {
+                View::Categories => "Settings",
+                View::All => "All settings",
+            },
         };
         Header::new(title, &menu)
-            .sidebar(start.checked(self.page.is_none() && !self.search.is_open()))
+            .sidebar(start.checked(self.place == Place::Start && !self.search.is_open()))
             .search(search, "Search all settings", &mut self.search)
             .nav([back, forward])
             .show(ui)
@@ -258,7 +277,7 @@ impl Settings {
             for &p in matches.pages.iter().filter(|p| is_listed(**p)).take(6) {
                 let page = &PAGES[p];
                 let picture = Picture::Icon(Icon(page.icon), color);
-                let place = catalog::GROUPS[page.group];
+                let place = catalog::GROUPS[page.group].name;
                 found.push(Found::new("Pages", picture, page.title, Hit::Page(p)).place(place));
             }
         };
@@ -281,7 +300,11 @@ impl Settings {
         let all = ui.available_height();
         // The results get what the start page leaves, but never less than a third of the window.
         let rows = found.len() as f32 * 38.0 + 100.0;
-        let room = (all - start::height(width)).max(all * 0.45);
+        let below = match self.view {
+            View::Categories => categories::height(egui::vec2(width, all)),
+            View::All => start::height(width),
+        };
+        let room = (all - below).max(all * 0.45);
         let high = if found.is_empty() {
             all * 0.45
         } else {
@@ -298,9 +321,14 @@ impl Settings {
                 });
         }
         let marked = (!self.search.text().is_empty()).then_some(&matches.marked[..]);
+        let view = self.view;
+        let pictures = &mut self.pictures;
         let clicked = egui::CentralPanel::default()
             .frame(Frame::NONE)
-            .show(ui, |ui| start_page(ui, marked))
+            .show(ui, |ui| match view {
+                View::Categories => categories::show(ui, pictures, marked).map(Place::Group),
+                View::All => start_page(ui, marked).map(Place::Page),
+            })
             .inner;
         match (chosen, clicked) {
             (Some(Hit::Page(p)), _) => self.open(p, ""),
@@ -308,20 +336,68 @@ impl Settings {
                 let row = PAGES[p].settings[s].row;
                 self.open(p, row);
             }
-            (None, Some(p)) => {
+            (None, Some(Place::Page(p))) => {
                 self.search.close(ui.ctx());
                 self.open(p, "");
+            }
+            (None, Some(place)) => {
+                self.search.close(ui.ctx());
+                self.go(place);
             }
             (None, None) => {}
         }
     }
 
+    /// The start page in the view that the person uses, with the switch between the two above it.
+    fn start(&mut self, ui: &mut Ui) {
+        let mut view = self.view;
+        egui::Panel::top("view")
+            .frame(Frame::NONE.inner_margin(Margin::symmetric(0, 12)))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    let all = [
+                        (View::Categories, "Categories"),
+                        (View::All, "All settings"),
+                    ];
+                    OneOf::new("View", &mut view, all).tabs(ui);
+                });
+            });
+        if view != self.view {
+            self.view = view;
+            self.shared.worker.run(move |tools| {
+                if let Err(why) = view::write(view) {
+                    let why = format!("The view could not be saved: {why}");
+                    tools.events.send(Event::Failed(why));
+                }
+            });
+        }
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ui, |ui| match self.view {
+                View::Categories => {
+                    if let Some(group) = categories::show(ui, &mut self.pictures, None) {
+                        self.go(Place::Group(group));
+                    }
+                }
+                View::All => {
+                    if let Some(page) = start_page(ui, None) {
+                        self.open(page, "");
+                    }
+                }
+            });
+    }
+
     fn body(&mut self, ui: &mut Ui) {
-        let Some(page) = self.page else {
-            if let Some(clicked) = start_page(ui, None) {
-                self.open(clicked, "");
+        let page = match self.place {
+            Place::Start => return self.start(ui),
+            Place::Group(group) => {
+                if let Some(page) = categories::pages(ui, &mut self.pictures, group) {
+                    self.open(page, "");
+                }
+                return;
             }
-            return;
+            Place::Page(page) => page,
         };
         ScrollArea::vertical()
             .id_salt(PAGES[page].id)

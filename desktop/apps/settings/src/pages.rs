@@ -2,22 +2,53 @@
 //! is kept. The row ids are those of the old Settings, which opens at them, and a test checks that
 //! none of its rows is missing here.
 
-use crate::catalog::{Page, s};
+use crate::catalog::{Group, Page, s};
 use workspace_kit::egui_phosphor::regular as icon;
 
-pub const GROUPS: &[&str] = &[
-    "Connectivity",
-    "Display & shell",
-    "Hardware",
-    "Agentic computing",
-    "Security",
-    "System",
+pub const GROUPS: &[Group] = &[
+    Group {
+        name: "Network & Bluetooth",
+        about: "Connect to Wi-Fi, Bluetooth and VPNs",
+        icon: icon::WIFI_HIGH,
+        picture: include_bytes!("../icons/network.png"),
+    },
+    Group {
+        name: "Desktop & appearance",
+        about: "Change the look, your screens, bars and notifications",
+        icon: icon::MONITOR,
+        picture: include_bytes!("../icons/desktop.png"),
+    },
+    Group {
+        name: "Devices & power",
+        about: "Set up sound, keyboard, mouse, power and storage",
+        icon: icon::HEADPHONES,
+        picture: include_bytes!("../icons/devices.png"),
+    },
+    Group {
+        name: "AI & assistants",
+        about: "Choose your assistants and talk to your computer",
+        icon: icon::CHAT_CIRCLE_DOTS,
+        picture: include_bytes!("../icons/ai.png"),
+    },
+    Group {
+        name: "Safety & backups",
+        about: "Check for viruses, guard USB ports and go back in time",
+        icon: icon::SHIELD_CHECK,
+        picture: include_bytes!("../icons/safety.png"),
+    },
+    Group {
+        name: "Apps & system",
+        about: "Pick your default apps, manage users and set the time",
+        icon: icon::GEAR,
+        picture: include_bytes!("../icons/system.png"),
+    },
 ];
 
 pub const PAGES: &[Page] = &[
     Page {
         id: "network",
         title: "Network",
+        about: "Wi-Fi, cable and VPN",
         group: 0,
         icon: icon::WIFI_HIGH,
         words: &[
@@ -55,6 +86,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "dns",
         title: "DNS",
+        about: "Which server looks up website names",
         group: 0,
         icon: icon::HARD_DRIVES,
         words: &[
@@ -98,6 +130,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "bluetooth",
         title: "Bluetooth",
+        about: "Headphones, mice and other devices",
         group: 0,
         icon: icon::BLUETOOTH,
         words: &[
@@ -128,6 +161,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "displays",
         title: "Displays",
+        about: "Resolution, arrangement and night light",
         group: 1,
         icon: icon::MONITOR,
         words: &[
@@ -210,6 +244,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "appearance",
         title: "Appearance",
+        about: "Light or dark, colors and wallpaper",
         group: 1,
         icon: icon::CIRCLE_HALF,
         words: &[
@@ -366,6 +401,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "fonts",
         title: "Fonts",
+        about: "Typefaces and text size",
         group: 1,
         icon: icon::TEXT_AA,
         words: &[
@@ -403,6 +439,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "bars",
         title: "Bars & docks",
+        about: "The bars and the dock on your screen",
         group: 1,
         icon: icon::BROWSER,
         words: &[
@@ -454,6 +491,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "extensions",
         title: "Extensions",
+        about: "Add more features",
         group: 1,
         icon: icon::PUZZLE_PIECE,
         words: &[
@@ -495,6 +533,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "widgets",
         title: "Widgets",
+        about: "Small tools on your desktop",
         group: 1,
         icon: icon::SQUARES_FOUR,
         words: &[
@@ -538,6 +577,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "profiles",
         title: "Shell profiles",
+        about: "Save your setup and go back to it",
         group: 1,
         icon: icon::CARDS,
         words: &[
@@ -611,6 +651,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "multitasking",
         title: "Multitasking",
+        about: "Workspaces and how windows behave",
         group: 1,
         icon: icon::GRID_FOUR,
         words: &[
@@ -708,6 +749,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "notifications",
         title: "Notifications",
+        about: "Banners, sounds and Do not disturb",
         group: 1,
         icon: icon::BELL,
         words: &[
@@ -754,6 +796,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "search",
         title: "Search",
+        about: "What the search finds and calculates",
         group: 1,
         icon: icon::MAGNIFYING_GLASS,
         words: &[
@@ -787,6 +830,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "sound",
         title: "Sound",
+        about: "Speakers, microphone and volume",
         group: 2,
         icon: icon::SPEAKER_HIGH,
         words: &[
@@ -836,6 +880,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "power",
         title: "Power",
+        about: "Battery, sleep and power use",
         group: 2,
         icon: icon::POWER,
         words: &[
@@ -879,6 +924,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "storage",
         title: "Storage",
+        about: "Free up space and check your drives",
         group: 2,
         icon: icon::HARD_DRIVE,
         words: &[
@@ -958,6 +1004,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "keyboard",
         title: "Keyboard",
+        about: "Layout, shortcuts and key repeat",
         group: 2,
         icon: icon::KEYBOARD,
         words: &[
@@ -1014,6 +1061,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "mouse",
         title: "Mouse & touchpad",
+        about: "Pointer speed, scrolling and gestures",
         group: 2,
         icon: icon::MOUSE,
         words: &[
@@ -1085,6 +1133,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "gamepad",
         title: "Game controller",
+        about: "Use a controller on the desktop",
         group: 2,
         icon: icon::GAME_CONTROLLER,
         words: &[
@@ -1138,6 +1187,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "assistants",
         title: "AI assistants",
+        about: "Pick your assistant and install AI tools",
         group: 3,
         icon: icon::CHAT_CIRCLE_DOTS,
         words: &[
@@ -1208,6 +1258,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "voice",
         title: "Voice and doodle",
+        about: "Talk to your computer and draw on it",
         group: 3,
         icon: icon::MICROPHONE,
         words: &[
@@ -1341,6 +1392,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "voice-memory",
         title: "Voice memory",
+        about: "What Voice remembers about you",
         group: 3,
         icon: icon::WAVEFORM,
         words: &[
@@ -1384,6 +1436,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "magic-cursor",
         title: "Magic Cursor",
+        about: "Shake or circle to ask about something",
         group: 3,
         icon: icon::CURSOR_CLICK,
         words: &[
@@ -1427,6 +1480,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "agent-workspaces",
         title: "AI workspaces",
+        about: "Hidden screens where assistants work",
         group: 3,
         icon: icon::BROWSERS,
         words: &[
@@ -1479,6 +1533,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "scratch",
         title: "Scratch space",
+        about: "Folders for the temporary files of assistants",
         group: 3,
         icon: icon::NOTE,
         words: &[
@@ -1545,6 +1600,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "local-models",
         title: "Local models",
+        about: "AI that runs on this computer",
         group: 3,
         icon: icon::CPU,
         words: &[
@@ -1586,6 +1642,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "github-runners",
         title: "GitHub runners",
+        about: "Run GitHub jobs on this computer",
         group: 3,
         icon: icon::PLAY,
         words: &["actions", "self-hosted", "jobs", "CI", "runner", "GitHub"],
@@ -1599,6 +1656,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "virus-scanning",
         title: "Virus scanning",
+        about: "Look for harmful files",
         group: 4,
         icon: icon::SHIELD,
         words: &[
@@ -1643,6 +1701,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "usb-security",
         title: "USB devices",
+        about: "Decide which USB devices may connect",
         group: 4,
         icon: icon::USB,
         words: &[
@@ -1678,6 +1737,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "system-snapshots",
         title: "System snapshots",
+        about: "Save the system and go back to it",
         group: 4,
         icon: icon::CAMERA,
         words: &[
@@ -1716,6 +1776,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "usage",
         title: "Usage history",
+        about: "Your history of apps and features",
         group: 4,
         icon: icon::CLOCK_COUNTER_CLOCKWISE,
         words: &[
@@ -1773,6 +1834,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "apps",
         title: "Default apps",
+        about: "Which app opens links, mail and files",
         group: 5,
         icon: icon::STAR,
         words: &[
@@ -1817,6 +1879,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "startup",
         title: "Startup apps",
+        about: "Apps that open when you sign in",
         group: 5,
         icon: icon::ROCKET,
         words: &["autostart", "startup", "login", "boot", "launch"],
@@ -1836,6 +1899,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "datetime",
         title: "Date & time",
+        about: "Time zone, clock and calendar",
         group: 5,
         icon: icon::CLOCK,
         words: &["time", "date", "clock", "timezone", "ntp"],
@@ -1869,6 +1933,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "users",
         title: "Users",
+        about: "Your account, password and other people",
         group: 5,
         icon: icon::USER,
         words: &["user", "account", "password", "login", "avatar"],
@@ -1897,6 +1962,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "privacy",
         title: "Privacy & security",
+        about: "What apps may see and what is kept",
         group: 5,
         icon: icon::LOCK,
         words: &[
@@ -1970,6 +2036,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "labs",
         title: "Labs",
+        about: "Try what is not finished yet",
         group: 5,
         icon: icon::FLASK,
         words: &[
@@ -2028,6 +2095,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "about",
         title: "About",
+        about: "This computer and this version",
         group: 5,
         icon: icon::INFO,
         words: &["about", "version", "system", "kernel", "hardware", "info"],
@@ -2092,6 +2160,7 @@ pub const PAGES: &[Page] = &[
     Page {
         id: "credits",
         title: "Credits",
+        about: "Who made what, and the licenses",
         group: 5,
         icon: icon::HEART,
         words: &[
