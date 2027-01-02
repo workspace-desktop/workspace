@@ -236,7 +236,7 @@ export function enable(ctx) {
     });
 
     const makeButton = (entry) => {
-        const rec = { entry, appId: null, tooltip: null, list: null, name: null, minimised: null, focused: false, mark: '', pressed: null };
+        const rec = { entry, appId: null, tooltip: null, titles: null, list: null, name: null, minimised: null, focused: false, mark: '', pressed: null };
         const btn = new Gtk.Button();
         btn.add_css_class('flat');
         btn.add_css_class('taskbar-item');
@@ -245,7 +245,9 @@ export function enable(ctx) {
         rec.btn = btn;
         rec.img = img;
         btn.connect('query-tooltip', (_btn, _x, _y, _keyboard, tip) => {
-            if (!rec.list) return false; // one window: the button's own text
+            if (!rec.titles) return false; // one window: the button's own text
+            // Made when it is first shown: titles can change many times a second.
+            rec.list ??= windowList(Gtk, rec.titles);
             tip.set_custom(rec.list);
             return true;
         });
@@ -332,7 +334,8 @@ export function enable(ctx) {
         const tooltip = titles?.join('\n') ?? (w.title || w.app_id || `window ${w.id}`);
         if (rec.tooltip !== tooltip) {
             rec.tooltip = tooltip;
-            rec.list = titles && windowList(Gtk, titles);
+            rec.titles = titles;
+            rec.list = null;
             rec.btn.set_tooltip_text(wrapTip(tooltip));
         }
         if (rec.label) {
