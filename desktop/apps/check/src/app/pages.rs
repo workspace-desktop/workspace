@@ -213,7 +213,11 @@ impl Window {
             return;
         };
         let (mut answer, mut start) = (None, false);
-        let running = self.trying.as_ref().is_some_and(|t| !t.done);
+        let of_this = self.trying.as_ref().filter(|t| t.id == question.id);
+        let (running, ran) = (
+            of_this.is_some_and(|t| !t.done),
+            of_this.is_some_and(|t| t.done),
+        );
         column(ui, 520.0, |ui| {
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
@@ -272,8 +276,7 @@ impl Window {
                     egui::Sense::hover(),
                 );
                 if let Some(tool) = tool {
-                    let tried = self.tests.contains_key(question.id)
-                        || self.trying.as_ref().is_some_and(|t| t.done);
+                    let tried = self.tests.contains_key(question.id) || ran;
                     let button = Button::new(if tried { tool.again } else { tool.text })
                         .icon(tool.icon)
                         .room_for(&[tool.text, tool.again]);
@@ -345,6 +348,7 @@ impl Window {
         // The last one has been told to stop and ends by itself. The sleep test may go on.
         let thread = (id != "sleep").then_some(thread);
         self.trying = Some(Trying {
+            id,
             number,
             trial,
             thread,

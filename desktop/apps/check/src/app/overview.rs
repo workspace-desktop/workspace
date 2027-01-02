@@ -258,9 +258,17 @@ impl Window {
         let (large, small) = match words {
             Some(words) => words,
             None => {
-                let large = if self.checking == Some(id) { "Checking" } else { "Waiting" };
+                let large = if self.checking == Some(id) {
+                    "Checking"
+                } else {
+                    "Waiting"
+                };
                 // The checks start by themselves, so this says what goes out.
-                let small = if id == "network" { "It asks your router, Cloudflare, Quad9 and Google" } else { "" };
+                let small = if id == "network" {
+                    "It asks your router, Cloudflare, Quad9 and Google"
+                } else {
+                    ""
+                };
                 (large.into(), small.into())
             }
         };

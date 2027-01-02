@@ -76,6 +76,8 @@ enum Event {
 
 /// What runs after a click on a question page.
 struct Trying {
+    /// The question it belongs to.
+    id: &'static str,
     number: u64,
     trial: Trial,
     /// None for what may go on when the window closes: the sleep test.
