@@ -14,6 +14,7 @@ use std::num::NonZeroU32;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Instant;
+use try_shell::scale::physical;
 use try_shell::spec::{self, *};
 use try_shell::wayland_client::{Connection, Proxy, protocol::wl_surface::WlSurface};
 use try_shell::{App, Ask, Ev, Surf, Wake};
@@ -25,6 +26,7 @@ struct Gl {
     new: Option<glutin::context::NotCurrentContext>,
     painter: Option<egui_glow::Painter>,
     surfaces: [Option<glutin::surface::Surface<WindowSurface>>; 3],
+    sizes: [(u32, u32); 3],
 }
 
 struct Egui {
@@ -74,7 +76,7 @@ impl Egui {
         ctx.add_font_provider(Arc::new(egui_system_font_provider::SystemFontProvider::new()));
         ctx.set_visuals(egui::Visuals::dark());
         Self {
-            gl: Gl { display, config, context: None, new: Some(context), painter: None, surfaces: Default::default() },
+            gl: Gl { display, config, context: None, new: Some(context), painter: None, surfaces: Default::default(), sizes: Default::default() },
             ctx,
             events: Default::default(),
             icons: Vec::new(),
@@ -251,10 +253,11 @@ impl App for Egui {
         Ask::Redraw
     }
 
-    fn draw(&mut self, s: Surf, wl: &WlSurface, (w, h): (u32, u32)) -> bool {
+    fn draw(&mut self, s: Surf, wl: &WlSurface, (w, h): (u32, u32), scale: f32) -> bool {
         let i = s as usize;
         self.a11y.open(s);
-        let (nw, nh) = (NonZeroU32::new(w).unwrap(), NonZeroU32::new(h).unwrap());
+        let (pw, ph) = physical((w, h), scale);
+        let (nw, nh) = (NonZeroU32::new(pw).unwrap(), NonZeroU32::new(ph).unwrap());
         if s != Surf::Popup {
             self.width = w as f32;
         }
@@ -271,6 +274,10 @@ impl App for Egui {
         }
         let context = gl.context.as_ref().unwrap();
         context.make_current(surface).unwrap();
+        if gl.sizes[i] != (pw, ph) {
+            surface.resize(context, nw, nh);
+            gl.sizes[i] = (pw, ph);
+        }
         let _ = surface.set_swap_interval(context, SwapInterval::DontWait);
         let painter = gl.painter.get_or_insert_with(|| {
             // SAFETY: the context is current.
@@ -293,7 +300,8 @@ impl App for Egui {
             focused: true,
             ..Default::default()
         };
-        input.viewports.insert(id, Default::default());
+        let viewport = egui::ViewportInfo { native_pixels_per_point: Some(scale), ..Default::default() };
+        input.viewports.insert(id, viewport);
         let ctx = self.ctx.clone();
         let mut moving = false;
         let mut output = ctx.run_ui(input, |ui| moving = self.ui(s, ui));
@@ -308,7 +316,7 @@ impl App for Egui {
         // SAFETY: the context is current.
         unsafe { painter.gl().clear_color(0.0, 0.0, 0.0, 0.0) };
         unsafe { painter.gl().clear(glow::COLOR_BUFFER_BIT) };
-        painter.paint_and_update_textures([w, h], 1.0, &primitives, &mut output.textures_delta);
+        painter.paint_and_update_textures([pw, ph], output.pixels_per_point, &primitives, &mut output.textures_delta);
         self.gl.surfaces[i].as_ref().unwrap().swap_buffers(self.gl.context.as_ref().unwrap()).unwrap();
         moving || again
     }
@@ -316,6 +324,7 @@ impl App for Egui {
     fn closed(&mut self, s: Surf) {
         self.a11y.close(s);
         self.gl.surfaces[s as usize] = None;
+        self.gl.sizes[s as usize] = (0, 0);
         if let (Some(context), Some(bar)) = (&self.gl.context, &self.gl.surfaces[0]) {
             let _ = context.make_current(bar);
         }

@@ -320,7 +320,7 @@ impl App for Skia {
         Ask::Redraw
     }
 
-    fn draw(&mut self, s: Surf, wl: &WlSurface, (w, h): (u32, u32)) -> bool {
+    fn draw(&mut self, s: Surf, wl: &WlSurface, (w, h): (u32, u32), _: f32) -> bool {
         let mut damage = Vec::new();
         if s != Surf::Popup {
             self.width = w as f32;

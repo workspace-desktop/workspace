@@ -1,6 +1,7 @@
 //! Throwaway: a bar (and a dock) as layer surfaces, one popup with a grab, and a loop that draws
 //! a surface only when it has changed, at most once per frame callback.
 
+pub mod scale;
 pub mod spec;
 
 pub use resvg::tiny_skia;
@@ -74,20 +75,22 @@ pub trait App: 'static {
         None
     }
     fn event(&mut self, s: Surf, ev: Ev) -> Ask;
-    /// Draw and commit. Returns true while something moves.
-    fn draw(&mut self, s: Surf, wl: &wl_surface::WlSurface, size: (u32, u32)) -> bool;
+    /// Draw and commit a buffer for the logical `size` at `scale`. Returns true while something
+    /// moves.
+    fn draw(&mut self, s: Surf, wl: &wl_surface::WlSurface, size: (u32, u32), scale: f32) -> bool;
     /// Called before the surface goes away.
     fn closed(&mut self, s: Surf);
 }
 
 #[derive(Default)]
-struct Slot {
+pub(crate) struct Slot {
     size: Option<(u32, u32)>,
     dirty: bool,
     waiting: bool,
 }
 
-struct State<A> {
+pub struct State<A> {
+    scaling: scale::Scaling,
     app: A,
     registry: RegistryState,
     outputs: OutputState,
@@ -131,7 +134,13 @@ pub fn run<A: App>(make: impl FnOnce(&Connection, &Shm, Wake<A::Msg>) -> A) {
     let dock = std::env::var_os("DOCK").map(|_| layer(Anchor::BOTTOM));
     let (wake, woken) = sctk::reexports::calloop::channel::channel();
     let app = make(&conn, &shm, wake);
+    let mut scaling = scale::Scaling::bind(&globals, &qh);
+    scaling.attach(Surf::Bar, bar.wl_surface(), &qh);
+    if let Some(dock) = &dock {
+        scaling.attach(Surf::Dock, dock.wl_surface(), &qh);
+    }
     let mut state = State {
+        scaling,
         app,
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
@@ -206,7 +215,8 @@ impl<A: App> State<A> {
             (slot.dirty, slot.waiting) = (false, true);
             wl.frame(qh, wl.clone());
             let start = Instant::now();
-            if self.app.draw(s, &wl, size) {
+            let scale = self.scaling.apply(s, size);
+            if self.app.draw(s, &wl, size, scale) {
                 self.slots[s as usize].dirty = true;
             }
             spec::log_frame(start);
@@ -231,6 +241,7 @@ impl<A: App> State<A> {
         }
         if self.popup.is_some() {
             self.app.closed(Surf::Popup);
+            self.scaling.detach(Surf::Popup);
             self.popup = None;
             self.slots[Surf::Popup as usize] = Slot::default();
             self.focus = Surf::Bar;
@@ -261,6 +272,7 @@ impl<A: App> State<A> {
                 let surface = Surface::new(&self.compositor, qh).unwrap();
                 let popup =
                     Popup::from_surface(None, &positioner, qh, surface, &self.xdg).unwrap();
+                self.scaling.attach(Surf::Popup, popup.wl_surface(), qh);
                 self.bar.get_popup(popup.xdg_popup());
                 match (&self.seat, serial) {
                     (Some(seat), Some(serial)) => popup.xdg_popup().grab(seat, serial),
