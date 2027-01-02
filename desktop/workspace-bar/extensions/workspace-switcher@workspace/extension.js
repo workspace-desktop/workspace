@@ -108,31 +108,46 @@ export function enable(ctx) {
         pill.add_css_class('ws-pill');
         pill.set_tooltip_text('Overview');
         pill.update_property([Gtk.AccessibleProperty.LABEL], ['Overview']);
-        const wrap = new Gtk.Box({
+        const row = () => new Gtk.Box({
             spacing: 3,
             valign: Gtk.Align.CENTER,
             halign: Gtk.Align.CENTER,
             orientation: orientationFor(ctx.barEdge),
         });
+        // The moving dots do not add up to one length: a switch can come before
+        // the last one has ended, and GTK rounds each dot to whole pixels. So a
+        // second row that never moves gives the pill its size, and the dots the
+        // user sees lie over it. Both take their sizes from the same CSS.
+        const wrap = row();
+        const still = row();
+        still.set_opacity(0);
+        const both = new Gtk.Overlay({ halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER });
+        both.set_child(still);
+        both.add_overlay(wrap);
         if (orientationFor(ctx.barEdge) === Gtk.Orientation.VERTICAL) pill.add_css_class('vertical');
         reorient.push((o) => {
             wrap.set_orientation(o);
+            still.set_orientation(o);
             if (o === Gtk.Orientation.VERTICAL) pill.add_css_class('vertical');
             else pill.remove_css_class('vertical');
         });
-        rebuildDots = () => {
-            for (let c = wrap.get_first_child(); c; c = wrap.get_first_child()) wrap.remove(c);
-            dots.length = 0;
-            for (let i = 0; i < count; i++) {
+        const fill = (box) => {
+            for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
+            return Array.from({ length: count }, () => {
                 const dot = new Gtk.Box();
                 dot.add_css_class('ws-dot');
-                dots.push(dot);
-                wrap.append(dot);
-            }
+                box.append(dot);
+                return dot;
+            });
+        };
+        rebuildDots = () => {
+            // One active dot, whichever it is: the size is the same.
+            fill(still)[0].add_css_class('active');
+            dots.splice(0, dots.length, ...fill(wrap));
             syncDots();
         };
         rebuildDots();
-        pill.set_child(wrap);
+        pill.set_child(both);
         try {
             const OverviewProxy = Gio.DBusProxy.makeProxyWrapper(OVERVIEW_IFACE);
             const overview = OverviewProxy(Gio.DBus.session, 'org.workspacedesktop.Core', '/org/workspacedesktop/Overview');
