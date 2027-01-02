@@ -383,6 +383,7 @@ jobs:
           $AS_RUNNER bash desktop/workspace-shot/tests/rec-pipeline.test.sh
           $AS_RUNNER python3 -B desktop/workspace-portal/tests/polkit.test.py
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-notifications/tests/rules.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-notifications/tests/desktop-name.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-notifications/tests/fit.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-assistant/tests/ask.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-assistant/tests/registry.test.gjs

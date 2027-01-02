@@ -48,6 +48,7 @@ import { mayReplace, mayClose, IdentityCache } from './identity.js';
 import { normalToastsToShow } from './fit.js';
 import { notificationApp, ruleFor, showsCards, soundsEnabled, deliveryFor } from './rules.js';
 import { SeenApps } from './seen-apps.js';
+import { desktopName } from './desktop-name.js';
 import { SoundPlayer, soundRequest } from './sound.js';
 
 const FDO_XML = `
@@ -903,7 +904,7 @@ function notify(caller, appName, replacesId, appIcon, summary, body, actions, hi
     if (known) removeToast(id, false);
 
     const desktopEntry = hintString(hints, 'desktop-entry');
-    const source = notificationApp(caller.identity, desktopEntry, app);
+    const source = notificationApp(caller.identity, desktopEntry, app, desktopName);
     if (apps.remember(source, (key) => Object.hasOwn(notificationConfig.apps ?? {}, key)))
         emitAppsChanged();
     const rule = ruleFor(notificationConfig, source.key);
@@ -929,7 +930,7 @@ function notify(caller, appName, replacesId, appIcon, summary, body, actions, hi
     const pathStr = iconText(hintString(hints, 'image-path', 'image_path'));
     const n = {
         id,
-        app: app || source.name,
+        app: source.name,
         appKey: source.key,
         summary: clampText(summary, MAX_SUMMARY),
         body: stripTags(body, MAX_BODY), // we don't claim body-markup

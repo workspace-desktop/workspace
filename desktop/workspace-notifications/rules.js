@@ -14,18 +14,41 @@ export function appKeyValid(key) {
         /^(?:(?:desktop|flatpak|snap|reported-desktop|reported-name|name):[^\p{Cc}]+|unknown)$/u.test(key);
 }
 
-export function notificationApp(identity, desktopEntry, appName) {
-    if (identity.startsWith('flatpak:') || identity.startsWith('snap:')) {
-        return { key: identity, name: clampText(identity.split(':')[1], MAX_APP_NAME) };
-    }
+const clean = (name) => clampText(name, MAX_APP_NAME).replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim();
 
-    const desktop = desktopEntry.length <= 248 ? desktopEntry.replace(/\.desktop$/, '') : '';
-    const validDesktop = desktop.length <= 240 && /^[\w.-]+$/.test(desktop) && /[\w]/.test(desktop);
-    const name = clampText(appName, MAX_APP_NAME).replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim();
+// snapd names a snap's desktop files <snap>_<app>.desktop, with "+" before the instance key of
+// a parallel install.
+function snapDesktopIds(instance, claimed) {
+    const prefix = `${instance.replace('_', '+')}_`;
+    const main = `${prefix}${instance.split('_')[0]}`;
+    const own = claimed.startsWith(prefix) && /^[\w-]+$/.test(claimed.slice(prefix.length));
+    return own ? [claimed, main] : [main];
+}
+
+// `key` is what the rules of an app are stored under. `name` is what the person reads: the
+// desktop file's name, else the name the app sent, else its ID. `desktopName` looks a desktop
+// file up by ID (desktop-name.js). `fromDesktop` says that the name is the desktop file's.
+export function notificationApp(identity, desktopEntry, appName, desktopName = () => null) {
+    const claimed = desktopEntry.length <= 248 ? desktopEntry.replace(/\.desktop$/, '') : '';
+    const sent = clean(appName);
+    const named = (key, ids, fallback) => {
+        for (const id of ids) {
+            const found = clean(desktopName(id));
+            if (found) return { key, name: found, fromDesktop: true };
+        }
+        return { key, name: sent || clampText(fallback, MAX_APP_NAME) };
+    };
+
+    // The verified ID decides which desktop file counts, not what the app says about itself.
+    const [kind, verified] = identity.split(':');
+    if (kind === 'flatpak') return named(identity, [verified], verified);
+    if (kind === 'snap') return named(identity, snapDesktopIds(verified, claimed), verified);
+
     // An unverified sender on an older bus cannot take a verified app's key.
     const prefix = identity === 'host' ? '' : 'reported-';
-    if (validDesktop) return { key: `${prefix}desktop:${desktop}`, name: name || clampText(desktop, MAX_APP_NAME) };
-    if (name) return { key: `${prefix}name:${name}`, name };
+    if (claimed.length <= 240 && /^[\w.-]+$/.test(claimed) && /[\w]/.test(claimed))
+        return named(`${prefix}desktop:${claimed}`, [claimed], claimed);
+    if (sent) return { key: `${prefix}name:${sent}`, name: sent };
     return { key: 'unknown', name: 'Unknown app' };
 }
 

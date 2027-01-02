@@ -69,6 +69,50 @@ check('unverified senders cannot copy a verified app key',
     notificationApp('host', 'org.example.Mail', 'Mail').key !==
     notificationApp('unknown', 'org.example.Mail', 'Mail').key);
 
+const installed = (files) => (id) => files[id] ?? null;
+const discord = installed({ 'com.discordapp.Discord': 'Discord' });
+const flatpak = (sentName, lookup = discord) =>
+    notificationApp('flatpak:com.discordapp.Discord', '', sentName, lookup);
+check('a Flatpak with a desktop file has its name, under the same rules key',
+    flatpak('').name === 'Discord' && flatpak('').key === 'flatpak:com.discordapp.Discord');
+check('the desktop file wins over a wrong name, and over the ID as a name',
+    flatpak('Bank').name === 'Discord' && flatpak('com.discordapp.Discord').name === 'Discord');
+check('what a Flatpak says about its desktop file does not count',
+    notificationApp('flatpak:org.example.Bad', 'com.discordapp.Discord', '', discord).name === 'org.example.Bad');
+check('without a desktop file the sent name shows, and the ID last',
+    flatpak('Disc\ncord', installed({})).name === 'Disc cord' &&
+    flatpak(' ', installed({})).name === 'com.discordapp.Discord');
+const snaps = installed({
+    firefox_firefox: 'Firefox', 'vlc+test_vlc': 'VLC test', tool_extra: 'Extra', evil_evil: 'Evil',
+});
+const snap = (instance, hint) => notificationApp(`snap:${instance}`, hint, 'sent', snaps).name;
+check('a snap takes its own desktop files, also of a parallel install',
+    snap('firefox', '') === 'Firefox' && snap('vlc_test', '') === 'VLC test' && snap('tool', 'tool_extra') === 'Extra');
+check('a snap cannot take the desktop file of another snap',
+    snap('tool', 'evil_evil') === 'sent' && snap('firefox', 'evil_evil.desktop') === 'Firefox');
+const firefox = installed({ firefox: 'Firefox' });
+check('a host app with a desktop entry has the name of its desktop file',
+    notificationApp('host', 'firefox.desktop', 'Mozilla', firefox).name === 'Firefox' &&
+    notificationApp('host', 'firefox', '', firefox).key === 'desktop:firefox' &&
+    notificationApp('host', 'gone', '', firefox).name === 'gone');
+const asked = [];
+notificationApp('host', '../etc/passwd', 'x', (id) => asked.push(id));
+check('a desktop entry with a path is never looked up', asked.length === 0);
+
+const namedDir = Gio.File.new_for_path(GLib.dir_make_tmp('notification-names-XXXXXX'));
+const namedFile = namedDir.get_child('apps.json');
+const named = new SeenApps(namedFile);
+const noRule = () => false;
+const id = 'com.discordapp.Discord';
+const key = `flatpak:${id}`;
+check('a remembered ID gives way to a sent name, but one sent name not to another',
+    named.remember({ key, name: id }, noRule) && named.remember({ key, name: 'Disc' }, noRule) &&
+    !named.remember({ key, name: 'Bank' }, noRule) && named.list()[0].name === 'Disc');
+check('the name of the desktop file replaces a remembered one',
+    named.remember({ key, name: 'Discord', fromDesktop: true }, noRule) &&
+    !named.remember({ key, name: 'Discord', fromDesktop: true }, noRule) &&
+    JSON.stringify(named.list()) === JSON.stringify([{ key, name: 'Discord' }]));
+
 const dir = Gio.File.new_for_path(GLib.dir_make_tmp('notification-apps-XXXXXX'));
 const file = dir.get_child('apps.json');
 const seen = new SeenApps(file);
@@ -100,6 +144,16 @@ const mode = file.query_exists(null)
 check('the app list is private', mode !== 0 && (mode & 0o077) === 0);
 if (file.query_exists(null)) file.delete(null);
 dir.delete(null);
+// `named` saves after half a second. Its folder goes once that is done.
+const waitSave = new GLib.MainLoop(null, false);
+GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20, () => {
+    if (!namedFile.query_exists(null) && retries++ < 500) return GLib.SOURCE_CONTINUE;
+    waitSave.quit();
+    return GLib.SOURCE_REMOVE;
+});
+waitSave.run();
+if (namedFile.query_exists(null)) namedFile.delete(null);
+namedDir.delete(null);
 
 const soundRoot = GLib.dir_make_tmp('notification-sounds-XXXXXX');
 const stereoDir = GLib.build_filenamev([soundRoot, 'freedesktop', 'stereo']);

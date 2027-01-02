@@ -43,18 +43,22 @@ export class SeenApps {
         return [...this.#entries.values()];
     }
 
-    remember(app, hasRule) {
-        if (this.#entries.has(app.key)) return false;
-        if (this.#entries.size >= MAX_APPS) {
+    remember({ key, name, fromDesktop }, hasRule) {
+        const known = this.#entries.get(key);
+        if (known) {
+            // The desktop file's name replaces an older one. A sent name only replaces a bare ID.
+            const bareId = !/^(?:reported-)?name:/.test(key) && known.name === key.slice(key.indexOf(':') + 1);
+            if (name === known.name || !(fromDesktop || bareId)) return false;
+        } else if (this.#entries.size >= MAX_APPS) {
             // Keep apps with user choices on the list if possible. Config holds
             // the rules separately, so evicting an app never resets its rule.
             let oldest;
-            for (const key of this.#entries.keys()) {
-                if (!hasRule(key)) { oldest = key; break; }
+            for (const other of this.#entries.keys()) {
+                if (!hasRule(other)) { oldest = other; break; }
             }
             this.#entries.delete(oldest ?? this.#entries.keys().next().value);
         }
-        this.#entries.set(app.key, app);
+        this.#entries.set(key, { key, name });
         this.#dirty = true;
         this.#scheduleSave();
         return true;
