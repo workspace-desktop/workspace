@@ -1,0 +1,321 @@
+//! The start: whether this computer works well with Workspace, and one tile for each check, in
+//! an order that stays.
+
+use workspace_check::checks::{self, State, count};
+use workspace_check::js;
+use workspace_check::words::{self, TILES, words_of};
+use workspace_kit::egui::{
+    self, Align, Layout, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2,
+    vec2,
+};
+use workspace_kit::icon::{self, Icon};
+use workspace_kit::parts::{Button, banner};
+use workspace_kit::style::{self, Kind};
+
+use super::paint::{self, bubble, mark_of};
+use super::{Do, Page, Window};
+
+const GAP: f32 = 10.0;
+const TILE: f32 = 118.0;
+/// The narrowest tile.
+const WIDE: f32 = 190.0;
+const TOP: f32 = 56.0;
+
+pub fn icon_of(id: &str) -> Icon {
+    use egui_phosphor::regular as i;
+    Icon(match id {
+        "graphics" => i::GRAPHICS_CARD,
+        "drawing" => i::GAUGE,
+        "sound" => i::SPEAKER_HIGH,
+        "screens" => i::MONITOR,
+        "recording" => i::RECORD,
+        "network" => i::WIFI_HIGH,
+        "firmware" => i::DESKTOP_TOWER,
+        "bluetooth" => i::BLUETOOTH,
+        "power" => i::BATTERY_HIGH,
+        "input" => i::KEYBOARD,
+        "x11" => i::APP_WINDOW,
+        "portals" => i::FOLDER_OPEN,
+        "shell" => i::SQUARES_FOUR,
+        _ => i::POWER,
+    })
+}
+
+impl Window {
+    pub(super) fn overview(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+        if let Some(asleep) = &self.asleep
+            && self
+                .tests
+                .get("sleep")
+                .is_some_and(|t| t["result"] == asleep.result)
+        {
+            let words = format!(
+                "{} It began on {}. The report will say so.",
+                words::sleep_words(&self.tests["sleep"]),
+                js::when(&asleep.at)
+            );
+            banner(ui, Kind::Warning, &words, None);
+        }
+        if self.elsewhere {
+            banner(
+                ui,
+                Kind::Plain,
+                "This is another desktop. The check can tell why Workspace did not start, but not how fast it draws.",
+                None,
+            );
+        }
+        self.verdict(ui);
+
+        let width = ui.available_width().min(1400.0);
+        let columns = (((width + GAP) / (WIDE + GAP)) as usize).clamp(2, 4);
+        let each = ((width - GAP * (columns - 1) as f32) / columns as f32).floor();
+        let mut open = None;
+        for row in TILES.chunks(columns) {
+            ui.horizontal(|ui| {
+                for id in row {
+                    let tile = self.tile(ui, id, vec2(each, TILE));
+                    if self.focus == Some(id) {
+                        tile.request_focus();
+                        self.focus = None;
+                    }
+                    if tile.clicked() && self.results.contains_key(*id) {
+                        open = Some(*id);
+                    }
+                }
+            });
+        }
+        if let Some(id) = open {
+            self.go(Page::Details(id));
+        }
+    }
+
+    /// In large: how it went. Below it the problems, and beside it the button that goes on. All
+    /// of it keeps its size while the checks run.
+    fn verdict(&mut self, ui: &mut Ui) {
+        let bad: Vec<(&str, &str)> = self.problems().map(|(id, title, _)| (id, title)).collect();
+        let (title, icon, kind) = match (self.done(), bad.len()) {
+            (false, _) => (
+                "Checking this computer".to_string(),
+                Icon(egui_phosphor::regular::MAGNIFYING_GLASS),
+                Kind::Accent,
+            ),
+            (true, 0) => ("No problems found".into(), icon::GOOD, Kind::Good),
+            (true, n) => (
+                format!("{} found", count(n as i64, "problem")),
+                icon::WARNING,
+                Kind::Warning,
+            ),
+        };
+        let button = match self.questions.len() {
+            _ if !self.done() => "Answer the questions".to_string(),
+            0 => "To the report".into(),
+            n => format!("Answer {}", count(n as i64, "question")),
+        };
+        let mut open = None;
+        let mut on = false;
+        ui.horizontal(|ui| {
+            ui.set_height(TOP);
+            bubble(ui, icon, kind, TOP - 8.0);
+            let narrow = ui.available_width() < 520.0;
+            let words = (ui.available_width() - if narrow { 0.0 } else { 230.0 }).max(100.0);
+            ui.allocate_ui_with_layout(vec2(words, TOP), Layout::top_down(Align::LEFT), |ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                ui.add(egui::Label::new(egui::RichText::new(title).size(21.0).strong()).truncate());
+                ui.horizontal(|ui| {
+                    ui.set_height(24.0);
+                    if bad.is_empty() {
+                        let below = if self.done() {
+                            "Select a tile for its details.".to_string()
+                        } else {
+                            format!(
+                                "{} of {} checked. Keep this window in view.",
+                                self.results.len(),
+                                checks::CHECKS.len()
+                            )
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(below).color(style::dim(ui.visuals())),
+                            )
+                            .truncate(),
+                        );
+                        return;
+                    }
+                    for (n, (id, title)) in bad.iter().enumerate() {
+                        let left = bad.len() - n;
+                        // Room for "+3" after the last one that fits.
+                        if ui.available_width() < title.len() as f32 * 8.0 + 60.0 && left > 1 {
+                            ui.label(format!("+{left} more"));
+                            break;
+                        }
+                        if chip(ui, title).clicked() {
+                            open = Some(*id);
+                        }
+                    }
+                });
+            });
+            if !narrow {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    on = Button::new(button.as_str())
+                        .important()
+                        .needs(self.done(), "The checks still run")
+                        .show(ui);
+                });
+            }
+        });
+        // In a narrow window the button has a row of its own.
+        if ui.available_width() < 520.0 + TOP {
+            on |= Button::new(button.as_str())
+                .important()
+                .needs(self.done(), "The checks still run")
+                .show(ui);
+        }
+        if let Some(id) = checks::CHECKS
+            .iter()
+            .map(|c| c.id)
+            .find(|id| open == Some(*id))
+        {
+            self.go(Page::Details(id));
+        }
+        if on {
+            self.act(Do::Forward);
+        }
+    }
+
+    fn tile(&self, ui: &mut Ui, id: &'static str, size: egui::Vec2) -> Response {
+        let title = checks::by_id(id).map_or(id, |c| c.title);
+        let result = self.results.get(id);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let item = ui.interact(
+            rect,
+            ui.scope_id().with(id),
+            if result.is_some() {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        let words = result.map(|r| words_of(id, r));
+        let says = match (result, &words) {
+            (Some(r), Some((large, small))) => {
+                format!("{title}: {}. {large}. {small}", r.state.words())
+            }
+            _ => format!("{title}: checking"),
+        };
+        item.widget_info(|| WidgetInfo::labeled(Role::Button, result.is_some(), &says));
+        if !ui.is_rect_visible(rect) {
+            return item;
+        }
+        let visuals = ui.visuals().clone();
+        let painter = ui.painter_at(rect);
+        let round = style::round(ui.ctx(), 12.0);
+        let state = result.map(|r| r.state);
+        let part = if item.is_pointer_button_down_on() {
+            0.04
+        } else if item.hovered() && result.is_some() {
+            0.13
+        } else {
+            0.07
+        };
+        painter.add(style::raised(&painter, &visuals, rect, round, part));
+        // A problem is tinted and has a mark, so color is not the only sign.
+        let edge = if state == Some(State::Problem) {
+            let color = style::color(&visuals, Kind::Warning);
+            painter.rect_filled(rect, round, color.gamma_multiply(0.14));
+            Stroke::new(1.0, color.gamma_multiply(0.8))
+        } else {
+            style::rim(&visuals)
+        };
+        painter.rect_stroke(rect, round, edge, StrokeKind::Inside);
+        if style::has_ring(&item) {
+            painter.rect_stroke(rect, round, style::ring(&visuals), StrokeKind::Inside);
+        }
+
+        let inside = rect.shrink2(vec2(14.0, 11.0));
+        let dim = style::dim(&visuals);
+        let slot = |x: f32| Rect::from_center_size(pos2(x, inside.top() + 9.0), vec2(18.0, 18.0));
+        icon_of(id).paint(&painter, slot(inside.left() + 9.0), 17.0, dim);
+        let name = paint::lines(&painter, title, 13.0, dim, inside.width() - 52.0, 1);
+        painter.galley(
+            pos2(
+                inside.left() + 26.0,
+                inside.top() + 9.0 - name.size().y / 2.0,
+            ),
+            name,
+            dim,
+        );
+        let at = slot(inside.right() - 9.0);
+        match state {
+            Some(state) => {
+                let (icon, kind) = mark_of(state);
+                icon.paint(&painter, at, 18.0, style::color(&visuals, kind));
+            }
+            None if self.checking == Some(id) => paint::ring(ui, at.center(), 7.0),
+            None => {}
+        }
+        let mut top = inside.top() + 26.0;
+        let (large, small) = match words {
+            Some(words) => words,
+            None if self.checking == Some(id) => ("Checking".into(), String::new()),
+            None => ("Waiting".into(), String::new()),
+        };
+        let color = if result.is_some() {
+            visuals.text_color()
+        } else {
+            dim
+        };
+        let large = paint::lines(&painter, &large, 16.0, color, inside.width(), 2);
+        let rows = if large.rows.len() > 1 { 2 } else { 3 };
+        let high = large.size().y;
+        painter.galley(pos2(inside.left(), top), large, color);
+        top += high + 2.0;
+        let mut job = small;
+        // The list of screens has a line for each.
+        if job.lines().count() > rows {
+            job = job.lines().take(rows).collect::<Vec<_>>().join("\n");
+        }
+        let small = paint::lines(
+            &painter,
+            &job,
+            12.5,
+            dim,
+            inside.width(),
+            rows.min(((inside.bottom() - top) / 15.0) as usize).max(1),
+        );
+        painter.galley(pos2(inside.left(), top), small, dim);
+        item
+    }
+}
+
+/// A problem by its name, which opens its page.
+fn chip(ui: &mut Ui, title: &str) -> Response {
+    let galley = ui.painter().layout_no_wrap(
+        title.into(),
+        egui::FontId::proportional(13.0),
+        ui.visuals().text_color(),
+    );
+    let (rect, item) = ui.allocate_exact_size(vec2(galley.size().x + 20.0, 24.0), Sense::click());
+    item.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Problem: {title}")));
+    let visuals = ui.visuals();
+    let color = style::color(visuals, Kind::Warning);
+    let round = style::round(ui.ctx(), 9.0);
+    ui.painter().rect_filled(
+        rect,
+        round,
+        color.gamma_multiply(if item.hovered() { 0.3 } else { 0.18 }),
+    );
+    let edge = if style::has_ring(&item) {
+        style::ring(visuals)
+    } else {
+        Stroke::new(1.0, color.gamma_multiply(0.7))
+    };
+    ui.painter()
+        .rect_stroke(rect, round, edge, StrokeKind::Inside);
+    ui.painter().galley(
+        rect.center() - galley.size() / 2.0,
+        galley,
+        visuals.text_color(),
+    );
+    item.on_hover_cursor(egui::CursorIcon::PointingHand)
+}

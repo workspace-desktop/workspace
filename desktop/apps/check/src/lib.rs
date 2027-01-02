@@ -3,7 +3,7 @@
 pub mod checks;
 pub mod cli;
 pub mod io;
-mod js;
+pub mod js;
 pub mod report;
 pub mod run;
 pub mod runner;

@@ -30,9 +30,11 @@ fn address(for_tests: Option<String>) -> Option<String> {
 }
 
 pub fn send(text: &str) -> Sent {
-    let Some(url) = address(std::env::var("WORKSPACE_CHECK_URL").ok()) else {
-        return Sent::Failed;
-    };
+    let url = address(std::env::var("WORKSPACE_CHECK_URL").ok());
+    url.map_or(Sent::Failed, |url| post(&url, text))
+}
+
+fn post(url: &str, text: &str) -> Sent {
     // The report goes to curl on its input, so it is in no command line. `-q` first: a
     // `.curlrc` changes nothing. No redirect is followed.
     let mut argv = vec![
@@ -58,7 +60,7 @@ pub fn send(text: &str) -> Sent {
     if url != REPORT_URL {
         argv.extend(["--noproxy", "127.0.0.1"]);
     }
-    argv.extend(["--", &url]);
+    argv.extend(["--", url]);
     let ran = run(&argv, Some(text.as_bytes()), Duration::from_secs(12), false);
     match ran.stdout.trim().parse::<u16>() {
         Ok(200..=299) if ran.ok => Sent::Yes,
@@ -69,7 +71,70 @@ pub fn send(text: &str) -> Sent {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
     use super::*;
+
+    /// A server on this computer that takes one request and answers with `status`. It gives
+    /// back what came.
+    fn server(status: &'static str) -> (String, thread::JoinHandle<(String, String)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/api/check",
+            listener.local_addr().unwrap().port()
+        );
+        let served = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") && reader.read_line(&mut head).unwrap() > 0 {}
+            let length = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let answer = format!(
+                "HTTP/1.1 {status}\r\nLocation: http://127.0.0.1:9/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            (&stream).write_all(answer.as_bytes()).unwrap();
+            (head, String::from_utf8(body).unwrap())
+        });
+        (url, served)
+    }
+
+    #[test]
+    fn sends_the_exact_text_and_follows_no_redirect() {
+        // With what curl could read as a file name or change on the way.
+        let report = "{\n  \"note\": \"@/etc/passwd & more\\n\"\n}\n";
+        for (status, want) in [
+            ("204 No Content", Sent::Yes),
+            ("503 Unavailable", Sent::Closed),
+            ("404 Not Found", Sent::Closed),
+            ("302 Found", Sent::Failed),
+            ("500 Oops", Sent::Failed),
+        ] {
+            let (url, served) = server(status);
+            assert_eq!(post(&url, report), want, "{status}");
+            let (head, body) = served.join().unwrap();
+            assert_eq!(body, report);
+            assert!(head.starts_with("POST /api/check HTTP/1.1\r\n"), "{head}");
+            assert!(
+                head.contains("Content-Type: application/json\r\n")
+                    && head.contains("User-Agent: Workspace hardware check\r\n"),
+                "{head}"
+            );
+        }
+        assert_eq!(
+            post("http://127.0.0.1:1/", report),
+            Sent::Failed,
+            "nobody there"
+        );
+    }
 
     #[test]
     fn only_this_computer_can_stand_in_for_the_server() {

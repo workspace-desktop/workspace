@@ -7,14 +7,11 @@ license = "GPL-3.0-only"
 publish = false
 description = "Which parts of this computer work with Workspace"
 
-[features]
-# Runs the window on a recorded made-up computer. The buttons that try something only pretend.
-demo = []
-
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Only for the clipboard, which the kit leaves out. The app takes eframe from the kit.
 eframe = { version = "0.38", default-features = false, features = ["clipboard"] }
+egui-phosphor = "0.15"
 regex = "1"
 rustix = { version = "1", features = ["process", "system", "time"] }
 serde = { version = "1", features = ["derive"] }

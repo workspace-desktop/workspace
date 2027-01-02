@@ -3736,6 +3736,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "eframe",
+ "egui-phosphor",
  "regex",
  "rustix 1.1.7",
  "serde",
