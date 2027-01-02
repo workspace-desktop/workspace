@@ -91,6 +91,8 @@ Workspace calls the function again when `battery` changes, when the person click
 
 ### Places
 
+An extension is the same in every place. Only the line `places` says where it shows up, and one extension can have several, such as an item in the bar and a card on the desktop. The same library draws all of them. `ctx.place` and `ctx.size` tell the extension where it is and how much room it has, so it can show more on the desktop than in the bar.
+
 | Place | What it is | Today |
 | --- | --- | --- |
 | `bar` | an item in a bar or dock | `enable()` returns a GTK widget |
@@ -158,6 +160,7 @@ Passwords, pairing with new devices, users, and pictures of the screen are not p
 ```
 workspace-core        windows, workspaces, input. Rust, exists
 workspace-shell       new, Rust. One program that draws the desktop, started once for each part
+  workspace-draw      a library. Draws nodes with egui, the same code for every place
   workspace-services  a library. Each service once, for everybody
   workspace-api       a library. Nodes, services and messages as Rust types
 extensions            one process each, in a sandbox, lines of JSON on a socket
