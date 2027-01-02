@@ -82,6 +82,7 @@ identified below. Do not assume every interface uses the same record format.
 | `ScreenshotWindow` | `(u id, s name) → s` | Development-only window capture |
 | signal `Ready` | `()` | Bus service startup |
 | signal `InputDevicesChanged` | `()` | A mouse or touchpad came or went; `GetInputState` has the new list in `devices` |
+| signal `DialogWaits` | `()` | The user clicked a window that waits for its dialog, and the dialog is outlined. The notification daemon plays a short sound |
 
 Screenshot names must be nonempty bare filenames without `/` or `..`. A returned
 path does not prove capture succeeded; poll with a timeout and inspect the log on

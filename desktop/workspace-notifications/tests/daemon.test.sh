@@ -31,9 +31,15 @@ cp "$HERE/daemon-caller.js" "$ROOT/workspace-bar/bar.js"
 # marker there, and the user's real one must not be read or consumed.
 mkdir -p "$ROOT/state" "$ROOT/config"
 printf '{}\n' > "$ROOT/config.json"
+# A player that writes down what it is asked to play, so that the test is silent.
+mkdir -p "$ROOT/bin" "$ROOT/data/sounds/freedesktop/stereo"
+touch "$ROOT/data/sounds/freedesktop/stereo/dialog-warning.oga"
+printf '#!/bin/sh\necho "$*" >>"%s"\n' "$ROOT/played" >"$ROOT/bin/pw-play"
+chmod +x "$ROOT/bin/pw-play"
 start_daemon() {
     XDG_STATE_HOME="$ROOT/state" XDG_CONFIG_HOME="$ROOT/config" WORKSPACE_ROOT="$ROOT" \
-        WORKSPACE_CONFIG="$ROOT/config.json" gjs -m "$HERE/../notifications.js" &
+        WORKSPACE_CONFIG="$ROOT/config.json" PATH="$ROOT/bin:$PATH" XDG_DATA_HOME="$ROOT/data" \
+        gjs -m "$HERE/../notifications.js" &
     DAEMON=$!
     gdbus wait --session --timeout 15 org.freedesktop.Notifications
     for _ in $(seq 1 50); do
@@ -189,5 +195,36 @@ check "Do not disturb starts off after a restart" "b false" \
     "$(busctl --user call org.workspacedesktop.Notifications /org/workspacedesktop/Notifications org.workspacedesktop.Notifications1 GetDnd)"
 busn test 0 'blocked after restart' >/dev/null
 check_not "the allow rule survives a daemon restart" "blocked after restart" "$(gjs -m "$ROOT/workspace-bar/bar.js" history)"
+
+# The user clicked a window that waits for its dialog: one short sound. Only the Core is
+# heard, and not with Do not disturb or with sounds off.
+waits() { # what the player was asked to play for one DialogWaits
+    sleep 1.1 # the player rests a second between sounds
+    : >"$ROOT/played"
+    gjs -m "$HERE/core-caller.js" "$@"
+    for _ in $(seq 1 20); do
+        [ -s "$ROOT/played" ] && break
+        sleep 0.1
+    done
+    echo "played: $(cat "$ROOT/played")"
+}
+configure() {
+    printf '%s\n' "$1" >"$ROOT/config.next"
+    mv "$ROOT/config.next" "$ROOT/config.json"
+    sleep 1 # the daemon reads it again
+}
+configure '{}'
+played="$(waits)"
+check "a window that waits for its dialog makes a sound" "dialog-warning.oga" "$played"
+check "the sound is played once" "plays=1" "plays=$(wc -l <"$ROOT/played")"
+check_not "a signal from another program is not heard" "dialog-warning" "$(waits stranger)"
+configure '{"notifications":{"sounds":false}}'
+check_not "no sound with notification sounds off" "dialog-warning" "$(waits)"
+configure '{"shell":{"alertSound":"none"}}'
+check_not "no sound with the alert sound off" "dialog-warning" "$(waits)"
+configure '{}'
+check "the sound comes back" "dialog-warning.oga" "$(waits)"
+gjs -m "$ROOT/workspace-bar/bar.js" setdnd >/dev/null
+check_not "no sound with Do not disturb" "dialog-warning" "$(waits)"
 [ "$fail" = 0 ] && echo "daemon.test.sh: all passed"
 exit $fail

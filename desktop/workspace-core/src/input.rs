@@ -21,6 +21,7 @@ use smithay::{
     utils::{IsAlive, SERIAL_COUNTER},
 };
 
+use crate::dialogs::Press;
 use crate::grabs::GutterResizeGrab;
 use crate::layout::PointerAction;
 use crate::state::WorkspaceCore;
@@ -1778,7 +1779,7 @@ impl WorkspaceCore {
                         if let Some((window, _)) =
                             self.window_under(loc).map(|(w, l)| (w.clone(), l))
                         {
-                            self.press_chooses(&window, serial, false);
+                            self.press_chooses(&window, serial, Press::Move);
                             let start_data = PointerGrabStartData {
                                 focus: None,
                                 button,
@@ -1836,7 +1837,7 @@ impl WorkspaceCore {
                             })
                             .cloned();
                         if let Some(window) = win_handle {
-                            self.press_chooses(&window, serial, true);
+                            self.press_chooses(&window, serial, Press::Tab);
                         }
                         // If the dialog of that window is in the same stack and has the keyboard
                         // already, no focus change puts it in front of the stack again.
@@ -1892,7 +1893,7 @@ impl WorkspaceCore {
                     } else if let Some((window, _loc)) =
                         self.window_under(loc).map(|(w, l)| (w.clone(), l))
                     {
-                        self.press_chooses(&window, serial, true);
+                        self.press_chooses(&window, serial, Press::Click);
                     } else if self.surface_under(loc).is_none() {
                         // Clicked truly empty space (not a layer surface like the
                         // bar): deactivate windows and drop keyboard focus.

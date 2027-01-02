@@ -28,7 +28,7 @@ use smithay::wayland::shell::xdg::{
     ToplevelSurface, XdgToplevelSurfaceData, XdgToplevelSurfaceRoleAttributes,
 };
 
-use crate::bus::DbusCmd;
+use crate::bus::{BusSignal, DbusCmd};
 use crate::easing::EASE_IN_OUT;
 use crate::layout::{window_state, WinId, RESTACK_CAP};
 use crate::snap::{bordered_round, Slot, SnapElement};
@@ -120,13 +120,24 @@ struct Flash {
     started: Option<Instant>,
 }
 
+/// What a press on a window is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Press {
+    /// Super and a button: the user moves or resizes the window.
+    Move,
+    /// A tab of a stack: the user picks the window, as in the dock.
+    Tab,
+    /// A click on the window itself.
+    Click,
+}
+
 #[derive(Default)]
 pub(crate) struct Dialogs {
     calls: Vec<Waiting>,
     flash: Option<Flash>,
     last_flash: Option<Instant>,
     /// The window that the user holds with a button, whose dialog is out of sight.
-    held: Option<WinId>,
+    held: Option<(WinId, bool)>,
     slots: [Slot; 2],
 }
 
@@ -248,6 +259,12 @@ impl WorkspaceCore {
     /// The user chose window `id`. If its program waits for a dialog, that comes to the front
     /// together with the window, gets the keyboard and flashes. Returns whether it did.
     pub(crate) fn choose_dialog_of(&mut self, id: u32) -> bool {
+        self.bring_dialog_of(id, false)
+    }
+
+    /// `choose_dialog_of`. `clicked` says that the user clicked the window itself, so the flash
+    /// has a sound.
+    fn bring_dialog_of(&mut self, id: u32, clicked: bool) -> bool {
         let Some((window, ws)) = self.window_by_id(id) else {
             return false;
         };
@@ -291,7 +308,9 @@ impl WorkspaceCore {
         if let Some(id) = win_id(&last) {
             self.focus_window_itself(id as u32);
         }
-        self.flash(&last);
+        if self.flash(&last) && clicked {
+            self.sound_for_dialog();
+        }
         true
     }
 
@@ -302,7 +321,7 @@ impl WorkspaceCore {
         &mut self,
         window: &Window,
         serial: smithay::utils::Serial,
-        flash: bool,
+        press: Press,
     ) {
         self.space.raise_element(window, true);
         let chain = chain(self.every_window(), window);
@@ -329,9 +348,17 @@ impl WorkspaceCore {
         if here.len() < chain.len() {
             // It is minimised or on another workspace. Bringing it here moves windows and
             // ends whatever the user does with this press.
-            self.dialogs.held = win_id(window);
-        } else if flash {
-            self.flash(&to);
+            self.dialogs.held = win_id(window).map(|id| (id, press == Press::Click));
+        } else if press != Press::Move && self.flash(&to) && press == Press::Click {
+            self.sound_for_dialog();
+        }
+    }
+
+    /// The notification daemon plays it: it knows Do not disturb and whether sounds are off.
+    fn sound_for_dialog(&self) {
+        if let Some(tx) = &self.bus_signal_tx {
+            // Without the bus thread there is no daemon to hear it either.
+            let _ = tx.send(BusSignal::DialogWaits);
         }
     }
 
@@ -341,11 +368,11 @@ impl WorkspaceCore {
         if self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
             return;
         }
-        let Some(id) = self.dialogs.held.take() else {
+        let Some((id, clicked)) = self.dialogs.held.take() else {
             return;
         };
         if self.answers_for(id as u32) {
-            self.choose_dialog_of(id as u32);
+            self.bring_dialog_of(id as u32, clicked);
         }
     }
 
@@ -622,12 +649,12 @@ impl WorkspaceCore {
         }
     }
 
-    /// Outline `window` so that the eye finds it.
-    pub(crate) fn flash(&mut self, window: &Window) {
+    /// Outline `window` so that the eye finds it. Returns whether a new flash began.
+    pub(crate) fn flash(&mut self, window: &Window) -> bool {
         let now = Instant::now();
         let recent = |at: Instant| now.saturating_duration_since(at) < REST;
         if self.dialogs.flash.is_some() || self.dialogs.last_flash.is_some_and(recent) {
-            return;
+            return false;
         }
         self.dialogs.flash = Some(Flash {
             window: window.clone(),
@@ -635,6 +662,7 @@ impl WorkspaceCore {
             started: None,
         });
         self.queue_redraw();
+        true
     }
 
     /// Whether another frame has to follow for the flash.

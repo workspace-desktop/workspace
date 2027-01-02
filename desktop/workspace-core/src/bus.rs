@@ -394,6 +394,8 @@ pub enum BusSignal {
     /// `PropertiesChanged` for `Core1.Voice`.
     VoiceChanged,
     IdleStatusChanged,
+    /// `Core1.DialogWaits`: the user clicked a window that waits for its dialog.
+    DialogWaits,
 }
 
 /// The compositor's end of the queue to the bus-emit thread.
@@ -489,6 +491,14 @@ impl SignalReceiver {
             }
             st = self.0.ready.wait(st).unwrap_or_else(|e| e.into_inner());
         }
+    }
+}
+
+#[cfg(test)]
+impl SignalReceiver {
+    /// What waits in the queue now.
+    pub(crate) fn take(&self) -> Vec<BusSignal> {
+        self.0.lock().pending.drain(..).collect()
     }
 }
 
@@ -1687,6 +1697,10 @@ impl Core1 {
     /// A mouse or touchpad came or went. `GetInputState` has the new list.
     #[zbus(signal)]
     async fn input_devices_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    /// The user clicked a window that waits for its dialog, and the dialog is outlined.
+    #[zbus(signal)]
+    async fn dialog_waits(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
 //
@@ -2603,6 +2617,10 @@ async fn send_signal(conn: &Connection, sig: &BusSignal) -> zbus::Result<()> {
         BusSignal::InputDevicesChanged => {
             let iface = server.interface::<_, Core1>(CORE_PATH).await?;
             Core1::input_devices_changed(iface.signal_emitter()).await
+        }
+        BusSignal::DialogWaits => {
+            let iface = server.interface::<_, Core1>(CORE_PATH).await?;
+            Core1::dialog_waits(iface.signal_emitter()).await
         }
         BusSignal::OutputsChanged => {
             let iface = server.interface::<_, Outputs1>(OUTPUTS_PATH).await?;

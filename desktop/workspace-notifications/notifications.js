@@ -172,6 +172,16 @@ function reloadNotificationConfig(doc) {
     if (shellImpl?.get_connection()) shellImpl.emit_signal('PreferencesChanged', null);
 }
 
+// The Core says when the user clicked a window that waits for its dialog. Only the Core is
+// heard. The sound is off where notification sounds or the alert sound are off.
+function followDialogWaits(conn) {
+    conn.signal_subscribe('org.workspacedesktop.Core', 'org.workspacedesktop.Core1',
+        'DialogWaits', '/org/workspacedesktop/Core', null, Gio.DBusSignalFlags.NONE, () => {
+            if (!dnd && notificationConfig.sounds !== false && alertSound !== 'none')
+                soundPlayer.play({ name: 'dialog-warning' });
+        });
+}
+
 let fdoImpl = null;
 let shellImpl = null;
 
@@ -1173,6 +1183,7 @@ app.connect('startup', () => {
                     log(`workspace-notifications: app object path is ${app.get_dbus_object_path()}, expected ${SHELL_PATH}`);
                 }
                 shellImpl.export(conn, SHELL_PATH);
+                followDialogWaits(conn);
                 log(`workspace-notifications: serving ${SHELL_NAME}`);
                 // SHELL_NAME was on the bus before this interface was (GApplication
                 // owns it from registration). A bar that asked in between got an

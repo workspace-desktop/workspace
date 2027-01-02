@@ -1,6 +1,7 @@
 //! Programs that wait for a dialog: whoever chooses the window behind it gets the dialog.
 use super::*;
-use crate::dialogs::{Call, Process};
+use crate::bus::BusSignal;
+use crate::dialogs::{Call, Press, Process};
 use crate::layout::{window_state, LayoutKind};
 use crate::state::with_test_layout;
 use smithay::desktop::Window;
@@ -395,6 +396,67 @@ fn a_click_on_the_window_brings_the_dialog_and_still_arrives() {
     let at = desk.data.state.space.element_location(&dialog).unwrap();
     let inside = (at.x + 190, at.y + 90);
     assert_eq!(click(desk, &mut c.app, inside), Some(c.dialog.id));
+}
+
+/// The sound comes with the flash, once, and only after a click on the window that waits.
+/// Whoever picks that window in the dock or drags it did not try the window itself.
+#[test]
+fn a_click_on_a_window_that_waits_asks_for_one_sound() {
+    let mut c = chat("floating", true);
+    let desk = &mut c.desk;
+    for (id, at) in [
+        (c.main, (100, 100)),
+        (c.dialog.id, (150, 150)),
+        (c.other, (600, 600)),
+    ] {
+        put(desk, id, at);
+    }
+    let (tx, rx) = crate::bus::signal_queue();
+    desk.data.state.bus_signal_tx = Some(tx);
+    let sounds = || {
+        let waits = |s: &&BusSignal| matches!(s, BusSignal::DialogWaits);
+        rx.take().iter().filter(waits).count()
+    };
+    let next_flash = |desk: &mut Desk| {
+        desk.data.state.flash_ends();
+        desk.data.state.flash_rested();
+    };
+    // Picked in the dock or the overview.
+    desk.data.state.focus_window_by_id(c.main);
+    assert!(desk.data.state.flash_running());
+    assert_eq!(sounds(), 0);
+    next_flash(desk);
+    click(desk, &mut c.app, (110, 110));
+    assert_eq!(sounds(), 1);
+    // The flash is still on.
+    click(desk, &mut c.app, (110, 110));
+    assert_eq!(sounds(), 0);
+    // The dialog itself, and a window of another program.
+    next_flash(desk);
+    click(desk, &mut c.app, (340, 240));
+    click(desk, &mut c.app, (610, 610));
+    assert_eq!(sounds(), 0);
+    // The dialog is out of sight: it comes when the button is up, with the sound.
+    let dialog = window(desk, c.dialog.id);
+    assert!(desk.data.state.minimize_window(&dialog));
+    next_flash(desk);
+    click(desk, &mut c.app, (110, 110));
+    assert_eq!(flashes(desk), Some(c.dialog.id));
+    assert_eq!(sounds(), 1);
+    // Super and a drag moves the window, which works.
+    for minimised in [false, true] {
+        if minimised {
+            assert!(desk.data.state.minimize_window(&dialog));
+        }
+        desk.data.state.flash_rested();
+        let main = window(desk, c.main);
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        desk.data.state.press_chooses(&main, serial, Press::Move);
+        desk.data.state.dialog_after_press();
+        desk.pump(&mut c.app);
+        assert_eq!(sounds(), 0, "minimised: {minimised}");
+        next_flash(desk);
+    }
 }
 
 #[test]
